@@ -360,10 +360,12 @@ def find_llvm_tool(
     extra_dirs: Sequence[str | Path] | None = None,
     is_wsl: bool | None = None,
     path: str | None = None,
+    include_system_dirs: bool = True,
 ) -> str | None:
     """Locate an LLVM binary probing descending versions (21 -> 20 -> 19 -> 18 -> unversioned).
 
-    Checks WSL-sanitized PATH, `/usr/lib/llvm-<ver>/bin/<stem>`, and optional `extra_dirs`.
+    Checks WSL-sanitized PATH (and optional `extra_dirs`) for `<stem>-<ver>` before
+    `/usr/lib/llvm-<ver>/bin/<stem>` (when `include_system_dirs=True`).
     Prefers real LLVM installations over Swift-bundled `ld64.lld` / LLVM copies when both exist.
     """
     wsl = is_wsl_environment() if is_wsl is None else is_wsl
@@ -411,7 +413,7 @@ def find_llvm_tool(
             hit = _check_candidate(d / versioned_name)
             if hit:
                 return hit
-        if os.name != "nt":
+        if include_system_dirs and os.name != "nt":
             llvm_dir_cand = Path(f"/usr/lib/llvm-{ver}/bin") / stem
             hit = _check_candidate(llvm_dir_cand)
             if hit:

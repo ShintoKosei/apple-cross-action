@@ -422,13 +422,12 @@ def _find_llvm_tool(
         if found:
             return found
 
-    candidates: list[str] = []
+    candidates: list[str] = [f"{stem}-{ver}" for ver in preferred_versions]
     for ver in preferred_versions:
         candidates.extend(
             [
                 f"/usr/lib/llvm-{ver}/bin/{stem}",
                 f"/usr/bin/{stem}-{ver}",
-                f"{stem}-{ver}",
             ]
         )
     candidates.append(stem)

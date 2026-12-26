@@ -608,10 +608,13 @@ def find_ld64_lld(
     env: Mapping[str, str] | None = None,
     *,
     preferred_versions: Sequence[str] = _LLVM_PREFERRED_VERSIONS,
+    include_system_dirs: bool = True,
 ) -> str:
     """Locate native Linux ld64.lld via descending LLVM probe (21 -> 20 -> 19 -> 18 -> unversioned).
 
-    Skips Windows .exe on WSL and prefers a real LLVM ld64.lld over Swift's bundled ld64.lld.
+    Checks WSL-sanitized PATH for versioned `ld64.lld-<ver>` first, then standard
+    `/usr/lib/llvm-<ver>/bin/ld64.lld` directories, then unversioned `ld64.lld`,
+    skipping Windows .exe on WSL and preferring real LLVM over Swift's bundled ld64.lld.
     """
     environ = os.environ if env is None else env
     explicit = environ.get("LD64_LLD_BIN", "").strip()
@@ -629,29 +632,38 @@ def find_ld64_lld(
         except OSError:
             return Path(path_str).parent == swift_dir
 
-    # 1. Check standard versioned /usr/lib/llvm-<ver>/bin/ld64.lld descending 21 -> 18.
-    for ver in preferred_versions:
-        for candidate in (
-            f"/usr/lib/llvm-{ver}/bin/ld64.lld",
-            f"/usr/bin/ld64.lld-{ver}",
-            f"ld64.lld-{ver}",
-        ):
-            found = which_linux_tool(candidate, environ=environ)
-            if found:
-                if _is_in_swift_dir(found):
-                    if fallback_swift_lld is None:
-                        fallback_swift_lld = found
-                else:
-                    return found
-
-    # 2. Unversioned ld64.lld fallback on WSL-sanitized PATH.
-    found_unversioned = which_linux_tool("ld64.lld", environ=environ)
-    if found_unversioned:
-        if _is_in_swift_dir(found_unversioned):
+    def _probe(candidate: str) -> str | None:
+        nonlocal fallback_swift_lld
+        found = which_linux_tool(candidate, environ=environ)
+        if not found:
+            return None
+        if _is_in_swift_dir(found):
             if fallback_swift_lld is None:
-                fallback_swift_lld = found_unversioned
-        else:
-            return found_unversioned
+                fallback_swift_lld = found
+            return None
+        return found
+
+    # 1. Check WSL-sanitized PATH for versioned ld64.lld-<ver> descending 21 -> 18.
+    for ver in preferred_versions:
+        hit = _probe(f"ld64.lld-{ver}")
+        if hit:
+            return hit
+
+    # 2. Check standard Linux LLVM system directories descending 21 -> 18.
+    if include_system_dirs:
+        for ver in preferred_versions:
+            for candidate in (
+                f"/usr/lib/llvm-{ver}/bin/ld64.lld",
+                f"/usr/bin/ld64.lld-{ver}",
+            ):
+                hit = _probe(candidate)
+                if hit:
+                    return hit
+
+    # 3. Unversioned ld64.lld fallback on WSL-sanitized PATH.
+    hit_unversioned = _probe("ld64.lld")
+    if hit_unversioned:
+        return hit_unversioned
 
     if fallback_swift_lld is not None:
         return fallback_swift_lld

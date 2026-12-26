@@ -631,10 +631,26 @@ def test_find_llvm_tool_descending_21_to_18_and_skips_swift_bundled_lld(tmp_path
 
     combined_path = os.pathsep.join([str(swift_bin), str(llvm_bin)])
     # Prefers 21 over 18 and over Swift's bundled unversioned ld64.lld
-    assert find_llvm_tool("ld64.lld", path=combined_path, is_wsl=False) == str(real_lld_21)
+    assert (
+        find_llvm_tool(
+            "ld64.lld",
+            path=combined_path,
+            is_wsl=False,
+            include_system_dirs=False,
+        )
+        == str(real_lld_21)
+    )
 
     real_lld_21.unlink()
-    assert find_llvm_tool("ld64.lld", path=combined_path, is_wsl=False) == str(real_lld_18)
+    assert (
+        find_llvm_tool(
+            "ld64.lld",
+            path=combined_path,
+            is_wsl=False,
+            include_system_dirs=False,
+        )
+        == str(real_lld_18)
+    )
 
     # Even unversioned non-Swift ld64.lld beats Swift-bundled ld64.lld
     real_lld_18.unlink()
@@ -642,4 +658,24 @@ def test_find_llvm_tool_descending_21_to_18_and_skips_swift_bundled_lld(tmp_path
     real_lld_unver.write_text("#!/bin/sh\n", encoding="utf-8")
     if os.name != "nt":
         real_lld_unver.chmod(0o755)
-    assert find_llvm_tool("ld64.lld", path=combined_path, is_wsl=False) == str(real_lld_unver)
+    assert (
+        find_llvm_tool(
+            "ld64.lld",
+            path=combined_path,
+            is_wsl=False,
+            include_system_dirs=False,
+        )
+        == str(real_lld_unver)
+    )
+
+    # Falls back to Swift-bundled tool only when no real LLVM exists
+    real_lld_unver.unlink()
+    assert (
+        find_llvm_tool(
+            "ld64.lld",
+            path=combined_path,
+            is_wsl=False,
+            include_system_dirs=False,
+        )
+        == str(swift_lld)
+    )

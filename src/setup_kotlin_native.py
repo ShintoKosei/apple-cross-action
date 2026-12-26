@@ -125,6 +125,7 @@ def _find_llvm_tool_descending(
     preferred_versions: Sequence[str] = LLVM_PREFERRED_VERSIONS,
     path: str | None = None,
     is_wsl: bool | None = None,
+    include_system_dirs: bool = True,
 ) -> str | None:
     """Probe LLVM tools descending 21 -> 20 -> 19 -> 18 -> unversioned, avoiding Swift's bundled ld64.lld."""
     try:
@@ -132,7 +133,7 @@ def _find_llvm_tool_descending(
     except ImportError:
         _common_find_llvm_tool = None
 
-    if _common_find_llvm_tool is not None and path is None:
+    if _common_find_llvm_tool is not None and path is None and include_system_dirs:
         return _common_find_llvm_tool(stem, preferred_versions=preferred_versions, is_wsl=is_wsl)
 
     wsl = is_wsl_environment() if is_wsl is None else is_wsl
@@ -148,15 +149,15 @@ def _find_llvm_tool_descending(
         except OSError:
             return Path(found_path).parent == swift_dir
 
-    candidates: list[str] = []
-    for ver in preferred_versions:
-        candidates.extend(
-            [
-                f"/usr/lib/llvm-{ver}/bin/{stem}",
-                f"/usr/bin/{stem}-{ver}",
-                f"{stem}-{ver}",
-            ]
-        )
+    candidates: list[str] = [f"{stem}-{ver}" for ver in preferred_versions]
+    if include_system_dirs:
+        for ver in preferred_versions:
+            candidates.extend(
+                [
+                    f"/usr/lib/llvm-{ver}/bin/{stem}",
+                    f"/usr/bin/{stem}-{ver}",
+                ]
+            )
     candidates.append(stem)
 
     for cand in candidates:
