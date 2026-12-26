@@ -1060,18 +1060,47 @@ def generate_gradle_init_script(
     overlay_repo: Path,
     kotlin_version: str,
     dest_path: Path,
+    *,
+    konan_dist_dir: Path | None = None,
 ) -> Path:
-    """Write a Gradle 8 & Gradle 9 compatible --init-script injecting the local overlay repo first."""
+    """Write a Gradle 8 & Gradle 9 compatible --init-script injecting the local overlay repo first.
+
+    Adds the overlay repository to `settings.pluginManagement.repositories` and
+    `settings.dependencyResolutionManagement.repositories` without creating
+    project-level repositories when a project delegates repository resolution to
+    settings (avoiding Gradle's PREFER_PROJECT override). Also wires
+    `kotlin.native.home` to the pre-merged Kotlin/Native distribution when provided.
+    """
     escaped_repo = overlay_repo.resolve().as_posix().replace('"', '\\"')
     escaped_ver = kotlin_version.strip().replace('"', '\\"')
+    escaped_konan = (
+        konan_dist_dir.resolve().as_posix().replace('"', '\\"')
+        if konan_dist_dir is not None
+        else ""
+    )
+
+    konan_home_block = ""
+    if escaped_konan:
+        konan_home_block = (
+            f'def premergedKonanHome = "{escaped_konan}"\n'
+            "gradle.beforeProject { proj ->\n"
+            '    if (!proj.hasProperty("kotlin.native.home")) {\n'
+            '        proj.extensions.extraProperties.set("kotlin.native.home", premergedKonanHome)\n'
+            "    }\n"
+            "}\n"
+            "\n"
+        )
+
     content = (
         "// Auto-created by macos-cross-action (setup-kotlin-native)\n"
         "// Injects the runner-local Kotlin overlay repository FIRST with strict version scoping\n"
-        "// so Gradle 8 and Gradle 9 resolve overlaid artifacts without shadowing gradlePluginPortal().\n"
+        "// so Gradle 8 and Gradle 9 resolve overlaid artifacts without shadowing gradlePluginPortal()\n"
+        "// or triggering PREFER_PROJECT over settings.dependencyResolutionManagement.\n"
         f'def overlayRepoUri = new File("{escaped_repo}").toURI()\n'
         f'def kotlinOverlayVersion = "{escaped_ver}"\n'
         "\n"
-        "def configureOverlayRepo = { repositories ->\n"
+        + konan_home_block
+        + "def configureOverlayRepo = { repositories ->\n"
         "    def repo = repositories.maven {\n"
         '        name = "MacosCrossKotlinOverlay"\n'
         "        url = overlayRepoUri\n"
@@ -1095,10 +1124,17 @@ def generate_gradle_init_script(
         "\n"
         "gradle.allprojects { proj ->\n"
         "    configureOverlayRepo(proj.buildscript.repositories)\n"
-        "    try {\n"
-        "        configureOverlayRepo(proj.repositories)\n"
-        "    } catch (Exception ignored) {\n"
-        "        // RepositoriesMode.FAIL_ON_PROJECT_REPOS relies on settings repositories above.\n"
+        "    proj.afterEvaluate {\n"
+        "        // Only prepend to project repositories if the project itself declared repositories;\n"
+        "        // adding a repo to an otherwise empty proj.repositories causes Gradle's default\n"
+        "        // PREFER_PROJECT mode to ignore settings.dependencyResolutionManagement.\n"
+        "        if (!proj.repositories.isEmpty()) {\n"
+        "            try {\n"
+        "                configureOverlayRepo(proj.repositories)\n"
+        "            } catch (Exception ignored) {\n"
+        "                // RepositoriesMode.FAIL_ON_PROJECT_REPOS relies on settings repositories above.\n"
+        "            }\n"
+        "        }\n"
         "    }\n"
         "}\n"
     )
@@ -1318,6 +1354,12 @@ def setup_kotlin_native(
                 normalized_targets,
                 sdk_paths=target_sdk_map,
             )
+            generate_gradle_init_script(
+                overlay_repo,
+                kotlin_version,
+                init_script,
+                konan_dist_dir=konan_dist_dir,
+            )
             reused = True
             log_info(
                 f"Reusing cached Kotlin/Native {kotlin_version} overlay ({', '.join(normalized_targets)}) "
@@ -1369,7 +1411,12 @@ def setup_kotlin_native(
             )
 
             # 5. Generate Gradle init script and persist cache marker.
-            generate_gradle_init_script(overlay_repo, kotlin_version, init_script)
+            generate_gradle_init_script(
+                overlay_repo,
+                kotlin_version,
+                init_script,
+                konan_dist_dir=konan_dist_dir,
+            )
             _write_kmp_cache_state(
                 overlay_repo,
                 kotlin_version,
@@ -1382,7 +1429,7 @@ def setup_kotlin_native(
         if ephemeral_scratch is not None and ephemeral_scratch.exists():
             shutil.rmtree(ephemeral_scratch, ignore_errors=True)
 
-    gradle_args = f"--init-script={init_script}"
+    gradle_args = f"--init-script={init_script} -Pkotlin.native.home={konan_dist_dir}"
 
     append_github_env("KONAN_DATA_DIR", konan_dir)
     append_github_env("KONAN_APPLE_TOOLCHAIN", toolchain_dir)

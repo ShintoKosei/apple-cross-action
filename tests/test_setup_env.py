@@ -125,6 +125,9 @@ def test_export_toolchain_env_wrappers_cmake_cargo_go(
     assert str(staged.swift_macosx_dir) in arm64_clang_text
     assert str(staged.clang_rt_path) in arm64_clang_text
     assert 'TAIL_ARGS+=("-x" "none" "$CLANG_RT")' in arm64_clang_text
+    assert "--print-prog-name" in arm64_clang_text
+    assert "llvm-strip-18" in arm64_clang_text
+    assert "dsymutil-18" in arm64_clang_text
 
     go_bin_dir = work_dir / "go-bin"
     go_strip = go_bin_dir / "strip"
@@ -475,3 +478,52 @@ def test_run_setup_sdk_cache_dir_enforces_license_and_reuses_tools(
     )
     assert str(cache_dir.resolve()) not in scrub_manifest
     assert str((cache_dir / "sdk").resolve()) not in scrub_manifest
+
+
+def test_clang_wrapper_print_prog_name_maps_to_llvm_macho_tools(tmp_path: Path) -> None:
+    import os
+    import shutil
+    import subprocess
+
+    staged = _make_fake_staged_sdk(tmp_path)
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    exported = export_toolchain_env(
+        work_dir=work_dir,
+        staged=staged,
+        deployment_target="13.0",
+        write_github_files=False,
+    )
+    wrapper = exported.wrappers["macos-arm64-clang"]
+    fake_bin = tmp_path / "fake-llvm-bin"
+    fake_bin.mkdir()
+    for tool in ("llvm-strip-18", "dsymutil-18"):
+        p = fake_bin / tool
+        p.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8", newline="\n")
+        if os.name != "nt":
+            p.chmod(0o755)
+
+    bash_exe = shutil.which("bash")
+    if bash_exe is None:
+        return
+
+    env = dict(os.environ)
+    env["PATH"] = f"{fake_bin}{os.pathsep}{env.get('PATH', '')}"
+
+    res_strip = subprocess.run(
+        [bash_exe, str(wrapper), "-arch", "arm64", "--print-prog-name", "strip"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert res_strip.stdout.strip().endswith("llvm-strip-18")
+
+    res_dsym = subprocess.run(
+        [bash_exe, str(wrapper), "--print-prog-name=dsymutil"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert res_dsym.stdout.strip().endswith("dsymutil-18")

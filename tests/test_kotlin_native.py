@@ -322,9 +322,13 @@ def test_pinned_upstream_commits_and_dynamic_ref():
 def test_gradle_init_script_uses_add_first_and_include_version(tmp_path: Path):
     overlay_repo = tmp_path / "maven-overlay"
     overlay_repo.mkdir()
+    konan_dist = tmp_path / "kotlin-native-prebuilt-linux-x86_64-2.5.0"
+    konan_dist.mkdir()
     init_script = tmp_path / "kmp-macos-init.gradle"
 
-    skn.generate_gradle_init_script(overlay_repo, "2.5.0", init_script)
+    skn.generate_gradle_init_script(
+        overlay_repo, "2.5.0", init_script, konan_dist_dir=konan_dist
+    )
     text = init_script.read_text(encoding="utf-8")
 
     assert "repositories.addFirst(repo)" in text
@@ -334,6 +338,12 @@ def test_gradle_init_script_uses_add_first_and_include_version(tmp_path: Path):
     assert "settings.pluginManagement.repositories" in text
     assert "settings.dependencyResolutionManagement.repositories" in text
     assert 'kotlinOverlayVersion = "2.5.0"' in text
+    # Must NOT unconditionally mutate proj.repositories (preserves settings.dependencyResolutionManagement in PREFER_PROJECT mode).
+    assert "if (!proj.repositories.isEmpty())" in text
+    # Must wire kotlin.native.home via beforeProject extraProperties (priority #1 in KGP PropertiesBuildService, zero Gradle 9 warnings).
+    assert 'proj.extensions.extraProperties.set("kotlin.native.home", premergedKonanHome)' in text
+    assert "setProjectProperties" not in text
+    assert konan_dist.resolve().as_posix() in text
 
 
 def test_selective_apple_platform_libs_extraction(tmp_path: Path):
@@ -501,6 +511,7 @@ def test_local_persistent_cache_reuse_skips_scrub_registration(tmp_path: Path, m
         cache_dir=cache_root,
     )
     assert result["reused"] == "true"
+    assert f"-Pkotlin.native.home={konan_dist.resolve()}" in result["gradle_args"]
     assert Path(result["konan_dir"]) == konan_dir.resolve()
     assert Path(result["overlay_repo"]) == overlay_repo.resolve()
     assert Path(result["init_script"]) == init_script.resolve()
