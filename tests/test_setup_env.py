@@ -294,6 +294,7 @@ def test_install_swift_toolchain_strips_hardlink_prefix(
     with tarfile.open(fileobj=tar_buf, mode="w:gz") as tf:
         swift_payload = b"#!/bin/sh\necho swift\n"
         f_info = tarfile.TarInfo("swift-6.0.3-RELEASE-ubuntu24.04/usr/bin/swift")
+        f_info.mode = 0o755
         f_info.size = len(swift_payload)
         tf.addfile(f_info, io.BytesIO(swift_payload))
 

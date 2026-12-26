@@ -487,6 +487,7 @@ def install_swift_toolchain(
 
     swift_exe = swift_bin_dir / "swift"
     if swift_exe.is_file() and os.name != "nt":
+        ensure_executable([swift_exe])
         res = run_cmd(
             [str(swift_exe), "sdk", "install", bundle_info["bundle_path"]],
             check=False,
