@@ -4,19 +4,20 @@ from __future__ import annotations
 
 import importlib
 import os
-import shutil
 import subprocess
 import sys
-from pathlib import Path
 
 from src.common import (
     enforce_apple_sdk_license,
     get_bool_input,
     get_input,
     get_work_dir,
+    is_wsl_environment,
     log_error,
     log_info,
+    sanitize_wsl_path,
     set_github_output,
+    which_linux_tool,
 )
 from src.export_env import export_toolchain_env
 from src.fetch_apple_clt import stage_sdk
@@ -90,11 +91,18 @@ def run_setup() -> dict[str, str]:
 
 def _run_build_command(command: str) -> None:
     log_info("Running build-command...")
-    bash_exe = shutil.which("bash")
+    proc_env = dict(os.environ)
+    if is_wsl_environment(proc_env):
+        proc_env["PATH"] = sanitize_wsl_path(proc_env.get("PATH", ""), is_wsl=True)
+    bash_exe = which_linux_tool("bash", path=proc_env.get("PATH"))
     if os.name != "nt" and bash_exe:
-        subprocess.run([bash_exe, "-eo", "pipefail", "-c", command], check=True)
+        subprocess.run(
+            [bash_exe, "-eo", "pipefail", "-c", command],
+            env=proc_env,
+            check=True,
+        )
     else:
-        subprocess.run(command, shell=True, check=True)
+        subprocess.run(command, shell=True, env=proc_env, check=True)
 
 
 def _should_run_package() -> bool:

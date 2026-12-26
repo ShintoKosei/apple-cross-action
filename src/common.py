@@ -1,4 +1,4 @@
-"""Shared utilities for GitHub Actions I/O, HTTP retries, hashing, and scrub tracking."""
+"""Shared utilities for GitHub Actions I/O, WSL2/local Linux detection, HTTP retries, hashing, and scrub tracking."""
 
 from __future__ import annotations
 
@@ -7,6 +7,8 @@ import hmac
 import http.client
 import os
 import platform
+import posixpath
+import re
 import shutil
 import subprocess
 import sys
@@ -21,6 +23,9 @@ from typing import Iterable, Mapping, Sequence
 APPLE_SDK_SLA_URL = "https://www.apple.com/legal/sla/docs/xcode.pdf"
 DEFAULT_RETRY_STATUSES: tuple[int, ...] = (408, 429, 500, 502, 503, 504)
 DEFAULT_USER_AGENT = "macos-cross-action/1.0"
+
+_WSL_DRVFS_PREFIX_RE = re.compile(r"^/mnt/[a-zA-Z](?:/|$)")
+_WIN_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:[\\/]")
 
 
 def log_info(message: str) -> None:
@@ -50,6 +55,249 @@ def get_host_arch() -> str:
     if raw in ("aarch64", "arm64", "armv8l", "armv8"):
         return "aarch64"
     return raw
+
+
+def is_github_actions(environ: Mapping[str, str] | None = None) -> bool:
+    """Return True when running inside a GitHub Actions runner step."""
+    env = os.environ if environ is None else environ
+    if env.get("GITHUB_ACTIONS", "").strip().lower() == "true":
+        return True
+    if env.get("GITHUB_ENV", "").strip():
+        return True
+    return False
+
+
+def is_wsl_environment(
+    environ: Mapping[str, str] | None = None,
+    interop_path: str | Path = "/proc/sys/fs/binfmt_misc/WSLInterop",
+    proc_version_path: str | Path = "/proc/version",
+) -> bool:
+    """Return True when executing inside Windows Subsystem for Linux (WSL/WSL2)."""
+    env = os.environ if environ is None else environ
+    if env.get("WSL_DISTRO_NAME", "").strip() or env.get("WSL_INTEROP", "").strip():
+        return True
+
+    try:
+        if Path(interop_path).exists():
+            return True
+    except OSError:
+        pass
+
+    try:
+        pv = Path(proc_version_path)
+        if pv.is_file():
+            text = pv.read_text(encoding="utf-8", errors="ignore").lower()
+            if "microsoft" in text or "wsl" in text:
+                return True
+    except OSError:
+        pass
+
+    return False
+
+
+def _parse_mount_entries(mounts_text: str) -> list[tuple[str, str]]:
+    """Parse /proc/self/mountinfo or /proc/mounts lines into (mount_point, fstype) pairs."""
+    entries: list[tuple[str, str]] = []
+    for raw_line in mounts_text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if " - " in line:
+            left, right = line.split(" - ", 1)
+            left_parts = left.split()
+            right_parts = right.split()
+            if len(left_parts) >= 5 and len(right_parts) >= 1:
+                mount_point = left_parts[4].replace("\\040", " ")
+                fstype = right_parts[0]
+                entries.append((mount_point, fstype))
+        else:
+            parts = line.split()
+            if len(parts) >= 3:
+                mount_point = parts[1].replace("\\040", " ")
+                fstype = parts[2]
+                entries.append((mount_point, fstype))
+    return entries
+
+
+def _read_system_mounts() -> str:
+    if os.name == "nt":
+        return ""
+    for candidate in ("/proc/self/mountinfo", "/proc/mounts"):
+        try:
+            p = Path(candidate)
+            if p.is_file():
+                return p.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+    return ""
+
+
+def is_drvfs_or_9p_path(
+    path: str | Path, mounts_text: str | None = None
+) -> bool:
+    """Return True if path resides on a WSL DrvFS (/mnt/<drive>) or 9p/drvfs mount."""
+    raw = str(path).strip().replace("\\", "/")
+    if not raw:
+        return False
+
+    expanded = os.path.expanduser(raw).replace("\\", "/")
+    norm_posix = posixpath.normpath(expanded) if expanded.startswith("/") else expanded
+
+    if _WSL_DRVFS_PREFIX_RE.match(norm_posix):
+        return True
+
+    text = _read_system_mounts() if mounts_text is None else mounts_text
+    if not text:
+        return False
+
+    # Resolve relative POSIX paths against cwd only on POSIX systems
+    target = norm_posix
+    if not target.startswith("/") and os.name != "nt":
+        target = posixpath.normpath(os.path.abspath(expanded))
+    if not target.startswith("/"):
+        return False
+
+    best_mount = ""
+    best_fstype = ""
+    for mount_point, fstype in _parse_mount_entries(text):
+        mp = posixpath.normpath(mount_point)
+        if mp == "/":
+            matched = True
+        else:
+            matched = target == mp or target.startswith(mp + "/")
+        if matched and len(mp) >= len(best_mount):
+            best_mount = mp
+            best_fstype = fstype.lower()
+
+    if not best_fstype:
+        return False
+    return (
+        best_fstype == "9p"
+        or best_fstype.startswith("9p")
+        or "drvfs" in best_fstype
+    )
+
+
+def resolve_local_cache_dir(
+    requested_dir: str | Path | None = None,
+    *,
+    strict_drvfs: bool = False,
+    home_dir: str | Path | None = None,
+    mounts_text: str | None = None,
+) -> Path:
+    """Resolve the persistent local Linux/WSL2 cache directory on native ext4.
+
+    Defaults to ~/.cache/macos-cross. Refuses or auto-falls back when given a
+    Windows DrvFS (/mnt/<drive>) or 9p mount because NTFS case-insensitivity
+    and metadata translation break Apple .framework/Versions/Current symlinks.
+    """
+    base_home = Path(home_dir) if home_dir is not None else Path.home()
+    default_cache = base_home / ".cache" / "macos-cross"
+
+    req_str = str(requested_dir).strip() if requested_dir is not None else ""
+    if req_str:
+        expanded_req = os.path.expanduser(req_str)
+        if is_drvfs_or_9p_path(expanded_req, mounts_text=mounts_text):
+            reason = (
+                f"Cache directory {req_str!r} is on a Windows DrvFS/9p mount. "
+                "NTFS case-insensitivity and 9p symlink translation break Apple "
+                "SDK `.framework/Versions/Current` symlinks and hurt build I/O."
+            )
+            if strict_drvfs:
+                raise ValueError(
+                    f"{reason} Re-run with `--cache-dir ~/.cache/macos-cross` on native Linux ext4."
+                )
+            log_warn(
+                f"{reason} Falling back to native ext4 cache directory: {default_cache}"
+            )
+            if is_drvfs_or_9p_path(default_cache, mounts_text=mounts_text):
+                raise ValueError(
+                    f"Fallback cache directory {default_cache} is also on DrvFS/9p. "
+                    "Pass `--cache-dir` pointing to a native Linux ext4 path (e.g. ~/.cache/macos-cross)."
+                )
+            return default_cache
+        return Path(expanded_req)
+
+    if is_drvfs_or_9p_path(default_cache, mounts_text=mounts_text):
+        raise ValueError(
+            f"Default cache directory {default_cache} is on a DrvFS/9p mount. "
+            "NTFS case-insensitivity breaks Apple SDK `.framework/Versions/Current` symlinks; "
+            "pass `--cache-dir` on a native Linux ext4 filesystem."
+        )
+    return default_cache
+
+
+def _split_path_entries(raw_path: str) -> tuple[list[str], str]:
+    """Split a PATH string preserving spaces and '(x86)' parentheses across POSIX & Windows."""
+    if not raw_path:
+        return [], os.pathsep
+    if ";" in raw_path:
+        return raw_path.split(";"), ";"
+    if os.name == "nt" and _WIN_DRIVE_PREFIX_RE.match(raw_path):
+        return [raw_path], ";"
+    if ":" in raw_path:
+        return raw_path.split(":"), ":"
+    sep = ":" if raw_path.startswith("/") else os.pathsep
+    return [raw_path], sep
+
+
+def sanitize_wsl_path(
+    raw_path: str | None = None, *, is_wsl: bool | None = None
+) -> str:
+    """Strip Windows DrvFS (/mnt/<drive>/...) entries from PATH on WSL while preserving spaces/(x86)."""
+    current = os.environ.get("PATH", "") if raw_path is None else raw_path
+    wsl = is_wsl_environment() if is_wsl is None else is_wsl
+    if not wsl:
+        return current
+
+    entries, sep = _split_path_entries(current)
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for entry in entries:
+        trimmed = entry.strip()
+        if not trimmed:
+            continue
+        unquoted = trimmed.strip('"').strip("'")
+        norm = unquoted.replace("\\", "/")
+        if _WSL_DRVFS_PREFIX_RE.match(norm):
+            continue
+        if norm.lower().endswith(".exe"):
+            continue
+        if unquoted not in seen:
+            seen.add(unquoted)
+            cleaned.append(unquoted)
+    return sep.join(cleaned)
+
+
+def which_linux_tool(
+    name: str,
+    *,
+    path: str | None = None,
+    is_wsl: bool | None = None,
+) -> str | None:
+    """Locate a Linux CLI tool, skipping Windows DrvFS (/mnt/*) and .exe binaries on WSL."""
+    wsl = is_wsl_environment() if is_wsl is None else is_wsl
+    raw_path = os.environ.get("PATH", "") if path is None else path
+    if not wsl:
+        return shutil.which(name, path=raw_path)
+
+    sanitized = sanitize_wsl_path(raw_path, is_wsl=True)
+    entries, _sep = _split_path_entries(sanitized)
+    for entry in entries:
+        if not entry:
+            continue
+        candidate = Path(entry) / name
+        if str(candidate).replace("\\", "/").lower().endswith(".exe"):
+            continue
+        if is_drvfs_or_9p_path(str(candidate), mounts_text=""):
+            continue
+        try:
+            if candidate.is_file():
+                if os.name == "nt" or os.access(candidate, os.X_OK):
+                    return str(candidate)
+        except OSError:
+            continue
+    return None
 
 
 def get_input(name: str, default: str = "") -> str:
@@ -185,8 +433,8 @@ def enforce_apple_sdk_license(accept_value: str, local_sdk_path: str = "") -> No
         "Apple SDK license acceptance is required before downloading or staging "
         "Apple Command Line Tools SDK components.\n"
         f"Review the Apple Xcode and Apple SDKs Agreement at: {APPLE_SDK_SLA_URL}\n"
-        "Set `accept-apple-sdk-license: 'true'` if you accept these terms, or "
-        "provide a pre-staged SDK directory via `local-sdk-path`."
+        "Set `accept-apple-sdk-license: 'true'` (or `--accept-apple-sdk-license` in local CLI) "
+        "if you accept these terms, or provide a pre-staged SDK directory via `local-sdk-path`."
     )
     raise SystemExit(1)
 
@@ -313,8 +561,13 @@ def download_file(
     return dest_path
 
 
-def get_work_dir(explicit: str = "", prefix: str = "macos-cross-") -> Path:
-    """Create or reuse a working directory and register it for post-job scrubbing."""
+def get_work_dir(
+    explicit: str = "",
+    prefix: str = "macos-cross-",
+    *,
+    register_scrub: bool | None = None,
+) -> Path:
+    """Create or reuse a working directory, registering for post-job scrub on GitHub Actions."""
     if explicit.strip():
         work = Path(os.path.abspath(explicit.strip()))
         work.mkdir(parents=True, exist_ok=True)
@@ -322,7 +575,10 @@ def get_work_dir(explicit: str = "", prefix: str = "macos-cross-") -> Path:
         base = os.environ.get("RUNNER_TEMP", "").strip() or tempfile.gettempdir()
         Path(base).mkdir(parents=True, exist_ok=True)
         work = Path(tempfile.mkdtemp(prefix=prefix, dir=base))
-    register_scrub_path(work)
+
+    should_scrub = is_github_actions() if register_scrub is None else register_scrub
+    if should_scrub:
+        register_scrub_path(work)
     return work
 
 
@@ -334,11 +590,14 @@ def run_cmd(
     check: bool = True,
     capture_output: bool = False,
 ) -> subprocess.CompletedProcess[str]:
-    """Execute a subprocess command with clear error reporting."""
+    """Execute a subprocess command with WSL-sanitized PATH when running on WSL."""
+    proc_env = dict(os.environ if env is None else env)
+    if is_wsl_environment(proc_env):
+        proc_env["PATH"] = sanitize_wsl_path(proc_env.get("PATH", ""), is_wsl=True)
     return subprocess.run(
         list(args),
         cwd=str(cwd) if cwd is not None else None,
-        env=dict(env) if env is not None else None,
+        env=proc_env,
         check=check,
         capture_output=capture_output,
         text=True,

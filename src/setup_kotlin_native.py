@@ -11,6 +11,7 @@ into konan.properties, and writes a Gradle 8/9 safe --init-script.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -27,16 +28,23 @@ from src.common import (
     append_github_env,
     download_file,
     ensure_executable,
+    get_bool_input,
     get_host_arch,
     get_input,
     get_work_dir,
     http_request_with_retry,
+    is_drvfs_or_9p_path,
+    is_github_actions,
+    is_wsl_environment,
     log_error,
     log_info,
     log_warn,
     register_scrub_path,
+    resolve_local_cache_dir,
     run_cmd,
+    sanitize_wsl_path,
     set_github_output,
+    which_linux_tool,
 )
 
 # Exact pinned upstream JetBrains/kotlin commits for verified releases.
@@ -98,6 +106,32 @@ ABI_CHECK_CLASSES: tuple[str, ...] = (
 
 KONAN_PROPS_BEGIN = "# BEGIN macos-cross-action"
 KONAN_PROPS_END = "# END macos-cross-action"
+KMP_CACHE_STATE_FILENAME = ".macos-cross-kmp-state.json"
+
+
+def _find_linux_tool(
+    candidates: Sequence[str],
+    *,
+    path: str | None = None,
+    is_wsl: bool | None = None,
+) -> str | None:
+    """Resolve the first available native Linux binary, skipping Windows /mnt/* and .exe on WSL."""
+    wsl = is_wsl_environment() if is_wsl is None else is_wsl
+    for cand in candidates:
+        if "/" in cand or "\\" in cand:
+            if wsl and (
+                is_drvfs_or_9p_path(cand, mounts_text="")
+                or cand.lower().endswith((".exe", ".bat", ".cmd", ".com"))
+            ):
+                continue
+            p = Path(cand)
+            if p.is_file() and (os.name == "nt" or os.access(p, os.X_OK)):
+                return str(p)
+            continue
+        found = which_linux_tool(cand, path=path, is_wsl=wsl)
+        if found:
+            return found
+    return None
 
 
 def parse_semver(version: str) -> tuple[int, int, int]:
@@ -470,10 +504,10 @@ def parse_javap_descriptors(javap_output: str) -> dict[str, set[str]]:
 
 def verify_jvm_abi_compat(orig_jar: Path, compiled_classes_dir: Path) -> None:
     """Run `javap -p -s` on original vs compiled classes and assert non-private JVM ABI identity."""
-    javap = shutil.which("javap")
+    javap = _find_linux_tool(("javap",))
     if not javap:
         raise FileNotFoundError(
-            "javap not found in PATH; a JDK (not JRE) is required to verify JVM ABI descriptors."
+            "Linux javap not found in PATH; a Linux JDK (not JRE or Windows javap.exe) is required to verify JVM ABI descriptors."
         )
 
     with tempfile.TemporaryDirectory(prefix="kmp-javap-") as tmp:
@@ -608,9 +642,11 @@ def compile_and_overlay_jars(
         shutil.rmtree(classes_dir)
     classes_dir.mkdir(parents=True, exist_ok=True)
 
-    java_bin = shutil.which("java")
+    java_bin = _find_linux_tool(("java",))
     if not java_bin:
-        raise FileNotFoundError("java binary not found in PATH.")
+        raise FileNotFoundError(
+            "Linux java binary not found in PATH (Windows java.exe on /mnt/* is skipped on WSL)."
+        )
 
     compile_cp = os.pathsep.join(
         [
@@ -832,7 +868,10 @@ def stage_apple_linux_toolchain(
 
     ld_shim = bin_dir / "ld"
     ld_shim.write_text(
-        f'#!/usr/bin/env sh\nexec python3 "{wrapper_dst}" "$@"\n',
+        "#!/usr/bin/env sh\n"
+        'PY_BIN="python3"\n'
+        'if [ -x "/usr/bin/python3" ]; then PY_BIN="/usr/bin/python3"; fi\n'
+        f'exec "$PY_BIN" "{wrapper_dst}" "$@"\n',
         encoding="utf-8",
     )
     ensure_executable([wrapper_dst, ld_shim])
@@ -847,7 +886,7 @@ def stage_apple_linux_toolchain(
         "ar": ("llvm-ar-18", "llvm-ar", "ar"),
     }
     for alias, candidates in tool_candidates.items():
-        resolved = next((shutil.which(c) for c in candidates if shutil.which(c)), None)
+        resolved = _find_linux_tool(candidates)
         if resolved:
             shim = bin_dir / alias
             shim.write_text(
@@ -955,127 +994,324 @@ def generate_gradle_init_script(
     return dest_path
 
 
-def run() -> None:
-    """Entry point invoked by `python -m src.cli setup-kotlin-native`."""
-    kotlin_version = get_input("kotlin-version", "2.5.0")
-    compose_version = get_input("compose-version", "")
-    raw_targets = get_input("targets", "macos_arm64")
-    konan_dir_input = get_input("konan-data-dir", "")
-    sdk_path = get_input("sdk-path", "") or os.environ.get("MACOSX_SDKROOT", "") or os.environ.get("SDKROOT", "")
-    ios_sdk_path = get_input("ios-sdk-path", "") or os.environ.get("IPHONEOS_SDKROOT", "")
-    ios_sim_sdk_path = get_input("ios-simulator-sdk-path", "") or os.environ.get("IPHONESIMULATOR_SDKROOT", "")
-
-    # Preflight checks: host x86_64 and Kotlin 2.5.0 / CMP 1.11+ macos_x64 guards.
+def can_reuse_cached_kotlin_native(
+    overlay_repo: Path,
+    konan_data_dir: Path,
+    kotlin_version: str,
+    targets: Sequence[str],
+    init_script_path: Path,
+) -> dict[str, str] | None:
+    """Return cached metadata if Kotlin/Native overlay, platform klibs, and toolchain are already staged."""
+    state_file = overlay_repo / KMP_CACHE_STATE_FILENAME
+    if not state_file.is_file() or not init_script_path.is_file():
+        return None
     try:
-        validate_host_arch()
-        targets = validate_version_and_targets(kotlin_version, compose_version, raw_targets)
-    except (RuntimeError, ValueError) as exc:
-        log_error(str(exc))
-        raise SystemExit(1) from exc
+        state = json.loads(state_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
 
-    # Verify required SDKs exist for requested targets.
-    if any(t.startswith("macos_") for t in targets) and not sdk_path:
-        log_error(
+    normalized = sorted(normalize_targets(targets))
+    if state.get("kotlin_version") != kotlin_version:
+        return None
+    if sorted(state.get("targets", [])) != normalized:
+        return None
+
+    konan_dist = konan_data_dir / f"kotlin-native-prebuilt-linux-x86_64-{kotlin_version}"
+    toolchain_dir = konan_dist / "apple-linux-toolchain"
+    required_files = [
+        overlay_repo
+        / "org"
+        / "jetbrains"
+        / "kotlin"
+        / "kotlin-native-utils"
+        / kotlin_version
+        / f"kotlin-native-utils-{kotlin_version}.jar",
+        overlay_repo
+        / "org"
+        / "jetbrains"
+        / "kotlin"
+        / "kotlin-compiler-embeddable"
+        / kotlin_version
+        / f"kotlin-compiler-embeddable-{kotlin_version}.jar",
+        konan_dist / "konan" / "konan.properties",
+        toolchain_dir / "bin" / "ld",
+    ]
+    if not all(p.is_file() for p in required_files):
+        return None
+    if not all(
+        (konan_dist / "klib" / "platform" / t).is_dir()
+        and (konan_dist / "konan" / "targets" / t).is_dir()
+        for t in normalized
+    ):
+        return None
+
+    return {
+        "konan_dist": str(konan_dist),
+        "toolchain_dir": str(toolchain_dir),
+        "init_script": str(init_script_path),
+        "overlay_repo": str(overlay_repo),
+        "konan_dir": str(konan_data_dir),
+    }
+
+
+def _write_kmp_cache_state(
+    overlay_repo: Path,
+    kotlin_version: str,
+    targets: Sequence[str],
+    konan_dist_dir: Path,
+    toolchain_dir: Path,
+    init_script_path: Path,
+) -> Path:
+    state_file = overlay_repo / KMP_CACHE_STATE_FILENAME
+    payload = {
+        "kotlin_version": kotlin_version,
+        "targets": sorted(normalize_targets(targets)),
+        "konan_dist": str(konan_dist_dir),
+        "toolchain_dir": str(toolchain_dir),
+        "init_script": str(init_script_path),
+        "overlay_repo": str(overlay_repo),
+    }
+    state_file.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return state_file
+
+
+def setup_kotlin_native(
+    *,
+    kotlin_version: str = "2.5.0",
+    compose_version: str = "",
+    targets: str | Sequence[str] = "macos_arm64",
+    konan_data_dir: str | Path | None = None,
+    sdk_path: str = "",
+    ios_sdk_path: str = "",
+    ios_simulator_sdk_path: str = "",
+    cache_dir: str | Path | None = None,
+    overlay_repo_dir: str | Path | None = None,
+    init_script_path: str | Path | None = None,
+    force: bool = False,
+    strict_drvfs: bool = False,
+) -> dict[str, str]:
+    """Configure Kotlin/Native Apple cross-compilation on Linux x86_64 (CI and local/WSL2)."""
+    validate_host_arch()
+    normalized_targets = validate_version_and_targets(kotlin_version, compose_version, targets)
+
+    resolved_sdk = (
+        sdk_path.strip()
+        or os.environ.get("MACOSX_SDKROOT", "").strip()
+        or os.environ.get("SDKROOT", "").strip()
+    )
+    resolved_ios_sdk = ios_sdk_path.strip() or os.environ.get("IPHONEOS_SDKROOT", "").strip()
+    resolved_ios_sim_sdk = (
+        ios_simulator_sdk_path.strip() or os.environ.get("IPHONESIMULATOR_SDKROOT", "").strip()
+    )
+
+    if any(t.startswith("macos_") for t in normalized_targets) and not resolved_sdk:
+        raise RuntimeError(
             "MacOSX SDK path is required for macOS Kotlin/Native targets. "
-            "Run actions/setup first or pass sdk-path / MACOSX_SDKROOT."
+            "Run actions/setup (or `macos-cross setup`) first or pass sdk-path / MACOSX_SDKROOT."
         )
-        raise SystemExit(1)
-    if "ios_arm64" in targets and not ios_sdk_path:
-        log_error(
+    if "ios_arm64" in normalized_targets and not resolved_ios_sdk:
+        raise RuntimeError(
             "iPhoneOS SDK path is required for ios_arm64 target. "
             "Provide ios-sdk-path or export IPHONEOS_SDKROOT."
         )
-        raise SystemExit(1)
-    if "ios_simulator_arm64" in targets and not ios_sim_sdk_path:
-        log_error(
+    if "ios_simulator_arm64" in normalized_targets and not resolved_ios_sim_sdk:
+        raise RuntimeError(
             "iPhoneSimulator SDK path is required for ios_simulator_arm64 target. "
             "Provide ios-simulator-sdk-path or export IPHONESIMULATOR_SDKROOT."
         )
-        raise SystemExit(1)
 
-    if sdk_path:
-        append_github_env("MACOSX_SDKROOT", sdk_path)
-        append_github_env("SDKROOT", sdk_path)
-    if ios_sdk_path:
-        append_github_env("IPHONEOS_SDKROOT", ios_sdk_path)
-    if ios_sim_sdk_path:
-        append_github_env("IPHONESIMULATOR_SDKROOT", ios_sim_sdk_path)
+    if resolved_sdk:
+        append_github_env("MACOSX_SDKROOT", resolved_sdk)
+        append_github_env("SDKROOT", resolved_sdk)
+    if resolved_ios_sdk:
+        append_github_env("IPHONEOS_SDKROOT", resolved_ios_sdk)
+    if resolved_ios_sim_sdk:
+        append_github_env("IPHONESIMULATOR_SDKROOT", resolved_ios_sim_sdk)
 
-    konan_data_dir = Path(
-        konan_dir_input
-        or os.environ.get("KONAN_DATA_DIR", "").strip()
-        or str(Path.home() / ".konan")
-    ).resolve()
-    konan_data_dir.mkdir(parents=True, exist_ok=True)
-
-    work_dir = get_work_dir(prefix="macos-cross-kmp-")
-    overlay_repo = work_dir / "maven-overlay"
-    overlay_repo.mkdir(parents=True, exist_ok=True)
-    register_scrub_path(overlay_repo)
-
-    # 1. Ensure Linux x86_64 Kotlin/Native prebuilt distribution + merge Apple platform klibs.
-    konan_dist_dir = ensure_linux_konan_dist(kotlin_version, konan_data_dir, work_dir)
-    merge_macos_platform_libs(kotlin_version, konan_dist_dir, targets)
-
-    # 2. Fetch upstream HostManager.kt, Apple.kt, ClangArgs.kt and apply clean patches.
-    sources_dir = work_dir / "upstream-kt"
-    fetched = fetch_upstream_sources(kotlin_version, sources_dir)
-
-    patched_dir = work_dir / "patched-kt"
-    patched_dir.mkdir(parents=True, exist_ok=True)
-    patched_paths: dict[str, Path] = {}
-
-    hm_patched = patch_host_manager_kt(fetched["HostManager.kt"].read_text(encoding="utf-8"), targets)
-    patched_paths["HostManager.kt"] = patched_dir / "HostManager.kt"
-    patched_paths["HostManager.kt"].write_text(hm_patched, encoding="utf-8")
-
-    apple_patched = patch_apple_kt(fetched["Apple.kt"].read_text(encoding="utf-8"))
-    patched_paths["Apple.kt"] = patched_dir / "Apple.kt"
-    patched_paths["Apple.kt"].write_text(apple_patched, encoding="utf-8")
-
-    clang_patched = patch_clang_args_kt(fetched["ClangArgs.kt"].read_text(encoding="utf-8"))
-    patched_paths["ClangArgs.kt"] = patched_dir / "ClangArgs.kt"
-    patched_paths["ClangArgs.kt"].write_text(clang_patched, encoding="utf-8")
-
-    # 3. Compile patched classes, verify ABI with javap -p -s, and overlay Maven + konan/lib JARs.
-    compile_and_overlay_jars(
-        kotlin_version,
-        patched_paths,
-        work_dir,
-        overlay_repo,
-        konan_dist_dir=konan_dist_dir,
-    )
-
-    # 4. Stage Linux Apple toolchain shim (bin/ld -> ld64_wrapper.py) and update konan.properties.
-    toolchain_dir = stage_apple_linux_toolchain(konan_dist_dir)
+    in_gha = is_github_actions()
     target_sdk_map = {
-        "macos_arm64": sdk_path,
-        "macos_x64": sdk_path,
-        "ios_arm64": ios_sdk_path,
-        "ios_simulator_arm64": ios_sim_sdk_path,
+        "macos_arm64": resolved_sdk,
+        "macos_x64": resolved_sdk,
+        "ios_arm64": resolved_ios_sdk,
+        "ios_simulator_arm64": resolved_ios_sim_sdk,
     }
-    update_konan_properties(
-        konan_dist_dir / "konan" / "konan.properties",
-        toolchain_dir,
-        targets,
-        sdk_paths=target_sdk_map,
-    )
 
-    # 5. Generate Gradle init script and export env vars & step outputs.
-    init_script_path = work_dir / "kmp-macos-init.gradle"
-    generate_gradle_init_script(overlay_repo, kotlin_version, init_script_path)
-    gradle_args = f"--init-script={init_script_path}"
+    ephemeral_scratch: Path | None = None
+    if in_gha:
+        konan_dir = Path(
+            str(konan_data_dir).strip()
+            if konan_data_dir is not None and str(konan_data_dir).strip()
+            else (os.environ.get("KONAN_DATA_DIR", "").strip() or str(Path.home() / ".konan"))
+        ).resolve()
+        work_dir = get_work_dir(prefix="macos-cross-kmp-", register_scrub=True)
+        overlay_repo = (
+            Path(overlay_repo_dir).resolve()
+            if overlay_repo_dir is not None and str(overlay_repo_dir).strip()
+            else (work_dir / "maven-overlay")
+        )
+        init_script = (
+            Path(init_script_path).resolve()
+            if init_script_path is not None and str(init_script_path).strip()
+            else (work_dir / "kmp-macos-init.gradle")
+        )
+        register_scrub_path(overlay_repo)
+    else:
+        local_cache = resolve_local_cache_dir(cache_dir, strict_drvfs=strict_drvfs).resolve()
+        if konan_data_dir is not None and str(konan_data_dir).strip():
+            konan_dir = resolve_local_cache_dir(
+                konan_data_dir, strict_drvfs=strict_drvfs
+            ).resolve()
+        elif os.environ.get("KONAN_DATA_DIR", "").strip() and not is_drvfs_or_9p_path(
+            os.environ["KONAN_DATA_DIR"]
+        ):
+            konan_dir = Path(os.environ["KONAN_DATA_DIR"]).resolve()
+        else:
+            konan_dir = (local_cache / "konan").resolve()
 
-    append_github_env("KONAN_DATA_DIR", konan_data_dir)
+        overlay_repo = (
+            Path(overlay_repo_dir).resolve()
+            if overlay_repo_dir is not None and str(overlay_repo_dir).strip()
+            else (local_cache / "kotlin-overlay" / kotlin_version).resolve()
+        )
+        init_script = (
+            Path(init_script_path).resolve()
+            if init_script_path is not None and str(init_script_path).strip()
+            else (local_cache / "env" / f"kmp-macos-init-{kotlin_version}.gradle").resolve()
+        )
+        # Never register persistent local cache directories for post.mjs scrubbing.
+        tmp_base = local_cache / "tmp"
+        tmp_base.mkdir(parents=True, exist_ok=True)
+        work_dir = Path(tempfile.mkdtemp(prefix="kmp-build-", dir=str(tmp_base)))
+        ephemeral_scratch = work_dir
+
+    konan_dir.mkdir(parents=True, exist_ok=True)
+    overlay_repo.mkdir(parents=True, exist_ok=True)
+
+    reused = False
+    try:
+        cached = (
+            None
+            if (in_gha or force)
+            else can_reuse_cached_kotlin_native(
+                overlay_repo, konan_dir, kotlin_version, normalized_targets, init_script
+            )
+        )
+        if cached is not None:
+            konan_dist_dir = Path(cached["konan_dist"])
+            toolchain_dir = Path(cached["toolchain_dir"])
+            update_konan_properties(
+                konan_dist_dir / "konan" / "konan.properties",
+                toolchain_dir,
+                normalized_targets,
+                sdk_paths=target_sdk_map,
+            )
+            reused = True
+            log_info(
+                f"Reusing cached Kotlin/Native {kotlin_version} overlay ({', '.join(normalized_targets)}) "
+                f"at {overlay_repo}"
+            )
+        else:
+            # 1. Ensure Linux x86_64 Kotlin/Native prebuilt distribution + merge Apple platform klibs.
+            konan_dist_dir = ensure_linux_konan_dist(kotlin_version, konan_dir, work_dir)
+            merge_macos_platform_libs(kotlin_version, konan_dist_dir, normalized_targets)
+
+            # 2. Fetch upstream HostManager.kt, Apple.kt, ClangArgs.kt and apply clean patches.
+            sources_dir = work_dir / "upstream-kt"
+            fetched = fetch_upstream_sources(kotlin_version, sources_dir)
+
+            patched_dir = work_dir / "patched-kt"
+            patched_dir.mkdir(parents=True, exist_ok=True)
+            patched_paths: dict[str, Path] = {}
+
+            hm_patched = patch_host_manager_kt(
+                fetched["HostManager.kt"].read_text(encoding="utf-8"), normalized_targets
+            )
+            patched_paths["HostManager.kt"] = patched_dir / "HostManager.kt"
+            patched_paths["HostManager.kt"].write_text(hm_patched, encoding="utf-8")
+
+            apple_patched = patch_apple_kt(fetched["Apple.kt"].read_text(encoding="utf-8"))
+            patched_paths["Apple.kt"] = patched_dir / "Apple.kt"
+            patched_paths["Apple.kt"].write_text(apple_patched, encoding="utf-8")
+
+            clang_patched = patch_clang_args_kt(fetched["ClangArgs.kt"].read_text(encoding="utf-8"))
+            patched_paths["ClangArgs.kt"] = patched_dir / "ClangArgs.kt"
+            patched_paths["ClangArgs.kt"].write_text(clang_patched, encoding="utf-8")
+
+            # 3. Compile patched classes, verify ABI with javap -p -s, and overlay Maven + konan/lib JARs.
+            compile_and_overlay_jars(
+                kotlin_version,
+                patched_paths,
+                work_dir,
+                overlay_repo,
+                konan_dist_dir=konan_dist_dir,
+            )
+
+            # 4. Stage Linux Apple toolchain shim (bin/ld -> ld64_wrapper.py) and update konan.properties.
+            toolchain_dir = stage_apple_linux_toolchain(konan_dist_dir)
+            update_konan_properties(
+                konan_dist_dir / "konan" / "konan.properties",
+                toolchain_dir,
+                normalized_targets,
+                sdk_paths=target_sdk_map,
+            )
+
+            # 5. Generate Gradle init script and persist cache marker.
+            generate_gradle_init_script(overlay_repo, kotlin_version, init_script)
+            _write_kmp_cache_state(
+                overlay_repo,
+                kotlin_version,
+                normalized_targets,
+                konan_dist_dir,
+                toolchain_dir,
+                init_script,
+            )
+    finally:
+        if ephemeral_scratch is not None and ephemeral_scratch.exists():
+            shutil.rmtree(ephemeral_scratch, ignore_errors=True)
+
+    gradle_args = f"--init-script={init_script}"
+
+    append_github_env("KONAN_DATA_DIR", konan_dir)
     append_github_env("KONAN_APPLE_TOOLCHAIN", toolchain_dir)
-    append_github_env("KMP_MACOS_INIT_GRADLE", init_script_path)
+    append_github_env("KMP_MACOS_INIT_GRADLE", init_script)
     append_github_env("KMP_MACOS_GRADLE_ARGS", gradle_args)
 
-    set_github_output("init-script", init_script_path)
+    set_github_output("init-script", init_script)
     set_github_output("gradle-args", gradle_args)
-    set_github_output("konan-dir", konan_data_dir)
+    set_github_output("konan-dir", konan_dir)
     set_github_output("overlay-repo", overlay_repo)
 
     log_info(
-        f"Kotlin/Native {kotlin_version} unlocked on Linux x86_64 for targets: {', '.join(targets)}"
+        f"Kotlin/Native {kotlin_version} unlocked on Linux x86_64 for targets: {', '.join(normalized_targets)}"
     )
+    return {
+        "init_script": str(init_script),
+        "gradle_args": gradle_args,
+        "konan_dir": str(konan_dir),
+        "overlay_repo": str(overlay_repo),
+        "toolchain_dir": str(toolchain_dir),
+        "reused": "true" if reused else "false",
+    }
+
+
+def run() -> None:
+    """Entry point invoked by `python -m src.cli setup-kotlin-native`."""
+    local_cache_env = os.environ.get("MACOS_CROSS_LOCAL_CACHE_DIR", "").strip()
+    overlay_dir_env = os.environ.get("MACOS_CROSS_KOTLIN_OVERLAY_DIR", "").strip()
+    try:
+        setup_kotlin_native(
+            kotlin_version=get_input("kotlin-version", "2.5.0"),
+            compose_version=get_input("compose-version", ""),
+            targets=get_input("targets", "macos_arm64"),
+            konan_data_dir=get_input("konan-data-dir", ""),
+            sdk_path=get_input("sdk-path", ""),
+            ios_sdk_path=get_input("ios-sdk-path", ""),
+            ios_simulator_sdk_path=get_input("ios-simulator-sdk-path", ""),
+            cache_dir=get_input("cache-dir", "") or local_cache_env or None,
+            overlay_repo_dir=overlay_dir_env or None,
+            force=get_bool_input("force", False),
+            strict_drvfs=get_bool_input("strict-cache-dir", False),
+        )
+    except (RuntimeError, ValueError) as exc:
+        log_error(str(exc))
+        raise SystemExit(1) from exc

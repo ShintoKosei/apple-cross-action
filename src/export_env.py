@@ -5,7 +5,6 @@ from __future__ import annotations
 import dataclasses
 import os
 import shlex
-import shutil
 from pathlib import Path
 
 from src.common import (
@@ -14,8 +13,30 @@ from src.common import (
     ensure_executable,
     log_info,
     run_cmd,
+    which_linux_tool,
 )
 from src.fetch_apple_clt import SDKStageResult
+
+_WSL_PATH_SANITIZE_LINES: tuple[str, ...] = (
+    'if [ -n "${WSL_DISTRO_NAME:-}${WSL_INTEROP:-}" ] || [ -e /proc/sys/fs/binfmt_misc/WSLInterop ]; then',
+    '  _mc_path=""',
+    '  IFS=":" read -r -a _mc_entries <<< "${PATH:-}"',
+    '  for _mc_entry in "${_mc_entries[@]}"; do',
+    '    case "$_mc_entry" in',
+    '      ""|/mnt/[a-zA-Z]|/mnt/[a-zA-Z]/*) continue ;;',
+    "    esac",
+    '    if [ -n "$_mc_path" ]; then',
+    '      _mc_path="${_mc_path}:${_mc_entry}"',
+    "    else",
+    '      _mc_path="${_mc_entry}"',
+    "    fi",
+    "  done",
+    '  if [ -n "$_mc_path" ]; then',
+    '    PATH="$_mc_path"',
+    "    export PATH",
+    "  fi",
+    "fi",
+)
 
 
 @dataclasses.dataclass
@@ -39,7 +60,7 @@ def _prepare_clang_resource_dir(
     """
     if clang_rt_path is None or not clang_rt_path.is_file():
         return None
-    clang_exe = shutil.which("clang-18") or shutil.which("clang")
+    clang_exe = which_linux_tool("clang-18") or which_linux_tool("clang")
     if not clang_exe:
         return None
     try:
@@ -86,14 +107,18 @@ def _render_clang_wrapper(
     lines = [
         "#!/usr/bin/env bash",
         "set -euo pipefail",
+        *_WSL_PATH_SANITIZE_LINES,
         f'COMPILER="${{{compiler_var}:-{default_compiler}}}"',
-        f'SDK="${{MACOSX_SDKROOT:-{sdk_path}}}"',
-        f'DEPLOY="${{MACOSX_DEPLOYMENT_TARGET:-{deployment_target}}}"',
-        f'SWIFT_LIB={q(str(swift_macosx_dir) if swift_macosx_dir else "")}',
-        f'CLANG_RT="${{APPLE_CLANG_RT_OSX:-{str(clang_rt_path) if clang_rt_path else ""}}}"',
-        f'CXX_INC={q(str(cxx_include_dir) if (is_cxx and cxx_include_dir) else "")}',
-        f'CLANG_INC={q(str(clang_include_dir) if clang_include_dir else "")}',
-        f'CLANG_RES_DIR={q(str(clang_resource_dir) if clang_resource_dir else "")}',
+        f"DEFAULT_SDK={q(str(sdk_path))}",
+        'SDK="${MACOSX_SDKROOT:-$DEFAULT_SDK}"',
+        f"DEFAULT_DEPLOY={q(deployment_target)}",
+        'DEPLOY="${MACOSX_DEPLOYMENT_TARGET:-$DEFAULT_DEPLOY}"',
+        f"SWIFT_LIB={q(str(swift_macosx_dir) if swift_macosx_dir else '')}",
+        f"DEFAULT_CLANG_RT={q(str(clang_rt_path) if clang_rt_path else '')}",
+        'CLANG_RT="${APPLE_CLANG_RT_OSX:-$DEFAULT_CLANG_RT}"',
+        f"CXX_INC={q(str(cxx_include_dir) if (is_cxx and cxx_include_dir) else '')}",
+        f"CLANG_INC={q(str(clang_include_dir) if clang_include_dir else '')}",
+        f"CLANG_RES_DIR={q(str(clang_resource_dir) if clang_resource_dir else '')}",
         'LLVM_BIN_DIR="/usr/lib/llvm-18/bin"',
         "",
         "IS_INFO=0",
@@ -182,13 +207,16 @@ def _render_ld64_wrapper(
     lines = [
         "#!/usr/bin/env bash",
         "set -euo pipefail",
+        *_WSL_PATH_SANITIZE_LINES,
         'LINKER="${MACOS_CROSS_LD64:-ld64.lld-18}"',
         'if ! command -v "$LINKER" >/dev/null 2>&1; then',
         '  LINKER="ld64.lld"',
         "fi",
-        f'SDK="${{MACOSX_SDKROOT:-{sdk_path}}}"',
-        f'SWIFT_LIB={q(str(swift_macosx_dir) if swift_macosx_dir else "")}',
-        f'CLANG_RT="${{APPLE_CLANG_RT_OSX:-{str(clang_rt_path) if clang_rt_path else ""}}}"',
+        f"DEFAULT_SDK={q(str(sdk_path))}",
+        'SDK="${MACOSX_SDKROOT:-$DEFAULT_SDK}"',
+        f"SWIFT_LIB={q(str(swift_macosx_dir) if swift_macosx_dir else '')}",
+        f"DEFAULT_CLANG_RT={q(str(clang_rt_path) if clang_rt_path else '')}",
+        'CLANG_RT="${APPLE_CLANG_RT_OSX:-$DEFAULT_CLANG_RT}"',
         "",
         "HAS_SYSROOT=0",
         'for arg in "$@"; do',
@@ -226,6 +254,7 @@ def _render_go_wrapper(
     deployment_target: str,
     swift_macosx_dir: Path | None,
 ) -> str:
+    q = shlex.quote
     cgo_cflags = (
         f"-isysroot {sdk_path} "
         f"-mmacosx-version-min={deployment_target} "
@@ -244,15 +273,19 @@ def _render_go_wrapper(
     lines = [
         "#!/usr/bin/env bash",
         "set -euo pipefail",
+        *_WSL_PATH_SANITIZE_LINES,
         "export GOOS=darwin",
         f"export GOARCH={goarch}",
         "export CGO_ENABLED=1",
-        f'export CC="{cc_wrapper}"',
-        f'export CXX="{cxx_wrapper}"',
-        f'export MACOSX_DEPLOYMENT_TARGET="${{MACOSX_DEPLOYMENT_TARGET:-{deployment_target}}}"',
-        f'export CGO_CFLAGS="${{CGO_CFLAGS:+$CGO_CFLAGS }}{cgo_cflags}"',
-        f'export CGO_CXXFLAGS="${{CGO_CXXFLAGS:+$CGO_CXXFLAGS }}{cgo_cflags}"',
-        f'export CGO_LDFLAGS="${{CGO_LDFLAGS:+$CGO_LDFLAGS }}{cgo_ldflags}"',
+        f"export CC={q(str(cc_wrapper))}",
+        f"export CXX={q(str(cxx_wrapper))}",
+        f"DEFAULT_DEPLOY={q(deployment_target)}",
+        'export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-$DEFAULT_DEPLOY}"',
+        f"EXTRA_CGO_CFLAGS={q(cgo_cflags)}",
+        f"EXTRA_CGO_LDFLAGS={q(cgo_ldflags)}",
+        'export CGO_CFLAGS="${CGO_CFLAGS:+$CGO_CFLAGS }${EXTRA_CGO_CFLAGS}"',
+        'export CGO_CXXFLAGS="${CGO_CXXFLAGS:+$CGO_CXXFLAGS }${EXTRA_CGO_CFLAGS}"',
+        'export CGO_LDFLAGS="${CGO_LDFLAGS:+$CGO_LDFLAGS }${EXTRA_CGO_LDFLAGS}"',
         'exec go "$@"',
         "",
     ]
@@ -267,16 +300,20 @@ def _render_cmake_toolchain(
     sdk_path: Path,
     deployment_target: str,
 ) -> str:
-    llvm_ar = shutil.which("llvm-ar-18") or shutil.which("llvm-ar") or "llvm-ar-18"
+    llvm_ar = which_linux_tool("llvm-ar-18") or which_linux_tool("llvm-ar") or "llvm-ar-18"
     llvm_ranlib = (
-        shutil.which("llvm-ranlib-18") or shutil.which("llvm-ranlib") or "llvm-ranlib-18"
+        which_linux_tool("llvm-ranlib-18")
+        or which_linux_tool("llvm-ranlib")
+        or "llvm-ranlib-18"
     )
     llvm_strip = (
-        shutil.which("llvm-strip-18") or shutil.which("llvm-strip") or "llvm-strip-18"
+        which_linux_tool("llvm-strip-18")
+        or which_linux_tool("llvm-strip")
+        or "llvm-strip-18"
     )
     llvm_install_name_tool = (
-        shutil.which("llvm-install-name-tool-18")
-        or shutil.which("llvm-install-name-tool")
+        which_linux_tool("llvm-install-name-tool-18")
+        or which_linux_tool("llvm-install-name-tool")
         or "llvm-install-name-tool-18"
     )
     triple = f"{arch}-apple-darwin"
@@ -330,7 +367,7 @@ def _create_llvm_tool_symlinks(bin_dir: Path) -> None:
         ("llvm-install-name-tool", "llvm-install-name-tool-18"),
     )
     for alias, versioned in tool_pairs:
-        target = shutil.which(versioned)
+        target = which_linux_tool(versioned)
         if not target:
             continue
         link_path = bin_dir / alias
@@ -345,6 +382,7 @@ def export_toolchain_env(
     deployment_target: str = "13.0",
     rcodesign_path: Path | None = None,
     dmg_path: Path | None = None,
+    write_github_files: bool = True,
 ) -> ExportedToolchain:
     """Create wrapper scripts, CMake toolchains, and export all env vars to GITHUB_ENV/PATH."""
     bin_dir = work_dir / "bin"
@@ -478,7 +516,7 @@ def export_toolchain_env(
         f"-isysroot {staged.sdk_path} -iframework {frameworks_dir}"
     )
 
-    llvm_ar = shutil.which("llvm-ar-18") or shutil.which("llvm-ar") or "llvm-ar-18"
+    llvm_ar = which_linux_tool("llvm-ar-18") or which_linux_tool("llvm-ar") or "llvm-ar-18"
 
     env_vars: dict[str, str] = {
         "SDKROOT": str(staged.sdk_path),
@@ -514,14 +552,15 @@ def export_toolchain_env(
     if staged.iphonesimulator_sdk_path:
         env_vars["IPHONESIMULATOR_SDKROOT"] = str(staged.iphonesimulator_sdk_path)
 
-    for key, val in env_vars.items():
-        append_github_env(key, val)
+    if write_github_files:
+        for key, val in env_vars.items():
+            append_github_env(key, val)
 
-    append_github_path(bin_dir)
-    if rcodesign_path is not None:
-        append_github_path(rcodesign_path.parent)
-    if dmg_path is not None:
-        append_github_path(dmg_path.parent)
+        append_github_path(bin_dir)
+        if rcodesign_path is not None:
+            append_github_path(rcodesign_path.parent)
+        if dmg_path is not None:
+            append_github_path(dmg_path.parent)
 
     log_info(
         f"Exported macOS cross-compilation environment (SDKROOT={staged.sdk_path}, "

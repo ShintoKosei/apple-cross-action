@@ -37,9 +37,11 @@ jobs:
       - name: Run pytest unit suite
         run: pytest -v
 
-      - name: Verify Node 24 ESM and Python syntax
+      - name: Verify Node 24 ESM, Bash CLI, and Python syntax
         run: |
           node --check dist/*.mjs
+          bash -n bin/macos-cross
+          ./bin/macos-cross --help
           python3 -m py_compile src/*.py tests/*.py tests/fixtures/generate_electron_fixture.py
 
       - name: Validate Action and Workflow YAML schemas
@@ -193,6 +195,46 @@ jobs:
             --arch x86_64 \
             --dmg "${{ steps.pkg.outputs.dmg-x64-path }}"
 
+      - name: Verify local CLI setup reuse and eval "$(./bin/macos-cross env)"
+        run: |
+          LOCAL_CACHE="$RUNNER_TEMP/local-cli-cache"
+          env -u GITHUB_ACTIONS -u GITHUB_ENV ./bin/macos-cross setup \
+            --accept-apple-sdk-license \
+            --local-sdk-path "$SDKROOT" \
+            --cache-dir "$LOCAL_CACHE"
+          # Confirm second invocation reuses cached state without re-staging
+          env -u GITHUB_ACTIONS -u GITHUB_ENV ./bin/macos-cross setup \
+            --accept-apple-sdk-license \
+            --local-sdk-path "$SDKROOT" \
+            --cache-dir "$LOCAL_CACHE"
+          # Confirm eval "$(./bin/macos-cross env ...)" evaluates cleanly in Bash
+          bash -euo pipefail -c '
+            eval "$(env -u GITHUB_ACTIONS -u GITHUB_ENV ./bin/macos-cross env --cache-dir "$1")"
+            test -d "$SDKROOT"
+            test -x "$CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER"
+            test -f "$CMAKE_TOOLCHAIN_MACOS_ARM64"
+            command -v macos-arm64-clang >/dev/null
+            command -v rcodesign >/dev/null
+            command -v dmg >/dev/null
+            echo "Local CLI env eval verified (SDKROOT=$SDKROOT)"
+          ' _ "$LOCAL_CACHE"
+          rm -rf "$LOCAL_CACHE"
+
+      - name: Report Rust artifact sizes
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          artifacts = [
+              ("rust-arm64-macho", Path("dist-rust/arm64/RustSmokeApp.app/Contents/MacOS/RustSmokeApp")),
+              ("rust-x64-macho", Path("dist-rust/x64/RustSmokeApp.app/Contents/MacOS/RustSmokeApp")),
+              ("rust-arm64-dmg", Path("${{ steps.pkg.outputs.dmg-arm64-path }}")),
+              ("rust-x64-dmg", Path("${{ steps.pkg.outputs.dmg-x64-path }}")),
+          ]
+          for label, p in artifacts:
+              b = p.stat().st_size
+              print(f"ARTIFACT_SIZE: {label} {b} bytes ({b / (1024 * 1024):.2f} MiB)")
+          PY
+
   smoke-cmake-objc:
     name: Smoke Lane 2 - CMake Objective-C (AppKit + Metal)
     runs-on: ubuntu-24.04
@@ -230,6 +272,19 @@ jobs:
             --macho "${{ steps.pkg.outputs.app-path }}/Contents/MacOS/SmokeObjCApp" \
             --arch arm64 \
             --dmg "${{ steps.pkg.outputs.dmg-arm64-path }}"
+
+      - name: Report CMake Objective-C artifact sizes
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          artifacts = [
+              ("cmake-objc-arm64-macho", Path("${{ steps.pkg.outputs.app-path }}/Contents/MacOS/SmokeObjCApp")),
+              ("cmake-objc-arm64-dmg", Path("${{ steps.pkg.outputs.dmg-arm64-path }}")),
+          ]
+          for label, p in artifacts:
+              b = p.stat().st_size
+              print(f"ARTIFACT_SIZE: {label} {b} bytes ({b / (1024 * 1024):.2f} MiB)")
+          PY
 
   smoke-go-cgo:
     name: Smoke Lane 3 - Go CGO (Cocoa + CoreFoundation + @available)
@@ -278,6 +333,21 @@ jobs:
             --macho "dist-go/x64/GoCgoSmokeApp.app/Contents/MacOS/GoCgoSmokeApp" \
             --arch x86_64 \
             --dmg "${{ steps.pkg.outputs.dmg-x64-path }}"
+
+      - name: Report Go CGO artifact sizes
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          artifacts = [
+              ("go-cgo-arm64-macho", Path("dist-go/arm64/GoCgoSmokeApp.app/Contents/MacOS/GoCgoSmokeApp")),
+              ("go-cgo-x64-macho", Path("dist-go/x64/GoCgoSmokeApp.app/Contents/MacOS/GoCgoSmokeApp")),
+              ("go-cgo-arm64-dmg", Path("${{ steps.pkg.outputs.dmg-arm64-path }}")),
+              ("go-cgo-x64-dmg", Path("${{ steps.pkg.outputs.dmg-x64-path }}")),
+          ]
+          for label, p in artifacts:
+              b = p.stat().st_size
+              print(f"ARTIFACT_SIZE: {label} {b} bytes ({b / (1024 * 1024):.2f} MiB)")
+          PY
 
   smoke-kotlin-compose:
     name: Smoke Lane 4 - Kotlin 2.5.0 + Compose 1.13.0 Native macOS arm64
@@ -344,6 +414,19 @@ jobs:
             --dmg "$DMG_PATH" \
             --max-dmg-bytes 23068671
 
+      - name: Report Kotlin Compose artifact sizes
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          artifacts = [
+              ("kmp-compose-arm64-macho", Path("${{ steps.pkg.outputs.app-path }}/Contents/MacOS/SmokeComposeApp")),
+              ("kmp-compose-arm64-dmg", Path("${{ steps.pkg.outputs.dmg-arm64-path }}")),
+          ]
+          for label, p in artifacts:
+              b = p.stat().st_size
+              print(f"ARTIFACT_SIZE: {label} {b} bytes ({b / (1024 * 1024):.2f} MiB)")
+          PY
+
   smoke-electron-app:
     name: Smoke Lane 5 - Nested Electron-Style .app Signing & DMG
     runs-on: ubuntu-24.04
@@ -393,3 +476,30 @@ jobs:
             python3 -m src.verify_artifacts --macho "$BIN" --arch arm64
           done
           python3 -m src.verify_artifacts --app "$APP_ROOT" --dmg "$DMG_PATH"
+
+      - name: Report Electron nested app artifact sizes
+        env:
+          APP_ROOT: ${{ steps.pkg.outputs.app-path }}
+          DMG_OUT: ${{ steps.pkg.outputs.dmg-arm64-path }}
+        run: |
+          DMG_PATH="$DMG_OUT"
+          if [ -z "$DMG_PATH" ]; then
+            DMG_PATH=$(find dist-electron -maxdepth 2 -name '*.dmg' | head -n 1)
+          fi
+          DMG_PATH="$DMG_PATH" python3 - <<'PY'
+          import os
+          from pathlib import Path
+          app_root = Path(os.environ["APP_ROOT"])
+          dmg_path = Path(os.environ["DMG_PATH"])
+          artifacts = [
+              ("electron-main-arm64-macho", app_root / "Contents/MacOS/SampleApp"),
+              ("electron-dylib-arm64-macho", app_root / "Contents/Frameworks/libsample_native.dylib"),
+              ("electron-framework-arm64-macho", app_root / "Contents/Frameworks/SampleFramework.framework/Versions/A/SampleFramework"),
+              ("electron-helper-arm64-macho", app_root / "Contents/Frameworks/SampleApp Helper.app/Contents/MacOS/SampleApp Helper"),
+              ("electron-renderer-arm64-macho", app_root / "Contents/Frameworks/SampleApp Helper (Renderer).app/Contents/MacOS/SampleApp Helper (Renderer)"),
+              ("electron-arm64-dmg", dmg_path),
+          ]
+          for label, p in artifacts:
+              b = p.stat().st_size
+              print(f"ARTIFACT_SIZE: {label} {b} bytes ({b / (1024 * 1024):.2f} MiB)")
+          PY

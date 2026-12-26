@@ -31,12 +31,17 @@ from src.common import (
     get_bool_input,
     get_input,
     get_work_dir,
+    is_drvfs_or_9p_path,
+    is_github_actions,
+    is_wsl_environment,
     log_error,
     log_info,
     log_warn,
     register_scrub_path,
+    resolve_local_cache_dir,
     run_cmd,
     set_github_output,
+    which_linux_tool,
 )
 from src.icns_gen import generate_icns
 from src.verify_artifacts import (
@@ -168,19 +173,102 @@ class SigningConfig:
 
 
 def _find_tool(candidates: Sequence[str], env_var: str = "") -> str:
+    wsl = is_wsl_environment()
     if env_var:
         explicit = os.environ.get(env_var, "").strip()
         if explicit and Path(explicit).is_file():
             return explicit
     for cand in candidates:
-        found = shutil.which(cand)
+        if "/" in cand or "\\" in cand:
+            if wsl and (
+                is_drvfs_or_9p_path(cand, mounts_text="")
+                or cand.lower().endswith((".exe", ".bat", ".cmd", ".com"))
+            ):
+                continue
+            if Path(cand).is_file():
+                return cand
+            continue
+        found = which_linux_tool(cand, is_wsl=wsl)
         if found:
             return found
-        if Path(cand).is_file():
-            return cand
     raise FileNotFoundError(
         f"Required tool not found. Tried: {', '.join(candidates)}"
     )
+
+
+def resolve_package_staging(
+    output_dir: str | Path,
+    dmg_out: str | Path = "",
+    *,
+    mounts_text: str | None = None,
+    cache_dir: str | Path | None = None,
+) -> tuple[Path, bool]:
+    """Return (staging_root, uses_ephemeral_ext4_stage).
+
+    When output_dir or dmg_out resides on a Windows DrvFS (/mnt/<drive>) or 9p
+    mount, intermediate .app bundle assembly, rcodesign signing, and genisoimage
+    HFS+ /Applications symlink staging MUST execute on a native Linux ext4
+    directory before copying the finished .dmg to /mnt/*.
+    """
+    out_str = str(output_dir).strip()
+    dmg_str = str(dmg_out).strip()
+    on_drvfs = is_drvfs_or_9p_path(out_str, mounts_text=mounts_text) or (
+        bool(dmg_str) and is_drvfs_or_9p_path(dmg_str, mounts_text=mounts_text)
+    )
+    if not on_drvfs:
+        return Path(os.path.abspath(out_str)), False
+
+    ext4_parent: Path
+    if is_github_actions():
+        base = os.environ.get("RUNNER_TEMP", "").strip() or tempfile.gettempdir()
+        ext4_parent = Path(base)
+    else:
+        try:
+            ext4_parent = resolve_local_cache_dir(
+                cache_dir, strict_drvfs=False, mounts_text=mounts_text
+            ) / "tmp"
+        except ValueError:
+            ext4_parent = Path(tempfile.gettempdir())
+    ext4_parent.mkdir(parents=True, exist_ok=True)
+    stage_root = Path(tempfile.mkdtemp(prefix="macos-cross-ext4-stage-", dir=str(ext4_parent)))
+    log_info(
+        f"DrvFS/9p target detected; staging intermediate .app/HFS+ work on native ext4: {stage_root}"
+    )
+    return stage_root, True
+
+
+def finalize_dmg_destination(
+    built_dmg: Path,
+    *,
+    final_output_dir: Path,
+    dmg_out: str | Path = "",
+    total_dmgs: int = 1,
+    on_drvfs: bool = False,
+) -> Path:
+    """Place the finished UDIF .dmg at exact dmg_out (or final_output_dir when staged on ext4)."""
+    dmg_out_str = str(dmg_out).strip()
+    if dmg_out_str:
+        dst = Path(os.path.abspath(dmg_out_str))
+        if total_dmgs > 1:
+            if dst.suffix.lower() == ".dmg":
+                raise ValueError(
+                    "dmg-out specifies a single .dmg file path, but multiple .dmg images were built. "
+                    "Pass a single architecture, enable universal='true', or pass a directory for dmg-out."
+                )
+            dst = dst / built_dmg.name
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if built_dmg.resolve() != dst.resolve():
+            shutil.copy2(built_dmg, dst)
+        return dst
+
+    if on_drvfs:
+        final_output_dir.mkdir(parents=True, exist_ok=True)
+        dst = final_output_dir / built_dmg.name
+        if built_dmg.resolve() != dst.resolve():
+            shutil.copy2(built_dmg, dst)
+        return dst
+
+    return built_dmg
 
 
 def sanitize_filename(name: str) -> str:
@@ -739,7 +827,7 @@ def _compile_jvm_launcher(
     src_file.write_text(c_source, encoding="utf-8")
 
     wrapper_name = "macos-arm64-clang" if arch == "arm64" else "macos-x64-clang"
-    compiler = shutil.which(wrapper_name)
+    compiler = which_linux_tool(wrapper_name)
     output_bin.parent.mkdir(parents=True, exist_ok=True)
 
     if compiler:
@@ -900,65 +988,71 @@ def _parse_jvm_arches(raw: str) -> list[str]:
     return arches or ["arm64"]
 
 
-def run() -> None:
-    """Entry point invoked by `python -m src.cli package`."""
-    app_name = get_input("app-name", "")
-    bundle_id = get_input("bundle-id", "")
-    if not app_name:
-        log_error("Missing required input: app-name")
-        raise SystemExit(1)
-    if not bundle_id:
-        log_error("Missing required input: bundle-id")
-        raise SystemExit(1)
+def package_macos(
+    *,
+    app_name: str,
+    bundle_id: str,
+    version: str = "1.0.0",
+    short_version: str = "",
+    min_macos_version: str = "13.0",
+    arm64_binary: str = "",
+    x64_binary: str = "",
+    universal: bool = False,
+    app_bundle: str = "",
+    jvm_jars_dir: str = "",
+    main_class: str = "",
+    main_jar: str = "",
+    jdk_version: str = "21",
+    jdk_modules: str = "java.base,java.desktop,java.logging,jdk.unsupported",
+    jvm_options: str = "",
+    jvm_arch: str = "arm64",
+    icon_path: str = "",
+    info_plist_path: str = "",
+    resources_dir: str = "",
+    frameworks_dir: str = "",
+    strip_symbols: bool = True,
+    signing_cfg: SigningConfig | None = None,
+    output_dir: str | Path = "dist-macos",
+    dmg_out: str | Path = "",
+    build_dmg: bool = True,
+    cache_dir: str | Path | None = None,
+    mounts_text: str | None = None,
+) -> dict[str, str]:
+    """Package, sign, optionally notarize, and build UDIF .dmg artifacts (CI & local/WSL2)."""
+    if not app_name.strip():
+        raise ValueError("Missing required input: app-name")
+    if not bundle_id.strip():
+        raise ValueError("Missing required input: bundle-id")
 
-    version = get_input("version", "1.0.0")
-    short_version = get_input("short-version", "")
-    min_macos_version = get_input("min-macos-version", "13.0")
-    arm64_binary = get_input("arm64-binary", "")
-    x64_binary = get_input("x64-binary", "")
-    universal = get_bool_input("universal", False)
-    app_bundle_input = get_input("app-bundle", "")
-    jvm_jars_dir = get_input("jvm-jars-dir", "")
-    main_class = get_input("main-class", "")
-    main_jar = get_input("main-jar", "")
-    jdk_version = get_input("jdk-version", "21")
-    jdk_modules = get_input("jdk-modules", "java.base,java.desktop,java.logging,jdk.unsupported")
-    jvm_options = get_input("jvm-options", "")
-    jvm_arch = get_input("jvm-arch", "arm64")
-    icon_path = get_input("icon-path", "")
-    info_plist_path = get_input("info-plist-path", "")
-    resources_dir = get_input("resources-dir", "")
-    frameworks_dir = get_input("frameworks-dir", "")
-    strip_symbols = get_bool_input("strip-symbols", True)
-    output_dir = Path(os.path.abspath(get_input("output-dir", "dist-macos")))
-    build_dmg = get_bool_input("build-dmg", True)
+    cfg = SigningConfig() if signing_cfg is None else signing_cfg
+    final_output_dir = Path(os.path.abspath(str(output_dir)))
+    dmg_out_str = str(dmg_out).strip()
 
-    signing_cfg = SigningConfig(
-        identity=get_input("codesign-identity", "adhoc"),
-        p12_file=get_input("p12-file", ""),
-        p12_base64=get_input("p12-base64", ""),
-        p12_password=get_input("p12-password", ""),
-        entitlements_path=get_input("entitlements-path", ""),
-        notarize=get_bool_input("notarize", False),
-        asc_key_id=get_input("app-store-connect-key-id", ""),
-        asc_issuer_id=get_input("app-store-connect-issuer-id", ""),
-        asc_private_key=get_input("app-store-connect-private-key", ""),
+    stage_root, on_drvfs = resolve_package_staging(
+        output_dir, dmg_out_str, mounts_text=mounts_text, cache_dir=cache_dir
     )
+    if on_drvfs:
+        stage_root.mkdir(parents=True, exist_ok=True)
+        work_dir = stage_root / ".work"
+        work_dir.mkdir(parents=True, exist_ok=True)
+        active_out_dir = stage_root / "out"
+        active_out_dir.mkdir(parents=True, exist_ok=True)
+    else:
+        final_output_dir.mkdir(parents=True, exist_ok=True)
+        work_dir = get_work_dir(prefix="macos-cross-pkg-")
+        active_out_dir = final_output_dir
 
-    output_dir.mkdir(parents=True, exist_ok=True)
-    work_dir = get_work_dir(prefix="macos-cross-pkg-")
     slug = sanitize_filename(app_name)
-
     # Built artifacts keyed by variant: 'arm64', 'x64', 'universal', or 'bundle'.
     built_apps: list[tuple[str, Path]] = []
 
     try:
-        if app_bundle_input:
+        if app_bundle:
             # Mode 2: Pre-Built .app (e.g. Electron)
-            src_app = Path(app_bundle_input).resolve()
+            src_app = Path(app_bundle).resolve()
             if not src_app.is_dir():
                 raise FileNotFoundError(f"Pre-built app-bundle not found: {src_app}")
-            dst_app = output_dir / f"{app_name}.app"
+            dst_app = active_out_dir / f"{app_name}.app"
             if dst_app.exists():
                 shutil.rmtree(dst_app)
             shutil.copytree(src_app, dst_app, symlinks=True)
@@ -976,7 +1070,7 @@ def run() -> None:
             # Mode 3: JVM jlink
             arches = _parse_jvm_arches(jvm_arch)
             for arch in arches:
-                variant_dir = output_dir / arch if len(arches) > 1 else output_dir
+                variant_dir = active_out_dir / arch if len(arches) > 1 else active_out_dir
                 variant_dir.mkdir(parents=True, exist_ok=True)
                 dst_app = variant_dir / f"{app_name}.app"
                 build_jvm_jlink_app(
@@ -1028,7 +1122,7 @@ def run() -> None:
                     staged_bins["x64"],
                     work_dir / f"{slug}-universal",
                 )
-                dst_app = output_dir / f"{app_name}.app"
+                dst_app = active_out_dir / f"{app_name}.app"
                 assemble_native_app_bundle(
                     binary_path=uni_bin,
                     app_bundle=dst_app,
@@ -1048,7 +1142,7 @@ def run() -> None:
                 for arch_key in ("arm64", "x64"):
                     if arch_key not in staged_bins:
                         continue
-                    variant_dir = output_dir / arch_key if multi else output_dir
+                    variant_dir = active_out_dir / arch_key if multi else active_out_dir
                     variant_dir.mkdir(parents=True, exist_ok=True)
                     dst_app = variant_dir / f"{app_name}.app"
                     assemble_native_app_bundle(
@@ -1078,7 +1172,7 @@ def run() -> None:
         dmg_universal = ""
 
         for variant, app_path in built_apps:
-            sign_app_bundle(app_path, signing_cfg, work_dir)
+            sign_app_bundle(app_path, cfg, work_dir)
             verified = verify_app_bundle(
                 app_path,
                 expected_platform=PLATFORM_MACOS,
@@ -1088,11 +1182,30 @@ def run() -> None:
                 f"Verified signed .app bundle {app_path.name} "
                 f"({len(verified)} Mach-O binary/binaries checked)"
             )
-            app_paths.append(str(app_path))
+
+            # Copy .app out of ephemeral ext4 staging when output_dir is requested on another mount.
+            delivered_app = app_path
+            if on_drvfs:
+                rel_app = app_path.relative_to(active_out_dir)
+                target_app = final_output_dir / rel_app
+                target_app.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    if target_app.exists():
+                        shutil.rmtree(target_app)
+                    shutil.copytree(app_path, target_app, symlinks=True)
+                    delivered_app = target_app
+                except OSError as copy_err:
+                    if build_dmg:
+                        log_warn(
+                            f"Skipped copying .app bundle to DrvFS ({target_app}): {copy_err}; "
+                            "delivering finished .dmg instead."
+                        )
+                    else:
+                        raise
+            app_paths.append(str(delivered_app))
 
             if build_dmg:
                 if variant == "bundle":
-                    # Infer arch label from main Mach-O slice when packaging a pre-built .app.
                     slices = {s.arch for res in verified for s in res.slices}
                     if slices == {"arm64"}:
                         dmg_label = "arm64"
@@ -1105,31 +1218,90 @@ def run() -> None:
                 else:
                     dmg_label = variant
 
-                dmg_path = output_dir / f"{slug}-macos-{dmg_label}.dmg"
-                create_dmg(app_path, dmg_path, volume_name=app_name, work_dir=work_dir)
+                staged_dmg = active_out_dir / f"{slug}-macos-{dmg_label}.dmg"
+                create_dmg(app_path, staged_dmg, volume_name=app_name, work_dir=work_dir)
 
-                if signing_cfg.notarize:
-                    notarize_artifact(dmg_path, signing_cfg, work_dir)
+                if cfg.notarize:
+                    notarize_artifact(staged_dmg, cfg, work_dir)
 
-                dmg_paths.append(str(dmg_path))
+                final_dmg = finalize_dmg_destination(
+                    staged_dmg,
+                    final_output_dir=final_output_dir,
+                    dmg_out=dmg_out_str,
+                    total_dmgs=len(built_apps),
+                    on_drvfs=on_drvfs,
+                )
+                dmg_paths.append(str(final_dmg))
                 if dmg_label == "arm64":
-                    dmg_arm64 = str(dmg_path)
+                    dmg_arm64 = str(final_dmg)
                 elif dmg_label == "x64":
-                    dmg_x64 = str(dmg_path)
+                    dmg_x64 = str(final_dmg)
                 elif dmg_label == "universal":
-                    dmg_universal = str(dmg_path)
-            elif signing_cfg.notarize:
-                notarize_artifact(app_path, signing_cfg, work_dir)
+                    dmg_universal = str(final_dmg)
+            elif cfg.notarize:
+                notarize_artifact(app_path, cfg, work_dir)
 
-        set_github_output("app-path", app_paths[0] if app_paths else "")
-        set_github_output("app-paths", ",".join(app_paths))
-        set_github_output("dmg-paths", ",".join(dmg_paths))
-        set_github_output("dmg-arm64-path", dmg_arm64)
-        set_github_output("dmg-x64-path", dmg_x64)
-        set_github_output("dmg-universal-path", dmg_universal)
+        outputs = {
+            "app-path": app_paths[0] if app_paths else "",
+            "app-paths": ",".join(app_paths),
+            "dmg-paths": ",".join(dmg_paths),
+            "dmg-arm64-path": dmg_arm64,
+            "dmg-x64-path": dmg_x64,
+            "dmg-universal-path": dmg_universal,
+        }
+        for key, value in outputs.items():
+            set_github_output(key, value)
 
         log_info(
             f"Packaging complete: {len(app_paths)} .app bundle(s), {len(dmg_paths)} .dmg image(s)."
+        )
+        return outputs
+    finally:
+        if on_drvfs and stage_root.exists():
+            shutil.rmtree(stage_root, ignore_errors=True)
+
+
+def run() -> None:
+    """Entry point invoked by `python -m src.cli package`."""
+    signing_cfg = SigningConfig(
+        identity=get_input("codesign-identity", "adhoc"),
+        p12_file=get_input("p12-file", ""),
+        p12_base64=get_input("p12-base64", ""),
+        p12_password=get_input("p12-password", ""),
+        entitlements_path=get_input("entitlements-path", ""),
+        notarize=get_bool_input("notarize", False),
+        asc_key_id=get_input("app-store-connect-key-id", ""),
+        asc_issuer_id=get_input("app-store-connect-issuer-id", ""),
+        asc_private_key=get_input("app-store-connect-private-key", ""),
+    )
+    try:
+        package_macos(
+            app_name=get_input("app-name", ""),
+            bundle_id=get_input("bundle-id", ""),
+            version=get_input("version", "1.0.0"),
+            short_version=get_input("short-version", ""),
+            min_macos_version=get_input("min-macos-version", "13.0"),
+            arm64_binary=get_input("arm64-binary", ""),
+            x64_binary=get_input("x64-binary", ""),
+            universal=get_bool_input("universal", False),
+            app_bundle=get_input("app-bundle", ""),
+            jvm_jars_dir=get_input("jvm-jars-dir", ""),
+            main_class=get_input("main-class", ""),
+            main_jar=get_input("main-jar", ""),
+            jdk_version=get_input("jdk-version", "21"),
+            jdk_modules=get_input("jdk-modules", "java.base,java.desktop,java.logging,jdk.unsupported"),
+            jvm_options=get_input("jvm-options", ""),
+            jvm_arch=get_input("jvm-arch", "arm64"),
+            icon_path=get_input("icon-path", ""),
+            info_plist_path=get_input("info-plist-path", ""),
+            resources_dir=get_input("resources-dir", ""),
+            frameworks_dir=get_input("frameworks-dir", ""),
+            strip_symbols=get_bool_input("strip-symbols", True),
+            signing_cfg=signing_cfg,
+            output_dir=get_input("output-dir", "dist-macos"),
+            dmg_out=get_input("dmg-out", ""),
+            build_dmg=get_bool_input("build-dmg", True),
+            cache_dir=get_input("cache-dir", "") or os.environ.get("MACOS_CROSS_LOCAL_CACHE_DIR", "").strip() or None,
         )
     except Exception as exc:
         log_error(str(exc))

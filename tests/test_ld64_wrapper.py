@@ -182,3 +182,45 @@ def test_apple_swift_macosx_lib_env_fallback(tmp_path: Path):
         assert f"-L{swift_dir}" in rewritten
     finally:
         ctx.cleanup()
+
+
+def test_wsl_path_sanitization_and_skips_windows_lld_exe(tmp_path: Path):
+    raw_path = (
+        "/mnt/c/Program Files (x86)/LLVM/bin:"
+        "/mnt/c/Windows/System32:"
+        "/usr/local/bin:"
+        "/opt/tools (x86)/bin:"
+        "/usr/bin"
+    )
+    sanitized = ldw.sanitize_wsl_path(raw_path, is_wsl=True)
+    assert "/mnt/c" not in sanitized
+    assert "/usr/local/bin" in sanitized
+    assert "/opt/tools (x86)/bin" in sanitized
+    assert "/usr/bin" in sanitized
+
+    # Place a Windows .exe earlier and a native Linux binary in a directory with spaces/(x86).
+    win_shadow = tmp_path / "win_bin"
+    win_shadow.mkdir()
+    (win_shadow / "ld64.lld-18.exe").write_text("fake-win-exe", encoding="utf-8")
+
+    linux_bin = tmp_path / "linux tools (x86)" / "bin"
+    linux_bin.mkdir(parents=True)
+    native_lld = linux_bin / "ld64.lld-18"
+    native_lld.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    if ldw.os.name != "nt":
+        native_lld.chmod(0o755)
+
+    sep = ";" if ldw.os.name == "nt" else ":"
+    env = {
+        "WSL_DISTRO_NAME": "Ubuntu-24.04",
+        "PATH": sep.join(
+            [
+                "/mnt/c/Program Files (x86)/LLVM/bin",
+                str(win_shadow),
+                str(linux_bin),
+            ]
+        ),
+    }
+    found = ldw.find_ld64_lld(env=env)
+    assert Path(found) == native_lld
+    assert not found.lower().endswith(".exe")

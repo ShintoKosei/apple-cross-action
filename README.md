@@ -2,7 +2,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-Build, strip, code-sign, notarize, and package native **macOS** applications (`.app` and compressed UDIF `.dmg`) directly on standard Linux GitHub Actions runners (`ubuntu-24.04` and `ubuntu-24.04-arm`) — with **zero macOS runners**, **zero redistributed Apple binaries**, and **zero npm dependencies**.
+Build, strip, code-sign, notarize, and package native **macOS** applications (`.app` and compressed UDIF `.dmg`) directly on standard Linux GitHub Actions runners (`ubuntu-24.04` and `ubuntu-24.04-arm`) **or locally on Windows (WSL2 Ubuntu 24.04) and Linux workstations** — with **zero macOS hardware**, **zero redistributed Apple binaries**, and **zero npm dependencies**.
 
 ---
 
@@ -65,11 +65,11 @@ ubuntu-24.04 / ubuntu-24.04-arm (Node 24 ESM harness -> Python 3.12 engine)
 
 | Entrypoint | Purpose |
 | --- | --- |
-| `<owner>/macos-cross-action@v1` | All-in-one action: `setup` -> optional `build-command` -> optional `package` |
-| `<owner>/macos-cross-action/actions/setup@v1` | Stages macOS SDK, LLVM 18, `rcodesign`, `dmg`, Clang/CMake/Cargo/Go/Swift toolchains |
-| `<owner>/macos-cross-action/actions/setup-kotlin-native@v1` | Unlocks Kotlin/Native macOS (and optional iOS) compilation/linking on Linux `x86_64` |
-| `<owner>/macos-cross-action/actions/package@v1` | Bundles `.app`, strips symbols, signs bottom-up, notarizes, and builds `.dmg` |
-| `<owner>/macos-cross-action/.github/workflows/reusable-macos.yml@v1` | Turnkey `workflow_call` pipeline including artifact upload |
+| `ShintoKosei/macos-cross-action@v1` | All-in-one action: `setup` -> optional `build-command` -> optional `package` |
+| `ShintoKosei/macos-cross-action/actions/setup@v1` | Stages macOS SDK, LLVM 18, `rcodesign`, `dmg`, Clang/CMake/Cargo/Go/Swift toolchains |
+| `ShintoKosei/macos-cross-action/actions/setup-kotlin-native@v1` | Unlocks Kotlin/Native macOS (and optional iOS) compilation/linking on Linux `x86_64` |
+| `ShintoKosei/macos-cross-action/actions/package@v1` | Bundles `.app`, strips symbols, signs bottom-up, notarizes, and builds `.dmg` |
+| `ShintoKosei/macos-cross-action/.github/workflows/reusable-macos.yml@v1` | Turnkey `workflow_call` pipeline including artifact upload |
 
 ### `actions/setup` Inputs & Exports
 
@@ -128,7 +128,7 @@ ubuntu-24.04 / ubuntu-24.04-arm (Node 24 ESM harness -> Python 3.12 engine)
 | `codesign-identity` | `"adhoc"` | `"adhoc"` (default) or Developer ID identity when paired with `p12-file` / `p12-base64` |
 | `p12-file`, `p12-base64`, `p12-password`, `entitlements-path` | `""` | Developer ID signing certificate and entitlements |
 | `notarize`, `app-store-connect-key-id`, `app-store-connect-issuer-id`, `app-store-connect-private-key` | `"false"`, `""`, `""`, `""` | Apple Notary API submission + ticket stapling |
-| `output-dir` / `build-dmg` | `"dist-macos"` / `"true"` | Output directory and `.dmg` toggle |
+| `output-dir` / `dmg-out` / `build-dmg` | `"dist-macos"` / `""` / `"true"` | Output directory, optional exact output `.dmg` file path (supports Windows `/mnt/*` paths on WSL2 via `ext4` staging), and `.dmg` toggle |
 
 **Outputs**: `app-path`, `app-paths`, `dmg-paths`, `dmg-arm64-path`, `dmg-x64-path`, `dmg-universal-path`.
 
@@ -164,7 +164,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: <owner>/macos-cross-action/actions/setup@v1
+      - uses: ShintoKosei/macos-cross-action/actions/setup@v1
         with:
           accept-apple-sdk-license: "true"
           deployment-target: "13.0"
@@ -175,7 +175,7 @@ jobs:
           cargo build --release --target aarch64-apple-darwin
           cargo build --release --target x86_64-apple-darwin
 
-      - uses: <owner>/macos-cross-action/actions/package@v1
+      - uses: ShintoKosei/macos-cross-action/actions/package@v1
         with:
           app-name: "MyRustApp"
           bundle-id: "com.example.myrustapp"
@@ -215,7 +215,7 @@ jobs:
         with:
           go-version: "1.23"
 
-      - uses: <owner>/macos-cross-action/actions/setup@v1
+      - uses: ShintoKosei/macos-cross-action/actions/setup@v1
         with:
           accept-apple-sdk-license: "true"
 
@@ -225,7 +225,7 @@ jobs:
           macos-go-arm64 build -trimpath -ldflags="-s -w" -o build/myapp-arm64 .
           macos-go-x64   build -trimpath -ldflags="-s -w" -o build/myapp-x64   .
 
-      - uses: <owner>/macos-cross-action/actions/package@v1
+      - uses: ShintoKosei/macos-cross-action/actions/package@v1
         with:
           app-name: "MyGoApp"
           bundle-id: "com.example.mygoapp"
@@ -248,7 +248,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: <owner>/macos-cross-action/actions/setup@v1
+      - uses: ShintoKosei/macos-cross-action/actions/setup@v1
         with:
           accept-apple-sdk-license: "true"
           deployment-target: "13.0"
@@ -260,7 +260,7 @@ jobs:
           cmake -S . -B build-x64 -DCMAKE_TOOLCHAIN_FILE="$CMAKE_TOOLCHAIN_MACOS_X86_64" -DCMAKE_BUILD_TYPE=Release
           cmake --build build-x64 --parallel
 
-      - uses: <owner>/macos-cross-action/actions/package@v1
+      - uses: ShintoKosei/macos-cross-action/actions/package@v1
         with:
           app-name: "MyNativeApp"
           bundle-id: "com.example.mynativeapp"
@@ -282,7 +282,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: <owner>/macos-cross-action/actions/setup@v1
+      - uses: ShintoKosei/macos-cross-action/actions/setup@v1
         with:
           accept-apple-sdk-license: "true"
           install-swift: "true"
@@ -291,7 +291,7 @@ jobs:
         run: |
           swift build -c release --swift-sdk "$SWIFT_SDK_ARM64"
 
-      - uses: <owner>/macos-cross-action/actions/package@v1
+      - uses: ShintoKosei/macos-cross-action/actions/package@v1
         with:
           app-name: "MySwiftApp"
           bundle-id: "com.example.myswiftapp"
@@ -323,11 +323,11 @@ jobs:
         with:
           gradle-version: "9.3.1"
 
-      - uses: <owner>/macos-cross-action/actions/setup@v1
+      - uses: ShintoKosei/macos-cross-action/actions/setup@v1
         with:
           accept-apple-sdk-license: "true"
 
-      - uses: <owner>/macos-cross-action/actions/setup-kotlin-native@v1
+      - uses: ShintoKosei/macos-cross-action/actions/setup-kotlin-native@v1
         with:
           kotlin-version: "2.5.0"
           compose-version: "1.13.0"
@@ -337,7 +337,7 @@ jobs:
         run: |
           gradle --init-script "$KMP_MACOS_INIT_GRADLE" --no-daemon :linkReleaseExecutableMacosArm64
 
-      - uses: <owner>/macos-cross-action/actions/package@v1
+      - uses: ShintoKosei/macos-cross-action/actions/package@v1
         with:
           app-name: "MyComposeApp"
           bundle-id: "com.example.mycomposeapp"
@@ -351,7 +351,7 @@ jobs:
 If your project must still publish Intel `macosX64` binaries alongside `macosArm64`, pin Kotlin to `2.4.21` (and Compose Multiplatform `< 1.11.0`, or omit Compose):
 
 ```yaml
-      - uses: <owner>/macos-cross-action/actions/setup-kotlin-native@v1
+      - uses: ShintoKosei/macos-cross-action/actions/setup-kotlin-native@v1
         with:
           kotlin-version: "2.4.21"
           targets: "macos_arm64,macos_x64"
@@ -379,11 +379,11 @@ jobs:
       - name: Build application JARs
         run: ./gradlew installDist
 
-      - uses: <owner>/macos-cross-action/actions/setup@v1
+      - uses: ShintoKosei/macos-cross-action/actions/setup@v1
         with:
           accept-apple-sdk-license: "true"
 
-      - uses: <owner>/macos-cross-action/actions/package@v1
+      - uses: ShintoKosei/macos-cross-action/actions/package@v1
         with:
           app-name: "MyJvmDesktopApp"
           bundle-id: "com.example.myjvmapp"
@@ -420,11 +420,11 @@ jobs:
           npm ci
           npx electron-builder --mac --arm64 --dir
 
-      - uses: <owner>/macos-cross-action/actions/setup@v1
+      - uses: ShintoKosei/macos-cross-action/actions/setup@v1
         with:
           accept-apple-sdk-license: "true"
 
-      - uses: <owner>/macos-cross-action/actions/package@v1
+      - uses: ShintoKosei/macos-cross-action/actions/package@v1
         with:
           app-name: "MyElectronApp"
           bundle-id: "com.example.myelectronapp"
@@ -450,7 +450,7 @@ on:
 
 jobs:
   macos-release:
-    uses: <owner>/macos-cross-action/.github/workflows/reusable-macos.yml@v1
+    uses: ShintoKosei/macos-cross-action/.github/workflows/reusable-macos.yml@v1
     with:
       accept-apple-sdk-license: true
       build-command: |
@@ -474,12 +474,135 @@ jobs:
 
 ---
 
+## Local Build on Windows (WSL2) & Linux
+
+You can run the exact same cross-compilation and `.app`/`.dmg` packaging pipeline **locally on Windows 10/11 via WSL2 (Ubuntu 24.04)** or on any native **Ubuntu 24.04 Linux** machine using the included `bin/macos-cross` CLI.
+
+- **Persistent Native `ext4` Cache (0s Warm Startup)**: Outside GitHub Actions, `bin/macos-cross setup` stages the Apple SDK, LLVM wrappers, `rcodesign`, `dmg`, and optional Kotlin/Native overlay under `~/.cache/macos-cross/` on Linux native `ext4` and reuses them instantaneously on repeat runs (only temporary signing `.p12`/`.p8` secret files are scrubbed).
+- **WSL2 Safety Built In**:
+  - **Automatic DrvFS / 9p Guard**: Passing a cache path on `/mnt/[a-z]/...` warns and automatically falls back to `~/.cache/macos-cross` on native `ext4` (or fails fast with `--strict-cache-dir`), preventing Windows NTFS case-insensitivity and Apple `.framework/Versions/Current` symlink corruption.
+  - **WSL `PATH` Sanitization**: Automatically strips `/mnt/[a-z]/...` Windows `.exe` entries (such as `cmake.exe` or `java.exe` under paths containing spaces and `(x86)`) so only Linux native compilers, linkers, and JDK tools are invoked.
+  - **Direct Windows Desktop `.dmg` Output**: When `--output-dir` or `--dmg-out` points to a Windows drive (e.g., `/mnt/c/Users/<you>/Desktop/MyApp-arm64.dmg`), intermediate `.app` assembly, `rcodesign` signing, and `genisoimage` `/Applications` symlink staging automatically happen on Linux `ext4` before copying the finished `.dmg` onto your Windows drive.
+
+### Step 1: One-Time Setup on Ubuntu 24.04 (WSL2 or Native Linux)
+
+```bash
+git clone https://github.com/ShintoKosei/macos-cross-action.git ~/macos-cross-action
+cd ~/macos-cross-action
+
+# First-time setup (caches persistently in ~/.cache/macos-cross on native ext4):
+./bin/macos-cross setup --accept-apple-sdk-license
+
+# Add --kotlin-native if you also build Kotlin/Native or Compose Multiplatform:
+./bin/macos-cross setup --accept-apple-sdk-license --kotlin-native \
+  --kotlin-version 2.5.0 --compose-version 1.13.0 --targets macos_arm64
+```
+
+Subsequent runs of `./bin/macos-cross setup --accept-apple-sdk-license` detect `~/.cache/macos-cross/state.json` and finish in **0 seconds** (pass `--force` to rebuild the cache).
+
+### Step 2: Load the Cross-Compilation Environment
+
+```bash
+# Standard C/C++/ObjC, Rust, Go, SwiftPM environment:
+eval "$(~/macos-cross-action/bin/macos-cross env)"
+
+# Include KONAN_DATA_DIR, KMP_MACOS_INIT_GRADLE, and KMP_MACOS_GRADLE_ARGS:
+eval "$(~/macos-cross-action/bin/macos-cross env --kotlin-native)"
+```
+
+### WSL2 Filesystem & Build-Cache Tip
+
+You can keep your source repository either in native WSL2 storage (`~/projects/myapp`) **or** on a Windows drive (`/mnt/c/projects/myapp`, `/mnt/a/projects/myapp`). When your source lives on `/mnt/*`, point heavy build outputs and caches to native WSL2 `ext4` (`~/.cache/...`) for full native Linux compile speed and intact `.framework/Versions/Current` symlinks:
+
+```bash
+export CARGO_TARGET_DIR="$HOME/.cache/cargo-macos-target"
+export GRADLE_USER_HOME="$HOME/.cache/gradle"
+```
+
+### Local Build + Package Recipes (Output Straight to Windows Desktop)
+
+#### 1. Rust (Local WSL2 / Linux)
+
+```bash
+eval "$(~/macos-cross-action/bin/macos-cross env)"
+export CARGO_TARGET_DIR="$HOME/.cache/cargo-macos-target"
+
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
+cargo build --release --target aarch64-apple-darwin
+cargo build --release --target x86_64-apple-darwin
+
+~/macos-cross-action/bin/macos-cross package \
+  --app-name "MyRustApp" \
+  --bundle-id "com.example.myrustapp" \
+  --version "1.0.0" \
+  --arm64-binary "$CARGO_TARGET_DIR/aarch64-apple-darwin/release/my-rust-app" \
+  --dmg-out "/mnt/c/Users/<you>/Desktop/MyRustApp-macos-arm64.dmg"
+```
+
+#### 2. Go (`CGO_ENABLED=1`, Local WSL2 / Linux)
+
+```bash
+eval "$(~/macos-cross-action/bin/macos-cross env)"
+mkdir -p "$HOME/.cache/go-macos-build"
+
+macos-go-arm64 build -trimpath -ldflags="-s -w" -o "$HOME/.cache/go-macos-build/myapp-arm64" .
+macos-go-x64   build -trimpath -ldflags="-s -w" -o "$HOME/.cache/go-macos-build/myapp-x64"   .
+
+~/macos-cross-action/bin/macos-cross package \
+  --app-name "MyGoApp" \
+  --bundle-id "com.example.mygoapp" \
+  --version "1.0.0" \
+  --arm64-binary "$HOME/.cache/go-macos-build/myapp-arm64" \
+  --dmg-out "/mnt/c/Users/<you>/Desktop/MyGoApp-macos-arm64.dmg"
+```
+
+#### 3. C / C++ / Objective-C with CMake (Local WSL2 / Linux)
+
+```bash
+eval "$(~/macos-cross-action/bin/macos-cross env)"
+BUILD_DIR="$HOME/.cache/cmake-macos-arm64"
+
+cmake -S . -B "$BUILD_DIR" \
+  -DCMAKE_TOOLCHAIN_FILE="$CMAKE_TOOLCHAIN_MACOS_ARM64" \
+  -DCMAKE_BUILD_TYPE=Release
+cmake --build "$BUILD_DIR" --parallel
+
+~/macos-cross-action/bin/macos-cross package \
+  --app-name "MyNativeApp" \
+  --bundle-id "com.example.mynativeapp" \
+  --version "1.0.0" \
+  --arm64-binary "$BUILD_DIR/MyNativeApp" \
+  --dmg-out "/mnt/c/Users/<you>/Desktop/MyNativeApp-macos-arm64.dmg"
+```
+
+#### 4. Kotlin / Compose Multiplatform `macosArm64` (Local WSL2 / Linux)
+
+```bash
+eval "$(~/macos-cross-action/bin/macos-cross env --kotlin-native)"
+export GRADLE_USER_HOME="$HOME/.cache/gradle"
+
+# Keep Gradle's build directory on native ext4 if your project source sits under /mnt/*:
+gradle --init-script "$KMP_MACOS_INIT_GRADLE" \
+  -PbuildDir="$HOME/.cache/kmp-compose-build" \
+  --no-daemon \
+  :linkReleaseExecutableMacosArm64
+
+~/macos-cross-action/bin/macos-cross package \
+  --app-name "MyComposeApp" \
+  --bundle-id "com.example.mycomposeapp" \
+  --version "1.0.0" \
+  --arm64-binary "$HOME/.cache/kmp-compose-build/bin/macosArm64/releaseExecutable/MyComposeApp.kexe" \
+  --dmg-out "/mnt/c/Users/<you>/Desktop/MyComposeApp-macos-arm64.dmg"
+```
+
+---
+
 ## 2-Job KMP `iosArm64` `.framework` Handoff (`macos-cross-action` + `xcode-linux-arm-action`)
 
 Running Gradle/JVM Kotlin/Native compilation inside an ARM64 guest emulator is slow and hits missing `MAP_JIT` APRR hardware support on Linux Neoverse runners. Splitting the build into **two zero-Mac Linux jobs** solves this cleanly:
 
-1. **Job 1 (`ubuntu-24.04` `x86_64`)**: Uses `<owner>/macos-cross-action` (`actions/setup` + `actions/setup-kotlin-native` with `targets: "ios_arm64"`) to compile and link your KMP / Compose Multiplatform `iosArm64` `.framework` natively on Linux JVM at full speed.
-2. **Job 2 (`ubuntu-24.04-arm` `aarch64`)**: Downloads the `.framework` artifact and invokes `<owner>/xcode-linux-arm-action` to run headless `xcodebuild` on your iOS Xcode project inside `iDroid` and sign the final `.ipa` on Linux with `rcodesign`.
+1. **Job 1 (`ubuntu-24.04` `x86_64`)**: Uses `ShintoKosei/macos-cross-action` (`actions/setup` + `actions/setup-kotlin-native` with `targets: "ios_arm64"`) to compile and link your KMP / Compose Multiplatform `iosArm64` `.framework` natively on Linux JVM at full speed.
+2. **Job 2 (`ubuntu-24.04-arm` `aarch64`)**: Downloads the `.framework` artifact and invokes `ShintoKosei/xcode-linux-arm-action` to run headless `xcodebuild` on your iOS Xcode project inside `iDroid` and sign the final `.ipa` on Linux with `rcodesign`.
 
 ```yaml
 name: KMP + Compose iOS IPA (Zero macOS Runners)
@@ -503,13 +626,13 @@ jobs:
         with:
           gradle-version: "9.3.1"
 
-      - uses: <owner>/macos-cross-action/actions/setup@v1
+      - uses: ShintoKosei/macos-cross-action/actions/setup@v1
         with:
           accept-apple-sdk-license: "true"
           sdk-archive-url: ${{ secrets.APPLE_SDKS_ARCHIVE_URL }}
           sdk-archive-sha256: ${{ secrets.APPLE_SDKS_ARCHIVE_SHA256 }}
 
-      - uses: <owner>/macos-cross-action/actions/setup-kotlin-native@v1
+      - uses: ShintoKosei/macos-cross-action/actions/setup-kotlin-native@v1
         with:
           kotlin-version: "2.5.0"
           compose-version: "1.13.0"
@@ -536,7 +659,7 @@ jobs:
           name: kmp-ios-framework
           path: iosApp/Frameworks/shared.framework
 
-      - uses: <owner>/xcode-linux-arm-action@v1
+      - uses: ShintoKosei/xcode-linux-arm-action@v1
         with:
           accept-apple-license: "true"
           toolchain-mode: "url"

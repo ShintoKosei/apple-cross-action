@@ -28,10 +28,12 @@ from typing import BinaryIO, Callable, Iterator, Mapping
 from src.common import (
     download_file,
     http_request_with_retry,
+    is_github_actions,
     log_info,
     log_warn,
     register_scrub_path,
     run_cmd,
+    which_linux_tool,
 )
 
 DEFAULT_SUCATALOG_URL = (
@@ -1126,7 +1128,7 @@ def _safe_extract_tar(archive_path: Path, dest_dir: Path) -> None:
     lower = archive_path.name.lower()
 
     if lower.endswith(".tar.zst") or lower.endswith(".tzst"):
-        tar_exe = shutil.which("tar")
+        tar_exe = which_linux_tool("tar")
         if not tar_exe:
             raise RuntimeError("`tar` executable is required to extract .tar.zst archives")
         # Validate member paths before extraction
@@ -1151,8 +1153,11 @@ def stage_sdk(
     sdk_archive_sha256: str = "",
     sdk_major_version: str = "",
     catalog_url: str = DEFAULT_SUCATALOG_URL,
+    persist_cache: bool = False,
 ) -> SDKStageResult:
     """Stage macOS SDK from local path, archive URL, or Apple Software Update CLT."""
+    should_scrub_staged = is_github_actions() and not persist_cache
+
     if local_sdk_path.strip():
         local_root = Path(os.path.abspath(local_sdk_path.strip()))
         if not local_root.exists():
@@ -1165,14 +1170,17 @@ def stage_sdk(
         filename = url.split("?", 1)[0].rsplit("/", 1)[-1] or "sdk-archive.tar.gz"
         archive_path = work_dir / filename
         extract_dir = work_dir / "sdk-archive-extracted"
-        register_scrub_path(archive_path)
-        register_scrub_path(extract_dir)
+        if should_scrub_staged:
+            register_scrub_path(archive_path)
+            register_scrub_path(extract_dir)
 
         log_info(f"Downloading SDK archive from {url}")
-        download_file(url, archive_path, expected_sha256=sdk_archive_sha256)
-        log_info(f"Extracting SDK archive to {extract_dir}")
-        _safe_extract_tar(archive_path, extract_dir)
-        archive_path.unlink(missing_ok=True)
+        try:
+            download_file(url, archive_path, expected_sha256=sdk_archive_sha256)
+            log_info(f"Extracting SDK archive to {extract_dir}")
+            _safe_extract_tar(archive_path, extract_dir)
+        finally:
+            archive_path.unlink(missing_ok=True)
         return _discover_staged_sdks(extract_dir)
 
     product = resolve_latest_clt(
@@ -1182,26 +1190,30 @@ def stage_sdk(
     pkg_dir = work_dir / "clt-pkgs"
     sdk_dest = work_dir / "MacOSX.sdk"
     runtime_dest = work_dir / "clt-runtime"
-    register_scrub_path(pkg_dir)
-    register_scrub_path(sdk_dest)
-    register_scrub_path(runtime_dest)
+    if should_scrub_staged:
+        register_scrub_path(pkg_dir)
+        register_scrub_path(sdk_dest)
+        register_scrub_path(runtime_dest)
 
     sdk_pkg_path = pkg_dir / SDK_PKG_NAME
     exec_pkg_name = product.executables_pkg_url.rsplit("/", 1)[-1]
     exec_pkg_path = pkg_dir / exec_pkg_name
 
-    log_info(f"Downloading {SDK_PKG_NAME} from Apple Software Update...")
-    download_file(product.sdk_pkg_url, sdk_pkg_path)
-    log_info(f"Extracting {SDK_PKG_NAME} -> {sdk_dest}")
-    staged_sdk, sdk_version = extract_sdk_pkg(sdk_pkg_path, sdk_dest)
-    sdk_pkg_path.unlink(missing_ok=True)
+    try:
+        log_info(f"Downloading {SDK_PKG_NAME} from Apple Software Update...")
+        download_file(product.sdk_pkg_url, sdk_pkg_path)
+        log_info(f"Extracting {SDK_PKG_NAME} -> {sdk_dest}")
+        staged_sdk, sdk_version = extract_sdk_pkg(sdk_pkg_path, sdk_dest)
+        sdk_pkg_path.unlink(missing_ok=True)
 
-    log_info(f"Downloading {exec_pkg_name} from Apple Software Update...")
-    download_file(product.executables_pkg_url, exec_pkg_path)
-    log_info(f"Selectively extracting runtime libraries & headers from {exec_pkg_name}...")
-    runtime_info = extract_executables_pkg(exec_pkg_path, runtime_dest)
-    exec_pkg_path.unlink(missing_ok=True)
-    shutil.rmtree(pkg_dir, ignore_errors=True)
+        log_info(f"Downloading {exec_pkg_name} from Apple Software Update...")
+        download_file(product.executables_pkg_url, exec_pkg_path)
+        log_info(f"Selectively extracting runtime libraries & headers from {exec_pkg_name}...")
+        runtime_info = extract_executables_pkg(exec_pkg_path, runtime_dest)
+    finally:
+        sdk_pkg_path.unlink(missing_ok=True)
+        exec_pkg_path.unlink(missing_ok=True)
+        shutil.rmtree(pkg_dir, ignore_errors=True)
 
     return SDKStageResult(
         sdk_path=staged_sdk.resolve(),

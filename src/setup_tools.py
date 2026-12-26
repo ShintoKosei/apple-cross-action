@@ -15,11 +15,13 @@ from src.common import (
     download_file,
     ensure_executable,
     get_host_arch,
+    is_github_actions,
     log_info,
     log_warn,
     register_scrub_path,
     run_cmd,
     verify_sha256,
+    which_linux_tool,
 )
 from src.fetch_apple_clt import sanitize_archive_path
 
@@ -81,7 +83,7 @@ def _resolve_tool_cache(explicit: Path | None = None, fallback: Path | None = No
 
 def install_apt_packages() -> None:
     """Install LLVM 18, CMake, zlib1g-dev, and genisoimage via APT on Ubuntu/Debian."""
-    if os.name == "nt" or shutil.which("apt-get") is None:
+    if os.name == "nt" or which_linux_tool("apt-get") is None:
         log_warn("apt-get not available on this host; skipping APT package installation.")
         return
 
@@ -100,7 +102,7 @@ def install_apt_packages() -> None:
             res = run_cmd(["dpkg", "-s", pkg], check=False, capture_output=True)
             if res.returncode != 0:
                 needed.append(pkg)
-        elif shutil.which(bin_name) is None:
+        elif which_linux_tool(bin_name) is None:
             needed.append(pkg)
 
     if not needed:
@@ -108,7 +110,7 @@ def install_apt_packages() -> None:
         return
 
     prefix = []
-    if hasattr(os, "geteuid") and os.geteuid() != 0 and shutil.which("sudo"):
+    if hasattr(os, "geteuid") and os.geteuid() != 0 and which_linux_tool("sudo"):
         prefix = ["sudo", "-E"]
 
     env = dict(os.environ)
@@ -202,61 +204,64 @@ def install_libdmg_hfsplus(
     build_base = (work_dir / "libdmg-build") if work_dir is not None else (bin_dir.parent / "build-tmp")
     src_dir = build_base / "src"
     cmake_build_dir = build_base / "build"
-    register_scrub_path(build_base)
+    if is_github_actions():
+        register_scrub_path(build_base)
     if build_base.exists():
         shutil.rmtree(build_base, ignore_errors=True)
     build_base.mkdir(parents=True, exist_ok=True)
 
-    log_info(
-        f"Cloning libdmg-hfsplus ({LIBDMG_BRANCH} @ {LIBDMG_COMMIT_SHA[:12]})..."
-    )
-    run_cmd(
-        [
-            "git",
-            "clone",
-            "--branch",
-            LIBDMG_BRANCH,
-            "--single-branch",
-            LIBDMG_REPO_URL,
-            str(src_dir),
-        ]
-    )
-    run_cmd(["git", "checkout", "--detach", LIBDMG_COMMIT_SHA], cwd=src_dir)
-    rev = run_cmd(["git", "rev-parse", "HEAD"], cwd=src_dir, capture_output=True)
-    actual_sha = rev.stdout.strip()
-    if actual_sha != LIBDMG_COMMIT_SHA:
-        raise RuntimeError(
-            f"libdmg-hfsplus commit mismatch: expected {LIBDMG_COMMIT_SHA}, got {actual_sha}"
+    try:
+        log_info(
+            f"Cloning libdmg-hfsplus ({LIBDMG_BRANCH} @ {LIBDMG_COMMIT_SHA[:12]})..."
         )
+        run_cmd(
+            [
+                "git",
+                "clone",
+                "--branch",
+                LIBDMG_BRANCH,
+                "--single-branch",
+                LIBDMG_REPO_URL,
+                str(src_dir),
+            ]
+        )
+        run_cmd(["git", "checkout", "--detach", LIBDMG_COMMIT_SHA], cwd=src_dir)
+        rev = run_cmd(["git", "rev-parse", "HEAD"], cwd=src_dir, capture_output=True)
+        actual_sha = rev.stdout.strip()
+        if actual_sha != LIBDMG_COMMIT_SHA:
+            raise RuntimeError(
+                f"libdmg-hfsplus commit mismatch: expected {LIBDMG_COMMIT_SHA}, got {actual_sha}"
+            )
 
-    jobs = str(os.cpu_count() or 2)
-    run_cmd(
-        [
-            "cmake",
-            "-S",
-            str(src_dir),
-            "-B",
-            str(cmake_build_dir),
-            "-DCMAKE_BUILD_TYPE=Release",
-        ]
-    )
-    run_cmd(["cmake", "--build", str(cmake_build_dir), "--target", "dmg", "-j", jobs])
+        jobs = str(os.cpu_count() or 2)
+        run_cmd(
+            [
+                "cmake",
+                "-S",
+                str(src_dir),
+                "-B",
+                str(cmake_build_dir),
+                "-DCMAKE_BUILD_TYPE=Release",
+            ]
+        )
+        run_cmd(["cmake", "--build", str(cmake_build_dir), "--target", "dmg", "-j", jobs])
 
-    built_dmg: Path | None = None
-    for candidate in (
-        cmake_build_dir / "dmg" / "dmg",
-        cmake_build_dir / "dmg",
-    ):
-        if candidate.is_file():
-            built_dmg = candidate
-            break
-    if built_dmg is None:
-        raise RuntimeError(f"Built `dmg` executable not found under {cmake_build_dir}")
+        built_dmg: Path | None = None
+        for candidate in (
+            cmake_build_dir / "dmg" / "dmg",
+            cmake_build_dir / "dmg",
+        ):
+            if candidate.is_file():
+                built_dmg = candidate
+                break
+        if built_dmg is None:
+            raise RuntimeError(f"Built `dmg` executable not found under {cmake_build_dir}")
 
-    bin_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(built_dmg, dmg_bin)
-    ensure_executable([dmg_bin])
-    shutil.rmtree(build_base, ignore_errors=True)
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(built_dmg, dmg_bin)
+        ensure_executable([dmg_bin])
+    finally:
+        shutil.rmtree(build_base, ignore_errors=True)
     log_info(f"Built and cached libdmg-hfsplus dmg at {dmg_bin}")
     return dmg_bin
 
@@ -441,28 +446,31 @@ def install_swift_toolchain(
 
     if not (swift_bin_dir / "swift").is_file():
         archive_path = work_dir / f"swift-{resolved_ver}-{resolved_arch}.tar.gz"
-        register_scrub_path(archive_path)
+        if is_github_actions():
+            register_scrub_path(archive_path)
         log_info(f"Downloading Swift {resolved_ver} toolchain from {url}")
-        download_file(url, archive_path)
-        install_dir.mkdir(parents=True, exist_ok=True)
-        with tarfile.open(archive_path, mode="r:gz") as tf:
-            members = tf.getmembers()
-            for member in members:
-                sanitize_archive_path(member.name)
-                if member.islnk() and member.linkname:
-                    sanitize_archive_path(member.linkname)
-            # Strip leading top-level swift-... directory from names and hardlinks
-            for member in members:
-                parts = member.name.split("/", 1)
-                if len(parts) < 2 or not parts[1]:
-                    continue
-                member.name = parts[1]
-                if member.islnk() and member.linkname:
-                    link_parts = member.linkname.split("/", 1)
-                    if len(link_parts) == 2 and link_parts[1]:
-                        member.linkname = link_parts[1]
-                tf.extract(member, path=install_dir, filter="tar")
-        archive_path.unlink(missing_ok=True)
+        try:
+            download_file(url, archive_path)
+            install_dir.mkdir(parents=True, exist_ok=True)
+            with tarfile.open(archive_path, mode="r:gz") as tf:
+                members = tf.getmembers()
+                for member in members:
+                    sanitize_archive_path(member.name)
+                    if member.islnk() and member.linkname:
+                        sanitize_archive_path(member.linkname)
+                # Strip leading top-level swift-... directory from names and hardlinks
+                for member in members:
+                    parts = member.name.split("/", 1)
+                    if len(parts) < 2 or not parts[1]:
+                        continue
+                    member.name = parts[1]
+                    if member.islnk() and member.linkname:
+                        link_parts = member.linkname.split("/", 1)
+                        if len(link_parts) == 2 and link_parts[1]:
+                            member.linkname = link_parts[1]
+                    tf.extract(member, path=install_dir, filter="tar")
+        finally:
+            archive_path.unlink(missing_ok=True)
 
     append_github_path(swift_bin_dir)
 
@@ -474,6 +482,8 @@ def install_swift_toolchain(
         clang_rt_path=clang_rt_path,
         swift_macosx_dir=swift_macosx_dir,
     )
+    bundle_info["swift_bin_dir"] = str(swift_bin_dir)
+    bundle_info["swift_version"] = resolved_ver
 
     swift_exe = swift_bin_dir / "swift"
     if swift_exe.is_file() and os.name != "nt":

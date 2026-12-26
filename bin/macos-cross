@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd -P)"
+
+if [ -n "${PYTHONPATH:-}" ]; then
+  export PYTHONPATH="${REPO_ROOT}:${PYTHONPATH}"
+else
+  export PYTHONPATH="${REPO_ROOT}"
+fi
+
+# Strip Windows /mnt/<drive> entries from PATH on WSL before locating python3
+if [ -n "${WSL_DISTRO_NAME:-}${WSL_INTEROP:-}" ] || [ -e /proc/sys/fs/binfmt_misc/WSLInterop ]; then
+  _mc_path=""
+  IFS=":" read -r -a _mc_entries <<< "${PATH:-}"
+  for _mc_entry in "${_mc_entries[@]}"; do
+    case "$_mc_entry" in
+      ""|/mnt/[a-zA-Z]|/mnt/[a-zA-Z]/*) continue ;;
+    esac
+    if [ -n "$_mc_path" ]; then
+      _mc_path="${_mc_path}:${_mc_entry}"
+    else
+      _mc_path="${_mc_entry}"
+    fi
+  done
+  if [ -n "$_mc_path" ]; then
+    export PATH="$_mc_path"
+  fi
+fi
+
+PYTHON_BIN="${MACOS_CROSS_PYTHON:-}"
+if [ -z "$PYTHON_BIN" ]; then
+  if command -v python3 >/dev/null 2>&1 && python3 --version >/dev/null 2>&1; then
+    PYTHON_BIN="python3"
+  else
+    PYTHON_BIN="python"
+  fi
+fi
+
+exec "$PYTHON_BIN" -m src.local_cli "$@"

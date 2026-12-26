@@ -56,6 +56,115 @@ _NON_RESPONSE_PREV_FLAGS = frozenset(
 # Apple ld64 driver selection flags not accepted by ld64.lld.
 _DROPPED_FLAGS = frozenset({"-ld_classic", "-ld_new"})
 
+# Windows DrvFS mount prefix under WSL (e.g. /mnt/c, /mnt/c/Program Files (x86)/...).
+_WSL_DRVFS_PREFIX_RE = re.compile(r"^/mnt/[a-zA-Z](?:/|$)")
+_WINDOWS_DRIVE_PREFIX_RE = re.compile(r"^[a-zA-Z]:[\\/]")
+_WINDOWS_EXEC_EXTS = (".exe", ".bat", ".cmd", ".com")
+
+
+def is_wsl_environment(
+    environ: Mapping[str, str] | None = None,
+    *,
+    interop_path: str | Path = "/proc/sys/fs/binfmt_misc/WSLInterop",
+    proc_version_path: str | Path = "/proc/version",
+) -> bool:
+    """Detect whether execution is inside Windows Subsystem for Linux (WSL).
+
+    Self-contained so ld64_wrapper.py can execute standalone without src.common.
+    """
+    env = os.environ if environ is None else environ
+    if env.get("WSL_DISTRO_NAME", "").strip() or env.get("WSL_INTEROP", "").strip():
+        return True
+    if os.name != "nt":
+        try:
+            if Path(interop_path).exists():
+                return True
+        except OSError:
+            pass
+        try:
+            pv = Path(proc_version_path).read_text(encoding="utf-8", errors="ignore").lower()
+            if "microsoft" in pv or "wsl" in pv:
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def _split_path_entries(raw_path: str) -> tuple[list[str], str]:
+    """Split a PATH string preserving spaces, parentheses, and Windows/POSIX separators."""
+    if not raw_path:
+        return ([], os.pathsep)
+    if os.name != "nt":
+        return (raw_path.split(":"), ":")
+    if ";" in raw_path:
+        return (raw_path.split(";"), ";")
+    # Support POSIX-style PATH strings in cross-platform unit tests on Windows hosts.
+    if ":" in raw_path and not _WINDOWS_DRIVE_PREFIX_RE.match(raw_path):
+        return (raw_path.split(":"), ":")
+    return ([raw_path], os.pathsep)
+
+
+def sanitize_wsl_path(
+    raw_path: str,
+    *,
+    is_wsl: bool | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> str:
+    """Strip Windows DrvFS (/mnt/[a-zA-Z]/...) entries from PATH under WSL.
+
+    Preserves spaces and '(x86)' parentheses safely without shell splitting.
+    """
+    wsl = is_wsl_environment(environ) if is_wsl is None else is_wsl
+    if not wsl or not raw_path:
+        return raw_path
+    entries, sep = _split_path_entries(raw_path)
+    filtered = [
+        entry
+        for entry in entries
+        if entry and not _WSL_DRVFS_PREFIX_RE.match(entry.strip())
+    ]
+    return sep.join(filtered)
+
+
+def which_linux_tool(
+    name: str,
+    *,
+    path: str | None = None,
+    is_wsl: bool | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> str | None:
+    """Locate a native Linux tool, skipping Windows /mnt/<drive> entries and .exe files on WSL."""
+    env = os.environ if environ is None else environ
+    wsl = is_wsl_environment(env) if is_wsl is None else is_wsl
+
+    candidate_path = Path(name)
+    if "/" in name or "\\" in name:
+        if wsl and (
+            _WSL_DRVFS_PREFIX_RE.match(name.strip())
+            or name.lower().endswith(_WINDOWS_EXEC_EXTS)
+        ):
+            return None
+        if candidate_path.is_file() and (os.name == "nt" or os.access(candidate_path, os.X_OK)):
+            return str(candidate_path)
+        return None
+
+    raw_path = env.get("PATH", "") if path is None else path
+    effective_path = sanitize_wsl_path(raw_path, is_wsl=wsl, environ=env)
+
+    if wsl:
+        entries, _ = _split_path_entries(effective_path)
+        for directory in entries:
+            if not directory:
+                continue
+            cand = Path(directory) / name
+            if cand.name.lower().endswith(_WINDOWS_EXEC_EXTS):
+                continue
+            if cand.is_file() and (os.name == "nt" or os.access(cand, os.X_OK)):
+                return str(cand)
+        return None
+
+    return shutil.which(name, path=effective_path)
+
 
 @dataclass
 class LinkerContext:
@@ -413,17 +522,15 @@ def build_linker_args(
 
 
 def find_ld64_lld(env: Mapping[str, str] | None = None) -> str:
-    """Locate ld64.lld-18 (or ld64.lld fallback)."""
+    """Locate native Linux ld64.lld-18 (or ld64.lld fallback), skipping Windows .exe on WSL."""
     environ = os.environ if env is None else env
     explicit = environ.get("LD64_LLD_BIN", "").strip()
     if explicit:
         return explicit
     for candidate in ("ld64.lld-18", "ld64.lld", "/usr/bin/ld64.lld-18", "/usr/lib/llvm-18/bin/ld64.lld"):
-        found = shutil.which(candidate)
+        found = which_linux_tool(candidate, environ=environ)
         if found:
             return found
-        if Path(candidate).is_file():
-            return candidate
     raise FileNotFoundError(
         "Unable to locate ld64.lld-18 or ld64.lld in PATH. Ensure lld-18 is installed."
     )
@@ -434,7 +541,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     rewritten, ctx = build_linker_args(raw_args)
     try:
         lld = find_ld64_lld()
-        completed = subprocess.run([lld, *rewritten], check=False)
+        child_env = dict(os.environ)
+        if "PATH" in child_env:
+            child_env["PATH"] = sanitize_wsl_path(child_env["PATH"], environ=child_env)
+        completed = subprocess.run([lld, *rewritten], env=child_env, check=False)
         return completed.returncode
     finally:
         ctx.cleanup()

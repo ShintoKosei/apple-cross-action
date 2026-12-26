@@ -343,3 +343,85 @@ def test_assemble_native_app_bundle_and_secret_scrub_registration(tmp_path: Path
     scrub_lines = [line.strip() for line in manifest.read_text(encoding="utf-8").splitlines() if line.strip()]
     assert os.path.abspath(str(p12_path)) in scrub_lines
     assert os.path.abspath(str(pw_path)) in scrub_lines
+
+
+def test_drvfs_dmg_out_stages_intermediate_work_on_native_ext4(tmp_path: Path, monkeypatch):
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.delenv("GITHUB_ENV", raising=False)
+
+    ext4_cache = tmp_path / "ext4-cache"
+    ext4_cache.mkdir()
+
+    # 1. Direct path detection for /mnt/c/... must stage on native ext4 outside /mnt/*.
+    stage_root, on_drvfs = pkg.resolve_package_staging(
+        "/mnt/c/export/out",
+        "/mnt/c/export/Desktop/MyApp.dmg",
+        cache_dir=ext4_cache,
+    )
+    try:
+        assert on_drvfs is True
+        assert not str(stage_root).replace("\\", "/").startswith("/mnt/")
+        assert ext4_cache.resolve() in stage_root.resolve().parents
+    finally:
+        if stage_root.exists():
+            import shutil
+
+            shutil.rmtree(stage_root, ignore_errors=True)
+
+    # 2. End-to-end package_macos with simulated DrvFS dmg_out verifies HFS+/signing
+    #    happens inside native ext4 staging and finished .dmg lands at exact dmg_out.
+    arm_bin = tmp_path / "input-arm64"
+    arm_bin.write_bytes(_build_synthetic_macho64(cputype=va.CPU_TYPE_ARM64))
+
+    simulated_drvfs_dir = tmp_path / "simulated_drvfs"
+    simulated_drvfs_dir.mkdir()
+    final_dmg_out = simulated_drvfs_dir / "Desktop" / "CustomOutput.dmg"
+
+    orig_is_drvfs = pkg.is_drvfs_or_9p_path
+
+    def _fake_is_drvfs(path, mounts_text=None):
+        if "simulated_drvfs" in str(path):
+            return True
+        return orig_is_drvfs(path, mounts_text=mounts_text)
+
+    monkeypatch.setattr(pkg, "is_drvfs_or_9p_path", _fake_is_drvfs)
+
+    recorded: dict[str, Path] = {}
+
+    def _fake_sign(app_bundle: Path, cfg, work_dir: Path):
+        recorded["signed_app"] = app_bundle
+        recorded["sign_work_dir"] = work_dir
+        return [app_bundle]
+
+    def _fake_create_dmg(app_bundle: Path, output_dmg: Path, *, volume_name: str, work_dir: Path):
+        recorded["dmg_app"] = app_bundle
+        recorded["dmg_work_dir"] = work_dir
+        recorded["staged_dmg"] = output_dmg
+        output_dmg.parent.mkdir(parents=True, exist_ok=True)
+        output_dmg.write_bytes(_build_synthetic_dmg())
+        return output_dmg
+
+    monkeypatch.setattr(pkg, "sign_app_bundle", _fake_sign)
+    monkeypatch.setattr(pkg, "create_dmg", _fake_create_dmg)
+
+    outputs = pkg.package_macos(
+        app_name="DemoApp",
+        bundle_id="com.example.demo",
+        arm64_binary=str(arm_bin),
+        strip_symbols=False,
+        output_dir=simulated_drvfs_dir / "out",
+        dmg_out=final_dmg_out,
+        cache_dir=ext4_cache,
+    )
+
+    # Intermediate signing and HFS+ DMG staging MUST occur under ext4_cache, never simulated_drvfs.
+    assert ext4_cache.resolve() in recorded["signed_app"].resolve().parents
+    assert ext4_cache.resolve() in recorded["dmg_work_dir"].resolve().parents
+    assert "simulated_drvfs" not in str(recorded["dmg_work_dir"])
+
+    # Final DMG MUST be copied to exact dmg_out path and pass UDIF koly v4 verification.
+    assert final_dmg_out.is_file()
+    assert Path(outputs["dmg-arm64-path"]).resolve() == final_dmg_out.resolve()
+    assert va.verify_dmg(final_dmg_out).version == 4
+    # Ephemeral ext4 staging directory must be cleaned up afterwards.
+    assert not recorded["dmg_work_dir"].exists()

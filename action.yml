@@ -176,6 +176,10 @@ inputs:
     description: "Output directory for packaged .app and .dmg artifacts."
     required: false
     default: "dist-macos"
+  dmg-out:
+    description: "Optional exact file path for the generated .dmg (including WSL DrvFS paths like /mnt/c/...)."
+    required: false
+    default: ""
   build-dmg:
     description: "Set to 'true' to generate compressed UDIF UDZO .dmg disk images."
     required: false

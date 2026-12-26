@@ -419,3 +419,90 @@ def test_update_konan_properties_is_idempotent(tmp_path: Path):
     assert "ignoreXcodeVersionCheck = true" in second
     assert "dependencies.linux_x64-macos_arm64 =" in second
     assert f"linker.linux_x64-macos_arm64 = {(tc / 'bin' / 'ld').as_posix()}" in second
+
+
+def test_wsl_skips_windows_java_and_javap_exe_and_handles_spaces_parens(tmp_path: Path):
+    win_shadow = tmp_path / "win-jdk"
+    win_shadow.mkdir()
+    (win_shadow / "java.exe").write_text("fake-win-java", encoding="utf-8")
+    (win_shadow / "javap.exe").write_text("fake-win-javap", encoding="utf-8")
+
+    linux_jdk_bin = tmp_path / "linux jdk (x86)" / "bin"
+    linux_jdk_bin.mkdir(parents=True)
+    linux_java = linux_jdk_bin / "java"
+    linux_javap = linux_jdk_bin / "javap"
+    linux_java.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    linux_javap.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    if skn.os.name != "nt":
+        linux_java.chmod(0o755)
+        linux_javap.chmod(0o755)
+
+    sep = ";" if skn.os.name == "nt" else ":"
+    wsl_path = sep.join(
+        [
+            "/mnt/c/Program Files (x86)/Common Files/Oracle/Java/javapath",
+            str(win_shadow),
+            str(linux_jdk_bin),
+        ]
+    )
+    resolved_java = skn._find_linux_tool(("java",), path=wsl_path, is_wsl=True)
+    resolved_javap = skn._find_linux_tool(("javap",), path=wsl_path, is_wsl=True)
+
+    assert resolved_java is not None and Path(resolved_java) == linux_java
+    assert resolved_javap is not None and Path(resolved_javap) == linux_javap
+    assert not resolved_java.lower().endswith(".exe")
+    assert not resolved_javap.lower().endswith(".exe")
+
+
+def test_local_persistent_cache_reuse_skips_scrub_registration(tmp_path: Path, monkeypatch):
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.delenv("GITHUB_ENV", raising=False)
+    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+    monkeypatch.delenv("KONAN_DATA_DIR", raising=False)
+    monkeypatch.setattr(skn, "get_host_arch", lambda: "x86_64")
+
+    manifest = tmp_path / ".scrub-manifest"
+    monkeypatch.setenv("MACOS_CROSS_SCRUB_MANIFEST", str(manifest))
+
+    cache_root = tmp_path / "local-ext4-cache"
+    ver = "2.5.0"
+    konan_dir = cache_root / "konan"
+    konan_dist = konan_dir / f"kotlin-native-prebuilt-linux-x86_64-{ver}"
+    (konan_dist / "konan").mkdir(parents=True)
+    (konan_dist / "konan" / "konan.properties").write_text("dependenciesUrl = https://example.invalid\n", encoding="utf-8")
+    (konan_dist / "klib" / "platform" / "macos_arm64").mkdir(parents=True)
+    (konan_dist / "konan" / "targets" / "macos_arm64").mkdir(parents=True)
+    toolchain_dir = konan_dist / "apple-linux-toolchain"
+    (toolchain_dir / "bin").mkdir(parents=True)
+    (toolchain_dir / "bin" / "ld").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+
+    overlay_repo = cache_root / "kotlin-overlay" / ver
+    for artifact in ("kotlin-native-utils", "kotlin-compiler-embeddable"):
+        jar = overlay_repo / "org" / "jetbrains" / "kotlin" / artifact / ver / f"{artifact}-{ver}.jar"
+        jar.parent.mkdir(parents=True, exist_ok=True)
+        jar.write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+
+    init_script = cache_root / "env" / f"kmp-macos-init-{ver}.gradle"
+    skn.generate_gradle_init_script(overlay_repo, ver, init_script)
+    skn._write_kmp_cache_state(overlay_repo, ver, ["macos_arm64"], konan_dist, toolchain_dir, init_script)
+
+    # Ensure network fetch / compilation are NEVER invoked on cache hit.
+    def _must_not_run(*args, **kwargs):
+        raise AssertionError("Should have reused cached Kotlin/Native artifacts without rebuilding!")
+
+    monkeypatch.setattr(skn, "fetch_upstream_sources", _must_not_run)
+    monkeypatch.setattr(skn, "compile_and_overlay_jars", _must_not_run)
+    monkeypatch.setattr(skn, "ensure_linux_konan_dist", _must_not_run)
+
+    result = skn.setup_kotlin_native(
+        kotlin_version=ver,
+        targets="macos_arm64",
+        sdk_path="/opt/MacOSX.sdk",
+        cache_dir=cache_root,
+    )
+    assert result["reused"] == "true"
+    assert Path(result["konan_dir"]) == konan_dir.resolve()
+    assert Path(result["overlay_repo"]) == overlay_repo.resolve()
+    assert Path(result["init_script"]) == init_script.resolve()
+    # Persistent local cache dirs MUST NOT be registered for post.mjs scrubbing.
+    assert not manifest.exists()
