@@ -32,6 +32,7 @@ from src.fetch_apple_clt import (
     extract_executables_pkg,
     extract_sdk_pkg,
     parse_sucatalog,
+    sanitize_archive_path,
     stage_sdk,
 )
 
@@ -247,6 +248,38 @@ def test_cpio_path_traversal_rejected(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="traversal"):
         extract_sdk_pkg(pkg_path, tmp_path / "out")
+
+
+def test_sanitize_archive_path_allows_perl_colons_and_rejects_drive_prefix(
+    tmp_path: Path,
+) -> None:
+    perl_man = (
+        "./Library/Developer/CommandLineTools/SDKs/MacOSX27.3.sdk/"
+        "usr/share/man/man3/B::COW.3pm"
+    )
+    assert sanitize_archive_path(perl_man) == (
+        "Library/Developer/CommandLineTools/SDKs/MacOSX27.3.sdk/"
+        "usr/share/man/man3/B::COW.3pm"
+    )
+    assert sanitize_archive_path("B::COW.3pm") == "B::COW.3pm"
+
+    for bad in ("C:/evil", "C:evil.txt", "./D:/evil/file", "/etc/passwd", "../escape"):
+        with pytest.raises(ValueError):
+            sanitize_archive_path(bad)
+
+    # Full SDK .pkg extraction handles Perl '::' manpage entries cleanly without raising
+    entries = [
+        ("./Library/Developer/CommandLineTools/SDKs/MacOSX27.3.sdk/SDKSettings.json", 0o100644, b'{"Version":"27.3"}'),
+        (perl_man, 0o100644, b"manpage content"),
+    ]
+    pkg_path = tmp_path / "sdk_with_manpages.pkg"
+    pkg_path.write_bytes(
+        _build_xar_pkg(_build_pbzx(_build_cpio_odc(entries), split_raw_and_xz=False))
+    )
+    staged, ver = extract_sdk_pkg(pkg_path, tmp_path / "MacOSX.sdk")
+    assert ver == "27.3"
+    assert (staged / "SDKSettings.json").is_file()
+    assert not (staged / "usr" / "share" / "man").exists()
 
 
 def test_extract_executables_pkg_selective_filter(tmp_path: Path) -> None:

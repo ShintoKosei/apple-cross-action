@@ -761,10 +761,11 @@ def sanitize_archive_path(raw_name: str) -> str:
     for part in parts:
         if part == "..":
             raise ValueError(f"Path traversal ('..') rejected in archive: {raw_name!r}")
-        if ":" in part and len(part) >= 2 and part[1] == ":":
-            raise ValueError(f"Drive prefix rejected in archive: {raw_name!r}")
 
     cleaned_parts = [p for p in parts if p and p != "."]
+    if cleaned_parts and re.match(r"^[A-Za-z]:(?!:)", cleaned_parts[0]):
+        raise ValueError(f"Drive prefix rejected in archive: {raw_name!r}")
+
     return "/".join(cleaned_parts)
 
 
@@ -855,6 +856,9 @@ def _sdk_entry_relpath(clean_name: str, mode: int) -> tuple[str | None, str]:
         if is_symlink:
             return None, ""
         return ".", sdk_dir_name
+    # Skip SDK documentation manpages (saves extraction time and avoids Perl '::' names on NTFS)
+    if subpath == "usr/share/man" or subpath.startswith("usr/share/man/"):
+        return None, sdk_dir_name
     return subpath, sdk_dir_name
 
 
