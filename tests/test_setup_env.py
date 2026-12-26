@@ -527,3 +527,68 @@ def test_clang_wrapper_print_prog_name_maps_to_llvm_macho_tools(tmp_path: Path) 
         check=True,
     )
     assert res_dsym.stdout.strip().endswith("dsymutil-18")
+
+
+def test_go_wrapper_injects_ldflags_w_preserving_user_flags(tmp_path: Path) -> None:
+    import os
+    import shutil
+    import subprocess
+
+    staged = _make_fake_staged_sdk(tmp_path)
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    exported = export_toolchain_env(
+        work_dir=work_dir,
+        staged=staged,
+        deployment_target="13.0",
+        write_github_files=False,
+    )
+    go_wrapper = exported.wrappers["macos-go-arm64"]
+
+    bash_exe = shutil.which("bash")
+    if bash_exe is None:
+        return
+
+    fake_bin = tmp_path / "fake-go-bin"
+    fake_bin.mkdir()
+    fake_go = fake_bin / "go"
+    fake_go.write_text(
+        '#!/usr/bin/env bash\nfor a in "$@"; do printf "<%s>\\n" "$a"; done\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    if os.name != "nt":
+        fake_go.chmod(0o755)
+
+    env = dict(os.environ)
+    env["PATH"] = f"{fake_bin}{os.pathsep}{env.get('PATH', '')}"
+
+    def _run_go(*args: str) -> list[str]:
+        res = subprocess.run(
+            [bash_exe, str(go_wrapper), *args],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return [ln.strip("<>") for ln in res.stdout.splitlines() if ln]
+
+    # 1. Plain `go build` gets `-ldflags=-w`
+    assert _run_go("build", "-o", "out", ".") == ["build", "-ldflags=-w", "-o", "out", "."]
+    # 2. Existing `-ldflags=...` preserves user flags and appends `-w`
+    assert _run_go("build", "-ldflags=-s -X main.v=1", "-o", "out", ".") == [
+        "build",
+        "-ldflags=-s -X main.v=1 -w",
+        "-o",
+        "out",
+        ".",
+    ]
+    # 3. Existing `-ldflags "-s -w"` does not duplicate `-w`
+    assert _run_go("build", "-ldflags", "-s -w", ".") == [
+        "build",
+        "-ldflags",
+        "-s -w",
+        ".",
+    ]
+    # 4. Non-build subcommand (`version`) passes through untouched
+    assert _run_go("version") == ["version"]

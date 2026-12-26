@@ -471,3 +471,47 @@ def test_create_dmg_invokes_libdmg_two_arg_cli(tmp_path: Path, monkeypatch):
     assert "build" not in dmg_cmds[0]
     assert dmg_cmds[0][1].endswith(".raw.iso")
     assert Path(dmg_cmds[0][2]) == out_dmg
+
+
+def _build_macho_with_segments(segment_names: list[str]) -> bytes:
+    cmds = bytearray()
+    for name in segment_names:
+        raw_name = name.encode("ascii")[:16].ljust(16, b"\x00")
+        # Minimal LC_SEGMENT_64 command (72 bytes: cmd, cmdsize, segname[16], ...).
+        seg_cmd = struct.pack("<II", pkg.LC_SEGMENT_64, 72) + raw_name + b"\x00" * 48
+        cmds.extend(seg_cmd)
+    header = struct.pack(
+        "<IIIIIIII",
+        va.MH_MAGIC_64,
+        va.CPU_TYPE_ARM64,
+        0,
+        2,
+        len(segment_names),
+        len(cmds),
+        0,
+        0,
+    )
+    return header + bytes(cmds)
+
+
+def test_strip_macho_uses_debug_strip_when_dwarf_follows_linkedit(tmp_path: Path, monkeypatch):
+    normal_bin = tmp_path / "normal-arm64"
+    normal_bin.write_bytes(_build_macho_with_segments(["__PAGEZERO", "__TEXT", "__DATA", "__LINKEDIT"]))
+
+    go_dwarf_bin = tmp_path / "go-dwarf-arm64"
+    go_dwarf_bin.write_bytes(
+        _build_macho_with_segments(["__PAGEZERO", "__TEXT", "__DATA", "__LINKEDIT", "__DWARF"])
+    )
+
+    assert pkg.has_segment_after_linkedit(normal_bin) is False
+    assert pkg.has_segment_after_linkedit(go_dwarf_bin) is True
+
+    invoked: list[list[str]] = []
+    monkeypatch.setattr(pkg, "_find_tool", lambda cands, env_var="": "/usr/bin/llvm-strip-18")
+    monkeypatch.setattr(pkg, "run_cmd", lambda args, **kw: invoked.append(list(args)))
+
+    pkg.strip_macho_binary(normal_bin)
+    pkg.strip_macho_binary(go_dwarf_bin)
+
+    assert invoked[0] == ["/usr/bin/llvm-strip-18", "-x", str(normal_bin)]
+    assert invoked[1] == ["/usr/bin/llvm-strip-18", "-S", "-x", str(go_dwarf_bin)]

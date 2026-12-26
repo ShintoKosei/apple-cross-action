@@ -19,6 +19,7 @@ import re
 import shlex
 import shutil
 import stat
+import struct
 import tarfile
 import tempfile
 from dataclasses import dataclass
@@ -45,12 +46,17 @@ from src.common import (
 )
 from src.icns_gen import generate_icns
 from src.verify_artifacts import (
+    FAT_MAGIC,
+    FAT_MAGIC_64,
+    MH_MAGIC_64,
     PLATFORM_MACOS,
     is_macho_file,
     verify_app_bundle,
     verify_dmg,
     verify_macho,
 )
+
+LC_SEGMENT_64 = 0x19
 
 # Bundle extensions ordered by signing priority when at identical path depth.
 BUNDLE_EXTENSIONS: dict[str, int] = {
@@ -319,13 +325,83 @@ def build_info_plist(
     return plistlib.dumps(payload, fmt=plistlib.FMT_XML, sort_keys=True)
 
 
+def _slice_has_segment_after_linkedit(data: bytes, offset: int, size: int) -> bool:
+    """Return True if a thin 64-bit Mach-O slice has any LC_SEGMENT_64 after __LINKEDIT."""
+    if size < 32 or offset + size > len(data):
+        return False
+    raw_le = struct.unpack_from("<I", data, offset)[0]
+    raw_be = struct.unpack_from(">I", data, offset)[0]
+    if raw_le == MH_MAGIC_64:
+        endian = "<"
+    elif raw_be == MH_MAGIC_64:
+        endian = ">"
+    else:
+        return False
+
+    _, _, _, _, ncmds, sizeofcmds, _, _ = struct.unpack_from(f"{endian}IIIIIIII", data, offset)
+    pos = offset + 32
+    cmds_end = min(pos + sizeofcmds, offset + size)
+    segments: list[str] = []
+    for _ in range(ncmds):
+        if pos + 8 > cmds_end:
+            break
+        cmd, cmdsize = struct.unpack_from(f"{endian}II", data, pos)
+        if cmdsize < 8 or pos + cmdsize > cmds_end:
+            break
+        if cmd == LC_SEGMENT_64 and cmdsize >= 24:
+            segname = data[pos + 8 : pos + 24].split(b"\x00", 1)[0].decode("ascii", errors="ignore")
+            segments.append(segname)
+        pos += cmdsize
+    return "__LINKEDIT" in segments and segments[-1] != "__LINKEDIT"
+
+
+def has_segment_after_linkedit(binary_path: Path) -> bool:
+    """Return True if any Mach-O slice has an LC_SEGMENT_64 after __LINKEDIT (e.g. Go __DWARF)."""
+    try:
+        data = binary_path.read_bytes()
+    except OSError:
+        return False
+    if len(data) < 32:
+        return False
+
+    be_magic = struct.unpack_from(">I", data, 0)[0]
+    le_magic = struct.unpack_from("<I", data, 0)[0]
+    if be_magic in (FAT_MAGIC, FAT_MAGIC_64) or le_magic in (FAT_MAGIC, FAT_MAGIC_64):
+        fat_endian = ">" if be_magic in (FAT_MAGIC, FAT_MAGIC_64) else "<"
+        is_fat64 = (be_magic == FAT_MAGIC_64) or (le_magic == FAT_MAGIC_64)
+        _, nfat_arch = struct.unpack_from(f"{fat_endian}II", data, 0)
+        entry_size = 32 if is_fat64 else 20
+        for idx in range(min(nfat_arch, 64)):
+            entry_off = 8 + idx * entry_size
+            if entry_off + entry_size > len(data):
+                break
+            if is_fat64:
+                _, _, slice_off, slice_sz, _, _ = struct.unpack_from(
+                    f"{fat_endian}IIQQII", data, entry_off
+                )
+            else:
+                _, _, slice_off, slice_sz, _ = struct.unpack_from(
+                    f"{fat_endian}IIIII", data, entry_off
+                )
+            if _slice_has_segment_after_linkedit(data, slice_off, slice_sz):
+                return True
+        return False
+    return _slice_has_segment_after_linkedit(data, 0, len(data))
+
+
 def strip_macho_binary(binary_path: Path) -> None:
-    """Strip local symbols from a Mach-O binary using llvm-strip-18 -x."""
+    """Strip symbols from a Mach-O binary using llvm-strip-18 (removing trailing __DWARF if present)."""
     strip_bin = _find_tool(
         ("llvm-strip-18", "/usr/bin/llvm-strip-18", "llvm-strip", "strip")
     )
-    log_info(f"Stripping local symbols: {binary_path.name}")
-    run_cmd([strip_bin, "-x", str(binary_path)])
+    if has_segment_after_linkedit(binary_path):
+        log_info(
+            f"Stripping debug and local symbols (-S -x) to keep __LINKEDIT final: {binary_path.name}"
+        )
+        run_cmd([strip_bin, "-S", "-x", str(binary_path)])
+    else:
+        log_info(f"Stripping local symbols: {binary_path.name}")
+        run_cmd([strip_bin, "-x", str(binary_path)])
 
 
 def strip_app_bundle_machos(app_bundle: Path) -> int:
