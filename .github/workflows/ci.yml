@@ -19,15 +19,15 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
       - name: Setup Node.js 24
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "24"
 
@@ -44,7 +44,7 @@ jobs:
           ./bin/macos-cross --help
           python3 -m py_compile src/*.py tests/*.py tests/fixtures/generate_electron_fixture.py
 
-      - name: Validate Action and Workflow YAML schemas
+      - name: Validate Action, Workflow, and Governance YAML schemas
         run: |
           python3 - <<'PY'
           from pathlib import Path
@@ -61,9 +61,15 @@ jobs:
                   resolved = (path.parent / rel).resolve()
                   assert resolved.is_file(), f"{path}: runs.{key} target missing: {resolved}"
 
-          for wf in sorted(Path(".github/workflows").glob("*.yml")):
+          extra_yaml = [
+              *sorted(Path(".github/workflows").glob("*.yml")),
+              Path(".github/dependabot.yml"),
+              *sorted(Path(".github/ISSUE_TEMPLATE").glob("*.yml")),
+          ]
+          for wf in extra_yaml:
+              assert wf.is_file(), f"Missing expected YAML file: {wf}"
               yaml.safe_load(wf.read_text(encoding="utf-8"))
-          print("All action and workflow YAML files validated cleanly.")
+          print("All action, workflow, and governance YAML files validated cleanly.")
           PY
 
       - name: Verify fail-closed Apple SDK license gate
@@ -150,18 +156,46 @@ jobs:
           print(f"Hygiene audit passed across {len(tracked)} tracked files.")
           PY
 
-  smoke-rust:
-    name: Smoke Lane 1 - Rust (AppKit + CoreFoundation + @available)
+  stage-sdk:
+    name: Stage & Cache Apple SDK + Toolchain
     runs-on: ubuntu-24.04
     needs: unit-tests
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+
+      - name: Cache Apple SDK and toolchain
+        uses: actions/cache@v6
+        with:
+          path: /tmp/macos-cross-sdk-cache
+          key: macos-sdk-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/fetch_apple_clt.py', 'src/setup_tools.py') }}
+
+      - name: Setup macOS cross-compilation toolchain into shared cache
+        uses: ./actions/setup
+        with:
+          accept-apple-sdk-license: "true"
+          sdk-cache-dir: "/tmp/macos-cross-sdk-cache"
+
+  smoke-rust:
+    name: Smoke Lane 1 - Rust (AppKit + CoreFoundation + @available)
+    runs-on: ubuntu-24.04
+    needs: [unit-tests, stage-sdk]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Restore cached Apple SDK and toolchain
+        uses: actions/cache/restore@v6
+        with:
+          path: /tmp/macos-cross-sdk-cache
+          key: macos-sdk-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/fetch_apple_clt.py', 'src/setup_tools.py') }}
+          fail-on-cache-miss: true
 
       - name: Setup macOS cross-compilation toolchain
         uses: ./actions/setup
         with:
           accept-apple-sdk-license: "true"
+          sdk-cache-dir: "/tmp/macos-cross-sdk-cache"
 
       - name: Install Rust Apple Darwin targets
         run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
@@ -198,15 +232,17 @@ jobs:
       - name: Verify local CLI setup reuse and eval "$(./bin/macos-cross env)"
         run: |
           LOCAL_CACHE="$RUNNER_TEMP/local-cli-cache"
-          env -u GITHUB_ACTIONS -u GITHUB_ENV ./bin/macos-cross setup \
-            --accept-apple-sdk-license \
-            --local-sdk-path "$SDKROOT" \
-            --cache-dir "$LOCAL_CACHE"
+          env -u GITHUB_ACTIONS -u GITHUB_ENV RUNNER_TOOL_CACHE="/tmp/macos-cross-sdk-cache/tools" \
+            ./bin/macos-cross setup \
+              --accept-apple-sdk-license \
+              --local-sdk-path "$SDKROOT" \
+              --cache-dir "$LOCAL_CACHE"
           # Confirm second invocation reuses cached state without re-staging
-          env -u GITHUB_ACTIONS -u GITHUB_ENV ./bin/macos-cross setup \
-            --accept-apple-sdk-license \
-            --local-sdk-path "$SDKROOT" \
-            --cache-dir "$LOCAL_CACHE"
+          env -u GITHUB_ACTIONS -u GITHUB_ENV RUNNER_TOOL_CACHE="/tmp/macos-cross-sdk-cache/tools" \
+            ./bin/macos-cross setup \
+              --accept-apple-sdk-license \
+              --local-sdk-path "$SDKROOT" \
+              --cache-dir "$LOCAL_CACHE"
           # Confirm eval "$(./bin/macos-cross env ...)" evaluates cleanly in Bash
           bash -euo pipefail -c '
             eval "$(env -u GITHUB_ACTIONS -u GITHUB_ENV ./bin/macos-cross env --cache-dir "$1")"
@@ -238,15 +274,23 @@ jobs:
   smoke-cmake-objc:
     name: Smoke Lane 2 - CMake Objective-C (AppKit + Metal)
     runs-on: ubuntu-24.04
-    needs: unit-tests
+    needs: [unit-tests, stage-sdk]
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+
+      - name: Restore cached Apple SDK and toolchain
+        uses: actions/cache/restore@v6
+        with:
+          path: /tmp/macos-cross-sdk-cache
+          key: macos-sdk-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/fetch_apple_clt.py', 'src/setup_tools.py') }}
+          fail-on-cache-miss: true
 
       - name: Setup macOS cross-compilation toolchain
         uses: ./actions/setup
         with:
           accept-apple-sdk-license: "true"
+          sdk-cache-dir: "/tmp/macos-cross-sdk-cache"
 
       - name: Configure and build CMake Objective-C fixture
         run: |
@@ -289,20 +333,29 @@ jobs:
   smoke-go-cgo:
     name: Smoke Lane 3 - Go CGO (Cocoa + CoreFoundation + @available)
     runs-on: ubuntu-24.04
-    needs: unit-tests
+    needs: [unit-tests, stage-sdk]
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version: "1.23"
+          cache: false
+
+      - name: Restore cached Apple SDK and toolchain
+        uses: actions/cache/restore@v6
+        with:
+          path: /tmp/macos-cross-sdk-cache
+          key: macos-sdk-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/fetch_apple_clt.py', 'src/setup_tools.py') }}
+          fail-on-cache-miss: true
 
       - name: Setup macOS cross-compilation toolchain
         uses: ./actions/setup
         with:
           accept-apple-sdk-license: "true"
+          sdk-cache-dir: "/tmp/macos-cross-sdk-cache"
 
       - name: Cross-compile Go CGO smoke app for arm64 and x86_64
         run: |
@@ -352,26 +405,34 @@ jobs:
   smoke-kotlin-compose:
     name: Smoke Lane 4 - Kotlin 2.5.0 + Compose 1.13.0 Native macOS arm64
     runs-on: ubuntu-24.04
-    needs: unit-tests
+    needs: [unit-tests, stage-sdk]
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup JDK 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: "temurin"
           java-version: "21"
 
       - name: Setup Gradle 9.3.1
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v6
         with:
           gradle-version: "9.3.1"
+
+      - name: Restore cached Apple SDK and toolchain
+        uses: actions/cache/restore@v6
+        with:
+          path: /tmp/macos-cross-sdk-cache
+          key: macos-sdk-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/fetch_apple_clt.py', 'src/setup_tools.py') }}
+          fail-on-cache-miss: true
 
       - name: Setup macOS cross-compilation toolchain
         uses: ./actions/setup
         with:
           accept-apple-sdk-license: "true"
+          sdk-cache-dir: "/tmp/macos-cross-sdk-cache"
 
       - name: Setup Kotlin/Native Linux linker unlocker
         uses: ./actions/setup-kotlin-native
@@ -430,15 +491,23 @@ jobs:
   smoke-electron-app:
     name: Smoke Lane 5 - Nested Electron-Style .app Signing & DMG
     runs-on: ubuntu-24.04
-    needs: unit-tests
+    needs: [unit-tests, stage-sdk]
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+
+      - name: Restore cached Apple SDK and toolchain
+        uses: actions/cache/restore@v6
+        with:
+          path: /tmp/macos-cross-sdk-cache
+          key: macos-sdk-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/fetch_apple_clt.py', 'src/setup_tools.py') }}
+          fail-on-cache-miss: true
 
       - name: Setup macOS cross-compilation toolchain
         uses: ./actions/setup
         with:
           accept-apple-sdk-license: "true"
+          sdk-cache-dir: "/tmp/macos-cross-sdk-cache"
 
       - name: Synthesize nested Electron-style .app bundle
         run: |

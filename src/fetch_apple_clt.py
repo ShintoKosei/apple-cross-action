@@ -13,6 +13,7 @@ import gzip
 import hashlib
 import hmac
 import io
+import json
 import lzma
 import os
 import plistlib
@@ -96,6 +97,28 @@ _SWIFT_ANY_RE = re.compile(
 _CXX_INCLUDE_RE = re.compile(
     r"^Library/Developer/CommandLineTools/usr/include/c\+\+(?:/(.*))?$"
 )
+
+# Apple SDKs (e.g. MacOSX27.3.sdk) emit dotted pointer-auth sub-arch targets such as
+# `arm64e.x1-macos` / `arm64e.x1-maccatalyst` that LLVM 18's ld64.lld TAPI parser rejects.
+_DOTTED_ARCH_HINT_RE = re.compile(
+    r"\b(?:arm64e|arm64|x86_64|armv7[a-z]?)\.[A-Za-z0-9_]+"
+)
+_UNKNOWN_TAPI_TARGET_RE = re.compile(
+    r"^[A-Za-z0-9_]+\.[A-Za-z0-9_]+(?:-[A-Za-z0-9_.-]+)?$"
+)
+_YAML_FLOW_TARGETS_RE = re.compile(
+    r"^(\s*(?:-\s+)?)((?:targets|archs):\s*)\[(.*)$"
+)
+_YAML_SINGLE_TARGET_ITEM_RE = re.compile(
+    r"^(\s*)-\s+target:\s+['\"]?([^\s'\"#]+)['\"]?\s*$"
+)
+_YAML_BLOCK_TARGET_ITEM_RE = re.compile(
+    r"^(\s*)-\s+['\"]?([A-Za-z0-9_]+\.[A-Za-z0-9_]+-[A-Za-z0-9_.-]+)['\"]?\s*$"
+)
+_YAML_PRUNABLE_SECTION_RE = re.compile(
+    r"^(\s*)(uuids|exports|reexports|reexported-libraries|undefineds|allowable-clients|parent-umbrella|rpaths):\s*$"
+)
+_TBD_SANITIZED_MARKER = ".macos-cross-tbd-sanitized-v1"
 
 _SWIFT_INTEROP_ALLOWED_EXTS = frozenset(
     {
@@ -1149,6 +1172,230 @@ def _safe_extract_tar(archive_path: Path, dest_dir: Path) -> None:
         tf.extractall(path=dest_dir, filter="tar")
 
 
+def _is_unknown_tapi_target(token: str) -> bool:
+    cleaned = token.strip().strip("'\"")
+    return bool(cleaned and _UNKNOWN_TAPI_TARGET_RE.match(cleaned))
+
+
+def _prune_tbd_v5_json(obj: object) -> object:
+    if isinstance(obj, list):
+        kept: list[object] = []
+        for item in obj:
+            if isinstance(item, str) and _is_unknown_tapi_target(item):
+                continue
+            if isinstance(item, dict):
+                target_val = item.get("target")
+                if isinstance(target_val, str) and _is_unknown_tapi_target(target_val):
+                    continue
+                had_targets = (
+                    isinstance(item.get("targets"), list) and len(item["targets"]) > 0
+                )
+                pruned_item = _prune_tbd_v5_json(item)
+                assert isinstance(pruned_item, dict)
+                if had_targets and not pruned_item.get("targets"):
+                    continue
+                kept.append(pruned_item)
+            else:
+                kept.append(_prune_tbd_v5_json(item))
+        return kept
+    if isinstance(obj, dict):
+        return {k: _prune_tbd_v5_json(v) for k, v in obj.items()}
+    return obj
+
+
+def _line_indent(line: str) -> int:
+    return len(line) - len(line.lstrip(" "))
+
+
+def _skip_yaml_item_children(lines: list[str], start_idx: int, item_indent: int) -> int:
+    """Advance past indented continuation/sibling lines belonging to a dropped `- ` item."""
+    idx = start_idx
+    while idx < len(lines):
+        nxt = lines[idx]
+        stripped = nxt.strip()
+        if not stripped:
+            idx += 1
+            continue
+        if stripped.startswith("---") or stripped == "...":
+            break
+        if _line_indent(nxt) <= item_indent:
+            break
+        idx += 1
+    return idx
+
+
+def _sanitize_tbd_yaml_document(doc_lines: list[str]) -> list[str]:
+    out: list[str] = []
+    idx = 0
+    total = len(doc_lines)
+
+    while idx < total:
+        line = doc_lines[idx]
+
+        # 1. Single-target sequence item (e.g. `uuids:\n  - target: arm64e.x1-macos\n    value: ...`)
+        single_m = _YAML_SINGLE_TARGET_ITEM_RE.match(line)
+        if single_m and _is_unknown_tapi_target(single_m.group(2)):
+            item_indent = len(single_m.group(1))
+            idx = _skip_yaml_item_children(doc_lines, idx + 1, item_indent)
+            continue
+
+        # 2. Block-sequence target line (e.g. `  - arm64e.x1-macos`)
+        block_m = _YAML_BLOCK_TARGET_ITEM_RE.match(line)
+        if block_m and _is_unknown_tapi_target(block_m.group(2)):
+            idx += 1
+            continue
+
+        # 3. Flow array `targets: [ ... ]` or `archs: [ ... ]` (single-line or multi-line)
+        flow_m = _YAML_FLOW_TARGETS_RE.match(line)
+        if flow_m:
+            lead, key_part, rest = flow_m.group(1), flow_m.group(2), flow_m.group(3)
+            buf_parts = [rest]
+            end_idx = idx
+            while "]" not in buf_parts[-1] and (end_idx + 1) < total:
+                end_idx += 1
+                buf_parts.append(doc_lines[end_idx])
+
+            combined = " ".join(part.strip() for part in buf_parts)
+            if "]" in combined:
+                inside, after = combined.split("]", 1)
+                raw_tokens = [tok.strip() for tok in inside.split(",") if tok.strip()]
+                kept_tokens = [
+                    tok for tok in raw_tokens if not _is_unknown_tapi_target(tok)
+                ]
+                is_seq_item = lead.lstrip(" ").startswith("-")
+                if not kept_tokens:
+                    if is_seq_item:
+                        item_indent = len(lead) - len(lead.lstrip(" "))
+                        idx = _skip_yaml_item_children(doc_lines, end_idx + 1, item_indent)
+                        continue
+                    # Top-level targets became completely empty -> drop this sub-document
+                    return []
+                rebuilt = f"{lead}{key_part}[ {', '.join(kept_tokens)} ]{after}"
+                out.append(rebuilt)
+                idx = end_idx + 1
+                continue
+
+        out.append(line)
+        idx += 1
+
+    # Prune section headers whose list items were all removed (e.g. empty `exports:`/`uuids:`)
+    pruned: list[str] = []
+    n = len(out)
+    for i, line in enumerate(out):
+        sec_m = _YAML_PRUNABLE_SECTION_RE.match(line)
+        if sec_m:
+            sec_indent = len(sec_m.group(1))
+            has_child = False
+            for j in range(i + 1, n):
+                nxt = out[j]
+                stripped = nxt.strip()
+                if not stripped:
+                    continue
+                if stripped.startswith("---") or stripped == "...":
+                    break
+                if _line_indent(nxt) > sec_indent:
+                    has_child = True
+                break
+            if not has_child:
+                continue
+        pruned.append(line)
+
+    return pruned
+
+
+def sanitize_tbd_content(content: str) -> str:
+    """Strip LLVM 18-unsupported dotted sub-arch tokens (e.g. arm64e.x1-macos) from TBD v4/v5 text."""
+    if _DOTTED_ARCH_HINT_RE.search(content) is None:
+        return content
+
+    stripped_leading = content.lstrip()
+    if stripped_leading.startswith("{"):
+        try:
+            parsed = json.loads(content)
+        except json.JSONDecodeError:
+            pass
+        else:
+            pruned = _prune_tbd_v5_json(parsed)
+            return json.dumps(pruned, indent=2) + "\n"
+
+    # Split multi-document YAML .tbd on `---` document boundaries
+    lines = content.splitlines()
+    docs: list[list[str]] = []
+    current: list[str] = []
+    for line in lines:
+        if line.startswith("---") and current:
+            docs.append(current)
+            current = [line]
+        else:
+            current.append(line)
+    if current:
+        docs.append(current)
+
+    sanitized_lines: list[str] = []
+    for doc in docs:
+        cleaned_doc = _sanitize_tbd_yaml_document(doc)
+        if cleaned_doc:
+            sanitized_lines.extend(cleaned_doc)
+
+    if not sanitized_lines:
+        return content
+    trailing_nl = "\n" if content.endswith("\n") else ""
+    return "\n".join(sanitized_lines) + trailing_nl
+
+
+def sanitize_sdk_tbd_files(root_dir: Path, *, force: bool = False) -> int:
+    """Sanitize regular .tbd files under root_dir in place (preserving all symlinks)."""
+    marker = root_dir / _TBD_SANITIZED_MARKER
+    if not force and marker.is_file():
+        return 0
+
+    modified = 0
+    for dirpath, _dirs, filenames in os.walk(root_dir, followlinks=False):
+        cur = Path(dirpath)
+        for fname in filenames:
+            if not fname.endswith(".tbd"):
+                continue
+            fpath = cur / fname
+            if fpath.is_symlink() or not fpath.is_file():
+                continue
+            try:
+                original = fpath.read_text(encoding="utf-8", errors="surrogateescape")
+            except OSError:
+                continue
+            if _DOTTED_ARCH_HINT_RE.search(original) is None:
+                continue
+            updated = sanitize_tbd_content(original)
+            if updated != original:
+                if os.name != "nt":
+                    try:
+                        mode = fpath.stat().st_mode
+                        if not (mode & 0o200):
+                            os.chmod(fpath, mode | 0o200)
+                    except OSError:
+                        pass
+                fpath.write_text(updated, encoding="utf-8", errors="surrogateescape")
+                modified += 1
+
+    try:
+        marker.write_text(f"sanitized={modified}\n", encoding="utf-8")
+    except OSError:
+        pass
+    if modified:
+        log_info(
+            f"Sanitized {modified} .tbd stub file(s) under {root_dir} "
+            "(stripped unknown dotted sub-arch targets for LLVM 18 ld64.lld)"
+        )
+    return modified
+
+
+def _has_valid_sdk_dir(sdk_dir: Path) -> bool:
+    return sdk_dir.is_dir() and (
+        (sdk_dir / "SDKSettings.json").exists()
+        or (sdk_dir / "SDKSettings.plist").exists()
+        or (sdk_dir / "System" / "Library" / "Frameworks").is_dir()
+    )
+
+
 def stage_sdk(
     work_dir: Path,
     *,
@@ -1158,10 +1405,9 @@ def stage_sdk(
     sdk_major_version: str = "",
     catalog_url: str = DEFAULT_SUCATALOG_URL,
     persist_cache: bool = False,
+    sdk_cache_dir: str = "",
 ) -> SDKStageResult:
-    """Stage macOS SDK from local path, archive URL, or Apple Software Update CLT."""
-    should_scrub_staged = is_github_actions() and not persist_cache
-
+    """Stage macOS SDK from local path, sdk-cache-dir, archive URL, or Apple CLT."""
     if local_sdk_path.strip():
         local_root = Path(os.path.abspath(local_sdk_path.strip()))
         if not local_root.exists():
@@ -1169,11 +1415,31 @@ def stage_sdk(
         log_info(f"Using pre-staged local SDK: {local_root}")
         return _discover_staged_sdks(local_root)
 
+    stage_root = work_dir
+    should_scrub_staged = is_github_actions() and not persist_cache
+
+    if sdk_cache_dir.strip():
+        cache_sdk_root = Path(os.path.abspath(sdk_cache_dir.strip())) / "sdk"
+        if cache_sdk_root.is_dir() and (
+            _has_valid_sdk_dir(cache_sdk_root / "MacOSX.sdk")
+            or (cache_sdk_root / "sdk-archive-extracted").is_dir()
+        ):
+            try:
+                sanitize_sdk_tbd_files(cache_sdk_root)
+                cached = _discover_staged_sdks(cache_sdk_root)
+                log_info(f"Reusing cached macOS SDK from {cache_sdk_root} (0s reuse)")
+                return cached
+            except ValueError:
+                pass
+        cache_sdk_root.mkdir(parents=True, exist_ok=True)
+        stage_root = cache_sdk_root
+        should_scrub_staged = False
+
     if sdk_archive_url.strip():
         url = sdk_archive_url.strip()
         filename = url.split("?", 1)[0].rsplit("/", 1)[-1] or "sdk-archive.tar.gz"
         archive_path = work_dir / filename
-        extract_dir = work_dir / "sdk-archive-extracted"
+        extract_dir = stage_root / "sdk-archive-extracted"
         if should_scrub_staged:
             register_scrub_path(archive_path)
             register_scrub_path(extract_dir)
@@ -1183,6 +1449,7 @@ def stage_sdk(
             download_file(url, archive_path, expected_sha256=sdk_archive_sha256)
             log_info(f"Extracting SDK archive to {extract_dir}")
             _safe_extract_tar(archive_path, extract_dir)
+            sanitize_sdk_tbd_files(stage_root, force=True)
         finally:
             archive_path.unlink(missing_ok=True)
         return _discover_staged_sdks(extract_dir)
@@ -1192,8 +1459,8 @@ def stage_sdk(
         sdk_major_version=sdk_major_version,
     )
     pkg_dir = work_dir / "clt-pkgs"
-    sdk_dest = work_dir / "MacOSX.sdk"
-    runtime_dest = work_dir / "clt-runtime"
+    sdk_dest = stage_root / "MacOSX.sdk"
+    runtime_dest = stage_root / "clt-runtime"
     if should_scrub_staged:
         register_scrub_path(pkg_dir)
         register_scrub_path(sdk_dest)
@@ -1214,6 +1481,7 @@ def stage_sdk(
         download_file(product.executables_pkg_url, exec_pkg_path)
         log_info(f"Selectively extracting runtime libraries & headers from {exec_pkg_name}...")
         runtime_info = extract_executables_pkg(exec_pkg_path, runtime_dest)
+        sanitize_sdk_tbd_files(stage_root, force=True)
     finally:
         sdk_pkg_path.unlink(missing_ok=True)
         exec_pkg_path.unlink(missing_ok=True)

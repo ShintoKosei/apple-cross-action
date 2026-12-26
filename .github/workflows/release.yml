@@ -1,0 +1,121 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Verify, Publish Release & Update Floating Tag
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Resolve target release tag
+        id: meta
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          TAG="${INPUT_TAG:-$REF_NAME}"
+          if [[ ! "$TAG" =~ ^v([0-9]+)\.[0-9]+\.[0-9]+$ ]]; then
+            echo "ERROR: Invalid semantic release tag: '$TAG' (expected vX.Y.Z)" >&2
+            exit 1
+          fi
+          MAJOR="${BASH_REMATCH[1]}"
+          if [ "$MAJOR" -le 1 ]; then
+            FLOATING="v1"
+          else
+            FLOATING="v${MAJOR}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "floating=${FLOATING}" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout release tag
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+          fetch-depth: 0
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+
+      - name: Run pre-release verification suite
+        run: |
+          python3 -m pip install --upgrade pytest Pillow pyyaml
+          pytest -q
+          node --check dist/*.mjs
+          bash -n bin/macos-cross
+
+      - name: Extract release notes from CHANGELOG.md
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          tag = os.environ["RELEASE_TAG"]
+          text = Path("CHANGELOG.md").read_text(encoding="utf-8")
+          pattern = re.compile(
+              rf"^## \[{re.escape(tag)}\][^\n]*\n(.*?)(?=^## \[|\Z)",
+              re.MULTILINE | re.DOTALL,
+          )
+          match = pattern.search(text)
+          if not match or not match.group(1).strip():
+              print(f"ERROR: Could not find section '## [{tag}]' in CHANGELOG.md", file=sys.stderr)
+              sys.exit(1)
+
+          notes_path = Path(os.environ["RUNNER_TEMP"]) / "release-notes.md"
+          notes_path.write_text(match.group(1).strip() + "\n", encoding="utf-8")
+          print(f"Extracted {notes_path.stat().st_size} bytes of release notes for {tag}")
+          PY
+
+      - name: Create or update GitHub Release (source-only, zero binary assets)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          NOTES_FILE="$RUNNER_TEMP/release-notes.md"
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release edit "$RELEASE_TAG" \
+              --title "$RELEASE_TAG" \
+              --notes-file "$NOTES_FILE"
+          else
+            gh release create "$RELEASE_TAG" \
+              --verify-tag \
+              --title "$RELEASE_TAG" \
+              --notes-file "$NOTES_FILE"
+          fi
+
+      - name: Atomically update floating major tag
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          FLOATING_TAG: ${{ steps.meta.outputs.floating }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -fa "$FLOATING_TAG" -m "Floating $FLOATING_TAG tag (-> $RELEASE_TAG)" "${RELEASE_TAG}^{commit}"
+          git push origin "refs/tags/${FLOATING_TAG}" --force

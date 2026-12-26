@@ -1,0 +1,63 @@
+name: Bug Report
+description: Report a bug in macos-cross-action or the local bin/macos-cross CLI
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting a bug! Please include enough details to reproduce the issue.
+        For security vulnerabilities, use Private Vulnerability Reporting instead of a public issue.
+  - type: dropdown
+    id: environment
+    attributes:
+      label: Execution Environment
+      options:
+        - GitHub Actions (ubuntu-24.04)
+        - GitHub Actions (ubuntu-24.04-arm)
+        - Windows WSL2 (Ubuntu 24.04)
+        - Native Linux Workstation
+    validations:
+      required: true
+  - type: dropdown
+    id: ecosystem
+    attributes:
+      label: Target Ecosystem / Mode
+      options:
+        - Rust (Cargo / Tauri / GPUI)
+        - Go (CGO_ENABLED=1)
+        - C / C++ / Objective-C (CMake)
+        - SwiftPM
+        - Kotlin/Native & Compose Multiplatform
+        - JVM Desktop (jlink)
+        - Electron / Pre-Built .app
+        - Packaging / Signing / Notarization / DMG
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Action Tag or Commit SHA
+      placeholder: "e.g. v0.1.0, v1, or commit SHA"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What Happened?
+      description: Describe the unexpected behavior and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal Workflow YAML or CLI Command
+      render: yaml
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs
+      description: Paste relevant error logs (scrub any secrets, .p12 passwords, or API keys).
+      render: shell

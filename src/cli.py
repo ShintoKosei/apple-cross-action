@@ -6,6 +6,7 @@ import importlib
 import os
 import subprocess
 import sys
+from pathlib import Path
 
 from src.common import (
     enforce_apple_sdk_license,
@@ -33,6 +34,7 @@ def run_setup() -> dict[str, str]:
     """Execute the `setup` action workflow: license gate, SDK staging, tools, and env exports."""
     accept_license = get_input("accept-apple-sdk-license", "false")
     local_sdk_path = get_input("local-sdk-path", "")
+    sdk_cache_dir = get_input("sdk-cache-dir", "")
     sdk_archive_url = get_input("sdk-archive-url", "")
     sdk_archive_sha256 = get_input("sdk-archive-sha256", "")
     sdk_major_version = get_input("sdk-major-version", "")
@@ -46,16 +48,27 @@ def run_setup() -> dict[str, str]:
     work_dir = get_work_dir(explicit_work_dir)
     install_apt_packages()
 
+    tool_cache_dir = (
+        Path(os.path.abspath(sdk_cache_dir.strip())) / "tools"
+        if sdk_cache_dir.strip()
+        else None
+    )
+
     staged = stage_sdk(
         work_dir,
         local_sdk_path=local_sdk_path,
         sdk_archive_url=sdk_archive_url,
         sdk_archive_sha256=sdk_archive_sha256,
         sdk_major_version=sdk_major_version,
+        sdk_cache_dir=sdk_cache_dir,
     )
 
-    rcodesign_path = install_rcodesign(work_dir=work_dir)
-    dmg_path = install_libdmg_hfsplus(work_dir=work_dir)
+    rcodesign_path = install_rcodesign(
+        tool_cache_dir=tool_cache_dir, work_dir=work_dir
+    )
+    dmg_path = install_libdmg_hfsplus(
+        tool_cache_dir=tool_cache_dir, work_dir=work_dir
+    )
 
     exported = export_toolchain_env(
         work_dir=work_dir,
@@ -74,6 +87,7 @@ def run_setup() -> dict[str, str]:
             swift_version=swift_version,
             clang_rt_path=staged.clang_rt_path,
             swift_macosx_dir=staged.swift_macosx_dir,
+            tool_cache_dir=tool_cache_dir,
         )
 
     outputs = {

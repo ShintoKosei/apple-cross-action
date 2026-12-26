@@ -19,6 +19,10 @@ inputs:
     description: "Optional path to a pre-staged local MacOSX*.sdk directory on the runner."
     required: false
     default: ""
+  sdk-cache-dir:
+    description: "Optional persistent directory for caching staged SDK, CLT runtime, rcodesign, and dmg across jobs (e.g. with actions/cache@v6; never bypasses accept-apple-sdk-license)."
+    required: false
+    default: ""
   sdk-major-version:
     description: "Optional major SDK/Xcode version filter when selecting from Apple Software Update catalog."
     required: false

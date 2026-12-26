@@ -1,8 +1,17 @@
 # macos-cross-action
 
+[![CI](https://github.com/ShintoKosei/macos-cross-action/actions/workflows/ci.yml/badge.svg)](https://github.com/ShintoKosei/macos-cross-action/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/ShintoKosei/macos-cross-action?display_name=tag)](https://github.com/ShintoKosei/macos-cross-action/releases)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![Platform](https://img.shields.io/badge/platform-ubuntu--24.04%20%7C%20WSL2-brightgreen.svg)](#在-windows-wsl2-与本地-linux-上直接构建)
+
 [English](README.md) | **简体中文**
 
 直接在标准 Linux GitHub Actions Runner（`ubuntu-24.04` 与 `ubuntu-24.04-arm`）或**本地 Windows (WSL2 Ubuntu 24.04) / Linux 开发机**上完成原生 **macOS** 应用（`.app` 与压缩 UDIF `.dmg`）的交叉编译、符号剥离、代码签名、公证与打包——**无需 macOS 硬件或 Runner**、**零 Apple 专有文件再分发**、**零 npm 依赖**。
+
+> **真实项目实测**：[`ShintoKosei/Opuix`](https://github.com/ShintoKosei/Opuix) 在 `ubuntu-24.04` 上切换至 `macos-cross-action` 后，签名版 macOS `.dmg` 安装包体积从 **`67.41 MiB`** 骤降至 **`10.89 MiB`**，全程零 macOS Runner 消耗。
+>
+> **同样需要无 Mac 的 iOS `.ipa` / 无头 `xcodebuild`？** 搭配姊妹仓库 [**`ShintoKosei/xcode-linux-arm-action`**](https://github.com/ShintoKosei/xcode-linux-arm-action) 即可打通全链路（详见下方[双 Job KMP `iosArm64` `.framework` 接力流水线](#双-job-kmp-iosarm64-framework-接力流水线搭配-xcode-linux-arm-action)）。
 
 ---
 
@@ -84,6 +93,7 @@ ubuntu-24.04 / ubuntu-24.04-arm（Node 24 ESM 入口 -> Python 3.12 核心引擎
 | `install-swift` | `"false"` | 是否安装官方 Swift Ubuntu 24.04 工具链并生成 macOS Swift SDK Bundle |
 | `swift-version` | `""` | 可选，显式指定 Swift 工具链版本（留空时自动匹配 SDK `.swiftinterface`） |
 | `work-dir` | `""` | 自定义临时工作目录（结束时自动由 `post.mjs` 擦除） |
+| `sdk-cache-dir` | `""` | 可选，配合 `actions/cache@v6` / `actions/cache/restore@v6` 在多 Job 间共享已装配的 `MacOSX.sdk`、`clt-runtime`、`rcodesign` 与 `dmg` 缓存目录（仍强制执行 `accept-apple-sdk-license` 许可校验） |
 
 **导出的环境变量与 `PATH` 命令**：
 - `SDKROOT`、`MACOSX_SDKROOT`、`MACOSX_DEPLOYMENT_TARGET`、`APPLE_CLANG_RT_OSX`（若压缩包内含 iOS SDK，同时导出 `IPHONEOS_SDKROOT` / `IPHONESIMULATOR_SDKROOT`）
@@ -139,7 +149,7 @@ jobs:
   build-macos:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: ShintoKosei/macos-cross-action/actions/setup@v1
         with:
@@ -168,7 +178,7 @@ jobs:
           app-store-connect-issuer-id: ${{ secrets.ASC_ISSUER_ID }}
           app-store-connect-private-key: ${{ secrets.ASC_PRIVATE_KEY }}
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: macos-rust-dmgs
           path: dist-macos/*.dmg
@@ -186,9 +196,9 @@ jobs:
   build-macos:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version: "1.23"
 
@@ -223,7 +233,7 @@ jobs:
   build-macos:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: ShintoKosei/macos-cross-action/actions/setup@v1
         with:
@@ -257,7 +267,7 @@ jobs:
   build-macos:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: ShintoKosei/macos-cross-action/actions/setup@v1
         with:
@@ -289,14 +299,14 @@ jobs:
   build-macos:
     runs-on: ubuntu-24.04 # JetBrains 仅发布 linux-x86_64 预编译工具链
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: "temurin"
           java-version: "21"
 
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v6
         with:
           gradle-version: "9.3.1"
 
@@ -346,9 +356,9 @@ jobs:
   build-macos:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: "temurin"
           java-version: "21"
@@ -386,9 +396,9 @@ jobs:
   build-macos:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "24"
 
@@ -592,14 +602,14 @@ jobs:
     name: 在 Linux x86_64 编译 iosArm64 Framework
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: "temurin"
           java-version: "21"
 
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v6
         with:
           gradle-version: "9.3.1"
 
@@ -619,7 +629,7 @@ jobs:
         run: |
           gradle --init-script "$KMP_MACOS_INIT_GRADLE" --no-daemon :shared:linkReleaseFrameworkIosArm64
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: kmp-ios-framework
           path: shared/build/bin/iosArm64/releaseFramework/shared.framework
@@ -629,9 +639,9 @@ jobs:
     runs-on: ubuntu-24.04-arm
     needs: build-kmp-framework
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: kmp-ios-framework
           path: iosApp/Frameworks/shared.framework
@@ -661,7 +671,7 @@ jobs:
           p12-password: ${{ secrets.IOS_P12_PASSWORD }}
           mobileprovision-base64: ${{ secrets.IOS_MOBILEPROVISION_BASE64 }}
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ios-ipa
           path: dist-ios/iosApp.ipa

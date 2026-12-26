@@ -506,3 +506,74 @@ def test_local_persistent_cache_reuse_skips_scrub_registration(tmp_path: Path, m
     assert Path(result["init_script"]) == init_script.resolve()
     # Persistent local cache dirs MUST NOT be registered for post.mjs scrubbing.
     assert not manifest.exists()
+
+
+def test_parse_pom_dependencies_includes_compiler_runtime_jars(tmp_path: Path):
+    pom = tmp_path / "kotlin-compiler-embeddable-2.5.0.pom"
+    pom.write_text(
+        """\
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <dependencyManagement>
+    <dependencies>
+      <dependency>
+        <groupId>org.jetbrains.kotlin</groupId>
+        <artifactId>kotlin-stdlib-common</artifactId>
+        <version>2.5.0</version>
+      </dependency>
+    </dependencies>
+  </dependencyManagement>
+  <dependencies>
+    <dependency>
+      <groupId>org.jetbrains.kotlin</groupId>
+      <artifactId>kotlin-build-tools-api</artifactId>
+      <version>2.5.0</version>
+      <scope>compile</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.jetbrains.kotlin</groupId>
+      <artifactId>kotlin-stdlib</artifactId>
+      <version>2.5.0</version>
+      <scope>runtime</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.jetbrains.kotlin</groupId>
+      <artifactId>kotlin-reflect</artifactId>
+      <version>1.6.10</version>
+      <scope>runtime</scope>
+      <exclusions>
+        <exclusion>
+          <groupId>*</groupId>
+          <artifactId>*</artifactId>
+        </exclusion>
+      </exclusions>
+    </dependency>
+    <dependency>
+      <groupId>org.jetbrains.kotlinx</groupId>
+      <artifactId>kotlinx-coroutines-core-jvm</artifactId>
+      <version>1.8.0</version>
+      <scope>runtime</scope>
+    </dependency>
+    <dependency>
+      <groupId>junit</groupId>
+      <artifactId>junit</artifactId>
+      <version>4.13.2</version>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.example</groupId>
+      <artifactId>optional-lib</artifactId>
+      <version>1.0.0</version>
+      <optional>true</optional>
+    </dependency>
+  </dependencies>
+</project>
+""",
+        encoding="utf-8",
+    )
+    deps = skn.parse_pom_dependencies(pom)
+    assert ("org.jetbrains.kotlin", "kotlin-build-tools-api", "2.5.0", False) in deps
+    assert ("org.jetbrains.kotlin", "kotlin-stdlib", "2.5.0", False) in deps
+    assert ("org.jetbrains.kotlin", "kotlin-reflect", "1.6.10", True) in deps
+    assert ("org.jetbrains.kotlinx", "kotlinx-coroutines-core-jvm", "1.8.0", False) in deps
+    assert all(a not in ("junit", "optional-lib", "kotlin-stdlib-common") for _, a, _, _ in deps)

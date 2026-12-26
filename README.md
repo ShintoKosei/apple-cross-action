@@ -1,8 +1,17 @@
 # macos-cross-action
 
+[![CI](https://github.com/ShintoKosei/macos-cross-action/actions/workflows/ci.yml/badge.svg)](https://github.com/ShintoKosei/macos-cross-action/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/ShintoKosei/macos-cross-action?display_name=tag)](https://github.com/ShintoKosei/macos-cross-action/releases)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![Platform](https://img.shields.io/badge/platform-ubuntu--24.04%20%7C%20WSL2-brightgreen.svg)](#local-build-on-windows-wsl2--linux)
+
 **English** | [简体中文](README.zh-CN.md)
 
 Build, strip, code-sign, notarize, and package native **macOS** applications (`.app` and compressed UDIF `.dmg`) directly on standard Linux GitHub Actions runners (`ubuntu-24.04` and `ubuntu-24.04-arm`) **or locally on Windows (WSL2 Ubuntu 24.04) and Linux workstations** — with **zero macOS hardware**, **zero redistributed Apple binaries**, and **zero npm dependencies**.
+
+> **Real-World Showcase**: [`ShintoKosei/Opuix`](https://github.com/ShintoKosei/Opuix) migrated its macOS desktop build to `macos-cross-action` on `ubuntu-24.04`, shrinking its signed native macOS `.dmg` installer from **`67.41 MiB`** down to **`10.89 MiB`** with zero macOS CI minutes.
+>
+> **Need iOS `.ipa` / headless `xcodebuild` on Linux ARM64 too?** Pair this repository with its companion project [**`ShintoKosei/xcode-linux-arm-action`**](https://github.com/ShintoKosei/xcode-linux-arm-action) (see the [2-Job KMP `iosArm64` `.framework` Handoff](#2-job-kmp-iosarm64-framework-handoff-macos-cross-action--xcode-linux-arm-action) below).
 
 ---
 
@@ -84,6 +93,7 @@ ubuntu-24.04 / ubuntu-24.04-arm (Node 24 ESM harness -> Python 3.12 engine)
 | `install-swift` | `"false"` | Installs official Swift Ubuntu 24.04 toolchain + generates macOS Swift SDK bundle |
 | `swift-version` | `""` | Optional explicit Swift version (auto-matched to SDK `.swiftinterface` when empty) |
 | `work-dir` | `""` | Custom working directory (automatically scrubbed by `post.mjs`) |
+| `sdk-cache-dir` | `""` | Optional persistent cache directory shared across matrix jobs via `actions/cache@v6` / `actions/cache/restore@v6` (stages `MacOSX.sdk`, `clt-runtime`, `rcodesign`, and `dmg` without bypassing the `accept-apple-sdk-license` gate) |
 
 **Exported Environment & Binaries on `PATH`**:
 - `SDKROOT`, `MACOSX_SDKROOT`, `MACOSX_DEPLOYMENT_TARGET`, `APPLE_CLANG_RT_OSX` (plus `IPHONEOS_SDKROOT` / `IPHONESIMULATOR_SDKROOT` when present in `sdk-archive-url`)
@@ -162,7 +172,7 @@ jobs:
   build-macos:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: ShintoKosei/macos-cross-action/actions/setup@v1
         with:
@@ -191,7 +201,7 @@ jobs:
           app-store-connect-issuer-id: ${{ secrets.ASC_ISSUER_ID }}
           app-store-connect-private-key: ${{ secrets.ASC_PRIVATE_KEY }}
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: macos-rust-dmgs
           path: dist-macos/*.dmg
@@ -209,9 +219,9 @@ jobs:
   build-macos:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version: "1.23"
 
@@ -246,7 +256,7 @@ jobs:
   build-macos:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: ShintoKosei/macos-cross-action/actions/setup@v1
         with:
@@ -280,7 +290,7 @@ jobs:
   build-macos:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: ShintoKosei/macos-cross-action/actions/setup@v1
         with:
@@ -312,14 +322,14 @@ jobs:
   build-macos:
     runs-on: ubuntu-24.04 # x86_64 required by JetBrains prebuilt Kotlin/Native compiler
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: "temurin"
           java-version: "21"
 
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v6
         with:
           gradle-version: "9.3.1"
 
@@ -369,9 +379,9 @@ jobs:
   build-macos:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: "temurin"
           java-version: "21"
@@ -409,9 +419,9 @@ jobs:
   build-macos:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "24"
 
@@ -615,14 +625,14 @@ jobs:
     name: Build iosArm64 Framework on Linux x86_64
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: "temurin"
           java-version: "21"
 
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v6
         with:
           gradle-version: "9.3.1"
 
@@ -642,7 +652,7 @@ jobs:
         run: |
           gradle --init-script "$KMP_MACOS_INIT_GRADLE" --no-daemon :shared:linkReleaseFrameworkIosArm64
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: kmp-ios-framework
           path: shared/build/bin/iosArm64/releaseFramework/shared.framework
@@ -652,9 +662,9 @@ jobs:
     runs-on: ubuntu-24.04-arm
     needs: build-kmp-framework
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: kmp-ios-framework
           path: iosApp/Frameworks/shared.framework
@@ -684,7 +694,7 @@ jobs:
           p12-password: ${{ secrets.IOS_P12_PASSWORD }}
           mobileprovision-base64: ${{ secrets.IOS_MOBILEPROVISION_BASE64 }}
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ios-ipa
           path: dist-ios/iosApp.ipa

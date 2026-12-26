@@ -33,6 +33,8 @@ from src.fetch_apple_clt import (
     extract_sdk_pkg,
     parse_sucatalog,
     sanitize_archive_path,
+    sanitize_sdk_tbd_files,
+    sanitize_tbd_content,
     stage_sdk,
 )
 
@@ -458,6 +460,164 @@ def test_stage_sdk_archive_url_detects_macos_and_ios_sdks(
     assert staged.iphoneos_sdk_path.name == "iPhoneOS18.2.sdk"
     assert staged.iphonesimulator_sdk_path is not None
     assert staged.iphonesimulator_sdk_path.name == "iPhoneSimulator18.2.sdk"
+
+
+def test_stage_sdk_cache_dir_hit_recovers_runtime_without_cdn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache_dir = tmp_path / "sdk-cache"
+    sdk_root = cache_dir / "sdk"
+    macos_sdk = sdk_root / "MacOSX.sdk"
+    (macos_sdk / "System" / "Library" / "Frameworks").mkdir(parents=True)
+    (macos_sdk / "SDKSettings.json").write_text('{"Version":"27.3"}', encoding="utf-8")
+
+    rt_file = (
+        sdk_root
+        / "clt-runtime"
+        / "usr"
+        / "lib"
+        / "clang"
+        / "21"
+        / "lib"
+        / "darwin"
+        / "libclang_rt.osx.a"
+    )
+    rt_file.parent.mkdir(parents=True)
+    rt_file.write_bytes(b"!<arch>\n")
+
+    swift_dir = sdk_root / "clt-runtime" / "usr" / "lib" / "swift" / "macosx"
+    swift_dir.mkdir(parents=True)
+    cxx_dir = sdk_root / "clt-runtime" / "usr" / "include" / "c++" / "v1"
+    cxx_dir.mkdir(parents=True)
+    clang_inc = sdk_root / "clt-runtime" / "usr" / "lib" / "clang" / "21" / "include"
+    clang_inc.mkdir(parents=True)
+
+    # Ensure Apple CDN catalog lookup is never invoked on a cache hit
+    def fail_if_called(*args: object, **kwargs: object) -> object:
+        raise AssertionError("resolve_latest_clt must not be called on sdk-cache-dir hit")
+
+    monkeypatch.setattr("src.fetch_apple_clt.resolve_latest_clt", fail_if_called)
+
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    staged = stage_sdk(work_dir, sdk_cache_dir=str(cache_dir))
+
+    assert staged.sdk_path == macos_sdk.resolve()
+    assert staged.sdk_version == "27.3"
+    assert staged.clang_rt_path == rt_file.resolve()
+    assert staged.swift_macosx_dir == swift_dir.resolve()
+    assert staged.cxx_include_dir == cxx_dir.resolve()
+    assert staged.clang_include_dir == clang_inc.resolve()
+
+
+def test_sanitize_tbd_yaml_v4_multiline_uuids_and_multidoc(tmp_path: Path) -> None:
+    import yaml
+
+    sample_tbd = (
+        "--- !tapi-tbd\n"
+        "tbd-version:     4\n"
+        "targets:         [ x86_64-macos, x86_64-maccatalyst, arm64-macos, arm64-maccatalyst,\n"
+        "                   arm64e-macos, arm64e-maccatalyst, arm64e.x1-macos, arm64e.x1-maccatalyst ]\n"
+        "uuids:\n"
+        "  - target:          x86_64-macos\n"
+        "    value:           11111111-1111-1111-1111-111111111111\n"
+        "  - target:          arm64-macos\n"
+        "    value:           22222222-2222-2222-2222-222222222222\n"
+        "  - target:          arm64e.x1-macos\n"
+        "    value:           33333333-3333-3333-3333-333333333333\n"
+        "install-name:    '/usr/lib/libSystem.B.dylib'\n"
+        "exports:\n"
+        "  - targets:         [ arm64e.x1-macos, x86_64-macos, arm64-macos, arm64e-macos ]\n"
+        "    symbols:         [ _printf, _malloc ]\n"
+        "  - targets:         [ arm64e.x1-macos, arm64e.x1-maccatalyst ]\n"
+        "    symbols:         [ _x1_only_a,\n"
+        "                       _x1_only_b ]\n"
+        "reexports:\n"
+        "  - targets:         [ arm64e.x1-macos ]\n"
+        "    libraries:       [ '/usr/lib/system/libx1_only.dylib' ]\n"
+        "--- !tapi-tbd\n"
+        "tbd-version:     4\n"
+        "targets:         [ x86_64-macos, arm64e.x1-macos, arm64-macos ]\n"
+        "install-name:    '/usr/lib/system/libsystem_c.dylib'\n"
+        "...\n"
+    )
+
+    cleaned = sanitize_tbd_content(sample_tbd)
+    assert "arm64e.x1" not in cleaned
+    assert ", ," not in cleaned
+    assert "[ ," not in cleaned
+    assert ", ]" not in cleaned
+
+    # Parse with PyYAML (ignoring !tapi-tbd tag) to verify 100% valid YAML syntax
+    yaml_text = cleaned.replace("--- !tapi-tbd", "---")
+    docs = list(yaml.safe_load_all(yaml_text))
+    assert len(docs) == 2
+
+    doc0 = docs[0]
+    assert doc0["targets"] == [
+        "x86_64-macos",
+        "x86_64-maccatalyst",
+        "arm64-macos",
+        "arm64-maccatalyst",
+        "arm64e-macos",
+        "arm64e-maccatalyst",
+    ]
+    assert [u["target"] for u in doc0["uuids"]] == ["x86_64-macos", "arm64-macos"]
+    assert len(doc0["exports"]) == 1
+    assert doc0["exports"][0]["targets"] == ["x86_64-macos", "arm64-macos", "arm64e-macos"]
+    assert doc0["exports"][0]["symbols"] == ["_printf", "_malloc"]
+    assert "reexports" not in doc0
+
+    doc1 = docs[1]
+    assert doc1["targets"] == ["x86_64-macos", "arm64-macos"]
+
+    # Directory-level sanitizer modifies regular .tbd files and preserves symlinks
+    sdk_dir = tmp_path / "MacOSX.sdk" / "usr" / "lib"
+    sdk_dir.mkdir(parents=True)
+    real_tbd = sdk_dir / "libSystem.B.tbd"
+    real_tbd.write_text(sample_tbd, encoding="utf-8")
+    link_tbd = sdk_dir / "libSystem.tbd"
+    os.symlink("libSystem.B.tbd", link_tbd)
+
+    count = sanitize_sdk_tbd_files(tmp_path / "MacOSX.sdk")
+    assert count == 1
+    assert link_tbd.is_symlink()
+    assert os.readlink(link_tbd) == "libSystem.B.tbd"
+    assert "arm64e.x1" not in real_tbd.read_text(encoding="utf-8")
+    # Second call hits marker in 0s
+    assert sanitize_sdk_tbd_files(tmp_path / "MacOSX.sdk") == 0
+
+
+def test_sanitize_tbd_v5_json() -> None:
+    import json
+
+    v5_doc = {
+        "tapi_tbd_version": 5,
+        "main_library": {
+            "target_info": [
+                {"min_deployment": "13.0", "target": "arm64-macos"},
+                {"min_deployment": "27.0", "target": "arm64e.x1-macos"},
+            ],
+            "exported_symbols": [
+                {
+                    "targets": ["arm64-macos", "arm64e-macos", "arm64e.x1-macos"],
+                    "data": {"global": ["_foo"]},
+                },
+                {
+                    "targets": ["arm64e.x1-macos"],
+                    "data": {"global": ["_x1_only"]},
+                },
+            ],
+        },
+    }
+    cleaned = sanitize_tbd_content(json.dumps(v5_doc, indent=2))
+    parsed = json.loads(cleaned)
+    assert [t["target"] for t in parsed["main_library"]["target_info"]] == ["arm64-macos"]
+    assert len(parsed["main_library"]["exported_symbols"]) == 1
+    assert parsed["main_library"]["exported_symbols"][0]["targets"] == [
+        "arm64-macos",
+        "arm64e-macos",
+    ]
 
 
 def test_http_request_with_retry_handles_transient_503() -> None:

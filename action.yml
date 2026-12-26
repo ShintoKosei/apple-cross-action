@@ -1,10 +1,10 @@
-name: "macOS Cross-Compilation & Packaging Action"
+name: "macOS Cross-Compile & DMG Packager (Linux)"
 description: "Cross-compile, sign, notarize, and package macOS apps (.app/.dmg) on Linux runners with zero redistributed Apple binaries."
 author: "macos-cross-action Contributors"
 
 branding:
   icon: "package"
-  color: "gray-dark"
+  color: "blue"
 
 inputs:
   # --- Setup inputs ---
@@ -22,6 +22,10 @@ inputs:
     default: ""
   local-sdk-path:
     description: "Optional path to a pre-staged local MacOSX*.sdk directory on the runner."
+    required: false
+    default: ""
+  sdk-cache-dir:
+    description: "Optional persistent directory for caching staged SDK, CLT runtime, rcodesign, and dmg across jobs (e.g. with actions/cache@v6; never bypasses accept-apple-sdk-license)."
     required: false
     default: ""
   sdk-major-version:

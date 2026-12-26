@@ -382,3 +382,87 @@ def test_get_input_and_get_host_arch(monkeypatch: pytest.MonkeyPatch) -> None:
     assert get_host_arch() == "x86_64"
     monkeypatch.setattr("platform.machine", lambda: "arm64")
     assert get_host_arch() == "aarch64"
+
+
+def test_run_setup_sdk_cache_dir_enforces_license_and_reuses_tools(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from src.cli import run_setup
+    from src.common import APPLE_SDK_SLA_URL
+
+    cache_dir = tmp_path / "sdk-cache"
+    macos_sdk = cache_dir / "sdk" / "MacOSX.sdk"
+    (macos_sdk / "System" / "Library" / "Frameworks").mkdir(parents=True)
+    (macos_sdk / "SDKSettings.json").write_text('{"Version":"27.3"}', encoding="utf-8")
+
+    rt_file = (
+        cache_dir
+        / "sdk"
+        / "clt-runtime"
+        / "usr"
+        / "lib"
+        / "clang"
+        / "21"
+        / "lib"
+        / "darwin"
+        / "libclang_rt.osx.a"
+    )
+    rt_file.parent.mkdir(parents=True)
+    rt_file.write_bytes(b"!<arch>\n")
+
+    swift_dir = cache_dir / "sdk" / "clt-runtime" / "usr" / "lib" / "swift" / "macosx"
+    swift_dir.mkdir(parents=True)
+
+    arch = get_host_arch()
+    rcodesign_cached = cache_dir / "tools" / "rcodesign" / "0.29.0" / arch / "bin" / "rcodesign"
+    rcodesign_cached.parent.mkdir(parents=True)
+    rcodesign_cached.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    dmg_cached = (
+        cache_dir / "tools" / "libdmg-hfsplus" / LIBDMG_COMMIT_SHA / arch / "bin" / "dmg"
+    )
+    dmg_cached.parent.mkdir(parents=True)
+    dmg_cached.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    gh_env = tmp_path / "github_env"
+    gh_path = tmp_path / "github_path"
+    gh_out = tmp_path / "github_output"
+    gh_state = tmp_path / "github_state"
+    for f in (gh_env, gh_path, gh_out, gh_state):
+        f.write_text("", encoding="utf-8")
+
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("GITHUB_ENV", str(gh_env))
+    monkeypatch.setenv("GITHUB_PATH", str(gh_path))
+    monkeypatch.setenv("GITHUB_OUTPUT", str(gh_out))
+    monkeypatch.setenv("GITHUB_STATE", str(gh_state))
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path / "runner-temp"))
+    monkeypatch.delenv("MACOS_CROSS_SCRUB_MANIFEST", raising=False)
+    monkeypatch.setenv("INPUT_SDK-CACHE-DIR", str(cache_dir))
+    monkeypatch.delenv("INPUT_LOCAL-SDK-PATH", raising=False)
+    monkeypatch.delenv("INPUT_LOCAL_SDK_PATH", raising=False)
+
+    # 1. Even with populated sdk-cache-dir, accept-apple-sdk-license='false' MUST fail closed!
+    monkeypatch.setenv("INPUT_ACCEPT-APPLE-SDK-LICENSE", "false")
+    monkeypatch.delenv("INPUT_ACCEPT_APPLE_SDK_LICENSE", raising=False)
+    with pytest.raises(SystemExit) as exc:
+        run_setup()
+    assert exc.value.code != 0
+    assert APPLE_SDK_SLA_URL in capsys.readouterr().err
+
+    # 2. With accept-apple-sdk-license='true', reuses SDK + runtime + rcodesign + dmg in 0s
+    #    and does NOT register sdk-cache-dir for post.mjs scrubbing (only work_dir is scrubbed)
+    monkeypatch.setenv("INPUT_ACCEPT-APPLE-SDK-LICENSE", "true")
+    monkeypatch.setattr("src.cli.install_apt_packages", lambda: None)
+
+    outputs = run_setup()
+    assert Path(outputs["sdk-path"]) == macos_sdk.resolve()
+    assert Path(outputs["clang-rt-path"]) == rt_file.resolve()
+    assert Path(outputs["rcodesign-path"]) == rcodesign_cached
+    assert Path(outputs["dmg-path"]) == dmg_cached
+
+    scrub_manifest = (tmp_path / "runner-temp" / ".macos-cross-scrub-paths").read_text(
+        encoding="utf-8"
+    )
+    assert str(cache_dir.resolve()) not in scrub_manifest
+    assert str((cache_dir / "sdk").resolve()) not in scrub_manifest

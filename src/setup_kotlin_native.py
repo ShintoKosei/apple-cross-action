@@ -20,6 +20,7 @@ import struct
 import tarfile
 import tempfile
 import urllib.error
+import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
 from typing import Iterable, Mapping, Sequence
@@ -602,6 +603,104 @@ def _jar_contains_host_manager(jar_path: Path) -> bool:
         return False
 
 
+def parse_pom_dependencies(pom_path: Path) -> list[tuple[str, str, str, bool]]:
+    """Parse direct compile/runtime (groupId, artifactId, version, exclude_all) dependencies from a Maven POM.
+
+    Ignores `<dependencyManagement>` blocks so only actual project `<dependencies>` are resolved.
+    """
+    tree = ET.parse(pom_path)
+    root = tree.getroot()
+    deps: list[tuple[str, str, str, bool]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for top_child in root:
+        if top_child.tag.split("}")[-1] != "dependencies":
+            continue
+        for elem in top_child:
+            if elem.tag.split("}")[-1] != "dependency":
+                continue
+            fields: dict[str, str] = {}
+            exclude_all = False
+            for child in elem:
+                tag = child.tag.split("}")[-1]
+                if tag == "exclusions":
+                    for excl in child:
+                        if excl.tag.split("}")[-1] == "exclusion":
+                            ex_g = ""
+                            ex_a = ""
+                            for sub in excl:
+                                st = sub.tag.split("}")[-1]
+                                if st == "groupId" and sub.text:
+                                    ex_g = sub.text.strip()
+                                elif st == "artifactId" and sub.text:
+                                    ex_a = sub.text.strip()
+                            if ex_g == "*" and ex_a == "*":
+                                exclude_all = True
+                elif child.text is not None:
+                    fields[tag] = child.text.strip()
+            if fields.get("optional", "").lower() == "true":
+                continue
+            if fields.get("type", "jar").lower() != "jar":
+                continue
+            scope = fields.get("scope", "compile").lower()
+            if scope not in ("compile", "runtime"):
+                continue
+            group_id = fields.get("groupId", "")
+            artifact_id = fields.get("artifactId", "")
+            version = fields.get("version", "")
+            if group_id and artifact_id and version and not version.startswith("$"):
+                coord = (group_id, artifact_id, version)
+                if coord not in seen:
+                    seen.add(coord)
+                    deps.append((group_id, artifact_id, version, exclude_all))
+    return deps
+
+
+def _download_maven_artifact(
+    dl_dir: Path,
+    group_id: str,
+    artifact_id: str,
+    version: str,
+    ext: str = "jar",
+) -> Path:
+    group_path = group_id.replace(".", "/")
+    url = f"{MAVEN_CENTRAL_BASE}/{group_path}/{artifact_id}/{version}/{artifact_id}-{version}.{ext}"
+    dest = dl_dir / f"{artifact_id}-{version}.{ext}"
+    if not dest.is_file():
+        log_info(f"Downloading {group_id}:{artifact_id}:{version} (.{ext}) from Maven Central")
+        download_file(url, dest)
+    return dest
+
+
+def resolve_maven_runtime_jars(
+    dl_dir: Path,
+    root_group: str,
+    root_artifact: str,
+    root_version: str,
+    root_pom: Path,
+) -> list[Path]:
+    """Transitively resolve compile/runtime dependency JARs from Maven Central POMs."""
+    root_jar = _download_maven_artifact(dl_dir, root_group, root_artifact, root_version, "jar")
+    resolved_jars: list[Path] = [root_jar]
+    visited: set[tuple[str, str]] = {(root_group, root_artifact)}
+    queue: list[tuple[Path, bool]] = [(root_pom, False)]
+
+    while queue:
+        pom_path, skip_children = queue.pop(0)
+        if skip_children:
+            continue
+        for g, a, v, exclude_all in parse_pom_dependencies(pom_path):
+            if (g, a) in visited:
+                continue
+            visited.add((g, a))
+            jar_path = _download_maven_artifact(dl_dir, g, a, v, "jar")
+            resolved_jars.append(jar_path)
+            if not exclude_all:
+                dep_pom = _download_maven_artifact(dl_dir, g, a, v, "pom")
+                queue.append((dep_pom, False))
+
+    return resolved_jars
+
+
 def compile_and_overlay_jars(
     kotlin_version: str,
     patched_sources: Mapping[str, Path],
@@ -624,15 +723,25 @@ def compile_and_overlay_jars(
     ]
     downloaded: dict[tuple[str, str], Path] = {}
     for artifact_id, ext in artifacts:
-        url = f"{MAVEN_CENTRAL_BASE}/org/jetbrains/kotlin/{artifact_id}/{kotlin_version}/{artifact_id}-{kotlin_version}.{ext}"
-        dest = dl_dir / f"{artifact_id}-{kotlin_version}.{ext}"
-        if not dest.is_file():
-            log_info(f"Downloading {artifact_id}-{kotlin_version}.{ext} from Maven Central")
-            download_file(url, dest)
-        downloaded[(artifact_id, ext)] = dest
+        downloaded[(artifact_id, ext)] = _download_maven_artifact(
+            dl_dir, "org.jetbrains.kotlin", artifact_id, kotlin_version, ext
+        )
 
     orig_utils_jar = downloaded[("kotlin-native-utils", "jar")]
     orig_compiler_jar = downloaded[("kotlin-compiler-embeddable", "jar")]
+    orig_compiler_pom = downloaded[("kotlin-compiler-embeddable", "pom")]
+
+    # Transitively resolve full JVM runtime classpath for K2JVMCompiler
+    # (kotlin-stdlib, org.jetbrains:annotations, kotlin-reflect, kotlin-daemon-embeddable, coroutines, etc.).
+    compiler_runtime_jars = resolve_maven_runtime_jars(
+        dl_dir,
+        "org.jetbrains.kotlin",
+        "kotlin-compiler-embeddable",
+        kotlin_version,
+        orig_compiler_pom,
+    )
+    if downloaded[("kotlin-stdlib", "jar")] not in compiler_runtime_jars:
+        compiler_runtime_jars.append(downloaded[("kotlin-stdlib", "jar")])
 
     jvm_target = detect_class_jvm_target(orig_utils_jar)
     friend_jar = build_stripped_friend_jar(orig_utils_jar, work_dir / "friend-kotlin-native-utils.jar")
@@ -648,20 +757,24 @@ def compile_and_overlay_jars(
             "Linux java binary not found in PATH (Windows java.exe on /mnt/* is skipped on WSL)."
         )
 
-    compile_cp = os.pathsep.join(
-        [
-            str(friend_jar),
-            str(downloaded[("kotlin-util-io", "jar")]),
-            str(downloaded[("kotlin-util-klib", "jar")]),
-            str(downloaded[("kotlin-stdlib", "jar")]),
-        ]
-    )
+    compiler_runtime_cp = os.pathsep.join(str(p) for p in compiler_runtime_jars)
+    compile_cp_jars: list[Path] = [
+        friend_jar,
+        downloaded[("kotlin-util-io", "jar")],
+        downloaded[("kotlin-util-klib", "jar")],
+        downloaded[("kotlin-stdlib", "jar")],
+    ]
+    # Also include annotations JAR on compile classpath when resolved transitively.
+    for dep_jar in compiler_runtime_jars:
+        if dep_jar.name.startswith("annotations-") and dep_jar not in compile_cp_jars:
+            compile_cp_jars.append(dep_jar)
+    compile_cp = os.pathsep.join(str(p) for p in compile_cp_jars)
     kt_files = [str(patched_sources[name]) for name in UPSTREAM_PATCH_FILES]
 
     cmd = [
         java_bin,
         "-cp",
-        str(orig_compiler_jar),
+        compiler_runtime_cp,
         "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler",
         "-no-stdlib",
         "-jvm-target",

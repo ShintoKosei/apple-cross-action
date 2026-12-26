@@ -43,6 +43,11 @@ on:
         type: string
         required: false
         default: ""
+      sdk-cache-dir:
+        description: "Optional persistent cache directory shared via actions/cache@v6 for SDK, rcodesign, and dmg"
+        type: string
+        required: false
+        default: ""
       setup-kotlin-native:
         description: "Enable Kotlin/Native Linux linker unlocker (actions/setup-kotlin-native)"
         type: boolean
@@ -211,6 +216,11 @@ on:
         type: string
         required: false
         default: "dist-macos"
+      dmg-out:
+        description: "Optional exact file path for the final .dmg output"
+        type: string
+        required: false
+        default: ""
       build-dmg:
         description: "Build compressed UDIF UDZO .dmg disk image(s)"
         type: boolean
@@ -267,7 +277,7 @@ jobs:
 
     steps:
       - name: Checkout caller repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Resolve macos-cross-action repository and ref
         id: resolve-action
@@ -286,7 +296,7 @@ jobs:
           echo "action_ref=${ACTION_REF}" >> "$GITHUB_OUTPUT"
 
       - name: Checkout macos-cross-action runtime (retained for post.mjs teardown)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: ${{ steps.resolve-action.outputs.action_repo }}
           ref: ${{ steps.resolve-action.outputs.action_ref }}
@@ -306,6 +316,7 @@ jobs:
           install-swift: ${{ inputs.install-swift }}
           swift-version: ${{ inputs.swift-version }}
           work-dir: ${{ inputs.work-dir }}
+          sdk-cache-dir: ${{ inputs.sdk-cache-dir }}
 
       - name: Setup Kotlin/Native Linux linker unlocker
         id: kotlin-native
@@ -358,10 +369,11 @@ jobs:
           app-store-connect-issuer-id: ${{ inputs.app-store-connect-issuer-id }}
           app-store-connect-private-key: ${{ secrets.app_store_connect_private_key }}
           output-dir: ${{ inputs.output-dir }}
+          dmg-out: ${{ inputs.dmg-out }}
           build-dmg: ${{ inputs.build-dmg }}
 
       - name: Upload macOS release artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ inputs.artifact-name }}
           path: ${{ inputs.output-dir }}
