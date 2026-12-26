@@ -344,6 +344,8 @@ def test_gradle_init_script_uses_add_first_and_include_version(tmp_path: Path):
     # (priority #1 in KGP PropertiesBuildService, zero Gradle 9 warnings, prevents SwiftPM ldDump failure on Linux).
     assert 'proj.extensions.extraProperties.set("kotlin.native.home", premergedKonanHome)' in text
     assert 'proj.extensions.extraProperties.set("kotlin.disableSwiftPMImport", "true")' in text
+    assert 'proj.extensions.extraProperties.set("kotlin.native.cacheKind", "none")' in text
+    assert 'proj.extensions.extraProperties.set("kotlin.native.binary.enableDebugTransparentStepping", "false")' in text
     assert "setProjectProperties" not in text
     assert konan_dist.resolve().as_posix() in text
 

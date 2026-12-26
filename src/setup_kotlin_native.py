@@ -1282,6 +1282,7 @@ def update_konan_properties(
         "",
         KONAN_PROPS_BEGIN,
         "ignoreXcodeVersionCheck = true",
+        f"additionalToolsDir.linux_x64 = {tc_posix}",
     ]
     for target in normalize_targets(targets):
         lines.append(f"targetToolchain.linux_x64-{target} = {tc_posix}")
@@ -1292,6 +1293,7 @@ def update_konan_properties(
         lines.append(f"osVersionMin.{target} = {os_min}")
         if sdk_paths and sdk_paths.get(target):
             sdk_str = sdk_paths[target]
+            lines.append(f"targetSysRoot.{target} = {sdk_str}")
             lines.append(f"targetSysRoot.linux_x64-{target} = {sdk_str}")
             sdk_ver = _read_sdk_version(sdk_str, fallback=os_min)
             lines.append(f"sdkVersion.{target} = {sdk_ver}")
@@ -1338,6 +1340,19 @@ def generate_gradle_init_script(
     before_project_lines.append('    if (!proj.hasProperty("kotlin.disableSwiftPMImport")) {')
     before_project_lines.append(
         '        proj.extensions.extraProperties.set("kotlin.disableSwiftPMImport", "true")'
+    )
+    before_project_lines.append("    }")
+    # Disable static klib cache building and transparent debug stepping on Linux->Apple cross-links.
+    before_project_lines.append('    if (!proj.hasProperty("kotlin.native.cacheKind")) {')
+    before_project_lines.append(
+        '        proj.extensions.extraProperties.set("kotlin.native.cacheKind", "none")'
+    )
+    before_project_lines.append("    }")
+    before_project_lines.append(
+        '    if (!proj.hasProperty("kotlin.native.binary.enableDebugTransparentStepping")) {'
+    )
+    before_project_lines.append(
+        '        proj.extensions.extraProperties.set("kotlin.native.binary.enableDebugTransparentStepping", "false")'
     )
     before_project_lines.append("    }")
 
@@ -1688,7 +1703,9 @@ def setup_kotlin_native(
     gradle_args = (
         f"--init-script={init_script} "
         f"-Pkotlin.native.home={konan_dist_dir} "
-        f"-Pkotlin.disableSwiftPMImport=true"
+        f"-Pkotlin.disableSwiftPMImport=true "
+        f"-Pkotlin.native.cacheKind=none "
+        f"-Pkotlin.native.binary.enableDebugTransparentStepping=false"
     )
 
     append_github_env("KONAN_DATA_DIR", konan_dir)

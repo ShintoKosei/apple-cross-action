@@ -30,3 +30,8 @@ kotlin {
         }
     }
 }
+
+composeCompiler {
+    includeSourceInformation.set(false)
+    includeTraceMarkers.set(false)
+}
