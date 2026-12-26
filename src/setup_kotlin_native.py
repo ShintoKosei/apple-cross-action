@@ -1304,6 +1304,21 @@ def update_konan_properties(
     return konan_properties_path
 
 
+def _merge_gradle_opts(existing_opts: str, project_props: Mapping[str, str]) -> str:
+    """Append -Dorg.gradle.project.<key>=<val> defaults to GRADLE_OPTS without overriding existing flags."""
+    parts = [existing_opts.strip()] if existing_opts.strip() else []
+    for key, value in project_props.items():
+        prefix = f"-Dorg.gradle.project.{key}="
+        if prefix in existing_opts:
+            continue
+        token = f"{prefix}{value}"
+        if any(ch.isspace() for ch in token):
+            escaped = token.replace('"', '\\"')
+            token = f'"{escaped}"'
+        parts.append(token)
+    return " ".join(parts)
+
+
 def generate_gradle_init_script(
     overlay_repo: Path,
     kotlin_version: str,
@@ -1341,29 +1356,34 @@ def generate_gradle_init_script(
     )
 
     before_settings_lines: list[str] = [
-        "    def startProps = settings.gradle.startParameter.projectProperties",
+        "    def mergedProps = new LinkedHashMap<String, String>(startParam.projectProperties)",
     ]
     if escaped_konan:
         before_settings_lines.append(
-            '    startProps.putIfAbsent("kotlin.native.home", premergedKonanHome)'
+            '    mergedProps.putIfAbsent("kotlin.native.home", premergedKonanHome)'
         )
     before_settings_lines.append(
-        '    startProps.putIfAbsent("kotlin.disableSwiftPMImport", "true")'
+        '    mergedProps.putIfAbsent("kotlin.disableSwiftPMImport", "true")'
     )
     before_settings_lines.append(
-        '    startProps.putIfAbsent("kotlin.native.cacheKind", "none")'
+        '    mergedProps.putIfAbsent("kotlin.native.cacheKind", "none")'
     )
     before_settings_lines.append(
-        '    startProps.putIfAbsent("kotlin.native.binary.enableDebugTransparentStepping", "false")'
+        '    mergedProps.putIfAbsent("kotlin.native.binary.enableDebugTransparentStepping", "false")'
     )
+    before_settings_lines.append("    startParam.projectProperties = mergedProps")
 
     before_settings_block = (
-        "// Inject default cross-compilation properties before Settings evaluation so\n"
-        "// Gradle 8 and Gradle 9 providers.gradleProperty(...) sees them when invoked\n"
-        '// solely with --init-script "$KMP_MACOS_INIT_GRADLE" (explicit -P flags win).\n'
-        "gradle.beforeSettings { settings ->\n"
+        "// Inject default cross-compilation properties via a mutable LinkedHashMap copy\n"
+        "// (Gradle 9.9.4 returns an unmodifiable Map from startParameter.projectProperties)\n"
+        "// so Gradle 8 and Gradle 9 preserve explicit -P flags while supplying defaults.\n"
+        "def injectCrossProjectProps = { startParam ->\n"
         + "\n".join(before_settings_lines)
         + "\n}\n\n"
+        "injectCrossProjectProps(gradle.startParameter)\n\n"
+        "gradle.beforeSettings { settings ->\n"
+        "    injectCrossProjectProps(settings.gradle.startParameter)\n"
+        "}\n\n"
     )
 
     before_project_lines: list[str] = []
@@ -1748,10 +1768,26 @@ def setup_kotlin_native(
         f"-Pkotlin.native.binary.enableDebugTransparentStepping=false"
     )
 
+    # Also append -Dorg.gradle.project.* defaults to GRADLE_OPTS (preserving any user flags
+    # and letting explicit -P flags win) because Gradle 9.9.4 snapshots GradleProperties
+    # before init scripts execute; this ensures providers.gradleProperty(...) sees all 4
+    # defaults even when users run standalone `--init-script "$KMP_MACOS_INIT_GRADLE"`.
+    default_gradle_project_props = {
+        "kotlin.native.home": str(konan_dist_dir),
+        "kotlin.disableSwiftPMImport": "true",
+        "kotlin.native.cacheKind": "none",
+        "kotlin.native.binary.enableDebugTransparentStepping": "false",
+    }
+    merged_gradle_opts = _merge_gradle_opts(
+        os.environ.get("GRADLE_OPTS", ""),
+        default_gradle_project_props,
+    )
+
     append_github_env("KONAN_DATA_DIR", konan_dir)
     append_github_env("KONAN_APPLE_TOOLCHAIN", toolchain_dir)
     append_github_env("KMP_MACOS_INIT_GRADLE", init_script)
     append_github_env("KMP_MACOS_GRADLE_ARGS", gradle_args)
+    append_github_env("GRADLE_OPTS", merged_gradle_opts)
 
     set_github_output("init-script", init_script)
     set_github_output("gradle-args", gradle_args)

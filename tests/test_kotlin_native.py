@@ -340,23 +340,25 @@ def test_gradle_init_script_uses_add_first_and_include_version(tmp_path: Path):
     assert 'kotlinOverlayVersion = "2.5.0"' in text
     # Must NOT unconditionally mutate proj.repositories (preserves settings.dependencyResolutionManagement in PREFER_PROJECT mode).
     assert "if (!proj.repositories.isEmpty())" in text
-    # Must inject defaults into settings.gradle.startParameter.projectProperties via putIfAbsent
-    # in gradle.beforeSettings BEFORE gradle.beforeProject so Gradle 8/9 providers.gradleProperty(...)
-    # sees them when invoked solely with --init-script (without calling deprecated setProjectProperties).
+    # Must copy startParameter.projectProperties into a mutable LinkedHashMap before assigning
+    # (Gradle 9.9.4 returns an unmodifiable Map from startParameter.projectProperties),
+    # and run both at top-level and in gradle.beforeSettings BEFORE gradle.beforeProject.
     before_settings_idx = text.index("gradle.beforeSettings { settings ->")
     before_project_idx = text.index("gradle.beforeProject { proj ->")
     assert before_settings_idx < before_project_idx
-    assert "settings.gradle.startParameter.projectProperties" in text
-    assert 'startProps.putIfAbsent("kotlin.native.home", premergedKonanHome)' in text
-    assert 'startProps.putIfAbsent("kotlin.disableSwiftPMImport", "true")' in text
-    assert 'startProps.putIfAbsent("kotlin.native.cacheKind", "none")' in text
-    assert 'startProps.putIfAbsent("kotlin.native.binary.enableDebugTransparentStepping", "false")' in text
+    assert "new LinkedHashMap<String, String>(startParam.projectProperties)" in text
+    assert 'mergedProps.putIfAbsent("kotlin.native.home", premergedKonanHome)' in text
+    assert 'mergedProps.putIfAbsent("kotlin.disableSwiftPMImport", "true")' in text
+    assert 'mergedProps.putIfAbsent("kotlin.native.cacheKind", "none")' in text
+    assert 'mergedProps.putIfAbsent("kotlin.native.binary.enableDebugTransparentStepping", "false")' in text
+    assert "startParam.projectProperties = mergedProps" in text
+    assert "injectCrossProjectProps(gradle.startParameter)" in text
+    assert "injectCrossProjectProps(settings.gradle.startParameter)" in text
     # Must keep beforeProject extraProperties fallback underneath as dual-layer compatibility insurance.
     assert 'proj.extensions.extraProperties.set("kotlin.native.home", premergedKonanHome)' in text
     assert 'proj.extensions.extraProperties.set("kotlin.disableSwiftPMImport", "true")' in text
     assert 'proj.extensions.extraProperties.set("kotlin.native.cacheKind", "none")' in text
     assert 'proj.extensions.extraProperties.set("kotlin.native.binary.enableDebugTransparentStepping", "false")' in text
-    assert "setProjectProperties" not in text
     assert konan_dist.resolve().as_posix() in text
 
     # When konan_dist_dir=None, kotlin.native.home & premergedKonanHome must be omitted cleanly.
@@ -367,9 +369,24 @@ def test_gradle_init_script_uses_add_first_and_include_version(tmp_path: Path):
     text_no_konan = init_no_konan.read_text(encoding="utf-8")
     assert "premergedKonanHome" not in text_no_konan
     assert '"kotlin.native.home"' not in text_no_konan
-    assert 'startProps.putIfAbsent("kotlin.disableSwiftPMImport", "true")' in text_no_konan
-    assert 'startProps.putIfAbsent("kotlin.native.cacheKind", "none")' in text_no_konan
-    assert 'startProps.putIfAbsent("kotlin.native.binary.enableDebugTransparentStepping", "false")' in text_no_konan
+    assert 'mergedProps.putIfAbsent("kotlin.disableSwiftPMImport", "true")' in text_no_konan
+    assert 'mergedProps.putIfAbsent("kotlin.native.cacheKind", "none")' in text_no_konan
+    assert 'mergedProps.putIfAbsent("kotlin.native.binary.enableDebugTransparentStepping", "false")' in text_no_konan
+
+    # Verify _merge_gradle_opts preserves existing flags and appends missing -Dorg.gradle.project.* defaults.
+    merged_opts = skn._merge_gradle_opts(
+        "-Xmx2g -Dorg.gradle.project.kotlin.native.cacheKind=static",
+        {
+            "kotlin.native.home": "/opt/konan",
+            "kotlin.disableSwiftPMImport": "true",
+            "kotlin.native.cacheKind": "none",
+        },
+    )
+    assert "-Xmx2g" in merged_opts
+    assert "-Dorg.gradle.project.kotlin.native.cacheKind=static" in merged_opts
+    assert "-Dorg.gradle.project.kotlin.native.cacheKind=none" not in merged_opts
+    assert "-Dorg.gradle.project.kotlin.native.home=/opt/konan" in merged_opts
+    assert "-Dorg.gradle.project.kotlin.disableSwiftPMImport=true" in merged_opts
 
     # Prevent CI Smoke Lane 4 masking: fixture gradle.properties must NOT hardcode the 4 injected keys.
     fixture_props_path = (
