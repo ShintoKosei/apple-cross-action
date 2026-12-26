@@ -16,6 +16,7 @@ from src.common import (
     is_wsl_environment,
     log_error,
     log_info,
+    resolve_effective_deployment_target,
     sanitize_wsl_path,
     set_github_output,
     which_linux_tool,
@@ -25,6 +26,7 @@ from src.fetch_apple_clt import stage_sdk
 from src.setup_tools import (
     install_apt_packages,
     install_libdmg_hfsplus,
+    install_nsh,
     install_rcodesign,
     install_swift_toolchain,
 )
@@ -41,9 +43,17 @@ def run_setup() -> dict[str, str]:
     deployment_target = get_input("deployment-target", "13.0")
     install_swift = get_bool_input("install-swift", False)
     swift_version = get_input("swift-version", "")
+    should_install_nsh = get_bool_input("install-nsh", False)
+    nsh_version = get_input("nsh-version", "")
+    install_codesign_shim = get_bool_input("install-codesign-shim", True)
     explicit_work_dir = get_input("work-dir", "")
 
     enforce_apple_sdk_license(accept_license, local_sdk_path)
+
+    effective_deployment_target, nsh_detected = resolve_effective_deployment_target(
+        deployment_target,
+        install_nsh=should_install_nsh,
+    )
 
     work_dir = get_work_dir(explicit_work_dir)
     install_apt_packages()
@@ -73,9 +83,11 @@ def run_setup() -> dict[str, str]:
     exported = export_toolchain_env(
         work_dir=work_dir,
         staged=staged,
-        deployment_target=deployment_target,
+        deployment_target=effective_deployment_target,
         rcodesign_path=rcodesign_path,
         dmg_path=dmg_path,
+        install_codesign_shim=install_codesign_shim,
+        nsh_detected=nsh_detected,
     )
 
     if install_swift:
@@ -83,12 +95,21 @@ def run_setup() -> dict[str, str]:
             work_dir=work_dir,
             sdk_path=staged.sdk_path,
             bin_dir=exported.bin_dir,
-            deployment_target=deployment_target,
+            deployment_target=effective_deployment_target,
             swift_version=swift_version,
             clang_rt_path=staged.clang_rt_path,
             swift_macosx_dir=staged.swift_macosx_dir,
             tool_cache_dir=tool_cache_dir,
         )
+
+    nsh_path = ""
+    if should_install_nsh:
+        nsh_info = install_nsh(
+            nsh_version=nsh_version,
+            tool_cache_dir=tool_cache_dir,
+            work_dir=work_dir,
+        )
+        nsh_path = nsh_info["nsh_path"]
 
     outputs = {
         "sdk-path": str(staged.sdk_path),
@@ -97,6 +118,10 @@ def run_setup() -> dict[str, str]:
         "cmake-toolchain-x64": str(exported.cmake_toolchain_x64),
         "rcodesign-path": str(rcodesign_path),
         "dmg-path": str(dmg_path),
+        "nsh-path": nsh_path,
+        "codesign-shim-path": (
+            str(exported.codesign_shim_path) if exported.codesign_shim_path else ""
+        ),
     }
     for key, val in outputs.items():
         set_github_output(key, val)

@@ -19,6 +19,7 @@ from src.common import (
     is_wsl_environment,
     log_error,
     log_info,
+    resolve_effective_deployment_target,
     resolve_local_cache_dir,
     sanitize_wsl_path,
 )
@@ -29,6 +30,7 @@ from src.setup_tools import (
     RCODESIGN_VERSION,
     install_apt_packages,
     install_libdmg_hfsplus,
+    install_nsh,
     install_rcodesign,
     install_swift_toolchain,
 )
@@ -62,10 +64,15 @@ def _save_state(cache_dir: Path, state: Mapping[str, Any]) -> Path:
     return state_path
 
 
-def _core_cache_is_valid(state: Mapping[str, Any], args: argparse.Namespace) -> bool:
+def _core_cache_is_valid(
+    state: Mapping[str, Any],
+    args: argparse.Namespace,
+    *,
+    effective_deployment_target: str,
+) -> bool:
     if state.get("arch") != get_host_arch():
         return False
-    if state.get("deployment_target") != args.deployment_target:
+    if state.get("deployment_target") != effective_deployment_target:
         return False
     if state.get("sdk_major_version", "") != args.sdk_major_version:
         return False
@@ -89,11 +96,24 @@ def _core_cache_is_valid(state: Mapping[str, Any], args: argparse.Namespace) -> 
     if not all(p and Path(p).exists() for p in required_paths):
         return False
 
+    if not getattr(args, "no_codesign_shim", False):
+        shim = state.get("codesign_shim_path", "")
+        if not shim or not Path(shim).exists():
+            return False
+
     if args.install_swift:
         swift_info = state.get("swift") or {}
         if not swift_info.get("bundle_path") or not Path(swift_info["bundle_path"]).exists():
             return False
         if args.swift_version.strip() and swift_info.get("requested_version") != args.swift_version.strip():
+            return False
+
+    if getattr(args, "install_nsh", False):
+        nsh_info = state.get("nsh") or {}
+        if not nsh_info.get("nsh_path") or not Path(nsh_info["nsh_path"]).exists():
+            return False
+        req_nsh = getattr(args, "nsh_version", "").strip() or "latest"
+        if nsh_info.get("nsh_version") != req_nsh:
             return False
 
     return True
@@ -246,8 +266,17 @@ def cmd_setup(args: argparse.Namespace) -> int:
     accept_val = "true" if args.accept_apple_sdk_license else "false"
     enforce_apple_sdk_license(accept_val, args.local_sdk_path)
 
+    effective_deployment_target, nsh_detected = resolve_effective_deployment_target(
+        args.deployment_target,
+        install_nsh=getattr(args, "install_nsh", False),
+    )
+
     existing = None if args.force else _load_state(cache_dir)
-    core_cached = existing is not None and _core_cache_is_valid(existing, args)
+    core_cached = existing is not None and _core_cache_is_valid(
+        existing,
+        args,
+        effective_deployment_target=effective_deployment_target,
+    )
 
     if core_cached and existing is not None:
         if not args.kotlin_native or _kotlin_cache_is_valid(existing, args):
@@ -318,20 +347,23 @@ def cmd_setup(args: argparse.Namespace) -> int:
         exported = export_toolchain_env(
             work_dir=env_dir,
             staged=staged,
-            deployment_target=args.deployment_target,
+            deployment_target=effective_deployment_target,
             rcodesign_path=rcodesign_path,
             dmg_path=dmg_path,
             write_github_files=False,
+            install_codesign_shim=not getattr(args, "no_codesign_shim", False),
+            nsh_detected=nsh_detected,
         )
 
         swift_state: dict[str, str] = {}
+        nsh_state: dict[str, str] = {}
         env_vars = dict(exported.env_vars)
         if args.install_swift:
             bundle_info = install_swift_toolchain(
                 work_dir=env_dir,
                 sdk_path=staged.sdk_path,
                 bin_dir=exported.bin_dir,
-                deployment_target=args.deployment_target,
+                deployment_target=effective_deployment_target,
                 swift_version=args.swift_version,
                 clang_rt_path=staged.clang_rt_path,
                 swift_macosx_dir=staged.swift_macosx_dir,
@@ -348,11 +380,20 @@ def cmd_setup(args: argparse.Namespace) -> int:
             env_vars["SWIFT_SDK_ARM64"] = swift_state["arm64"]
             env_vars["SWIFT_SDK_X86_64"] = swift_state["x86_64"]
 
+        if getattr(args, "install_nsh", False):
+            nsh_state = install_nsh(
+                nsh_version=getattr(args, "nsh_version", ""),
+                tool_cache_dir=tools_dir,
+                work_dir=tools_dir,
+                write_github_files=False,
+            )
+            env_vars["NSH_INSTALL_DIR"] = nsh_state["nsh_install_dir"]
+
         state = {
             "schema_version": STATE_SCHEMA_VERSION,
             "arch": get_host_arch(),
             "cache_dir": str(cache_dir),
-            "deployment_target": args.deployment_target,
+            "deployment_target": effective_deployment_target,
             "sdk_major_version": args.sdk_major_version,
             "sdk_archive_url": args.sdk_archive_url,
             "local_sdk_path": (
@@ -368,10 +409,14 @@ def cmd_setup(args: argparse.Namespace) -> int:
             "rcodesign_path": str(rcodesign_path),
             "dmg_path": str(dmg_path),
             "bin_dir": str(exported.bin_dir),
+            "codesign_shim_path": (
+                str(exported.codesign_shim_path) if exported.codesign_shim_path else ""
+            ),
             "cmake_toolchain_arm64": str(exported.cmake_toolchain_arm64),
             "cmake_toolchain_x64": str(exported.cmake_toolchain_x64),
             "env_vars": env_vars,
             "swift": swift_state,
+            "nsh": nsh_state,
         }
         if existing and isinstance(existing.get("kotlin_native"), dict):
             state["kotlin_native"] = existing["kotlin_native"]
@@ -404,6 +449,7 @@ def _build_sanitized_tool_path(
         str(Path(state["rcodesign_path"]).parent) if state.get("rcodesign_path") else "",
         str(Path(state["dmg_path"]).parent) if state.get("dmg_path") else "",
         (state.get("swift") or {}).get("swift_bin_dir", ""),
+        (state.get("nsh") or {}).get("nsh_bin_dir", ""),
     ):
         if candidate and candidate not in prepend_dirs:
             prepend_dirs.append(candidate)
@@ -459,6 +505,12 @@ def render_env_exports(
         "BINDGEN_EXTRA_CLANG_ARGS_x86_64_apple_darwin",
         "CMAKE_TOOLCHAIN_MACOS_ARM64",
         "CMAKE_TOOLCHAIN_MACOS_X86_64",
+        "ZIG_MACOS_SDK_ARGS",
+        "PYO3_CROSS_MACOS_SDKROOT",
+        "ARCHFLAGS_MACOS_ARM64",
+        "ARCHFLAGS_MACOS_X86_64",
+        "NSH_INSTALL_DIR",
+        "MACOS_CROSS_NSH_DETECTED",
         "SWIFT_SDK_BUNDLE",
         "SWIFT_SDK_ARM64",
         "SWIFT_SDK_X86_64",
@@ -641,6 +693,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_setup.add_argument("--local-sdk-path", default="")
     p_setup.add_argument("--install-swift", action="store_true")
     p_setup.add_argument("--swift-version", default="")
+    p_setup.add_argument(
+        "--install-nsh",
+        action="store_true",
+        help="Install Native Shell (nsh.dev) into persistent cache and auto-bump MACOSX_DEPLOYMENT_TARGET to 14.0.",
+    )
+    p_setup.add_argument("--nsh-version", default="")
+    p_setup.add_argument(
+        "--no-codesign-shim",
+        action="store_true",
+        help="Skip installing the drop-in Linux `codesign` shim wrapper into <cache>/env/bin.",
+    )
     p_setup.add_argument("--kotlin-native", action="store_true")
     p_setup.add_argument("--kotlin-version", default="2.5.0")
     p_setup.add_argument("--compose-version", default="")

@@ -38,6 +38,21 @@ on:
         type: string
         required: false
         default: ""
+      install-nsh:
+        description: "Install official Native Shell (nsh.dev) CLI and runtime into cached NSH_INSTALL_DIR"
+        type: boolean
+        required: false
+        default: false
+      nsh-version:
+        description: "Optional Native Shell version pin (or 'nightly')"
+        type: string
+        required: false
+        default: ""
+      install-codesign-shim:
+        description: "Install macOS codesign CLI compatibility shim backed by rcodesign on PATH"
+        type: boolean
+        required: false
+        default: true
       work-dir:
         description: "Optional working directory for ephemeral SDK staging"
         type: string
@@ -315,6 +330,9 @@ jobs:
           deployment-target: ${{ inputs.deployment-target }}
           install-swift: ${{ inputs.install-swift }}
           swift-version: ${{ inputs.swift-version }}
+          install-nsh: ${{ inputs.install-nsh }}
+          nsh-version: ${{ inputs.nsh-version }}
+          install-codesign-shim: ${{ inputs.install-codesign-shim }}
           work-dir: ${{ inputs.work-dir }}
           sdk-cache-dir: ${{ inputs.sdk-cache-dir }}
 

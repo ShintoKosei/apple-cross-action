@@ -24,13 +24,18 @@ body:
     attributes:
       label: Target Ecosystem / Mode
       options:
-        - Rust (Cargo / Tauri / GPUI)
+        - Rust (Cargo / Tauri v2 / GPUI / Dioxus / Slint)
+        - Native Shell (nsh.dev — TSX / Rust nshm)
         - Go (CGO_ENABLED=1)
         - C / C++ / Objective-C (CMake)
+        - Zig (zig build)
         - SwiftPM
         - Kotlin/Native & Compose Multiplatform
         - JVM Desktop (jlink)
+        - .NET 8/9/10 & Avalonia UI
         - Electron / Pre-Built .app
+        - Bun / Deno / napi-rs
+        - Python (PyO3 / maturin)
         - Packaging / Signing / Notarization / DMG
     validations:
       required: true
@@ -38,7 +43,7 @@ body:
     id: version
     attributes:
       label: Action Tag or Commit SHA
-      placeholder: "e.g. v0.1.0, v1, or commit SHA"
+      placeholder: "e.g. v1.0.0, v1, or commit SHA"
     validations:
       required: true
   - type: textarea

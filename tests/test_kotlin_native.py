@@ -340,8 +340,10 @@ def test_gradle_init_script_uses_add_first_and_include_version(tmp_path: Path):
     assert 'kotlinOverlayVersion = "2.5.0"' in text
     # Must NOT unconditionally mutate proj.repositories (preserves settings.dependencyResolutionManagement in PREFER_PROJECT mode).
     assert "if (!proj.repositories.isEmpty())" in text
-    # Must wire kotlin.native.home via beforeProject extraProperties (priority #1 in KGP PropertiesBuildService, zero Gradle 9 warnings).
+    # Must wire kotlin.native.home & kotlin.disableSwiftPMImport via beforeProject extraProperties
+    # (priority #1 in KGP PropertiesBuildService, zero Gradle 9 warnings, prevents SwiftPM ldDump failure on Linux).
     assert 'proj.extensions.extraProperties.set("kotlin.native.home", premergedKonanHome)' in text
+    assert 'proj.extensions.extraProperties.set("kotlin.disableSwiftPMImport", "true")' in text
     assert "setProjectProperties" not in text
     assert konan_dist.resolve().as_posix() in text
 
@@ -512,6 +514,7 @@ def test_local_persistent_cache_reuse_skips_scrub_registration(tmp_path: Path, m
     )
     assert result["reused"] == "true"
     assert f"-Pkotlin.native.home={konan_dist.resolve()}" in result["gradle_args"]
+    assert "-Pkotlin.disableSwiftPMImport=true" in result["gradle_args"]
     assert Path(result["konan_dir"]) == konan_dir.resolve()
     assert Path(result["overlay_repo"]) == overlay_repo.resolve()
     assert Path(result["init_script"]) == init_script.resolve()

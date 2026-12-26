@@ -15,6 +15,23 @@
 
 ---
 
+## 十大生态支持矩阵
+
+| # | 生态 / 框架 | macOS 目标架构 | Linux / WSL2 交叉编译工具链 | 打包与签名方式 |
+| --- | --- | --- | --- | --- |
+| 1 | **Rust**（`Cargo`、`Tauri v2`、`Native Shell (NSH)`、`GPUI`、`Dioxus`、`Slint`、`PyO3`、`napi-rs`） | `arm64`、`x86_64` | `CARGO_TARGET_*_LINKER`（`macos-{arm64,x64}-clang`）、`CC_*`、`BINDGEN_EXTRA_CLANG_ARGS_*` | 拆分薄版或 Universal `.app` + `.dmg`，`rcodesign` + Notary API |
+| 2 | **Kotlin/Native 与 Compose Multiplatform** | `macosArm64`（Kotlin `2.5.0` / CMP `1.13.0`）、旧版 `macosX64`（`<= 2.4.21`）、`iosArm64` | `actions/setup-kotlin-native`（3 类字节码覆盖层 + `ld64_wrapper`） | 剥离后 `< 22 MiB` 零 JVM `.dmg` 或 `iosArm64` `.framework` 接力 |
+| 3 | **JVM 桌面应用（`jlink`）** | `arm64`、`x86_64` | Temurin macOS JDK `jlink` + 轻量原生 Mach-O `JLI_Launch` C 启动器 | 自包含 `.app` + `.dmg`（运行库 `.dylib` 全部剥离并签名） |
+| 4 | **Go**（`CGO_ENABLED=1`、`Wails`、`Fyne`） | `arm64`、`x86_64` | `macos-go-arm64` 与 `macos-go-x64`（内置 `-w` Mach-O DWARF 防护） | 拆分薄版或 Universal `.app` + `.dmg` |
+| 5 | **C / C++ / Objective-C / CMake** | `arm64`、`x86_64` | `macos-{arm64,x64}-clang{,++}` 与 `$CMAKE_TOOLCHAIN_MACOS_{ARM64,X86_64}` | 原生 `.app` + `.dmg`（支持 `AppKit`、`Metal`、`@available`） |
+| 6 | **Zig**（`zig build` / `AppKit` / `Metal`） | `arm64`、`x86_64` | `zig build -Dtarget=aarch64-macos` + `$ZIG_MACOS_SDK_ARGS` | 原生 `.app` + `.dmg` |
+| 7 | **SwiftPM** | `arm64`、`x86_64` | `install-swift: "true"` + 官方匹配 Swift SDK（`$SWIFT_SDK_{ARM64,X86_64}`） | 原生 `.app` + `.dmg` |
+| 8 | **.NET 8/9/10 与 Avalonia UI** | `osx-arm64`、`osx-x64` | `dotnet publish -c Release -r osx-arm64 --self-contained` | 原生 `.app` + `.dmg`（所有随包 `.dylib` 自底向上签名） |
+| 9 | **Electron**（`electron-builder --mac --dir`） | `arm64`、`x86_64` | 预构建 `.app` 模式（`app-bundle:`） | 嵌套 Helper、`.framework`、`.dylib` 自底向上签名 + `.dmg` |
+| 10 | **Bun 与 Deno**（`--compile` 单文件 Mach-O） | `arm64`、`x86_64` | `bun build --compile --target=bun-darwin-arm64` / `deno compile --target aarch64-apple-darwin` | 通过 `rcodesign` 重新签名打包为 `.app` + `.dmg` |
+
+---
+
 ## 核心特性
 
 - **Linux 原生完整工具链**：在 `ubuntu-24.04`（`x86_64`）和 `ubuntu-24.04-arm`（`aarch64`）上自动装配 LLVM 18（`clang-18`、`lld-18`、`llvm-strip-18`、`llvm-lipo-18`）、固定 SHA-256 校验的 `rcodesign` 0.29.0 以及固定 Commit 构建的 `libdmg-hfsplus`。
@@ -92,14 +109,18 @@ ubuntu-24.04 / ubuntu-24.04-arm（Node 24 ESM 入口 -> Python 3.12 核心引擎
 | `deployment-target` | `"13.0"` | 设置 `MACOSX_DEPLOYMENT_TARGET` 与最低支持版本 |
 | `install-swift` | `"false"` | 是否安装官方 Swift Ubuntu 24.04 工具链并生成 macOS Swift SDK Bundle |
 | `swift-version` | `""` | 可选，显式指定 Swift 工具链版本（留空时自动匹配 SDK `.swiftinterface`） |
+| `install-nsh` | `"false"` | 是否安装官方 [Native Shell (`nsh.dev`)](https://nsh.dev/) 至缓存目录 `NSH_INSTALL_DIR`（完整保留相邻 `runtime/`），将 `bin/nsh` 加入 `PATH`，并自动将 `MACOSX_DEPLOYMENT_TARGET` 提升至 `"14.0"` |
+| `nsh-version` | `""` | 可选，`install-nsh: "true"` 时固定 Native Shell 版本号（或 `"nightly"`） |
+| `install-codesign-shim` | `"true"` | 默认在 `PATH` 上安装由 `rcodesign` 与 `src.verify_artifacts` 驱动的 macOS `codesign` 兼容层（支持 `-f`、`-s`、`--entitlements`、`--options runtime`、`--timestamp`、`--verify --deep --strict`、`-d`） |
 | `work-dir` | `""` | 自定义临时工作目录（结束时自动由 `post.mjs` 擦除） |
 | `sdk-cache-dir` | `""` | 可选，配合 `actions/cache@v6` / `actions/cache/restore@v6` 在多 Job 间共享已装配的 `MacOSX.sdk`、`clt-runtime`、`rcodesign` 与 `dmg` 缓存目录（仍强制执行 `accept-apple-sdk-license` 许可校验） |
 
 **导出的环境变量与 `PATH` 命令**：
-- `SDKROOT`、`MACOSX_SDKROOT`、`MACOSX_DEPLOYMENT_TARGET`、`APPLE_CLANG_RT_OSX`（若压缩包内含 iOS SDK，同时导出 `IPHONEOS_SDKROOT` / `IPHONESIMULATOR_SDKROOT`）
-- `PATH` 工具与包装器：`macos-arm64-clang`、`macos-arm64-clang++`、`macos-x64-clang`、`macos-x64-clang++`、`macos-ld64`、`macos-go-arm64`、`macos-go-x64`、`rcodesign`、`dmg`
+- 核心 SDK：`SDKROOT`、`MACOSX_SDKROOT`、`MACOSX_DEPLOYMENT_TARGET`（检测到 `install-nsh: "true"` 或 `nsh.json` 时自动提升至 `"14.0"` 并导出 `MACOS_CROSS_NSH_DETECTED="true"`）、`APPLE_CLANG_RT_OSX`、`APPLE_SWIFT_LIB_DIR`、`APPLE_CXX_INCLUDE_DIR`（若压缩包内含 iOS SDK，同时导出 `IPHONEOS_SDKROOT` / `IPHONESIMULATOR_SDKROOT`）
+- `PATH` 工具与包装器：`macos-arm64-clang`、`macos-arm64-clang++`、`macos-x64-clang`、`macos-x64-clang++`、`macos-ld64`、`macos-go-arm64`、`macos-go-x64`、`rcodesign`、`codesign`（`install-codesign-shim: "true"`）、`dmg`，以及 `nsh`（`NSH_INSTALL_DIR`，`install-nsh: "true"`）
 - CMake 工具链文件：`CMAKE_TOOLCHAIN_MACOS_ARM64`、`CMAKE_TOOLCHAIN_MACOS_X86_64`
 - Rust / Cargo / Bindgen：`CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER`、`CARGO_TARGET_X86_64_APPLE_DARWIN_LINKER`、`CARGO_TARGET_*_RUSTFLAGS`、`CC_*`、`CXX_*`、`CFLAGS_*`、`OBJCFLAGS_*`、`BINDGEN_EXTRA_CLANG_ARGS_*`
+- Zig 与 Python（`PyO3` / `maturin`）：`ZIG_MACOS_SDK_ARGS`、`PYO3_CROSS_MACOS_SDKROOT`、`ARCHFLAGS_MACOS_ARM64`、`ARCHFLAGS_MACOS_X86_64`
 - Swift（启用 `install-swift: "true"` 时）：`SWIFT_SDK_ARM64`、`SWIFT_SDK_X86_64`
 
 ### `actions/setup-kotlin-native` 输入与注意事项
@@ -426,7 +447,256 @@ jobs:
           app-store-connect-private-key: ${{ secrets.ASC_PRIVATE_KEY }}
 ```
 
-### 8. 可复用工作流（`reusable-macos.yml`）
+### 8. Native Shell（`nsh.dev` — TSX 与 Rust / `nshm`）
+
+`macos-cross-action` 原生一等支持 [Native Shell (`nsh.dev`)](https://nsh.dev/)：
+- 设置 `install-nsh: "true"` 即可将官方 `nsh` 完整安装至缓存目录 `NSH_INSTALL_DIR`（保留与 `bin/nsh` 相邻的 `runtime/` 运行时目录）。
+- 当启用 `install-nsh: "true"` 或仓库根目录存在 `nsh.json` 时，自动将 `MACOSX_DEPLOYMENT_TARGET` 与 `LSMinimumSystemVersion` 提升至 **`14.0`**（满足 `longbridge/nsh` 中 AppKit `NSView` DisplayLink 对 macOS 14+ 的最低要求，同时保留更高的显式版本号）。
+- 默认安装的 `codesign` 兼容层可在 Linux 上无缝承接 `nsh package --target macos --sign -` 及其签名后的 `codesign --verify --deep --strict` 校验！
+
+#### 纯 TSX Native Shell 应用（`nsh build` + `nsh package`）
+
+```yaml
+name: Release macOS (Native Shell TSX)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-nsh-tsx:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ShintoKosei/macos-cross-action/actions/setup@v1
+        with:
+          accept-apple-sdk-license: "true"
+          install-nsh: "true"
+
+      - name: 通过内置 codesign 兼容层构建并签名 Native Shell macOS .app
+        run: |
+          nsh build --target macos
+          nsh package --target macos --sign -
+
+      - uses: ShintoKosei/macos-cross-action/actions/package@v1
+        with:
+          app-name: "MyNshApp"
+          bundle-id: "com.example.mynshapp"
+          app-bundle: "dist/MyNshApp.app"
+          codesign-identity: "adhoc"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: nsh-macos-dmg
+          path: dist-macos/*.dmg
+```
+
+#### 自定义 Rust / `nshm` Native Shell 应用（`arm64` 与 `x86_64`）
+
+```yaml
+name: Release macOS (Native Shell Rust / nshm)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-nsh-rust:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ShintoKosei/macos-cross-action/actions/setup@v1
+        with:
+          accept-apple-sdk-license: "true"
+          install-nsh: "true"
+          # 自动将 MACOSX_DEPLOYMENT_TARGET 提升至 14.0 以满足 NSH DisplayLink 要求
+
+      - name: 交叉编译 Rust nshm 双架构 macOS 二进制
+        run: |
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          cargo build --release --target aarch64-apple-darwin
+          cargo build --release --target x86_64-apple-darwin
+
+      - uses: ShintoKosei/macos-cross-action/actions/package@v1
+        with:
+          app-name: "MyNshRustApp"
+          bundle-id: "com.example.mynshrustapp"
+          arm64-binary: "target/aarch64-apple-darwin/release/my-nsh-app"
+          x64-binary: "target/x86_64-apple-darwin/release/my-nsh-app"
+          codesign-identity: "adhoc"
+```
+
+### 9. Zig（`zig build` / AppKit / Metal）
+
+```yaml
+name: Release macOS (Zig)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-zig:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: 安装 Zig 0.14
+        run: |
+          curl -fsSL https://ziglang.org/download/0.14.0/zig-linux-x86_64-0.14.0.tar.xz | tar -xJ -C /tmp
+          echo "/tmp/zig-linux-x86_64-0.14.0" >> "$GITHUB_PATH"
+
+      - uses: ShintoKosei/macos-cross-action/actions/setup@v1
+        with:
+          accept-apple-sdk-license: "true"
+
+      - name: 链接 Apple SDK 交叉编译 Zig macOS arm64 应用
+        run: |
+          zig build -Doptimize=ReleaseSafe -Dtarget=aarch64-macos \
+            --sysroot "$SDKROOT" \
+            -Dmacos-sdk-args="$ZIG_MACOS_SDK_ARGS"
+          # 单文件编译示例：
+          # zig build-exe src/main.zig -target aarch64-macos -O ReleaseSafe $ZIG_MACOS_SDK_ARGS -framework AppKit -framework Metal
+
+      - uses: ShintoKosei/macos-cross-action/actions/package@v1
+        with:
+          app-name: "MyZigApp"
+          bundle-id: "com.example.myzigapp"
+          arm64-binary: "zig-out/bin/my-zig-app"
+          codesign-identity: "adhoc"
+```
+
+### 10. .NET 8/9/10 与 Avalonia UI（`osx-arm64` / `osx-x64`）
+
+```yaml
+name: Release macOS (.NET / Avalonia UI)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-avalonia:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: 安装 .NET 9 SDK
+        run: |
+          curl -fsSL https://dot.net/v1/dotnet-install.sh | bash -s -- --channel 9.0
+          echo "$HOME/.dotnet" >> "$GITHUB_PATH"
+
+      - uses: ShintoKosei/macos-cross-action/actions/setup@v1
+        with:
+          accept-apple-sdk-license: "true"
+
+      - name: 发布独立运行版 macOS arm64 Avalonia 应用
+        run: |
+          dotnet publish src/MyAvaloniaApp/MyAvaloniaApp.csproj \
+            -c Release \
+            -r osx-arm64 \
+            --self-contained true \
+            -p:PublishSingleFile=false \
+            -o publish-osx-arm64
+
+      - uses: ShintoKosei/macos-cross-action/actions/package@v1
+        with:
+          app-name: "MyAvaloniaApp"
+          bundle-id: "com.example.myavaloniaapp"
+          arm64-binary: "publish-osx-arm64/MyAvaloniaApp"
+          resources-dir: "publish-osx-arm64"
+          codesign-identity: "adhoc"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: avalonia-macos-dmg
+          path: dist-macos/*.dmg
+```
+
+### 11. JS/TS 原生扩展（`napi-rs`）与单文件可执行程序（`Bun` / `Deno`）
+
+```yaml
+name: Release macOS (napi-rs / Bun / Deno)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-js-native:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+
+      - uses: ShintoKosei/macos-cross-action/actions/setup@v1
+        with:
+          accept-apple-sdk-license: "true"
+
+      - name: 交叉编译 napi-rs macOS arm64 原生扩展（.darwin-arm64.node）
+        run: |
+          rustup target add aarch64-apple-darwin
+          npm ci
+          npx napi build --platform --release --target aarch64-apple-darwin
+
+      - name: 使用 Bun 或 Deno 生成独立 macOS arm64 Mach-O 可执行文件
+        run: |
+          # Bun 单文件 Mach-O 可执行程序：
+          curl -fsSL https://bun.sh/install | bash
+          "$HOME/.bun/bin/bun" build ./src/index.ts --compile --target=bun-darwin-arm64 --outfile build/my-bun-app
+
+          # Deno 单文件 Mach-O 可执行程序：
+          # curl -fsSL https://deno.land/install.sh | sh
+          # "$HOME/.deno/bin/deno" compile --allow-all --target aarch64-apple-darwin --output build/my-deno-app src/main.ts
+
+      - uses: ShintoKosei/macos-cross-action/actions/package@v1
+        with:
+          app-name: "MyBunApp"
+          bundle-id: "com.example.mybunapp"
+          arm64-binary: "build/my-bun-app"
+          strip-symbols: "false" # 保留 Bun/Deno 尾部附加的 JS 载荷
+          codesign-identity: "adhoc"
+```
+
+### 12. Python Rust/C Wheel（`PyO3` / `maturin`）与 Rust UI（`Dioxus` / `Slint`）
+
+```yaml
+name: Release macOS Wheels (PyO3 / maturin)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-pyo3-wheel:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - uses: ShintoKosei/macos-cross-action/actions/setup@v1
+        with:
+          accept-apple-sdk-license: "true"
+
+      - name: 使用 maturin 交叉构建 macOS arm64 Python Wheel
+        env:
+          ARCHFLAGS: ${{ env.ARCHFLAGS_MACOS_ARM64 }}
+        run: |
+          rustup target add aarch64-apple-darwin
+          python3 -m pip install maturin
+          maturin build --release --target aarch64-apple-darwin --compatibility macosx
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos-arm64-wheels
+          path: target/wheels/*.whl
+```
+
+> **Dioxus 与 Slint 桌面应用**：[`Dioxus`](https://dioxuslabs.com/)（WebKit/Wry）与 [`Slint`](https://slint.dev/)（FemtoVG / Skia / Software 渲染器）均属于标准 Rust Cargo 工程。直接沿用上方 [Rust 示例](#1-rustcargo--tauri--gpui) 执行 `cargo build --release --target aarch64-apple-darwin` 并将产物交给 `actions/package` 即可——`CARGO_TARGET_*_LINKER`、`CC_*`、`OBJCFLAGS_*` 与 `BINDGEN_EXTRA_CLANG_ARGS_*` 已自动为底层 Objective-C/AppKit/Metal 依赖就绪。
+
+### 13. 可复用工作流（`reusable-macos.yml`）
 
 ```yaml
 name: Release via Reusable Workflow

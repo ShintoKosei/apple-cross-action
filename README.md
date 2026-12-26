@@ -15,6 +15,23 @@ Build, strip, code-sign, notarize, and package native **macOS** applications (`.
 
 ---
 
+## Ecosystem Support Matrix
+
+| # | Ecosystem / Frameworks | macOS Targets | Build Toolchain on Linux / WSL2 | Packaging & Signing |
+| --- | --- | --- | --- | --- |
+| 1 | **Rust** (`Cargo`, `Tauri v2`, `Native Shell (NSH)`, `GPUI`, `Dioxus`, `Slint`, `PyO3`, `napi-rs`) | `arm64`, `x86_64` | `CARGO_TARGET_*_LINKER` (`macos-{arm64,x64}-clang`), `CC_*`, `BINDGEN_EXTRA_CLANG_ARGS_*` | Split thin or Universal `.app` + `.dmg`, `rcodesign` + Notary API |
+| 2 | **Kotlin/Native & Compose Multiplatform** | `macosArm64` (Kotlin `2.5.0` / CMP `1.13.0`), legacy `macosX64` (`<= 2.4.21`), `iosArm64` | `actions/setup-kotlin-native` (3-class overlay + `ld64_wrapper`) | Stripped `< 22 MiB` zero-JVM `.dmg` or `iosArm64` `.framework` relay |
+| 3 | **JVM Desktop (`jlink`)** | `arm64`, `x86_64` | Temurin macOS JDK `jlink` + compact native Mach-O `JLI_Launch` C launcher | Self-contained `.app` + `.dmg` (all runtime `.dylib`s stripped & signed) |
+| 4 | **Go** (`CGO_ENABLED=1`, `Wails`, `Fyne`) | `arm64`, `x86_64` | `macos-go-arm64` & `macos-go-x64` wrappers (auto `-w` Mach-O DWARF hygiene) | Split thin or Universal `.app` + `.dmg` |
+| 5 | **C / C++ / Objective-C / CMake** | `arm64`, `x86_64` | `macos-{arm64,x64}-clang{,++}` & `$CMAKE_TOOLCHAIN_MACOS_{ARM64,X86_64}` | Native `.app` + `.dmg` (`AppKit`, `Metal`, `CoreFoundation`, `@available`) |
+| 6 | **Zig** (`zig build` / `AppKit` / `Metal`) | `arm64`, `x86_64` | `zig build -Dtarget=aarch64-macos` + `$ZIG_MACOS_SDK_ARGS` | Native `.app` + `.dmg` |
+| 7 | **SwiftPM** | `arm64`, `x86_64` | `install-swift: "true"` + matched official Swift SDK (`$SWIFT_SDK_{ARM64,X86_64}`) | Native `.app` + `.dmg` |
+| 8 | **.NET 8/9/10 & Avalonia UI** | `osx-arm64`, `osx-x64` | `dotnet publish -c Release -r osx-arm64 --self-contained` | Native `.app` + `.dmg` (all bundled `.dylib`s signed bottom-up) |
+| 9 | **Electron** (`electron-builder --mac --dir`) | `arm64`, `x86_64` | Pre-built `.app` mode (`app-bundle:`) | Strict bottom-up signing of helpers, `.framework`s, `.dylib`s + `.dmg` |
+| 10 | **Bun & Deno** (`--compile` single-file Mach-O) | `arm64`, `x86_64` | `bun build --compile --target=bun-darwin-arm64` / `deno compile --target aarch64-apple-darwin` | Re-signed Mach-O `.app` + `.dmg` via `rcodesign` |
+
+---
+
 ## Highlights
 
 - **Full Native Toolchain on Linux**: Stages LLVM 18 (`clang-18`, `lld-18`, `llvm-strip-18`, `llvm-lipo-18`), `rcodesign` 0.29.0 (pinned SHA-256), and `libdmg-hfsplus` (pinned commit) on `ubuntu-24.04` (`x86_64`) and `ubuntu-24.04-arm` (`aarch64`).
@@ -92,14 +109,18 @@ ubuntu-24.04 / ubuntu-24.04-arm (Node 24 ESM harness -> Python 3.12 engine)
 | `deployment-target` | `"13.0"` | Sets `MACOSX_DEPLOYMENT_TARGET` and `-mmacosx-version-min` |
 | `install-swift` | `"false"` | Installs official Swift Ubuntu 24.04 toolchain + generates macOS Swift SDK bundle |
 | `swift-version` | `""` | Optional explicit Swift version (auto-matched to SDK `.swiftinterface` when empty) |
+| `install-nsh` | `"false"` | Installs official [Native Shell (`nsh.dev`)](https://nsh.dev/) into cached `NSH_INSTALL_DIR` (preserving adjacent `runtime/`), adds `bin/nsh` to `PATH`, and auto-bumps `MACOSX_DEPLOYMENT_TARGET` to `"14.0"` |
+| `nsh-version` | `""` | Optional Native Shell version pin (or `"nightly"`) when `install-nsh: "true"` |
+| `install-codesign-shim` | `"true"` | Installs an executable `codesign` compatibility shim on `PATH` backed by `rcodesign` and `src.verify_artifacts` (`-f`, `-s`, `--entitlements`, `--options runtime`, `--timestamp`, `--verify --deep --strict`, `-d`) |
 | `work-dir` | `""` | Custom working directory (automatically scrubbed by `post.mjs`) |
 | `sdk-cache-dir` | `""` | Optional persistent cache directory shared across matrix jobs via `actions/cache@v6` / `actions/cache/restore@v6` (stages `MacOSX.sdk`, `clt-runtime`, `rcodesign`, and `dmg` without bypassing the `accept-apple-sdk-license` gate) |
 
 **Exported Environment & Binaries on `PATH`**:
-- `SDKROOT`, `MACOSX_SDKROOT`, `MACOSX_DEPLOYMENT_TARGET`, `APPLE_CLANG_RT_OSX` (plus `IPHONEOS_SDKROOT` / `IPHONESIMULATOR_SDKROOT` when present in `sdk-archive-url`)
-- Wrappers on `PATH`: `macos-arm64-clang`, `macos-arm64-clang++`, `macos-x64-clang`, `macos-x64-clang++`, `macos-ld64`, `macos-go-arm64`, `macos-go-x64`, `rcodesign`, `dmg`
+- Core SDK: `SDKROOT`, `MACOSX_SDKROOT`, `MACOSX_DEPLOYMENT_TARGET` (automatically bumped to `"14.0"` when `install-nsh: "true"` or `nsh.json` is detected, exporting `MACOS_CROSS_NSH_DETECTED="true"`), `APPLE_CLANG_RT_OSX`, `APPLE_SWIFT_LIB_DIR`, `APPLE_CXX_INCLUDE_DIR` (plus `IPHONEOS_SDKROOT` / `IPHONESIMULATOR_SDKROOT` when present in `sdk-archive-url`)
+- Wrappers & Tools on `PATH`: `macos-arm64-clang`, `macos-arm64-clang++`, `macos-x64-clang`, `macos-x64-clang++`, `macos-ld64`, `macos-go-arm64`, `macos-go-x64`, `rcodesign`, `codesign` (when `install-codesign-shim: "true"`), `dmg`, and `nsh` (`NSH_INSTALL_DIR`, when `install-nsh: "true"`)
 - CMake: `CMAKE_TOOLCHAIN_MACOS_ARM64`, `CMAKE_TOOLCHAIN_MACOS_X86_64`
 - Rust / Cargo / Bindgen: `CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER`, `CARGO_TARGET_X86_64_APPLE_DARWIN_LINKER`, `CARGO_TARGET_*_RUSTFLAGS`, `CC_*`, `CXX_*`, `CFLAGS_*`, `OBJCFLAGS_*`, `BINDGEN_EXTRA_CLANG_ARGS_*`
+- Zig & Python (`PyO3` / `maturin`): `ZIG_MACOS_SDK_ARGS`, `PYO3_CROSS_MACOS_SDKROOT`, `ARCHFLAGS_MACOS_ARM64`, `ARCHFLAGS_MACOS_X86_64`
 - Swift (when `install-swift: "true"`): `SWIFT_SDK_ARM64`, `SWIFT_SDK_X86_64`
 
 ### `actions/setup-kotlin-native` Inputs & Exports
@@ -449,7 +470,256 @@ jobs:
           app-store-connect-private-key: ${{ secrets.ASC_PRIVATE_KEY }}
 ```
 
-### 8. Reusable Workflow (`reusable-macos.yml`)
+### 8. Native Shell (`nsh.dev` — TSX & Rust / `nshm`)
+
+`macos-cross-action` includes first-class support for [Native Shell (`nsh.dev`)](https://nsh.dev/):
+- `install-nsh: "true"` installs `nsh` into a whole cached `NSH_INSTALL_DIR` (keeping `runtime/` intact beside `bin/nsh`).
+- Detecting `install-nsh: "true"` or `nsh.json` automatically raises `MACOSX_DEPLOYMENT_TARGET` and `LSMinimumSystemVersion` to **`14.0`** (required by AppKit `NSView` DisplayLink in `longbridge/nsh`, while preserving higher explicit values such as `"15.0"`).
+- The default `codesign` shim transparently handles `nsh package --target macos --sign -` and its post-sign `codesign --verify --deep --strict` check on Linux!
+
+#### Pure TSX Native Shell App (`nsh build` + `nsh package`)
+
+```yaml
+name: Release macOS (Native Shell TSX)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-nsh-tsx:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ShintoKosei/macos-cross-action/actions/setup@v1
+        with:
+          accept-apple-sdk-license: "true"
+          install-nsh: "true"
+
+      - name: Build and package Native Shell macOS .app using codesign shim
+        run: |
+          nsh build --target macos
+          nsh package --target macos --sign -
+
+      - uses: ShintoKosei/macos-cross-action/actions/package@v1
+        with:
+          app-name: "MyNshApp"
+          bundle-id: "com.example.mynshapp"
+          app-bundle: "dist/MyNshApp.app"
+          codesign-identity: "adhoc"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: nsh-macos-dmg
+          path: dist-macos/*.dmg
+```
+
+#### Custom Rust / `nshm` Native Shell App (`arm64` & `x86_64`)
+
+```yaml
+name: Release macOS (Native Shell Rust / nshm)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-nsh-rust:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ShintoKosei/macos-cross-action/actions/setup@v1
+        with:
+          accept-apple-sdk-license: "true"
+          install-nsh: "true"
+          # MACOSX_DEPLOYMENT_TARGET is automatically bumped to 14.0 for NSH DisplayLink
+
+      - name: Cross-compile Rust nshm binary for arm64 and x86_64
+        run: |
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          cargo build --release --target aarch64-apple-darwin
+          cargo build --release --target x86_64-apple-darwin
+
+      - uses: ShintoKosei/macos-cross-action/actions/package@v1
+        with:
+          app-name: "MyNshRustApp"
+          bundle-id: "com.example.mynshrustapp"
+          arm64-binary: "target/aarch64-apple-darwin/release/my-nsh-app"
+          x64-binary: "target/x86_64-apple-darwin/release/my-nsh-app"
+          codesign-identity: "adhoc"
+```
+
+### 9. Zig (`zig build` / AppKit / Metal)
+
+```yaml
+name: Release macOS (Zig)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-zig:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Zig 0.14
+        run: |
+          curl -fsSL https://ziglang.org/download/0.14.0/zig-linux-x86_64-0.14.0.tar.xz | tar -xJ -C /tmp
+          echo "/tmp/zig-linux-x86_64-0.14.0" >> "$GITHUB_PATH"
+
+      - uses: ShintoKosei/macos-cross-action/actions/setup@v1
+        with:
+          accept-apple-sdk-license: "true"
+
+      - name: Cross-compile Zig macOS arm64 executable linked against Apple SDK
+        run: |
+          zig build -Doptimize=ReleaseSafe -Dtarget=aarch64-macos \
+            --sysroot "$SDKROOT" \
+            -Dmacos-sdk-args="$ZIG_MACOS_SDK_ARGS"
+          # Or for single-file zig cc / zig build-exe:
+          # zig build-exe src/main.zig -target aarch64-macos -O ReleaseSafe $ZIG_MACOS_SDK_ARGS -framework AppKit -framework Metal
+
+      - uses: ShintoKosei/macos-cross-action/actions/package@v1
+        with:
+          app-name: "MyZigApp"
+          bundle-id: "com.example.myzigapp"
+          arm64-binary: "zig-out/bin/my-zig-app"
+          codesign-identity: "adhoc"
+```
+
+### 10. .NET 8/9/10 & Avalonia UI (`osx-arm64` / `osx-x64`)
+
+```yaml
+name: Release macOS (.NET / Avalonia UI)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-avalonia:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install .NET 9 SDK
+        run: |
+          curl -fsSL https://dot.net/v1/dotnet-install.sh | bash -s -- --channel 9.0
+          echo "$HOME/.dotnet" >> "$GITHUB_PATH"
+
+      - uses: ShintoKosei/macos-cross-action/actions/setup@v1
+        with:
+          accept-apple-sdk-license: "true"
+
+      - name: Publish self-contained macOS arm64 Avalonia app
+        run: |
+          dotnet publish src/MyAvaloniaApp/MyAvaloniaApp.csproj \
+            -c Release \
+            -r osx-arm64 \
+            --self-contained true \
+            -p:PublishSingleFile=false \
+            -o publish-osx-arm64
+
+      - uses: ShintoKosei/macos-cross-action/actions/package@v1
+        with:
+          app-name: "MyAvaloniaApp"
+          bundle-id: "com.example.myavaloniaapp"
+          arm64-binary: "publish-osx-arm64/MyAvaloniaApp"
+          resources-dir: "publish-osx-arm64"
+          codesign-identity: "adhoc"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: avalonia-macos-dmg
+          path: dist-macos/*.dmg
+```
+
+### 11. JS/TS Native Addons (`napi-rs`) & Single-File Executables (`Bun` / `Deno`)
+
+```yaml
+name: Release macOS (napi-rs / Bun / Deno)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-js-native:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+
+      - uses: ShintoKosei/macos-cross-action/actions/setup@v1
+        with:
+          accept-apple-sdk-license: "true"
+
+      - name: Cross-compile napi-rs macOS arm64 addon (.darwin-arm64.node)
+        run: |
+          rustup target add aarch64-apple-darwin
+          npm ci
+          npx napi build --platform --release --target aarch64-apple-darwin
+
+      - name: Compile standalone macOS arm64 executables with Bun or Deno
+        run: |
+          # Bun single-file Mach-O executable:
+          curl -fsSL https://bun.sh/install | bash
+          "$HOME/.bun/bin/bun" build ./src/index.ts --compile --target=bun-darwin-arm64 --outfile build/my-bun-app
+
+          # Deno single-file Mach-O executable:
+          # curl -fsSL https://deno.land/install.sh | sh
+          # "$HOME/.deno/bin/deno" compile --allow-all --target aarch64-apple-darwin --output build/my-deno-app src/main.ts
+
+      - uses: ShintoKosei/macos-cross-action/actions/package@v1
+        with:
+          app-name: "MyBunApp"
+          bundle-id: "com.example.mybunapp"
+          arm64-binary: "build/my-bun-app"
+          strip-symbols: "false" # Preserve appended Bun/Deno JS payload trailer
+          codesign-identity: "adhoc"
+```
+
+### 12. Python Rust/C Wheels (`PyO3` / `maturin`) & Rust UI (`Dioxus` / `Slint`)
+
+```yaml
+name: Release macOS Wheels (PyO3 / maturin)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-pyo3-wheel:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - uses: ShintoKosei/macos-cross-action/actions/setup@v1
+        with:
+          accept-apple-sdk-license: "true"
+
+      - name: Cross-build macOS arm64 Python wheel with maturin
+        env:
+          ARCHFLAGS: ${{ env.ARCHFLAGS_MACOS_ARM64 }}
+        run: |
+          rustup target add aarch64-apple-darwin
+          python3 -m pip install maturin
+          maturin build --release --target aarch64-apple-darwin --compatibility macosx
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos-arm64-wheels
+          path: target/wheels/*.whl
+```
+
+> **Dioxus & Slint Desktop Apps**: Both [`Dioxus`](https://dioxuslabs.com/) (WebKit/Wry) and [`Slint`](https://slint.dev/) (FemtoVG / Skia / Software renderer) are standard Rust Cargo crates targeting `aarch64-apple-darwin` and `x86_64-apple-darwin`. Use the [Rust recipe](#1-rust-cargo--tauri--gpui) above directly with `cargo build --release --target aarch64-apple-darwin` and pass the compiled binary to `actions/package`—all `CARGO_TARGET_*_LINKER`, `CC_*`, `OBJCFLAGS_*`, and `BINDGEN_EXTRA_CLANG_ARGS_*` variables are already exported for Objective-C/AppKit/Metal sub-crates.
+
+### 13. Reusable Workflow (`reusable-macos.yml`)
 
 ```yaml
 name: Release via Reusable Workflow

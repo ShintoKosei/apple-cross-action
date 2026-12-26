@@ -44,11 +44,19 @@ jobs:
           ./bin/macos-cross --help
           python3 -m py_compile src/*.py tests/*.py tests/fixtures/generate_electron_fixture.py
 
-      - name: Validate Action, Workflow, and Governance YAML schemas
+      - name: Validate Action, Workflow, Marketplace, and Governance YAML schemas
         run: |
           python3 - <<'PY'
+          import re
           from pathlib import Path
           import yaml
+
+          valid_colors = {"white", "yellow", "blue", "green", "orange", "red", "purple", "gray-dark"}
+          disallowed_brand_icons = {
+              "chrome", "codepen", "codesandbox", "dribbble", "facebook", "figma",
+              "framer", "github", "gitlab", "instagram", "linkedin", "slack",
+              "trello", "twitch", "twitter", "youtube",
+          }
 
           action_files = [Path("action.yml"), *sorted(Path("actions").glob("*/action.yml"))]
           for path in action_files:
@@ -61,6 +69,22 @@ jobs:
                   resolved = (path.parent / rel).resolve()
                   assert resolved.is_file(), f"{path}: runs.{key} target missing: {resolved}"
 
+          root_meta = yaml.safe_load(Path("action.yml").read_text(encoding="utf-8"))
+          assert isinstance(root_meta.get("name"), str) and root_meta["name"].strip(), "action.yml: missing name"
+          assert isinstance(root_meta.get("author"), str) and root_meta["author"].strip(), "action.yml: missing author"
+          desc = root_meta.get("description", "")
+          assert isinstance(desc, str) and 1 <= len(desc) <= 125, (
+              f"action.yml: description length {len(desc)} exceeds GitHub Marketplace 125-char limit"
+          )
+          branding = root_meta.get("branding")
+          assert isinstance(branding, dict), "action.yml: missing branding block"
+          icon = branding.get("icon", "")
+          color = branding.get("color", "")
+          assert re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", icon) and icon not in disallowed_brand_icons, (
+              f"action.yml: invalid Feather branding.icon: {icon!r}"
+          )
+          assert color in valid_colors, f"action.yml: invalid branding.color: {color!r}"
+
           extra_yaml = [
               *sorted(Path(".github/workflows").glob("*.yml")),
               Path(".github/dependabot.yml"),
@@ -69,7 +93,7 @@ jobs:
           for wf in extra_yaml:
               assert wf.is_file(), f"Missing expected YAML file: {wf}"
               yaml.safe_load(wf.read_text(encoding="utf-8"))
-          print("All action, workflow, and governance YAML files validated cleanly.")
+          print("All action, Marketplace, workflow, and governance YAML files validated cleanly.")
           PY
 
       - name: Verify fail-closed Apple SDK license gate
@@ -545,6 +569,14 @@ jobs:
             python3 -m src.verify_artifacts --macho "$BIN" --arch arm64
           done
           python3 -m src.verify_artifacts --app "$APP_ROOT" --dmg "$DMG_PATH"
+
+      - name: Verify live codesign shim (--force --sign - --timestamp=none and --verify --deep --strict)
+        env:
+          APP_ROOT: ${{ steps.pkg.outputs.app-path }}
+        run: |
+          command -v codesign
+          codesign --force --sign - --timestamp=none "$APP_ROOT"
+          codesign --verify --deep --strict "$APP_ROOT"
 
       - name: Report Electron nested app artifact sizes
         env:

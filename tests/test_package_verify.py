@@ -515,3 +515,82 @@ def test_strip_macho_uses_debug_strip_when_dwarf_follows_linkedit(tmp_path: Path
 
     assert invoked[0] == ["/usr/bin/llvm-strip-18", "-x", str(normal_bin)]
     assert invoked[1] == ["/usr/bin/llvm-strip-18", "-S", "-x", str(go_dwarf_bin)]
+
+
+def test_nsh_min_macos_version_safeguard_and_explicit_preservation(tmp_path: Path, monkeypatch):
+    # 1. Baseline non-NSH project keeps default 13.0.
+    plain_ws = tmp_path / "plain-ws"
+    plain_ws.mkdir()
+    ver, bumped = pkg.resolve_effective_min_macos_version(
+        "13.0", environ={"GITHUB_WORKSPACE": str(plain_ws)}, workspace_dir=plain_ws
+    )
+    assert (ver, bumped) == ("13.0", False)
+
+    # 2. MACOS_CROSS_NSH_DETECTED="true" bumps 13.0 -> 14.0.
+    ver, bumped = pkg.resolve_effective_min_macos_version(
+        "13.0",
+        environ={"MACOS_CROSS_NSH_DETECTED": "true"},
+        workspace_dir=plain_ws,
+    )
+    assert (ver, bumped) == ("14.0", True)
+
+    # 3. nsh.json in workspace bumps 13.0 -> 14.0.
+    nsh_ws = tmp_path / "nsh-ws"
+    nsh_ws.mkdir()
+    (nsh_ws / "nsh.json").write_text('{"name":"demo"}\n', encoding="utf-8")
+    ver, bumped = pkg.resolve_effective_min_macos_version(
+        "13.0", environ={"GITHUB_WORKSPACE": str(nsh_ws)}, workspace_dir=nsh_ws
+    )
+    assert (ver, bumped) == ("14.0", True)
+
+    # 4. MACOSX_DEPLOYMENT_TARGET >= 14.0 with default 13.0 bumps -> 14.0.
+    ver, bumped = pkg.resolve_effective_min_macos_version(
+        "13.0",
+        environ={"MACOSX_DEPLOYMENT_TARGET": "14.2"},
+        workspace_dir=plain_ws,
+    )
+    assert (ver, bumped) == ("14.0", True)
+
+    # 5. Explicit higher version (15.0) is always preserved even with NSH detected.
+    ver, bumped = pkg.resolve_effective_min_macos_version(
+        "15.0",
+        environ={"MACOS_CROSS_NSH_DETECTED": "true", "MACOSX_DEPLOYMENT_TARGET": "14.0"},
+        workspace_dir=nsh_ws,
+    )
+    assert (ver, bumped) == ("15.0", False)
+
+    # 6. End-to-end package_macos writes LSMinimumSystemVersion=14.0 when nsh.json is present
+    #    and preserves 15.0 when explicitly passed.
+    monkeypatch.setenv("GITHUB_WORKSPACE", str(nsh_ws))
+    monkeypatch.delenv("MACOS_CROSS_NSH_DETECTED", raising=False)
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.delenv("GITHUB_ENV", raising=False)
+
+    arm_bin = tmp_path / "nsh-arm64"
+    arm_bin.write_bytes(_build_synthetic_macho64(cputype=va.CPU_TYPE_ARM64))
+    monkeypatch.setattr(pkg, "sign_app_bundle", lambda app_bundle, cfg, work_dir: [app_bundle])
+
+    out_auto = tmp_path / "out-auto"
+    pkg.package_macos(
+        app_name="NshAutoApp",
+        bundle_id="com.example.nshauto",
+        arm64_binary=str(arm_bin),
+        strip_symbols=False,
+        build_dmg=False,
+        output_dir=out_auto,
+    )
+    plist_auto = plistlib.loads((out_auto / "NshAutoApp.app" / "Contents" / "Info.plist").read_bytes())
+    assert plist_auto["LSMinimumSystemVersion"] == "14.0"
+
+    out_explicit = tmp_path / "out-explicit"
+    pkg.package_macos(
+        app_name="NshExplicitApp",
+        bundle_id="com.example.nshexplicit",
+        min_macos_version="15.0",
+        arm64_binary=str(arm_bin),
+        strip_symbols=False,
+        build_dmg=False,
+        output_dir=out_explicit,
+    )
+    plist_exp = plistlib.loads((out_explicit / "NshExplicitApp.app" / "Contents" / "Info.plist").read_bytes())
+    assert plist_exp["LSMinimumSystemVersion"] == "15.0"

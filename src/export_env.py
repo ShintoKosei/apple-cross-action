@@ -48,6 +48,7 @@ class ExportedToolchain:
     cmake_toolchain_x64: Path
     wrappers: dict[str, Path]
     env_vars: dict[str, str]
+    codesign_shim_path: Path | None = None
 
 
 def _prepare_clang_resource_dir(
@@ -476,6 +477,33 @@ def _render_cmake_toolchain(
     )
 
 
+def _render_codesign_shim_wrapper() -> str:
+    repo_root = Path(__file__).resolve().parent.parent
+    q = shlex.quote
+    lines = [
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        *_WSL_PATH_SANITIZE_LINES,
+        f"REPO_ROOT={q(str(repo_root))}",
+        'if [ -n "${PYTHONPATH:-}" ]; then',
+        '  export PYTHONPATH="${REPO_ROOT}:${PYTHONPATH}"',
+        "else",
+        '  export PYTHONPATH="${REPO_ROOT}"',
+        "fi",
+        'PYTHON_BIN="${MACOS_CROSS_PYTHON:-}"',
+        'if [ -z "$PYTHON_BIN" ]; then',
+        '  if command -v python3 >/dev/null 2>&1 && python3 --version >/dev/null 2>&1; then',
+        '    PYTHON_BIN="python3"',
+        "  else",
+        '    PYTHON_BIN="python"',
+        "  fi",
+        "fi",
+        'exec "$PYTHON_BIN" -m src.codesign_shim "$@"',
+        "",
+    ]
+    return "\n".join(lines)
+
+
 def _create_llvm_tool_symlinks(bin_dir: Path) -> None:
     """Ensure unversioned LLVM 18 tool names (ld64.lld, llvm-lipo, etc.) exist in bin_dir."""
     if os.name == "nt":
@@ -506,6 +534,8 @@ def export_toolchain_env(
     rcodesign_path: Path | None = None,
     dmg_path: Path | None = None,
     write_github_files: bool = True,
+    install_codesign_shim: bool = True,
+    nsh_detected: bool = False,
 ) -> ExportedToolchain:
     """Create wrapper scripts, CMake toolchains, and export all env vars to GITHUB_ENV/PATH."""
     bin_dir = work_dir / "bin"
@@ -584,6 +614,16 @@ def export_toolchain_env(
     )
     wrappers["macos-go-x64"] = go_x64_path
 
+    codesign_shim_path: Path | None = None
+    if install_codesign_shim:
+        codesign_shim_path = bin_dir / "codesign"
+        codesign_shim_path.write_text(
+            _render_codesign_shim_wrapper(),
+            encoding="utf-8",
+            newline="\n",
+        )
+        wrappers["codesign"] = codesign_shim_path
+
     ensure_executable(wrappers.values())
 
     cmake_arm64 = toolchains_dir / "macos-arm64.cmake"
@@ -645,6 +685,15 @@ def export_toolchain_env(
 
     llvm_ar = which_linux_tool("llvm-ar-18") or which_linux_tool("llvm-ar") or "llvm-ar-18"
 
+    zig_sdk_parts = [
+        f"-isysroot {staged.sdk_path}",
+        f"-F{frameworks_dir}",
+        f"-L{usr_lib_dir}",
+    ]
+    if staged.swift_macosx_dir:
+        zig_sdk_parts.append(f"-L{staged.swift_macosx_dir}")
+    zig_macos_sdk_args = " ".join(zig_sdk_parts)
+
     env_vars: dict[str, str] = {
         "SDKROOT": str(staged.sdk_path),
         "MACOSX_SDKROOT": str(staged.sdk_path),
@@ -668,7 +717,13 @@ def export_toolchain_env(
         "OBJCFLAGS_x86_64_apple_darwin": x64_cflags,
         "BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_darwin": arm64_bindgen,
         "BINDGEN_EXTRA_CLANG_ARGS_x86_64_apple_darwin": x64_bindgen,
+        "ZIG_MACOS_SDK_ARGS": zig_macos_sdk_args,
+        "PYO3_CROSS_MACOS_SDKROOT": str(staged.sdk_path),
+        "ARCHFLAGS_MACOS_ARM64": "-arch arm64",
+        "ARCHFLAGS_MACOS_X86_64": "-arch x86_64",
     }
+    if nsh_detected:
+        env_vars["MACOS_CROSS_NSH_DETECTED"] = "true"
     if staged.swift_macosx_dir:
         env_vars["APPLE_SWIFT_MACOSX_LIB"] = str(staged.swift_macosx_dir)
         env_vars["APPLE_SWIFT_LIB_DIR"] = str(staged.swift_macosx_dir)
@@ -700,4 +755,5 @@ def export_toolchain_env(
         cmake_toolchain_x64=cmake_x64,
         wrappers=wrappers,
         env_vars=env_vars,
+        codesign_shim_path=codesign_shim_path,
     )

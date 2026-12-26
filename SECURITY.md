@@ -5,7 +5,7 @@
 | Version | Supported |
 | --- | --- |
 | `v1` (floating major tag) | Yes |
-| `v0.1.x` | Yes |
+| `v1.0.x` | Yes |
 
 ## Reporting a Vulnerability
 

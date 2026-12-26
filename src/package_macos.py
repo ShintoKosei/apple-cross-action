@@ -57,6 +57,8 @@ from src.verify_artifacts import (
 )
 
 LC_SEGMENT_64 = 0x19
+DEFAULT_MIN_MACOS_VERSION = "13.0"
+NSH_MIN_MACOS_VERSION = "14.0"
 
 # Bundle extensions ordered by signing priority when at identical path depth.
 BUNDLE_EXTENSIONS: dict[str, int] = {
@@ -291,6 +293,72 @@ def _write_secret_file(path: Path, data: bytes) -> Path:
         os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
     register_scrub_path(path)
     return path
+
+
+def _parse_macos_version_tuple(raw: str) -> tuple[int, int]:
+    """Parse a macOS version string like '13.0' or '14.2.1' into (major, minor)."""
+    cleaned = raw.strip()
+    match = re.match(r"^(\d+)(?:\.(\d+))?", cleaned)
+    if not match:
+        return (0, 0)
+    return (int(match.group(1)), int(match.group(2) or 0))
+
+
+def resolve_effective_min_macos_version(
+    requested: str = DEFAULT_MIN_MACOS_VERSION,
+    *,
+    environ: Mapping[str, str] | None = None,
+    workspace_dir: str | Path | None = None,
+) -> tuple[str, bool]:
+    """Resolve effective LSMinimumSystemVersion with Native Shell (NSH) 14.0 safeguard.
+
+    Returns (effective_version, was_bumped). Automatically bumps versions < 14.0 to
+    '14.0' when MACOS_CROSS_NSH_DETECTED == 'true', when nsh.json exists in
+    $GITHUB_WORKSPACE or cwd, or when requested is left at default '13.0' while
+    MACOSX_DEPLOYMENT_TARGET >= 14.0. Explicit higher versions (e.g. '15.0') are
+    always preserved untouched.
+    """
+    env = os.environ if environ is None else environ
+    req = requested.strip() or DEFAULT_MIN_MACOS_VERSION
+    req_ver = _parse_macos_version_tuple(req)
+
+    if req_ver >= (14, 0):
+        return (req, False)
+
+    nsh_detected = env.get("MACOS_CROSS_NSH_DETECTED", "").strip().lower() == "true"
+    if not nsh_detected:
+        candidates: list[Path] = []
+        if workspace_dir is not None and str(workspace_dir).strip():
+            candidates.append(Path(workspace_dir))
+        else:
+            gh_ws = env.get("GITHUB_WORKSPACE", "").strip()
+            if gh_ws:
+                candidates.append(Path(gh_ws))
+            candidates.append(Path.cwd())
+        for root in candidates:
+            try:
+                if (root / "nsh.json").is_file():
+                    nsh_detected = True
+                    break
+            except OSError:
+                continue
+
+    if nsh_detected:
+        log_info(
+            f"Native Shell (nsh) detected; raising LSMinimumSystemVersion from {req} to {NSH_MIN_MACOS_VERSION}."
+        )
+        return (NSH_MIN_MACOS_VERSION, True)
+
+    deploy_target = env.get("MACOSX_DEPLOYMENT_TARGET", "").strip()
+    if req == DEFAULT_MIN_MACOS_VERSION and deploy_target:
+        if _parse_macos_version_tuple(deploy_target) >= (14, 0):
+            log_info(
+                f"MACOSX_DEPLOYMENT_TARGET={deploy_target} >= 14.0 with default min-macos-version={req}; "
+                f"raising LSMinimumSystemVersion to {NSH_MIN_MACOS_VERSION}."
+            )
+            return (NSH_MIN_MACOS_VERSION, True)
+
+    return (req, False)
 
 
 def build_info_plist(
@@ -1099,6 +1167,8 @@ def package_macos(
         raise ValueError("Missing required input: app-name")
     if not bundle_id.strip():
         raise ValueError("Missing required input: bundle-id")
+
+    min_macos_version, _ = resolve_effective_min_macos_version(min_macos_version)
 
     cfg = SigningConfig() if signing_cfg is None else signing_cfg
     final_output_dir = Path(os.path.abspath(str(output_dir)))

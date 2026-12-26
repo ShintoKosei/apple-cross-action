@@ -15,6 +15,7 @@ from src.common import (
     download_file,
     ensure_executable,
     get_host_arch,
+    http_request_with_retry,
     is_github_actions,
     log_info,
     log_warn,
@@ -55,6 +56,8 @@ RCODESIGN_SHA256: dict[str, str] = {
 LIBDMG_REPO_URL = "https://github.com/fanquake/libdmg-hfsplus.git"
 LIBDMG_BRANCH = "only_what_core_needs"
 LIBDMG_COMMIT_SHA = "1cc791e4173da9cb0b0cc16c5a1aaa25d5eb5efa"
+
+NSH_INSTALL_SCRIPT_URL = "https://nsh.dev/install.sh"
 
 # Default Ubuntu 24.04 Swift release mapping by major.minor when SDK version is inferred
 SWIFT_DEFAULT_PATCH_VERSIONS: dict[str, str] = {
@@ -501,3 +504,70 @@ def install_swift_toolchain(
     append_github_env("SWIFT_SDK_ARM64", bundle_info["arm64"])
     append_github_env("SWIFT_SDK_X86_64", bundle_info["x86_64"])
     return bundle_info
+
+
+def install_nsh(
+    *,
+    nsh_version: str = "",
+    arch: str | None = None,
+    tool_cache_dir: Path | None = None,
+    work_dir: Path | None = None,
+    write_github_files: bool = True,
+) -> dict[str, str]:
+    """Install and cache Native Shell (`nsh.dev`) keeping NSH_INSTALL_DIR whole."""
+    resolved_arch = arch or get_host_arch()
+    requested = nsh_version.strip()
+    ver_key = requested or "latest"
+    cache_root = _resolve_tool_cache(tool_cache_dir, work_dir)
+    nsh_install_dir = cache_root / "nsh" / ver_key / resolved_arch
+    nsh_bin_dir = nsh_install_dir / "bin"
+    nsh_bin = nsh_bin_dir / "nsh"
+
+    if nsh_bin.is_file():
+        log_info(f"Using cached Native Shell (nsh) at {nsh_install_dir}")
+        ensure_executable([nsh_bin])
+    else:
+        nsh_install_dir.mkdir(parents=True, exist_ok=True)
+        script_dir = work_dir if work_dir is not None else nsh_install_dir.parent
+        script_dir.mkdir(parents=True, exist_ok=True)
+        script_path = script_dir / "nsh-install.sh"
+
+        log_info(
+            f"Downloading Native Shell installer ({NSH_INSTALL_SCRIPT_URL}) "
+            f"into NSH_INSTALL_DIR={nsh_install_dir}..."
+        )
+        try:
+            with http_request_with_retry(NSH_INSTALL_SCRIPT_URL, timeout=60.0) as resp:
+                script_bytes = resp.read()
+            script_path.write_bytes(script_bytes)
+
+            sh_exe = which_linux_tool("sh") or "sh"
+            env = dict(os.environ)
+            env["NSH_INSTALL_DIR"] = str(nsh_install_dir)
+            cmd = [sh_exe, str(script_path)]
+            if requested.lower() == "nightly":
+                cmd.append("--nightly")
+            elif requested:
+                env["NSH_VERSION"] = requested
+
+            run_cmd(cmd, env=env)
+        finally:
+            script_path.unlink(missing_ok=True)
+
+        if not nsh_bin.is_file():
+            raise RuntimeError(
+                f"Native Shell binary not found at {nsh_bin} after running {NSH_INSTALL_SCRIPT_URL}"
+            )
+        ensure_executable([nsh_bin])
+        log_info(f"Installed Native Shell (nsh) at {nsh_bin}")
+
+    if write_github_files:
+        append_github_path(nsh_bin_dir)
+        append_github_env("NSH_INSTALL_DIR", nsh_install_dir)
+
+    return {
+        "nsh_install_dir": str(nsh_install_dir),
+        "nsh_bin_dir": str(nsh_bin_dir),
+        "nsh_path": str(nsh_bin),
+        "nsh_version": ver_key,
+    }

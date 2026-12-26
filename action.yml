@@ -1,6 +1,6 @@
 name: "macOS Cross-Compile & DMG Packager (Linux)"
-description: "Cross-compile, sign, notarize, and package macOS apps (.app/.dmg) on Linux runners with zero redistributed Apple binaries."
-author: "macos-cross-action Contributors"
+description: "Cross-compile, sign, notarize & package native macOS .app and .dmg bundles on Linux & WSL2 without macOS runners."
+author: "ShintoKosei"
 
 branding:
   icon: "package"
@@ -44,6 +44,18 @@ inputs:
     description: "Optional explicit Swift toolchain version (e.g. '6.0.3'); auto-inferred from SDK .swiftinterface if omitted."
     required: false
     default: ""
+  install-nsh:
+    description: "Set to 'true' to install Native Shell (nsh.dev) into tool cache (auto-bumps MACOSX_DEPLOYMENT_TARGET to 14.0)."
+    required: false
+    default: "false"
+  nsh-version:
+    description: "Optional Native Shell release tag (e.g. 'v0.1.0') or 'nightly' (defaults to latest release)."
+    required: false
+    default: ""
+  install-codesign-shim:
+    description: "Install a drop-in Linux `codesign` CLI shim backed by rcodesign and pure-Python Mach-O verification."
+    required: false
+    default: "true"
   work-dir:
     description: "Optional working directory for staged SDK and wrappers (scrubbed automatically in post step)."
     required: false
@@ -202,6 +214,10 @@ outputs:
     description: "Path to the verified rcodesign binary."
   dmg-path:
     description: "Path to the built libdmg-hfsplus dmg binary."
+  nsh-path:
+    description: "Path to the installed Native Shell (`nsh`) binary (when install-nsh is 'true')."
+  codesign-shim-path:
+    description: "Path to the installed drop-in Linux `codesign` shim wrapper."
   app-path:
     description: "Primary generated .app bundle path (when packaging ran)."
   app-paths:

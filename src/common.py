@@ -57,6 +57,44 @@ def get_host_arch() -> str:
     return raw
 
 
+def _parse_macos_version_tuple(version: str) -> tuple[int, int]:
+    cleaned = version.strip().lstrip("vV")
+    nums = [int(n) for n in re.findall(r"\d+", cleaned)[:2]]
+    if not nums:
+        return (0, 0)
+    if len(nums) == 1:
+        return (nums[0], 0)
+    return (nums[0], nums[1])
+
+
+def resolve_effective_deployment_target(
+    requested: str,
+    *,
+    install_nsh: bool = False,
+    workspace_dir: str | Path | None = None,
+) -> tuple[str, bool]:
+    """Resolve effective MACOSX_DEPLOYMENT_TARGET with automatic macOS 14.0 floor for NSH.
+
+    Native Shell (nsh.dev / longbridge/nsh) requires MACOS_MINIMUM = "14.0" because
+    AppKit NSView DisplayLink APIs require macOS 14+. Preserves any explicit higher
+    deployment target (e.g. "15.0"). Returns (effective_target, nsh_detected).
+    """
+    ws = (
+        Path(workspace_dir)
+        if workspace_dir is not None
+        else Path(os.environ.get("GITHUB_WORKSPACE", "").strip() or os.getcwd())
+    )
+    nsh_detected = bool(install_nsh) or (ws / "nsh.json").is_file()
+    effective = requested.strip() or "13.0"
+    if nsh_detected and _parse_macos_version_tuple(effective) < (14, 0):
+        log_info(
+            f"Native Shell (nsh) detected; raising MACOSX_DEPLOYMENT_TARGET from "
+            f"{effective} to 14.0 (AppKit NSView DisplayLink requires macOS 14.0+)."
+        )
+        effective = "14.0"
+    return effective, nsh_detected
+
+
 def is_github_actions(environ: Mapping[str, str] | None = None) -> bool:
     """Return True when running inside a GitHub Actions runner step."""
     env = os.environ if environ is None else environ

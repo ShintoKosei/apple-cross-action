@@ -1079,17 +1079,27 @@ def generate_gradle_init_script(
         else ""
     )
 
-    konan_home_block = ""
+    before_project_lines: list[str] = []
     if escaped_konan:
-        konan_home_block = (
-            f'def premergedKonanHome = "{escaped_konan}"\n'
-            "gradle.beforeProject { proj ->\n"
-            '    if (!proj.hasProperty("kotlin.native.home")) {\n'
-            '        proj.extensions.extraProperties.set("kotlin.native.home", premergedKonanHome)\n'
-            "    }\n"
-            "}\n"
-            "\n"
+        before_project_lines.append(f'    def premergedKonanHome = "{escaped_konan}"')
+        before_project_lines.append('    if (!proj.hasProperty("kotlin.native.home")) {')
+        before_project_lines.append(
+            '        proj.extensions.extraProperties.set("kotlin.native.home", premergedKonanHome)'
         )
+        before_project_lines.append("    }")
+    # Disable Kotlin 2.5.0+ SwiftPM xcodebuild import tasks on Linux hosts so
+    # KotlinNativeLink does not look for missing build/kotlin/swiftImportLdDump/*.ld files.
+    before_project_lines.append('    if (!proj.hasProperty("kotlin.disableSwiftPMImport")) {')
+    before_project_lines.append(
+        '        proj.extensions.extraProperties.set("kotlin.disableSwiftPMImport", "true")'
+    )
+    before_project_lines.append("    }")
+
+    before_project_block = (
+        "gradle.beforeProject { proj ->\n"
+        + "\n".join(before_project_lines)
+        + "\n}\n\n"
+    )
 
     content = (
         "// Auto-created by macos-cross-action (setup-kotlin-native)\n"
@@ -1099,7 +1109,7 @@ def generate_gradle_init_script(
         f'def overlayRepoUri = new File("{escaped_repo}").toURI()\n'
         f'def kotlinOverlayVersion = "{escaped_ver}"\n'
         "\n"
-        + konan_home_block
+        + before_project_block
         + "def configureOverlayRepo = { repositories ->\n"
         "    def repo = repositories.maven {\n"
         '        name = "MacosCrossKotlinOverlay"\n'
@@ -1429,7 +1439,11 @@ def setup_kotlin_native(
         if ephemeral_scratch is not None and ephemeral_scratch.exists():
             shutil.rmtree(ephemeral_scratch, ignore_errors=True)
 
-    gradle_args = f"--init-script={init_script} -Pkotlin.native.home={konan_dist_dir}"
+    gradle_args = (
+        f"--init-script={init_script} "
+        f"-Pkotlin.native.home={konan_dist_dir} "
+        f"-Pkotlin.disableSwiftPMImport=true"
+    )
 
     append_github_env("KONAN_DATA_DIR", konan_dir)
     append_github_env("KONAN_APPLE_TOOLCHAIN", toolchain_dir)
