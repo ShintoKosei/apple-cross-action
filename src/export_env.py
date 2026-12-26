@@ -1,4 +1,4 @@
-"""Generate cross-compilation wrappers, CMake toolchains, and GitHub Actions env exports."""
+"""Generate cross-compilation wrappers, CMake/Meson toolchains, and GitHub Actions env exports."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from src.common import (
     append_github_env,
     append_github_path,
     ensure_executable,
+    find_llvm_tool,
     log_info,
     run_cmd,
     which_linux_tool,
@@ -38,6 +39,39 @@ _WSL_PATH_SANITIZE_LINES: tuple[str, ...] = (
     "fi",
 )
 
+_LLVM_PROBE_FUNC_LINES: tuple[str, ...] = (
+    "_mc_find_llvm() {",
+    '  local _stem="$1" _v _p',
+    "  for _v in 21 20 19 18; do",
+    '    _p="$(command -v "${_stem}-${_v}" 2>/dev/null || true)"',
+    '    if [ -n "$_p" ]; then',
+    '      printf \'%s\\n\' "$_p"',
+    "      return 0",
+    "    fi",
+    '    if [ -x "/usr/lib/llvm-${_v}/bin/${_stem}" ]; then',
+    '      printf \'%s\\n\' "/usr/lib/llvm-${_v}/bin/${_stem}"',
+    "      return 0",
+    "    fi",
+    "  done",
+    '  _p="$(command -v "$_stem" 2>/dev/null || true)"',
+    '  if [ -n "$_p" ]; then',
+    '    printf \'%s\\n\' "$_p"',
+    "    return 0",
+    "  fi",
+    '  printf \'%s\\n\' "${_stem}-18"',
+    "}",
+    "_mc_find_llvm_bin_dir() {",
+    "  local _v",
+    "  for _v in 21 20 19 18; do",
+    '    if [ -x "/usr/lib/llvm-${_v}/bin/ld64.lld" ]; then',
+    '      printf \'%s\\n\' "/usr/lib/llvm-${_v}/bin"',
+    "      return 0",
+    "    fi",
+    "  done",
+    '  printf \'%s\\n\' ""',
+    "}",
+)
+
 
 @dataclasses.dataclass
 class ExportedToolchain:
@@ -49,6 +83,8 @@ class ExportedToolchain:
     wrappers: dict[str, Path]
     env_vars: dict[str, str]
     codesign_shim_path: Path | None = None
+    meson_cross_arm64: Path | None = None
+    meson_cross_x64: Path | None = None
 
 
 def _prepare_clang_resource_dir(
@@ -56,12 +92,12 @@ def _prepare_clang_resource_dir(
 ) -> Path | None:
     """Build a runner-local Clang resource dir linking staged libclang_rt.osx.a.
 
-    Allows `clang-18 -target <arch>-apple-macos<ver>` to satisfy its automatic
+    Allows `clang -target <arch>-apple-macos<ver>` to satisfy its automatic
     `<resource-dir>/lib/darwin/libclang_rt.osx.a` lookup without modifying system dirs.
     """
     if clang_rt_path is None or not clang_rt_path.is_file():
         return None
-    clang_exe = which_linux_tool("clang-18") or which_linux_tool("clang")
+    clang_exe = find_llvm_tool("clang")
     if not clang_exe:
         return None
     try:
@@ -100,16 +136,22 @@ def _render_clang_wrapper(
     cxx_include_dir: Path | None,
     clang_include_dir: Path | None,
     clang_resource_dir: Path | None,
+    brew_sysroot_dir: Path | None = None,
 ) -> str:
     compiler_var = "MACOS_CROSS_CLANGXX" if is_cxx else "MACOS_CROSS_CLANG"
-    default_compiler = "clang++-18" if is_cxx else "clang-18"
+    compiler_stem = "clang++" if is_cxx else "clang"
     q = shlex.quote
 
     lines = [
         "#!/usr/bin/env bash",
         "set -euo pipefail",
         *_WSL_PATH_SANITIZE_LINES,
-        f'COMPILER="${{{compiler_var}:-{default_compiler}}}"',
+        *_LLVM_PROBE_FUNC_LINES,
+        f'if [ -n "${{{compiler_var}:-}}" ]; then',
+        f'  COMPILER="${{{compiler_var}}}"',
+        "else",
+        f'  COMPILER="$(_mc_find_llvm {compiler_stem})"',
+        "fi",
         f"DEFAULT_SDK={q(str(sdk_path))}",
         'SDK="${MACOSX_SDKROOT:-$DEFAULT_SDK}"',
         f"DEFAULT_DEPLOY={q(deployment_target)}",
@@ -120,7 +162,8 @@ def _render_clang_wrapper(
         f"CXX_INC={q(str(cxx_include_dir) if (is_cxx and cxx_include_dir) else '')}",
         f"CLANG_INC={q(str(clang_include_dir) if clang_include_dir else '')}",
         f"CLANG_RES_DIR={q(str(clang_resource_dir) if clang_resource_dir else '')}",
-        'LLVM_BIN_DIR="/usr/lib/llvm-18/bin"',
+        f"BREW_SYSROOT={q(str(brew_sysroot_dir) if brew_sysroot_dir else '')}",
+        'LLVM_BIN_DIR="$(_mc_find_llvm_bin_dir)"',
         "",
         '_PROG_NAME=""',
         "_NEXT_IS_PROG=0",
@@ -140,14 +183,14 @@ def _render_clang_wrapper(
         'if [ -n "$_PROG_NAME" ]; then',
         '  _MAPPED=""',
         '  case "$_PROG_NAME" in',
-        '    strip) _MAPPED="$(command -v llvm-strip-18 2>/dev/null || command -v llvm-strip 2>/dev/null || true)" ;;',
-        '    dsymutil) _MAPPED="$(command -v dsymutil-18 2>/dev/null || command -v dsymutil 2>/dev/null || true)" ;;',
-        '    ar) _MAPPED="$(command -v llvm-ar-18 2>/dev/null || command -v llvm-ar 2>/dev/null || true)" ;;',
-        '    ranlib) _MAPPED="$(command -v llvm-ranlib-18 2>/dev/null || command -v llvm-ranlib 2>/dev/null || true)" ;;',
-        '    lipo) _MAPPED="$(command -v llvm-lipo-18 2>/dev/null || command -v llvm-lipo 2>/dev/null || true)" ;;',
-        '    install_name_tool) _MAPPED="$(command -v llvm-install-name-tool-18 2>/dev/null || command -v llvm-install-name-tool 2>/dev/null || true)" ;;',
+        '    strip) _MAPPED="$(_mc_find_llvm llvm-strip)" ;;',
+        '    dsymutil) _MAPPED="$(_mc_find_llvm dsymutil)" ;;',
+        '    ar) _MAPPED="$(_mc_find_llvm llvm-ar)" ;;',
+        '    ranlib) _MAPPED="$(_mc_find_llvm llvm-ranlib)" ;;',
+        '    lipo) _MAPPED="$(_mc_find_llvm llvm-lipo)" ;;',
+        '    install_name_tool) _MAPPED="$(_mc_find_llvm llvm-install-name-tool)" ;;',
         "  esac",
-        '  if [ -n "$_MAPPED" ]; then',
+        '  if [ -n "$_MAPPED" ] && command -v "$_MAPPED" >/dev/null 2>&1; then',
         '    printf \'%s\\n\' "$_MAPPED"',
         "    exit 0",
         "  fi",
@@ -205,18 +248,24 @@ def _render_clang_wrapper(
         'if [ -n "$CLANG_INC" ] && [ -d "$CLANG_INC" ]; then',
         '  COMMON_ARGS+=("-idirafter" "$CLANG_INC")',
         "fi",
+        'if [ -n "$BREW_SYSROOT" ] && [ -d "$BREW_SYSROOT/include" ]; then',
+        '  COMMON_ARGS+=("-isystem" "$BREW_SYSROOT/include")',
+        "fi",
         "",
         'if [ "$IS_COMPILE_ONLY" -eq 1 ]; then',
         '  exec "$COMPILER" "${COMMON_ARGS[@]}" "$@"',
         "fi",
         "",
         'LINK_ARGS=("-fuse-ld=lld")',
-        'if [ -d "$LLVM_BIN_DIR" ]; then',
+        'if [ -n "$LLVM_BIN_DIR" ] && [ -d "$LLVM_BIN_DIR" ]; then',
         '  LINK_ARGS+=("-B$LLVM_BIN_DIR")',
         "fi",
         'LINK_ARGS+=("-F$SDK/System/Library/Frameworks" "-L$SDK/usr/lib")',
         'if [ -n "$SWIFT_LIB" ] && [ -d "$SWIFT_LIB" ]; then',
         '  LINK_ARGS+=("-L$SWIFT_LIB")',
+        "fi",
+        'if [ -n "$BREW_SYSROOT" ] && [ -d "$BREW_SYSROOT/lib" ]; then',
+        '  LINK_ARGS+=("-L$BREW_SYSROOT/lib")',
         "fi",
         "",
         "TAIL_ARGS=()",
@@ -235,27 +284,41 @@ def _render_ld64_wrapper(
     sdk_path: Path,
     swift_macosx_dir: Path | None,
     clang_rt_path: Path | None,
+    brew_sysroot_arm64: Path | None = None,
+    brew_sysroot_x64: Path | None = None,
 ) -> str:
     q = shlex.quote
     lines = [
         "#!/usr/bin/env bash",
         "set -euo pipefail",
         *_WSL_PATH_SANITIZE_LINES,
-        'LINKER="${MACOS_CROSS_LD64:-ld64.lld-18}"',
-        'if ! command -v "$LINKER" >/dev/null 2>&1; then',
-        '  LINKER="ld64.lld"',
+        *_LLVM_PROBE_FUNC_LINES,
+        'if [ -n "${MACOS_CROSS_LD64:-}" ]; then',
+        '  LINKER="${MACOS_CROSS_LD64}"',
+        "else",
+        '  LINKER="$(_mc_find_llvm ld64.lld)"',
         "fi",
         f"DEFAULT_SDK={q(str(sdk_path))}",
         'SDK="${MACOSX_SDKROOT:-$DEFAULT_SDK}"',
         f"SWIFT_LIB={q(str(swift_macosx_dir) if swift_macosx_dir else '')}",
         f"DEFAULT_CLANG_RT={q(str(clang_rt_path) if clang_rt_path else '')}",
         'CLANG_RT="${APPLE_CLANG_RT_OSX:-$DEFAULT_CLANG_RT}"',
+        f"BREW_ARM64={q(str(brew_sysroot_arm64) if brew_sysroot_arm64 else '')}",
+        f"BREW_X64={q(str(brew_sysroot_x64) if brew_sysroot_x64 else '')}",
         "",
         "HAS_SYSROOT=0",
+        'TARGET_ARCH=""',
+        "_NEXT_ARCH=0",
         'for arg in "$@"; do',
-        '  if [ "$arg" = "-syslibroot" ]; then',
-        "    HAS_SYSROOT=1",
+        '  if [ "$_NEXT_ARCH" -eq 1 ]; then',
+        '    TARGET_ARCH="$arg"',
+        "    _NEXT_ARCH=0",
+        "    continue",
         "  fi",
+        '  case "$arg" in',
+        "    -syslibroot) HAS_SYSROOT=1 ;;",
+        "    -arch) _NEXT_ARCH=1 ;;",
+        "  esac",
         "done",
         "",
         "EXTRA_ARGS=()",
@@ -265,6 +328,11 @@ def _render_ld64_wrapper(
         'EXTRA_ARGS+=("-F$SDK/System/Library/Frameworks" "-L$SDK/usr/lib")',
         'if [ -n "$SWIFT_LIB" ] && [ -d "$SWIFT_LIB" ]; then',
         '  EXTRA_ARGS+=("-L$SWIFT_LIB")',
+        "fi",
+        'if [ "$TARGET_ARCH" = "x86_64" ] && [ -n "$BREW_X64" ] && [ -d "$BREW_X64/lib" ]; then',
+        '  EXTRA_ARGS+=("-L$BREW_X64/lib")',
+        'elif [ -n "$BREW_ARM64" ] && [ -d "$BREW_ARM64/lib" ]; then',
+        '  EXTRA_ARGS+=("-L$BREW_ARM64/lib")',
         "fi",
         "",
         "TAIL_ARGS=()",
@@ -279,24 +347,24 @@ def _render_ld64_wrapper(
 
 
 def _create_go_helper_bin(work_dir: Path) -> Path:
-    """Create a Go-private helper dir exposing `strip -> llvm-strip-18` for Mach-O Go CGO builds."""
+    """Create a Go-private helper dir exposing `strip -> llvm-strip` (21->18) for Go CGO."""
     go_bin_dir = work_dir / "go-bin"
     go_bin_dir.mkdir(parents=True, exist_ok=True)
-    resolved_strip = (
-        which_linux_tool("llvm-strip-18")
-        or which_linux_tool("llvm-strip")
-        or "llvm-strip-18"
-    )
+    resolved_strip = find_llvm_tool("llvm-strip") or "llvm-strip-18"
     strip_wrapper = go_bin_dir / "strip"
     strip_wrapper.write_text(
         "\n".join(
             [
                 "#!/usr/bin/env bash",
                 "set -euo pipefail",
+                *_LLVM_PROBE_FUNC_LINES,
                 f"DEFAULT_STRIP={shlex.quote(resolved_strip)}",
-                'STRIP_BIN="${MACOS_CROSS_LLVM_STRIP:-$DEFAULT_STRIP}"',
-                'if ! command -v "$STRIP_BIN" >/dev/null 2>&1; then',
-                '  STRIP_BIN="llvm-strip-18"',
+                'if [ -n "${MACOS_CROSS_LLVM_STRIP:-}" ]; then',
+                '  STRIP_BIN="${MACOS_CROSS_LLVM_STRIP}"',
+                'elif command -v "$DEFAULT_STRIP" >/dev/null 2>&1; then',
+                '  STRIP_BIN="$DEFAULT_STRIP"',
+                "else",
+                '  STRIP_BIN="$(_mc_find_llvm llvm-strip)"',
                 "fi",
                 'exec "$STRIP_BIN" "$@"',
                 "",
@@ -422,28 +490,27 @@ def _render_cmake_toolchain(
     cxx_wrapper: Path,
     sdk_path: Path,
     deployment_target: str,
+    brew_sysroot_dir: Path | None = None,
 ) -> str:
-    llvm_ar = which_linux_tool("llvm-ar-18") or which_linux_tool("llvm-ar") or "llvm-ar-18"
-    llvm_ranlib = (
-        which_linux_tool("llvm-ranlib-18")
-        or which_linux_tool("llvm-ranlib")
-        or "llvm-ranlib-18"
-    )
-    llvm_strip = (
-        which_linux_tool("llvm-strip-18")
-        or which_linux_tool("llvm-strip")
-        or "llvm-strip-18"
-    )
+    llvm_ar = find_llvm_tool("llvm-ar") or "llvm-ar-18"
+    llvm_ranlib = find_llvm_tool("llvm-ranlib") or "llvm-ranlib-18"
+    llvm_strip = find_llvm_tool("llvm-strip") or "llvm-strip-18"
     llvm_install_name_tool = (
-        which_linux_tool("llvm-install-name-tool-18")
-        or which_linux_tool("llvm-install-name-tool")
-        or "llvm-install-name-tool-18"
+        find_llvm_tool("llvm-install-name-tool") or "llvm-install-name-tool-18"
     )
     triple = f"{arch}-apple-darwin"
 
     def _cmake_path(val: str | Path) -> str:
         return str(val).replace("\\", "/")
 
+    find_roots = [_cmake_path(sdk_path)]
+    extra_lines: list[str] = []
+    if brew_sysroot_dir is not None:
+        brew_posix = _cmake_path(brew_sysroot_dir)
+        find_roots.append(brew_posix)
+        extra_lines.append(f'list(APPEND CMAKE_PREFIX_PATH "{brew_posix}")')
+
+    roots_str = " ".join(f'"{r}"' for r in find_roots)
     return "\n".join(
         [
             f"# Auto-generated CMake toolchain file for macOS ({arch})",
@@ -467,11 +534,76 @@ def _render_cmake_toolchain(
             f'set(CMAKE_STRIP "{_cmake_path(llvm_strip)}" CACHE FILEPATH "" FORCE)',
             f'set(CMAKE_INSTALL_NAME_TOOL "{_cmake_path(llvm_install_name_tool)}" CACHE FILEPATH "" FORCE)',
             "",
-            f'set(CMAKE_FIND_ROOT_PATH "{_cmake_path(sdk_path)}")',
+            f"set(CMAKE_FIND_ROOT_PATH {roots_str})",
+            *extra_lines,
             "set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)",
             "set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)",
             "set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)",
             "set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)",
+            "",
+        ]
+    )
+
+
+def _render_meson_cross_file(
+    *,
+    arch: str,
+    cc_wrapper: Path,
+    cxx_wrapper: Path,
+    sdk_path: Path,
+    brew_sysroot_dir: Path | None = None,
+) -> str:
+    llvm_ar = find_llvm_tool("llvm-ar") or "llvm-ar-18"
+    llvm_strip = find_llvm_tool("llvm-strip") or "llvm-strip-18"
+    pkgconfig = which_linux_tool("pkg-config") or "pkg-config"
+    cpu_family = "aarch64" if arch == "arm64" else "x86_64"
+    cpu = "arm64" if arch == "arm64" else "x86_64"
+
+    def _ini_str(val: str | Path) -> str:
+        escaped = str(val).replace("\\", "/").replace("'", "\\'")
+        return f"'{escaped}'"
+
+    prop_lines = [
+        "needs_exe_wrapper = true",
+    ]
+    if brew_sysroot_dir is not None:
+        # Omit sys_root when brew_sysroot_dir is active so Meson does not pass
+        # PKG_CONFIG_SYSROOT_DIR=<sdk_path> and double-prefix relocated .pc paths.
+        pc_dirs = [
+            str(d).replace("\\", "/")
+            for d in (
+                brew_sysroot_dir / "lib" / "pkgconfig",
+                brew_sysroot_dir / "share" / "pkgconfig",
+            )
+            if d.is_dir()
+        ]
+        if not pc_dirs:
+            pc_dirs = [str(brew_sysroot_dir / "lib" / "pkgconfig").replace("\\", "/")]
+        prop_lines.append(f"pkg_config_libdir = {_ini_str(':'.join(pc_dirs))}")
+        prop_lines.append(f"cmake_prefix_path = [{_ini_str(brew_sysroot_dir)}]")
+    else:
+        prop_lines.append(f"sys_root = {_ini_str(sdk_path)}")
+
+    return "\n".join(
+        [
+            f"# Auto-generated Meson cross file for macOS ({arch})",
+            "[binaries]",
+            f"c = {_ini_str(cc_wrapper)}",
+            f"cpp = {_ini_str(cxx_wrapper)}",
+            f"objc = {_ini_str(cc_wrapper)}",
+            f"objcpp = {_ini_str(cxx_wrapper)}",
+            f"ar = {_ini_str(llvm_ar)}",
+            f"strip = {_ini_str(llvm_strip)}",
+            f"pkgconfig = {_ini_str(pkgconfig)}",
+            "",
+            "[properties]",
+            *prop_lines,
+            "",
+            "[host_machine]",
+            "system = 'darwin'",
+            f"cpu_family = '{cpu_family}'",
+            f"cpu = '{cpu}'",
+            "endian = 'little'",
             "",
         ]
     )
@@ -505,23 +637,23 @@ def _render_codesign_shim_wrapper() -> str:
 
 
 def _create_llvm_tool_symlinks(bin_dir: Path) -> None:
-    """Ensure unversioned LLVM 18 tool names (ld64.lld, llvm-lipo, etc.) exist in bin_dir."""
+    """Ensure unversioned LLVM tool names (ld64.lld, llvm-lipo, etc.) exist in bin_dir."""
     if os.name == "nt":
         return
-    tool_pairs = (
-        ("ld64.lld", "ld64.lld-18"),
-        ("llvm-ar", "llvm-ar-18"),
-        ("llvm-ranlib", "llvm-ranlib-18"),
-        ("llvm-strip", "llvm-strip-18"),
-        ("llvm-lipo", "llvm-lipo-18"),
-        ("llvm-install-name-tool", "llvm-install-name-tool-18"),
-        ("dsymutil", "dsymutil-18"),
+    stems = (
+        "ld64.lld",
+        "llvm-ar",
+        "llvm-ranlib",
+        "llvm-strip",
+        "llvm-lipo",
+        "llvm-install-name-tool",
+        "dsymutil",
     )
-    for alias, versioned in tool_pairs:
-        target = which_linux_tool(versioned)
+    for stem in stems:
+        target = find_llvm_tool(stem)
         if not target:
             continue
-        link_path = bin_dir / alias
+        link_path = bin_dir / stem
         if not link_path.exists() and not link_path.is_symlink():
             os.symlink(target, link_path)
 
@@ -536,8 +668,10 @@ def export_toolchain_env(
     write_github_files: bool = True,
     install_codesign_shim: bool = True,
     nsh_detected: bool = False,
+    brew_sysroot_arm64: Path | None = None,
+    brew_sysroot_x64: Path | None = None,
 ) -> ExportedToolchain:
-    """Create wrapper scripts, CMake toolchains, and export all env vars to GITHUB_ENV/PATH."""
+    """Create wrapper scripts, CMake/Meson toolchains, and export all env vars to GITHUB_ENV/PATH."""
     bin_dir = work_dir / "bin"
     toolchains_dir = work_dir / "toolchains"
     bin_dir.mkdir(parents=True, exist_ok=True)
@@ -547,11 +681,11 @@ def export_toolchain_env(
     clang_res_dir = _prepare_clang_resource_dir(work_dir, staged.clang_rt_path)
 
     wrappers: dict[str, Path] = {}
-    for label, arch, is_cxx in (
-        ("macos-arm64-clang", "arm64", False),
-        ("macos-arm64-clang++", "arm64", True),
-        ("macos-x64-clang", "x86_64", False),
-        ("macos-x64-clang++", "x86_64", True),
+    for label, arch, is_cxx, brew_dir in (
+        ("macos-arm64-clang", "arm64", False, brew_sysroot_arm64),
+        ("macos-arm64-clang++", "arm64", True, brew_sysroot_arm64),
+        ("macos-x64-clang", "x86_64", False, brew_sysroot_x64),
+        ("macos-x64-clang++", "x86_64", True, brew_sysroot_x64),
     ):
         script_path = bin_dir / label
         content = _render_clang_wrapper(
@@ -564,6 +698,7 @@ def export_toolchain_env(
             cxx_include_dir=staged.cxx_include_dir,
             clang_include_dir=staged.clang_include_dir,
             clang_resource_dir=clang_res_dir,
+            brew_sysroot_dir=brew_dir,
         )
         script_path.write_text(content, encoding="utf-8", newline="\n")
         wrappers[label] = script_path
@@ -574,6 +709,8 @@ def export_toolchain_env(
             sdk_path=staged.sdk_path,
             swift_macosx_dir=staged.swift_macosx_dir,
             clang_rt_path=staged.clang_rt_path,
+            brew_sysroot_arm64=brew_sysroot_arm64,
+            brew_sysroot_x64=brew_sysroot_x64,
         ),
         encoding="utf-8",
         newline="\n",
@@ -634,6 +771,7 @@ def export_toolchain_env(
             cxx_wrapper=wrappers["macos-arm64-clang++"],
             sdk_path=staged.sdk_path,
             deployment_target=deployment_target,
+            brew_sysroot_dir=brew_sysroot_arm64,
         ),
         encoding="utf-8",
         newline="\n",
@@ -647,6 +785,33 @@ def export_toolchain_env(
             cxx_wrapper=wrappers["macos-x64-clang++"],
             sdk_path=staged.sdk_path,
             deployment_target=deployment_target,
+            brew_sysroot_dir=brew_sysroot_x64,
+        ),
+        encoding="utf-8",
+        newline="\n",
+    )
+
+    meson_arm64 = toolchains_dir / "macos-arm64.meson.ini"
+    meson_arm64.write_text(
+        _render_meson_cross_file(
+            arch="arm64",
+            cc_wrapper=wrappers["macos-arm64-clang"],
+            cxx_wrapper=wrappers["macos-arm64-clang++"],
+            sdk_path=staged.sdk_path,
+            brew_sysroot_dir=brew_sysroot_arm64,
+        ),
+        encoding="utf-8",
+        newline="\n",
+    )
+
+    meson_x64 = toolchains_dir / "macos-x86_64.meson.ini"
+    meson_x64.write_text(
+        _render_meson_cross_file(
+            arch="x86_64",
+            cc_wrapper=wrappers["macos-x64-clang"],
+            cxx_wrapper=wrappers["macos-x64-clang++"],
+            sdk_path=staged.sdk_path,
+            brew_sysroot_dir=brew_sysroot_x64,
         ),
         encoding="utf-8",
         newline="\n",
@@ -683,7 +848,7 @@ def export_toolchain_env(
         f"-isysroot {staged.sdk_path} -iframework {frameworks_dir}"
     )
 
-    llvm_ar = which_linux_tool("llvm-ar-18") or which_linux_tool("llvm-ar") or "llvm-ar-18"
+    llvm_ar = find_llvm_tool("llvm-ar") or "llvm-ar-18"
 
     zig_sdk_parts = [
         f"-isysroot {staged.sdk_path}",
@@ -701,6 +866,8 @@ def export_toolchain_env(
         "APPLE_CLANG_RT_OSX": str(staged.clang_rt_path) if staged.clang_rt_path else "",
         "CMAKE_TOOLCHAIN_MACOS_ARM64": str(cmake_arm64),
         "CMAKE_TOOLCHAIN_MACOS_X86_64": str(cmake_x64),
+        "MESON_CROSS_MACOS_ARM64": str(meson_arm64),
+        "MESON_CROSS_MACOS_X86_64": str(meson_x64),
         "CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER": str(wrappers["macos-arm64-clang"]),
         "CARGO_TARGET_X86_64_APPLE_DARWIN_LINKER": str(wrappers["macos-x64-clang"]),
         "CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS": rustflags,
@@ -721,6 +888,9 @@ def export_toolchain_env(
         "PYO3_CROSS_MACOS_SDKROOT": str(staged.sdk_path),
         "ARCHFLAGS_MACOS_ARM64": "-arch arm64",
         "ARCHFLAGS_MACOS_X86_64": "-arch x86_64",
+        "_PYTHON_HOST_PLATFORM": f"macosx-{deployment_target}-arm64",
+        "_PYTHON_HOST_PLATFORM_ARM64": f"macosx-{deployment_target}-arm64",
+        "_PYTHON_HOST_PLATFORM_X86_64": f"macosx-{deployment_target}-x86_64",
     }
     if nsh_detected:
         env_vars["MACOS_CROSS_NSH_DETECTED"] = "true"
@@ -733,6 +903,32 @@ def export_toolchain_env(
         env_vars["IPHONEOS_SDKROOT"] = str(staged.iphoneos_sdk_path)
     if staged.iphonesimulator_sdk_path:
         env_vars["IPHONESIMULATOR_SDKROOT"] = str(staged.iphonesimulator_sdk_path)
+
+    if brew_sysroot_arm64 is not None:
+        pc_arm64 = ":".join(
+            str(d)
+            for d in (
+                brew_sysroot_arm64 / "lib" / "pkgconfig",
+                brew_sysroot_arm64 / "share" / "pkgconfig",
+            )
+            if d.is_dir()
+        ) or str(brew_sysroot_arm64 / "lib" / "pkgconfig")
+        env_vars["BREW_SYSROOT_ARM64"] = str(brew_sysroot_arm64)
+        env_vars["PKG_CONFIG_SYSROOT_DIR_ARM64"] = str(brew_sysroot_arm64)
+        env_vars["PKG_CONFIG_LIBDIR_ARM64"] = pc_arm64
+        env_vars["PKG_CONFIG_PATH"] = pc_arm64
+    if brew_sysroot_x64 is not None:
+        pc_x64 = ":".join(
+            str(d)
+            for d in (
+                brew_sysroot_x64 / "lib" / "pkgconfig",
+                brew_sysroot_x64 / "share" / "pkgconfig",
+            )
+            if d.is_dir()
+        ) or str(brew_sysroot_x64 / "lib" / "pkgconfig")
+        env_vars["BREW_SYSROOT_X86_64"] = str(brew_sysroot_x64)
+        env_vars["PKG_CONFIG_SYSROOT_DIR_X86_64"] = str(brew_sysroot_x64)
+        env_vars["PKG_CONFIG_LIBDIR_X86_64"] = pc_x64
 
     if write_github_files:
         for key, val in env_vars.items():
@@ -756,4 +952,6 @@ def export_toolchain_env(
         wrappers=wrappers,
         env_vars=env_vars,
         codesign_shim_path=codesign_shim_path,
+        meson_cross_arm64=meson_arm64,
+        meson_cross_x64=meson_x64,
     )

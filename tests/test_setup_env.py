@@ -15,7 +15,7 @@ _REPO_ROOT = str(Path(__file__).resolve().parent.parent)
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-from src.common import get_host_arch, get_input
+from src.common import find_llvm_tool, get_host_arch, get_input
 from src.export_env import export_toolchain_env
 from src.fetch_apple_clt import SDKStageResult
 from src.setup_tools import (
@@ -118,7 +118,8 @@ def test_export_toolchain_env_wrappers_cmake_cargo_go(
         assert exported.wrappers[name].is_file()
 
     arm64_clang_text = exported.wrappers["macos-arm64-clang"].read_text(encoding="utf-8")
-    assert "clang-18" in arm64_clang_text
+    assert "_mc_find_llvm clang" in arm64_clang_text
+    assert "for _v in 21 20 19 18" in arm64_clang_text
     assert "-fuse-ld=lld" in arm64_clang_text
     assert "-isysroot" in arm64_clang_text
     assert "System/Library/Frameworks" in arm64_clang_text
@@ -126,8 +127,20 @@ def test_export_toolchain_env_wrappers_cmake_cargo_go(
     assert str(staged.clang_rt_path) in arm64_clang_text
     assert 'TAIL_ARGS+=("-x" "none" "$CLANG_RT")' in arm64_clang_text
     assert "--print-prog-name" in arm64_clang_text
-    assert "llvm-strip-18" in arm64_clang_text
-    assert "dsymutil-18" in arm64_clang_text
+    assert "_mc_find_llvm llvm-strip" in arm64_clang_text
+    assert "_mc_find_llvm dsymutil" in arm64_clang_text
+
+    assert exported.meson_cross_arm64 is not None and exported.meson_cross_arm64.is_file()
+    assert exported.meson_cross_x64 is not None and exported.meson_cross_x64.is_file()
+    meson_arm64_text = exported.meson_cross_arm64.read_text(encoding="utf-8")
+    assert "[binaries]" in meson_arm64_text
+    assert "system = 'darwin'" in meson_arm64_text
+    assert "cpu_family = 'aarch64'" in meson_arm64_text
+    assert "cpu = 'arm64'" in meson_arm64_text
+    assert "endian = 'little'" in meson_arm64_text
+    meson_x64_text = exported.meson_cross_x64.read_text(encoding="utf-8")
+    assert "cpu_family = 'x86_64'" in meson_x64_text
+    assert "cpu = 'x86_64'" in meson_x64_text
 
     go_bin_dir = work_dir / "go-bin"
     go_strip = go_bin_dir / "strip"
@@ -171,6 +184,11 @@ def test_export_toolchain_env_wrappers_cmake_cargo_go(
         "IPHONESIMULATOR_SDKROOT=",
         "CMAKE_TOOLCHAIN_MACOS_ARM64=",
         "CMAKE_TOOLCHAIN_MACOS_X86_64=",
+        "MESON_CROSS_MACOS_ARM64=",
+        "MESON_CROSS_MACOS_X86_64=",
+        "_PYTHON_HOST_PLATFORM=macosx-13.0-arm64",
+        "_PYTHON_HOST_PLATFORM_ARM64=macosx-13.0-arm64",
+        "_PYTHON_HOST_PLATFORM_X86_64=macosx-13.0-x86_64",
         "CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER=",
         "CARGO_TARGET_X86_64_APPLE_DARWIN_LINKER=",
         "CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS=",
@@ -592,3 +610,36 @@ def test_go_wrapper_injects_ldflags_w_preserving_user_flags(tmp_path: Path) -> N
     ]
     # 4. Non-build subcommand (`version`) passes through untouched
     assert _run_go("version") == ["version"]
+
+
+def test_find_llvm_tool_descending_21_to_18_and_skips_swift_bundled_lld(tmp_path: Path) -> None:
+    import os
+
+    swift_bin = tmp_path / "swift-6.0.3" / "usr" / "bin"
+    llvm_bin = tmp_path / "usr_bin"
+    swift_bin.mkdir(parents=True)
+    llvm_bin.mkdir(parents=True)
+
+    # Swift bundled unversioned ld64.lld at front of PATH must NOT win over real LLVM ld64.lld
+    swift_lld = swift_bin / "ld64.lld"
+    real_lld_18 = llvm_bin / "ld64.lld-18"
+    real_lld_21 = llvm_bin / "ld64.lld-21"
+    for p in (swift_lld, real_lld_18, real_lld_21):
+        p.write_text("#!/bin/sh\n", encoding="utf-8")
+        if os.name != "nt":
+            p.chmod(0o755)
+
+    combined_path = os.pathsep.join([str(swift_bin), str(llvm_bin)])
+    # Prefers 21 over 18 and over Swift's bundled unversioned ld64.lld
+    assert find_llvm_tool("ld64.lld", path=combined_path, is_wsl=False) == str(real_lld_21)
+
+    real_lld_21.unlink()
+    assert find_llvm_tool("ld64.lld", path=combined_path, is_wsl=False) == str(real_lld_18)
+
+    # Even unversioned non-Swift ld64.lld beats Swift-bundled ld64.lld
+    real_lld_18.unlink()
+    real_lld_unver = llvm_bin / "ld64.lld"
+    real_lld_unver.write_text("#!/bin/sh\n", encoding="utf-8")
+    if os.name != "nt":
+        real_lld_unver.chmod(0o755)
+    assert find_llvm_tool("ld64.lld", path=combined_path, is_wsl=False) == str(real_lld_unver)

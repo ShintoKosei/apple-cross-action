@@ -224,3 +224,44 @@ def test_wsl_path_sanitization_and_skips_windows_lld_exe(tmp_path: Path):
     found = ldw.find_ld64_lld(env=env)
     assert Path(found) == native_lld
     assert not found.lower().endswith(".exe")
+
+
+def test_ld64_descending_llvm_probe_avoids_swift_lld_and_adds_sdk_swift_lib(tmp_path: Path):
+    swift_dir = tmp_path / "swift-usr-bin"
+    swift_dir.mkdir()
+    for name in ("swift", "ld64.lld"):
+        p = swift_dir / name
+        p.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        if ldw.os.name != "nt":
+            p.chmod(0o755)
+
+    llvm_bin = tmp_path / "llvm-bin"
+    llvm_bin.mkdir()
+    for name in ("ld64.lld-18", "ld64.lld-21"):
+        p = llvm_bin / name
+        p.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        if ldw.os.name != "nt":
+            p.chmod(0o755)
+
+    sep = ";" if ldw.os.name == "nt" else ":"
+    found = ldw.find_ld64_lld(env={"PATH": sep.join([str(swift_dir), str(llvm_bin)])})
+    assert Path(found) == llvm_bin / "ld64.lld-21"
+
+    # Probe invocation (--version) must not inject library search flags.
+    env = _make_fake_sdk_env(tmp_path)
+    (Path(env["MACOSX_SDKROOT"]) / "usr" / "lib" / "swift").mkdir(parents=True, exist_ok=True)
+    probe_args, probe_ctx = ldw.build_linker_args(["--version"], env=env)
+    try:
+        assert probe_args == ["--version"]
+    finally:
+        probe_ctx.cleanup()
+
+    # Normal link appends -L<sdkroot>/usr/lib/swift and infers -platform_version from legacy -macos_version_min.
+    link_args, link_ctx = ldw.build_linker_args(
+        ["-arch", "arm64", "-macos_version_min", "14.0", "main.o"], env=env
+    )
+    try:
+        assert f"-L{Path(env['MACOSX_SDKROOT']) / 'usr' / 'lib' / 'swift'}" in link_args
+        assert "-platform_version" in link_args
+    finally:
+        link_ctx.cleanup()

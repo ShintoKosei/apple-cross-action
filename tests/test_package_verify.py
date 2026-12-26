@@ -594,3 +594,278 @@ def test_nsh_min_macos_version_safeguard_and_explicit_preservation(tmp_path: Pat
     )
     plist_exp = plistlib.loads((out_explicit / "NshExplicitApp.app" / "Contents" / "Info.plist").read_bytes())
     assert plist_exp["LSMinimumSystemVersion"] == "15.0"
+
+
+def _build_macho64_with_filetype(filetype: int, cputype: int = va.CPU_TYPE_ARM64) -> bytes:
+    cmds = bytearray()
+    minos = (13 << 16) | (0 << 8) | 0
+    sdk = (15 << 16) | (2 << 8) | 0
+    cmds.extend(struct.pack("<IIIIII", va.LC_BUILD_VERSION, 24, va.PLATFORM_MACOS, minos, sdk, 0))
+    cs_blob = b"\xfa\xde\x0c\xc0" + b"\x00" * 60
+    cs_offset = 32 + len(cmds) + 16
+    cmds.extend(struct.pack("<IIII", va.LC_CODE_SIGNATURE, 16, cs_offset, len(cs_blob)))
+    header = struct.pack("<IIIIIIII", va.MH_MAGIC_64, cputype, 0, filetype, 2, len(cmds), 0, 0)
+    return header + bytes(cmds) + cs_blob
+
+
+def test_plugin_and_framework_bundles_accept_mh_bundle_and_mh_dylib(tmp_path: Path, monkeypatch):
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.delenv("GITHUB_ENV", raising=False)
+    monkeypatch.setattr(pkg, "sign_app_bundle", lambda app_bundle, cfg, work_dir: [app_bundle])
+
+    vst_bin = tmp_path / "MySynth"
+    vst_bin.write_bytes(_build_macho64_with_filetype(va.MH_BUNDLE))
+    fw_bin = tmp_path / "MySDK"
+    fw_bin.write_bytes(_build_macho64_with_filetype(va.MH_DYLIB))
+
+    # Verify verify_macho accepts MH_BUNDLE and MH_DYLIB explicitly.
+    res_bundle = va.verify_macho(vst_bin, allowed_filetypes=[va.MH_BUNDLE])
+    assert res_bundle.slices[0].filetype == va.MH_BUNDLE
+    res_dylib = va.verify_macho(fw_bin, allowed_filetypes=[va.MH_DYLIB])
+    assert res_dylib.slices[0].filetype == va.MH_DYLIB
+    with pytest.raises(va.VerificationError, match="filetype mismatch"):
+        va.verify_macho(vst_bin, allowed_filetypes=[va.MH_EXECUTE])
+
+    # Package as .vst3 plugin bundle (CFBundlePackageType == BNDL).
+    out_vst = tmp_path / "out-vst"
+    vst_outputs = pkg.package_macos(
+        app_name="MySynth",
+        bundle_id="com.example.mysynth",
+        bundle_type="plugin",
+        bundle_extension=".vst3",
+        arm64_binary=str(vst_bin),
+        strip_symbols=False,
+        build_dmg=False,
+        output_dir=out_vst,
+    )
+    vst_bundle = Path(vst_outputs["app-path"])
+    assert vst_bundle.name == "MySynth.vst3"
+    assert (vst_bundle / "Contents" / "PkgInfo").read_bytes() == b"BNDL????"
+    vst_plist = plistlib.loads((vst_bundle / "Contents" / "Info.plist").read_bytes())
+    assert vst_plist["CFBundlePackageType"] == "BNDL"
+
+    # Package as .framework bundle (CFBundlePackageType == FMWK).
+    out_fw = tmp_path / "out-fw"
+    fw_outputs = pkg.package_macos(
+        app_name="MySDK",
+        bundle_id="com.example.mysdk",
+        bundle_type="framework",
+        arm64_binary=str(fw_bin),
+        strip_symbols=False,
+        build_dmg=False,
+        output_dir=out_fw,
+    )
+    fw_bundle = Path(fw_outputs["app-path"])
+    assert fw_bundle.name == "MySDK.framework"
+    fw_plist = plistlib.loads((fw_bundle / "Versions" / "A" / "Resources" / "Info.plist").read_bytes())
+    assert fw_plist["CFBundlePackageType"] == "FMWK"
+
+
+def test_unity_mono_normalization_and_nested_plugin_signing_order(tmp_path: Path):
+    exe_macho = _build_macho64_with_filetype(va.MH_EXECUTE)
+    dylib_macho = _build_macho64_with_filetype(va.MH_DYLIB)
+    bundle_macho = _build_macho64_with_filetype(va.MH_BUNDLE)
+
+    app = tmp_path / "UnityGame.app"
+    (app / "Contents" / "MacOS").mkdir(parents=True)
+    (app / "Contents" / "Info.plist").write_bytes(
+        pkg.build_info_plist(app_name="UnityGame", bundle_id="com.example.unity", version="1.0.0")
+    )
+    main_exe = app / "Contents" / "MacOS" / "UnityGame"
+    main_exe.write_bytes(exe_macho)
+    if os.name != "nt":
+        main_exe.chmod(0o644)
+
+    # Unity MonoBleedingEdge nested dylib + PlugIns audio bundle + .vst3
+    mono_dylib = app / "Contents" / "Frameworks" / "MonoBleedingEdge" / "libmonobdwgc-2.0.dylib"
+    mono_dylib.parent.mkdir(parents=True)
+    mono_dylib.write_bytes(dylib_macho)
+
+    audio_bundle = app / "Contents" / "PlugIns" / "AudioPlugin.bundle"
+    (audio_bundle / "Contents" / "MacOS").mkdir(parents=True)
+    (audio_bundle / "Contents" / "Info.plist").write_bytes(
+        pkg.build_info_plist(app_name="AudioPlugin", bundle_id="com.example.audio", version="1.0.0", package_type="BNDL")
+    )
+    audio_bin = audio_bundle / "Contents" / "MacOS" / "AudioPlugin"
+    audio_bin.write_bytes(bundle_macho)
+    if os.name != "nt":
+        audio_bin.chmod(0o644)
+
+    vst3 = app / "Contents" / "PlugIns" / "Synth.vst3"
+    (vst3 / "Contents" / "MacOS").mkdir(parents=True)
+    (vst3 / "Contents" / "Info.plist").write_bytes(
+        pkg.build_info_plist(app_name="Synth", bundle_id="com.example.synth", version="1.0.0", package_type="BNDL")
+    )
+    (vst3 / "Contents" / "MacOS" / "Synth").write_bytes(bundle_macho)
+
+    normalized = pkg.normalize_bundle_executables(app)
+    assert normalized >= 2
+    if os.name != "nt":
+        assert (main_exe.stat().st_mode & 0o111) == 0o111
+        assert (audio_bin.stat().st_mode & 0o111) == 0o111
+
+    targets = [t.resolve() for t in pkg.collect_sign_targets(app)]
+    assert mono_dylib.resolve() in targets
+    assert audio_bundle.resolve() in targets
+    assert vst3.resolve() in targets
+    assert targets.index(mono_dylib.resolve()) < targets.index(app.resolve())
+    assert targets.index(audio_bundle.resolve()) < targets.index(app.resolve())
+    assert targets.index(vst3.resolve()) < targets.index(app.resolve())
+    assert targets[-1] == app.resolve()
+
+
+def test_extract_dsym_runs_before_strip_and_emits_zip(tmp_path: Path, monkeypatch):
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.delenv("GITHUB_ENV", raising=False)
+
+    arm_bin = tmp_path / "demo-arm64"
+    arm_bin.write_bytes(_build_synthetic_macho64(cputype=va.CPU_TYPE_ARM64))
+
+    events: list[str] = []
+
+    def _fake_find_llvm(stem, **kwargs):
+        return f"/usr/lib/llvm-21/bin/{stem}"
+
+    def _fake_run_cmd(args, **kwargs):
+        exe_name = Path(args[0]).name
+        events.append(exe_name)
+        if exe_name == "dsymutil":
+            dsym_out = Path(args[args.index("-o") + 1])
+            (dsym_out / "Contents" / "Resources" / "DWARF").mkdir(parents=True, exist_ok=True)
+            (dsym_out / "Contents" / "Info.plist").write_text("<plist/>", encoding="utf-8")
+            (dsym_out / "Contents" / "Resources" / "DWARF" / "demo").write_bytes(b"DWARF_DATA")
+
+    monkeypatch.setattr(pkg, "_find_llvm_tool", _fake_find_llvm)
+    monkeypatch.setattr(pkg, "run_cmd", _fake_run_cmd)
+    monkeypatch.setattr(pkg, "sign_app_bundle", lambda app_bundle, cfg, work_dir: [app_bundle])
+
+    out_dir = tmp_path / "out-dsym"
+    outputs = pkg.package_macos(
+        app_name="DsymApp",
+        bundle_id="com.example.dsym",
+        arm64_binary=str(arm_bin),
+        extract_dsym=True,
+        strip_symbols=True,
+        build_dmg=False,
+        output_dir=out_dir,
+    )
+
+    assert events == ["dsymutil", "llvm-strip"]
+    dsym_zip = Path(outputs["dsym-paths"])
+    assert dsym_zip.is_file()
+    import zipfile
+
+    with zipfile.ZipFile(dsym_zip, "r") as zf:
+        assert any(name.endswith("Contents/Resources/DWARF/demo") for name in zf.namelist())
+
+    # Also verify no-DWARF release binary fallback still produces a valid .dSYM.zip.
+    monkeypatch.setattr(pkg, "run_cmd", lambda args, **kwargs: None)
+    nodwarf_zip = tmp_path / "nodwarf.dSYM.zip"
+    pkg.extract_dsym_archive(arm_bin, nodwarf_zip, work_dir=tmp_path)
+    with zipfile.ZipFile(nodwarf_zip, "r") as zf:
+        names = zf.namelist()
+        assert any(name.endswith(".dSYM/Contents/Info.plist") for name in names)
+
+
+def test_package_macos_pillar2_pkg_xcframework_homebrew_updater_and_signpost(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.delenv("GITHUB_ENV", raising=False)
+    summary_file = tmp_path / "step_summary.md"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary_file))
+
+    arm_bin = tmp_path / "app-arm64"
+    arm_bin.write_bytes(_build_synthetic_macho64(cputype=va.CPU_TYPE_ARM64))
+
+    lib_arm = tmp_path / "libcore_arm64.a"
+    lib_arm.write_bytes(b"!<arch>\nARM64_STATIC_LIB")
+    headers = tmp_path / "include"
+    headers.mkdir()
+    (headers / "core.h").write_text("int core_ver(void);\n", encoding="utf-8")
+
+    # Mock rcodesign invocations; ensure static-archive .xcframework under adhoc never calls rcodesign.
+    rcodesign_calls: list[list[str]] = []
+
+    def _fake_sign_app(app_bundle, cfg, work_dir):
+        rcodesign_calls.append(["sign_app", app_bundle.name])
+        return [app_bundle]
+
+    monkeypatch.setattr(pkg, "sign_app_bundle", _fake_sign_app)
+    monkeypatch.setattr(
+        pkg,
+        "run_cmd",
+        lambda args, **kw: rcodesign_calls.append(list(args)),
+    )
+
+    out_dir = tmp_path / "dist-p2"
+    outputs = pkg.package_macos(
+        app_name="PillarApp",
+        bundle_id="com.example.pillarapp",
+        version="1.2.3",
+        arm64_binary=str(arm_bin),
+        strip_symbols=False,
+        build_dmg=False,
+        build_pkg=True,
+        pkg_install_location="/Applications",
+        build_xcframework=True,
+        xcframework_name="CoreSDK",
+        xcframework_slices=f"macos-arm64={lib_arm}",
+        xcframework_headers=str(headers),
+        generate_homebrew=True,
+        homebrew_homepage="https://example.com/pillarapp",
+        homebrew_desc="Pillar test app",
+        homebrew_url_arm64="https://example.com/releases/PillarApp-1.2.3.pkg",
+        build_updater_archive=True,
+        output_dir=out_dir,
+    )
+
+    # 1. Flat .pkg built & valid
+    pkg_file = Path(outputs["pkg-paths"])
+    assert pkg_file.is_file()
+    from src.pkg_builder import verify_flat_pkg
+
+    pkg_report = verify_flat_pkg(pkg_file)
+    assert pkg_report["valid"] is True
+    assert pkg_report["package_info"]["identifier"] == "com.example.pillarapp"
+
+    # 2. XCFramework built & zipped with 64-char SHA-256 checksum (without calling rcodesign on static .a xcfw)
+    xcfw_zip = Path(outputs["xcframework-path"])
+    assert xcfw_zip.is_file()
+    assert len(outputs["xcframework-checksum"]) == 64
+    assert rcodesign_calls == [["sign_app", "PillarApp.app"]]
+
+    # 3. Homebrew Cask generated pointing at .pkg with real SHA-256
+    rb_file = Path(outputs["homebrew-path"])
+    assert rb_file.is_file()
+    rb_text = rb_file.read_text(encoding="utf-8")
+    assert 'cask "pillarapp" do' in rb_text
+    assert 'pkg "' in rb_text
+
+    # 4. Auto-updater .app.tar.gz archive generated
+    upd_tar = Path(outputs["updater-archive-paths"])
+    assert upd_tar.is_file()
+
+    # 5. Collapsible companion signpost written to GITHUB_STEP_SUMMARY
+    assert summary_file.is_file()
+    summary_text = summary_file.read_text(encoding="utf-8")
+    assert "ShintoKosei/xcode-linux-arm-action" in summary_text
+
+
+def test_auxiliary_executable_in_contents_macos_is_signed_before_outer_app(tmp_path: Path):
+    exe_macho = _build_macho64_with_filetype(va.MH_EXECUTE)
+    app = tmp_path / "MultiBin.app"
+    (app / "Contents" / "MacOS").mkdir(parents=True)
+    (app / "Contents" / "Info.plist").write_bytes(
+        pkg.build_info_plist(app_name="MultiBin", bundle_id="com.example.multi", version="1.0.0")
+    )
+    main_exe = app / "Contents" / "MacOS" / "MultiBin"
+    aux_exe = app / "Contents" / "MacOS" / "crashpad_handler"
+    main_exe.write_bytes(exe_macho)
+    aux_exe.write_bytes(exe_macho)
+
+    targets = [t.resolve() for t in pkg.collect_sign_targets(app)]
+    assert main_exe.resolve() not in targets
+    assert aux_exe.resolve() in targets
+    assert targets.index(aux_exe.resolve()) < targets.index(app.resolve())
+    assert targets[-1] == app.resolve()

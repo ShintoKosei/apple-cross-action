@@ -1,0 +1,65 @@
+name: Cross-Compile on x86_64 & Run Headless macOS Binary Test on ARM64 (iDroid)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-macos-test-binary:
+    name: Cross-Compile ARM64 macOS Test Binary on ubuntu-24.04
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust stable with aarch64-apple-darwin target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Setup macOS cross-compilation toolchain
+        uses: ShintoKosei/macos-cross-action/actions/setup@v1
+        with:
+          accept-apple-sdk-license: "true"
+
+      - name: Cross-compile macOS ARM64 unit-test binary
+        run: |
+          cargo build --release --target aarch64-apple-darwin
+          # Or for Rust unit tests:
+          # cargo test --no-run --target aarch64-apple-darwin
+
+      - name: Upload ARM64 macOS binary for real-OS runtime testing
+        uses: actions/upload-artifact@v7
+        with:
+          name: macos-arm64-test-binary
+          path: target/aarch64-apple-darwin/release/my-macos-app
+          if-no-files-found: error
+
+  test-on-idroid:
+    name: Execute macOS ARM64 Binary Against Real Apple Dylibs on ubuntu-24.04-arm
+    runs-on: ubuntu-24.04-arm
+    needs: build-macos-test-binary
+    steps:
+      - name: Download cross-compiled ARM64 macOS binary
+        uses: actions/download-artifact@v8
+        with:
+          name: macos-arm64-test-binary
+          path: staged-bin
+
+      - name: Run binary inside headless iDroid runtime (zero Xcode archive required)
+        id: run-test
+        uses: ShintoKosei/xcode-linux-arm-action/actions/test-binary@v1
+        with:
+          accept-apple-license: "true"
+          binary-path: "staged-bin/my-macos-app"
+          binary-args: "--smoke-check"
+          system: "macos"
+          cache-ikernel: "true"
+          timeout-minutes: "15"
+
+      - name: Inspect runtime test result
+        run: |
+          echo "Guest exit code: ${{ steps.run-test.outputs.exit-code }}"
+          echo "Log path: ${{ steps.run-test.outputs.log-path }}"

@@ -23,9 +23,11 @@ from typing import Iterable, Mapping, Sequence
 APPLE_SDK_SLA_URL = "https://www.apple.com/legal/sla/docs/xcode.pdf"
 DEFAULT_RETRY_STATUSES: tuple[int, ...] = (408, 429, 500, 502, 503, 504)
 DEFAULT_USER_AGENT = "macos-cross-action/1.0"
+LLVM_PREFERRED_VERSIONS: tuple[str, ...] = ("21", "20", "19", "18")
 
 _WSL_DRVFS_PREFIX_RE = re.compile(r"^/mnt/[a-zA-Z](?:/|$)")
 _WIN_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:[\\/]")
+_SWIFT_BUNDLE_PATH_RE = re.compile(r"(?:^|[\\/])swift(?:-[^\\/]*)?[\\/]usr[\\/]bin(?:[\\/]|$)", re.IGNORECASE)
 
 
 def log_info(message: str) -> None:
@@ -336,6 +338,92 @@ def which_linux_tool(
         except OSError:
             continue
     return None
+
+
+def _is_swift_bundled_tool(path_str: str) -> bool:
+    return bool(_SWIFT_BUNDLE_PATH_RE.search(path_str))
+
+
+def _is_usable_executable(candidate: Path) -> bool:
+    try:
+        if not candidate.is_file():
+            return False
+        return os.name == "nt" or os.access(candidate, os.X_OK)
+    except OSError:
+        return False
+
+
+def find_llvm_tool(
+    stem: str,
+    *,
+    preferred_versions: Sequence[str] = LLVM_PREFERRED_VERSIONS,
+    extra_dirs: Sequence[str | Path] | None = None,
+    is_wsl: bool | None = None,
+    path: str | None = None,
+) -> str | None:
+    """Locate an LLVM binary probing descending versions (21 -> 20 -> 19 -> 18 -> unversioned).
+
+    Checks WSL-sanitized PATH, `/usr/lib/llvm-<ver>/bin/<stem>`, and optional `extra_dirs`.
+    Prefers real LLVM installations over Swift-bundled `ld64.lld` / LLVM copies when both exist.
+    """
+    wsl = is_wsl_environment() if is_wsl is None else is_wsl
+    raw_path = os.environ.get("PATH", "") if path is None else path
+    sanitized_path = sanitize_wsl_path(raw_path, is_wsl=wsl) if wsl else raw_path
+    path_entries, _ = _split_path_entries(sanitized_path)
+
+    search_dirs: list[Path] = []
+    if extra_dirs:
+        for d in extra_dirs:
+            p = Path(d)
+            if p not in search_dirs:
+                search_dirs.append(p)
+    for entry in path_entries:
+        if not entry:
+            continue
+        if wsl and (
+            _WSL_DRVFS_PREFIX_RE.match(entry.replace("\\", "/"))
+            or entry.lower().endswith(".exe")
+        ):
+            continue
+        p = Path(entry)
+        if p not in search_dirs:
+            search_dirs.append(p)
+
+    swift_fallback: str | None = None
+
+    def _check_candidate(cand: Path) -> str | None:
+        nonlocal swift_fallback
+        cand_str = str(cand)
+        if wsl and cand_str.replace("\\", "/").lower().endswith(".exe"):
+            return None
+        if not _is_usable_executable(cand):
+            return None
+        if _is_swift_bundled_tool(cand_str):
+            if swift_fallback is None:
+                swift_fallback = cand_str
+            return None
+        return cand_str
+
+    # 1. Descending versioned probe: 21 -> 20 -> 19 -> 18
+    for ver in preferred_versions:
+        versioned_name = f"{stem}-{ver}"
+        for d in search_dirs:
+            hit = _check_candidate(d / versioned_name)
+            if hit:
+                return hit
+        if os.name != "nt":
+            llvm_dir_cand = Path(f"/usr/lib/llvm-{ver}/bin") / stem
+            hit = _check_candidate(llvm_dir_cand)
+            if hit:
+                return hit
+
+    # 2. Unversioned fallback (preferring non-Swift directories first)
+    for d in search_dirs:
+        hit = _check_candidate(d / stem)
+        if hit:
+            return hit
+
+    return swift_fallback
 
 
 def get_input(name: str, default: str = "") -> str:

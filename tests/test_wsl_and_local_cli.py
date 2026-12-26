@@ -30,6 +30,7 @@ from src.common import (
     which_linux_tool,
 )
 from src.fetch_apple_clt import SDKStageResult
+from src.local_cli import build_local_build_env, compute_workspace_ext4_cache
 from src.local_cli import main as local_cli_main
 from src.local_cli import render_env_exports
 
@@ -437,3 +438,104 @@ def test_bin_macos_cross_is_pure_lf_and_valid_bash() -> None:
             check=False,
         )
         assert proc.returncode == 0, proc.stderr
+
+
+def test_local_cli_build_pins_ext4_workspace_caches_for_drvfs(tmp_path: Path) -> None:
+    cache_dir = tmp_path / "ext4-cache"
+    state = {
+        "bin_dir": str(cache_dir / "env" / "bin"),
+        "rcodesign_path": str(cache_dir / "tools" / "rcodesign"),
+        "dmg_path": str(cache_dir / "tools" / "dmg"),
+        "env_vars": {
+            "SDKROOT": str(cache_dir / "sdk" / "MacOSX.sdk"),
+            "MESON_CROSS_MACOS_ARM64": str(cache_dir / "env" / "toolchains" / "macos-arm64.meson.ini"),
+            "_PYTHON_HOST_PLATFORM": "macosx-14.0-arm64",
+        },
+    }
+    drvfs_ws = "/mnt/c/Projects/MyApp"
+    env = build_local_build_env(
+        cache_dir=cache_dir,
+        state=state,
+        workspace_dir=drvfs_ws,
+        base_env={"PATH": "/usr/bin", "CARGO_TARGET_DIR": "/mnt/c/Projects/MyApp/target"},
+    )
+    expected_ws_cache = compute_workspace_ext4_cache(cache_dir, drvfs_ws)
+    assert env["MACOS_CROSS_WORKSPACE_CACHE"] == str(expected_ws_cache)
+    # On DrvFS, CARGO_TARGET_DIR & GRADLE_USER_HOME are pinned onto native ext4!
+    assert env["CARGO_TARGET_DIR"] == str(expected_ws_cache / "cargo-target")
+    assert env["GRADLE_USER_HOME"] == str(expected_ws_cache / "gradle-user-home")
+    assert env["MACOS_CROSS_CMAKE_BUILD_DIR"] == str(expected_ws_cache / "cmake-build")
+    assert env["MESON_CROSS_MACOS_ARM64"].endswith("macos-arm64.meson.ini")
+    assert env["_PYTHON_HOST_PLATFORM"] == "macosx-14.0-arm64"
+
+
+def test_local_cli_remote_test_dispatches_polls_and_downloads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("src.local_cli.which_linux_tool", lambda name, **kw: "/usr/bin/gh")
+    monkeypatch.setattr("time.sleep", lambda s: None)
+
+    calls: list[list[str]] = []
+    view_polls = {"count": 0}
+
+    def fake_run_cmd(args, *, check=True, capture_output=False, **kwargs):
+        cmd = list(args)
+        calls.append(cmd)
+        if cmd[1:3] == ["workflow", "run"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if cmd[1:3] == ["run", "list"]:
+            payload = [
+                {
+                    "databaseId": 987654,
+                    "status": "queued",
+                    "conclusion": None,
+                    "url": "https://github.com/owner/repo/actions/runs/987654",
+                }
+            ]
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr="")
+        if cmd[1:3] == ["run", "view"]:
+            view_polls["count"] += 1
+            status = "in_progress" if view_polls["count"] == 1 else "completed"
+            conclusion = None if status == "in_progress" else "success"
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=json.dumps(
+                    {
+                        "status": status,
+                        "conclusion": conclusion,
+                        "url": "https://github.com/owner/repo/actions/runs/987654",
+                    }
+                ),
+                stderr="",
+            )
+        if cmd[1:3] == ["run", "download"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        raise AssertionError(f"Unexpected gh command: {cmd}")
+
+    monkeypatch.setattr("src.local_cli.run_cmd", fake_run_cmd)
+    out_dir = tmp_path / "artifacts"
+    rc = local_cli_main(
+        [
+            "remote-test",
+            "--repo",
+            "owner/repo",
+            "--workflow",
+            "build-and-test-on-idroid.yml",
+            "--ref",
+            "main",
+            "--artifact",
+            "ios-test-results",
+            "--out-dir",
+            str(out_dir),
+            "--poll-seconds",
+            "10",
+            "--input",
+            "system=ios",
+        ]
+    )
+    assert rc == 0
+    assert calls[0][1:4] == ["workflow", "run", "build-and-test-on-idroid.yml"]
+    assert "-f" in calls[0] and "system=ios" in calls[0]
+    assert view_polls["count"] == 2
+    assert any(c[1:3] == ["run", "download"] and "--name" in c and "ios-test-results" in c for c in calls)

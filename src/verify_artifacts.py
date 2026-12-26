@@ -43,6 +43,26 @@ ARCH_TO_CPU_TYPE: dict[str, int] = {
 LC_CODE_SIGNATURE = 0x1D
 LC_BUILD_VERSION = 0x32
 
+# Mach-O file types (mach_header_64.filetype)
+MH_EXECUTE = 0x2
+MH_DYLIB = 0x6
+MH_BUNDLE = 0x8
+
+FILETYPE_NAMES: dict[int, str] = {
+    MH_EXECUTE: "execute",
+    MH_DYLIB: "dylib",
+    MH_BUNDLE: "bundle",
+}
+
+NAME_TO_FILETYPE: dict[str, int] = {
+    "execute": MH_EXECUTE,
+    "mh_execute": MH_EXECUTE,
+    "dylib": MH_DYLIB,
+    "mh_dylib": MH_DYLIB,
+    "bundle": MH_BUNDLE,
+    "mh_bundle": MH_BUNDLE,
+}
+
 # Mach-O platform identifiers (LC_BUILD_VERSION.platform)
 PLATFORM_MACOS = 1
 PLATFORM_IOS = 2
@@ -252,6 +272,7 @@ def verify_macho(
     *,
     expected_archs: Sequence[str] | None = None,
     expected_platform: int | None = PLATFORM_MACOS,
+    allowed_filetypes: Sequence[int] | None = None,
     require_code_signature: bool = True,
     require_build_version: bool = True,
 ) -> MachOVerificationResult:
@@ -345,6 +366,12 @@ def verify_macho(
             raise VerificationError(
                 f"{file_path} ({s.arch}): missing LC_CODE_SIGNATURE (0x{LC_CODE_SIGNATURE:02x}) load command"
             )
+        if allowed_filetypes is not None and s.filetype not in allowed_filetypes:
+            got_ft = FILETYPE_NAMES.get(s.filetype, f"0x{s.filetype:x}")
+            exp_ft = [FILETYPE_NAMES.get(ft, f"0x{ft:x}") for ft in allowed_filetypes]
+            raise VerificationError(
+                f"{file_path} ({s.arch}): Mach-O filetype mismatch: got {got_ft}, expected one of {exp_ft}"
+            )
 
     if expected_archs is not None:
         normalized_expected: set[int] = set()
@@ -371,16 +398,19 @@ def verify_macho(
     )
 
 
-def verify_app_bundle(
-    app_path: str | Path,
+def verify_bundle(
+    bundle_path: str | Path,
     *,
     expected_platform: int | None = PLATFORM_MACOS,
+    allowed_filetypes: Sequence[int] | None = None,
     require_code_signature: bool = True,
 ) -> list[MachOVerificationResult]:
-    """Walk a .app bundle and verify every Mach-O binary inside it."""
-    bundle = Path(app_path)
+    """Walk a macOS bundle (.app, .vst3, .clap, .component, .plugin, .driver, .bundle, .framework)
+    and verify every Mach-O binary inside it.
+    """
+    bundle = Path(bundle_path)
     if not bundle.is_dir():
-        raise VerificationError(f".app bundle directory does not exist: {bundle}")
+        raise VerificationError(f"Bundle directory does not exist: {bundle}")
 
     macho_files: list[Path] = []
     for root, _dirs, files in os.walk(bundle, followlinks=False):
@@ -399,10 +429,25 @@ def verify_app_bundle(
             verify_macho(
                 binary,
                 expected_platform=expected_platform,
+                allowed_filetypes=allowed_filetypes,
                 require_code_signature=require_code_signature,
             )
         )
     return results
+
+
+def verify_app_bundle(
+    app_path: str | Path,
+    *,
+    expected_platform: int | None = PLATFORM_MACOS,
+    require_code_signature: bool = True,
+) -> list[MachOVerificationResult]:
+    """Walk a .app (or plugin/framework) bundle and verify every Mach-O binary inside it."""
+    return verify_bundle(
+        app_path,
+        expected_platform=expected_platform,
+        require_code_signature=require_code_signature,
+    )
 
 
 def verify_dmg(
@@ -522,13 +567,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--app",
         action="append",
         default=[],
-        help="Path to a .app bundle whose nested Mach-O binaries will all be verified (repeatable).",
+        help="Path to a .app / plugin / .framework bundle whose nested Mach-O binaries will all be verified (repeatable).",
     )
     parser.add_argument(
         "--arch",
         action="append",
         default=[],
         help="Expected CPU slice(s) for --macho (e.g. arm64, x86_64, universal).",
+    )
+    parser.add_argument(
+        "--filetype",
+        action="append",
+        default=[],
+        help="Allowed Mach-O filetype(s) for --macho (execute, dylib, bundle).",
     )
     parser.add_argument(
         "--platform",
@@ -559,6 +610,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("Provide at least one of --macho, --app, or --dmg.")
 
     expected_archs = _parse_arch_args(args.arch)
+    raw_filetypes = _parse_arch_args(args.filetype)
+    allowed_filetypes: list[int] | None = None
+    if raw_filetypes:
+        allowed_filetypes = []
+        for ft_name in raw_filetypes:
+            ft_val = NAME_TO_FILETYPE.get(ft_name.lower())
+            if ft_val is None:
+                parser.error(f"Unknown --filetype value: {ft_name!r} (expected execute, dylib, or bundle)")
+            allowed_filetypes.append(ft_val)
     require_cs = not args.no_require_codesign
 
     try:
@@ -567,12 +627,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 macho_path,
                 expected_archs=expected_archs,
                 expected_platform=args.platform,
+                allowed_filetypes=allowed_filetypes,
                 require_code_signature=require_cs,
             )
             kind = "universal" if res.is_universal else "thin"
+            fts = ",".join(FILETYPE_NAMES.get(s.filetype, hex(s.filetype)) for s in res.slices)
             print(
                 f"[verify] OK Mach-O ({kind}): {res.path} "
-                f"archs={','.join(res.archs)} codesigned={all(s.has_code_signature for s in res.slices)}"
+                f"archs={','.join(res.archs)} filetypes={fts} codesigned={all(s.has_code_signature for s in res.slices)}"
             )
 
         for app_path in args.app:

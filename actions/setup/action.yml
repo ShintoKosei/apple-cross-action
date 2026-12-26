@@ -31,6 +31,10 @@ inputs:
     description: "MACOSX_DEPLOYMENT_TARGET version (e.g. '13.0')."
     required: false
     default: "13.0"
+  brew-deps:
+    description: "Optional comma-separated Homebrew Core formulas to stage as prebuilt macOS arm64/x86_64 sysroots (e.g. 'sdl3,libusb,zstd')."
+    required: false
+    default: ""
   install-swift:
     description: "Set to 'true' to install a matching swift.org Ubuntu 24.04 toolchain and generate a macOS Swift SDK bundle."
     required: false
@@ -65,6 +69,10 @@ outputs:
     description: "Path to the generated macOS arm64 CMake toolchain file."
   cmake-toolchain-x64:
     description: "Path to the generated macOS x86_64 CMake toolchain file."
+  meson-cross-arm64:
+    description: "Path to the generated macOS arm64 Meson cross file (.ini)."
+  meson-cross-x64:
+    description: "Path to the generated macOS x86_64 Meson cross file (.ini)."
   rcodesign-path:
     description: "Path to the verified rcodesign binary."
   dmg-path:

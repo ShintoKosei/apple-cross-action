@@ -13,6 +13,7 @@ Supports three packaging modes on Linux runners:
 from __future__ import annotations
 
 import base64
+import importlib
 import os
 import plistlib
 import re
@@ -22,6 +23,7 @@ import stat
 import struct
 import tarfile
 import tempfile
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Mapping, Sequence
@@ -59,16 +61,58 @@ from src.verify_artifacts import (
 LC_SEGMENT_64 = 0x19
 DEFAULT_MIN_MACOS_VERSION = "13.0"
 NSH_MIN_MACOS_VERSION = "14.0"
+LLVM_PREFERRED_VERSIONS: tuple[str, ...] = ("21", "20", "19", "18")
 
 # Bundle extensions ordered by signing priority when at identical path depth.
 BUNDLE_EXTENSIONS: dict[str, int] = {
     ".framework": 1,
     ".kext": 2,
+    ".driver": 2,
+    ".bundle": 2,
     ".plugin": 2,
+    ".vst3": 2,
+    ".clap": 2,
+    ".component": 2,
     ".xpc": 3,
     ".appex": 3,
     ".app": 4,
 }
+
+CONTENTS_MACOS_BUNDLE_EXTS: frozenset[str] = frozenset(
+    {
+        ".app",
+        ".xpc",
+        ".appex",
+        ".plugin",
+        ".bundle",
+        ".vst3",
+        ".clap",
+        ".component",
+        ".driver",
+    }
+)
+
+BUNDLE_TYPE_DEFAULTS: dict[str, tuple[str, str]] = {
+    "app": (".app", "APPL"),
+    "plugin": (".bundle", "BNDL"),
+    "framework": (".framework", "FMWK"),
+}
+
+
+def resolve_bundle_format(bundle_type: str = "app", bundle_extension: str = "") -> tuple[str, str, str]:
+    """Return (normalized_type, extension_with_dot, cf_bundle_package_type)."""
+    btype = (bundle_type or "app").strip().lower()
+    if btype not in BUNDLE_TYPE_DEFAULTS:
+        raise ValueError(
+            f"Unsupported bundle-type {bundle_type!r}; expected one of: app, plugin, framework."
+        )
+    default_ext, pkg_type = BUNDLE_TYPE_DEFAULTS[btype]
+    raw_ext = (bundle_extension or "").strip()
+    if raw_ext:
+        ext = raw_ext if raw_ext.startswith(".") else f".{raw_ext}"
+    else:
+        ext = default_ext
+    return (btype, ext, pkg_type)
 
 # Compact native Mach-O C launcher for JVM jlink mode (~60 lines).
 # Resolves Contents/runtime/lib/libjli.dylib relative to _NSGetExecutablePath,
@@ -361,6 +405,37 @@ def resolve_effective_min_macos_version(
     return (req, False)
 
 
+def _find_llvm_tool(
+    stem: str,
+    *,
+    extra_fallbacks: Sequence[str] = (),
+    preferred_versions: Sequence[str] = LLVM_PREFERRED_VERSIONS,
+) -> str:
+    """Probe LLVM binary descending 21 -> 20 -> 19 -> 18 -> unversioned, avoiding Windows .exe on WSL."""
+    try:
+        from src.common import find_llvm_tool as _common_find_llvm_tool
+    except ImportError:
+        _common_find_llvm_tool = None
+
+    if _common_find_llvm_tool is not None:
+        found = _common_find_llvm_tool(stem, preferred_versions=preferred_versions)
+        if found:
+            return found
+
+    candidates: list[str] = []
+    for ver in preferred_versions:
+        candidates.extend(
+            [
+                f"/usr/lib/llvm-{ver}/bin/{stem}",
+                f"/usr/bin/{stem}-{ver}",
+                f"{stem}-{ver}",
+            ]
+        )
+    candidates.append(stem)
+    candidates.extend(extra_fallbacks)
+    return _find_tool(candidates)
+
+
 def build_info_plist(
     *,
     app_name: str,
@@ -370,8 +445,9 @@ def build_info_plist(
     min_macos_version: str = "13.0",
     executable_name: str = "",
     has_icon: bool = False,
+    package_type: str = "APPL",
 ) -> bytes:
-    """Build standard Apple XML Info.plist bytes for a macOS .app bundle."""
+    """Build standard Apple XML Info.plist bytes for a macOS .app, plugin, or .framework bundle."""
     exe = executable_name or app_name
     short_ver = short_version.strip() or version.strip() or "1.0.0"
     payload: dict[str, object] = {
@@ -381,7 +457,7 @@ def build_info_plist(
         "CFBundleIdentifier": bundle_id,
         "CFBundleInfoDictionaryVersion": "6.0",
         "CFBundleName": app_name,
-        "CFBundlePackageType": "APPL",
+        "CFBundlePackageType": package_type,
         "CFBundleShortVersionString": short_ver,
         "CFBundleSignature": "????",
         "CFBundleVersion": version.strip() or short_ver,
@@ -457,11 +533,62 @@ def has_segment_after_linkedit(binary_path: Path) -> bool:
     return _slice_has_segment_after_linkedit(data, 0, len(data))
 
 
+def extract_dsym_archive(
+    binary_path: Path,
+    output_zip: Path,
+    *,
+    work_dir: Path,
+) -> Path:
+    """Extract DWARF debug symbols via dsymutil (descending 21 -> 18) into a .dSYM.zip archive."""
+    dsymutil_bin = _find_llvm_tool("dsymutil")
+    output_zip.parent.mkdir(parents=True, exist_ok=True)
+    dsym_stage = Path(tempfile.mkdtemp(prefix="dsym-stage-", dir=str(work_dir)))
+    dsym_name = output_zip.name[:-4] if output_zip.name.endswith(".zip") else f"{binary_path.name}.dSYM"
+    if not dsym_name.endswith(".dSYM"):
+        dsym_name = f"{dsym_name}.dSYM"
+    dsym_dir = dsym_stage / dsym_name
+    try:
+        log_info(f"Extracting dSYM symbols via {Path(dsymutil_bin).name}: {binary_path.name} -> {output_zip.name}")
+        run_cmd([dsymutil_bin, str(binary_path), "-o", str(dsym_dir)])
+        has_dsym_files = (
+            dsym_dir.is_file()
+            or (dsym_dir.is_dir() and any(p.is_file() for p in dsym_dir.rglob("*")))
+        )
+        if not has_dsym_files:
+            log_warn(
+                f"No DWARF debug symbols found in {binary_path.name} "
+                "(build with -g / debugoptimized for full symbolication); "
+                f"writing minimal {dsym_name}/Contents/Info.plist."
+            )
+            contents_dir = dsym_dir / "Contents"
+            contents_dir.mkdir(parents=True, exist_ok=True)
+            dsym_plist = {
+                "CFBundleDevelopmentRegion": "English",
+                "CFBundleIdentifier": f"com.apple.xcode.dsym.{binary_path.name}",
+                "CFBundleInfoDictionaryVersion": "6.0",
+                "CFBundlePackageType": "dSYM",
+                "CFBundleSignature": "????",
+                "CFBundleShortVersionString": "1.0",
+                "CFBundleVersion": "1",
+            }
+            (contents_dir / "Info.plist").write_bytes(plistlib.dumps(dsym_plist, fmt=plistlib.FMT_XML))
+
+        with zipfile.ZipFile(output_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            if dsym_dir.is_dir():
+                for item in sorted(dsym_dir.rglob("*")):
+                    if item.is_file():
+                        rel = item.relative_to(dsym_stage).as_posix()
+                        zf.write(item, arcname=rel)
+            elif dsym_dir.is_file():
+                zf.write(dsym_dir, arcname=dsym_dir.name)
+    finally:
+        shutil.rmtree(dsym_stage, ignore_errors=True)
+    return output_zip
+
+
 def strip_macho_binary(binary_path: Path) -> None:
-    """Strip symbols from a Mach-O binary using llvm-strip-18 (removing trailing __DWARF if present)."""
-    strip_bin = _find_tool(
-        ("llvm-strip-18", "/usr/bin/llvm-strip-18", "llvm-strip", "strip")
-    )
+    """Strip symbols from a Mach-O binary via llvm-strip (descending 21 -> 18, removing trailing __DWARF if present)."""
+    strip_bin = _find_llvm_tool("llvm-strip", extra_fallbacks=("strip",))
     if has_segment_after_linkedit(binary_path):
         log_info(
             f"Stripping debug and local symbols (-S -x) to keep __LINKEDIT final: {binary_path.name}"
@@ -473,7 +600,7 @@ def strip_macho_binary(binary_path: Path) -> None:
 
 
 def strip_app_bundle_machos(app_bundle: Path) -> int:
-    """Find every Mach-O binary inside an .app bundle and strip local symbols."""
+    """Find every Mach-O binary inside an .app/plugin/framework bundle and strip local symbols."""
     count = 0
     for root, _dirs, files in os.walk(app_bundle, followlinks=False):
         root_path = Path(root)
@@ -486,15 +613,37 @@ def strip_app_bundle_machos(app_bundle: Path) -> int:
 
 
 def lipo_universal_binary(arm64_bin: Path, x64_bin: Path, output_bin: Path) -> Path:
-    """Combine thin arm64 and x86_64 Mach-O binaries into a fat Universal binary via llvm-lipo-18."""
-    lipo_bin = _find_tool(
-        ("llvm-lipo-18", "/usr/bin/llvm-lipo-18", "llvm-lipo", "lipo")
-    )
+    """Combine thin arm64 and x86_64 Mach-O binaries into a fat Universal binary via llvm-lipo (descending 21 -> 18)."""
+    lipo_bin = _find_llvm_tool("llvm-lipo", extra_fallbacks=("lipo",))
     output_bin.parent.mkdir(parents=True, exist_ok=True)
     log_info(f"Creating Universal Mach-O binary via {Path(lipo_bin).name}: {output_bin.name}")
     run_cmd([lipo_bin, "-create", str(arm64_bin), str(x64_bin), "-output", str(output_bin)])
     ensure_executable([output_bin])
     return output_bin
+
+
+def normalize_bundle_executables(bundle_root: Path) -> int:
+    """Normalize missing 0o755 executable bits under every Contents/MacOS/ directory.
+
+    Prevents Apple Silicon AMFI 'App is damaged' errors on pre-exported Unity,
+    Godot 4, LOVE, .NET Avalonia, Electron, and audio plugin bundles.
+    """
+    normalized = 0
+    for dirpath, _dirnames, filenames in os.walk(bundle_root, followlinks=False):
+        p = Path(dirpath)
+        if p.name == "MacOS" and p.parent.name == "Contents":
+            for fname in sorted(filenames):
+                exe = p / fname
+                if exe.is_symlink() or not exe.is_file():
+                    continue
+                if os.name != "nt":
+                    st_mode = exe.stat().st_mode
+                    if (st_mode & 0o111) != 0o111:
+                        exe.chmod(st_mode | 0o755)
+                        normalized += 1
+                else:
+                    normalized += 1
+    return normalized
 
 
 def _copy_tree_contents(src_dir: Path, dst_dir: Path) -> None:
@@ -548,6 +697,65 @@ def _apply_optional_bundle_assets(
     return has_icon
 
 
+def assemble_framework_bundle(
+    *,
+    binary_path: Path,
+    framework_bundle: Path,
+    framework_name: str,
+    bundle_id: str,
+    version: str,
+    short_version: str = "",
+    min_macos_version: str = "13.0",
+    info_plist_path: str = "",
+    resources_dir: str = "",
+) -> Path:
+    """Assemble a canonical versioned macOS .framework bundle around a Mach-O MH_DYLIB."""
+    if framework_bundle.exists():
+        shutil.rmtree(framework_bundle)
+
+    ver_a = framework_bundle / "Versions" / "A"
+    res_dir = ver_a / "Resources"
+    res_dir.mkdir(parents=True, exist_ok=True)
+
+    dst_bin = ver_a / framework_name
+    shutil.copy2(binary_path, dst_bin)
+    ensure_executable([dst_bin])
+
+    if resources_dir.strip():
+        src_res = Path(resources_dir)
+        if not src_res.is_dir():
+            raise FileNotFoundError(f"resources-dir not found: {src_res}")
+        _copy_tree_contents(src_res, res_dir)
+
+    if info_plist_path.strip():
+        src_plist = Path(info_plist_path)
+        if not src_plist.is_file():
+            raise FileNotFoundError(f"info-plist-path not found: {src_plist}")
+        shutil.copy2(src_plist, res_dir / "Info.plist")
+    else:
+        plist_bytes = build_info_plist(
+            app_name=framework_name,
+            bundle_id=bundle_id,
+            version=version,
+            short_version=short_version,
+            min_macos_version=min_macos_version,
+            executable_name=framework_name,
+            has_icon=False,
+            package_type="FMWK",
+        )
+        (res_dir / "Info.plist").write_bytes(plist_bytes)
+
+    if os.name != "nt":
+        os.symlink("A", framework_bundle / "Versions" / "Current")
+        os.symlink(f"Versions/Current/{framework_name}", framework_bundle / framework_name)
+        os.symlink("Versions/Current/Resources", framework_bundle / "Resources")
+    else:
+        shutil.copy2(dst_bin, framework_bundle / framework_name)
+        shutil.copytree(res_dir, framework_bundle / "Resources", dirs_exist_ok=True)
+
+    return framework_bundle
+
+
 def assemble_native_app_bundle(
     *,
     binary_path: Path,
@@ -561,8 +769,9 @@ def assemble_native_app_bundle(
     info_plist_path: str = "",
     resources_dir: str = "",
     frameworks_dir: str = "",
+    package_type: str = "APPL",
 ) -> Path:
-    """Assemble a complete macOS .app bundle around a native Mach-O executable."""
+    """Assemble a complete macOS .app or plugin (.vst3/.clap/.component/.bundle) around a Mach-O binary."""
     if app_bundle.exists():
         shutil.rmtree(app_bundle)
 
@@ -581,7 +790,7 @@ def assemble_native_app_bundle(
         frameworks_dir=frameworks_dir,
     )
 
-    (contents / "PkgInfo").write_bytes(b"APPL????")
+    (contents / "PkgInfo").write_bytes(f"{package_type[:4]:<4}????".encode("ascii"))
 
     if info_plist_path.strip():
         src_plist = Path(info_plist_path)
@@ -597,6 +806,7 @@ def assemble_native_app_bundle(
             min_macos_version=min_macos_version,
             executable_name=app_name,
             has_icon=has_icon,
+            package_type=package_type,
         )
         (contents / "Info.plist").write_bytes(plist_bytes)
 
@@ -627,12 +837,32 @@ def _enclosing_bundle_for_file(file_path: Path, root_app: Path) -> Path:
     return root_app
 
 
+def _read_bundle_executable_name(bundle_dir: Path) -> str | None:
+    """Read CFBundleExecutable from bundle_dir/Contents/Info.plist when present and valid."""
+    plist_path = bundle_dir / "Contents" / "Info.plist"
+    if not plist_path.is_file():
+        return None
+    try:
+        data = plistlib.loads(plist_path.read_bytes())
+        if isinstance(data, dict):
+            exe = data.get("CFBundleExecutable")
+            if isinstance(exe, str) and exe.strip():
+                return exe.strip()
+    except Exception:
+        return None
+    return None
+
+
 def _is_bundle_main_executable(macho_path: Path, enclosing_bundle: Path) -> bool:
     """Return True if macho_path is the main executable inside enclosing_bundle/Contents/MacOS/."""
-    if enclosing_bundle.suffix.lower() in (".app", ".xpc", ".appex", ".plugin"):
+    if enclosing_bundle.suffix.lower() in CONTENTS_MACOS_BUNDLE_EXTS:
         try:
             rel = macho_path.relative_to(enclosing_bundle)
-            return len(rel.parts) == 3 and rel.parts[0] == "Contents" and rel.parts[1] == "MacOS"
+            if len(rel.parts) == 3 and rel.parts[0] == "Contents" and rel.parts[1] == "MacOS":
+                main_exe = _read_bundle_executable_name(enclosing_bundle)
+                if main_exe is not None:
+                    return macho_path.name == main_exe
+                return True
         except ValueError:
             return False
     return False
@@ -787,7 +1017,55 @@ def sign_app_bundle(
     return targets
 
 
-def _decode_private_key_pem(raw_key: str) -> bytes:
+def sign_xcframework_bundle(
+    xcf_dir: Path,
+    cfg: SigningConfig,
+    work_dir: Path,
+) -> list[Path]:
+    """Sign nested Mach-O/.framework slices inside an .xcframework (and the wrapper with Developer ID).
+
+    Static-archive (`.a`) slices are `ar` archives rather than Mach-O binaries, and Apple
+    does not support ad-hoc signing of `.xcframework` wrappers; under ad-hoc identity only
+    nested Mach-O `.dylib` and `.framework` slices are signed.
+    """
+    resolved_root = xcf_dir.resolve()
+    nested_targets = [
+        t for t in collect_sign_targets(resolved_root) if t.resolve() != resolved_root
+    ]
+    targets = list(nested_targets)
+    if not cfg.is_adhoc:
+        targets.append(resolved_root)
+
+    if not targets:
+        log_info(
+            f"Skipping ad-hoc signing for static-archive {xcf_dir.name} "
+            "(supply Developer ID p12 to sign the .xcframework wrapper)."
+        )
+        return []
+
+    rcodesign = _find_tool(("rcodesign",), env_var="RCODESIGN_PATH")
+    secrets_dir = work_dir / "xcframework-signing-secrets"
+    secrets_dir.mkdir(parents=True, exist_ok=True)
+    register_scrub_path(secrets_dir)
+
+    p12_path, pw_path = _prepare_signing_credentials(cfg, secrets_dir)
+    try:
+        for target in targets:
+            cmd: list[str] = [rcodesign, "sign"]
+            if p12_path is not None:
+                cmd.extend(["--p12-file", str(p12_path)])
+                if pw_path is not None:
+                    cmd.extend(["--p12-password-file", str(pw_path)])
+                if target.resolve() != resolved_root:
+                    cmd.extend(["--code-signature-flags", "runtime"])
+            cmd.append(str(target))
+            log_info(f"Signing XCFramework target ({'adhoc' if cfg.is_adhoc else 'Developer ID'}): {target.name}")
+            run_cmd(cmd)
+    finally:
+        if secrets_dir.exists():
+            shutil.rmtree(secrets_dir, ignore_errors=True)
+
+    return targets
     stripped = raw_key.strip()
     if "BEGIN PRIVATE KEY" in stripped or "BEGIN EC PRIVATE KEY" in stripped:
         return (stripped + "\n").encode("utf-8")
@@ -936,7 +1214,7 @@ def _download_temurin_macos_jdk(
             target = (cache_base / rel).resolve()
             if target != root_resolved and root_resolved not in target.parents:
                 raise ValueError(f"Unsafe JDK archive path rejected: {member.name!r}")
-        tar.extractall(path=cache_base)
+        tar.extractall(path=cache_base, filter="tar")
     tar_path.unlink(missing_ok=True)
 
     jmods_found = list(cache_base.glob("**/Contents/Home/jmods"))
@@ -984,7 +1262,7 @@ def _compile_jvm_launcher(
             str(output_bin),
         ]
     else:
-        clang = _find_tool(("clang-18", "clang"))
+        clang = _find_llvm_tool("clang")
         sdk = os.environ.get("MACOSX_SDKROOT", "") or os.environ.get("SDKROOT", "")
         if not sdk:
             raise RuntimeError(
@@ -1139,6 +1417,8 @@ def package_macos(
     version: str = "1.0.0",
     short_version: str = "",
     min_macos_version: str = "13.0",
+    bundle_type: str = "app",
+    bundle_extension: str = "",
     arm64_binary: str = "",
     x64_binary: str = "",
     universal: bool = False,
@@ -1155,19 +1435,38 @@ def package_macos(
     resources_dir: str = "",
     frameworks_dir: str = "",
     strip_symbols: bool = True,
+    extract_dsym: bool = False,
     signing_cfg: SigningConfig | None = None,
     output_dir: str | Path = "dist-macos",
     dmg_out: str | Path = "",
     build_dmg: bool = True,
+    build_pkg: bool = False,
+    pkg_install_location: str = "/Applications",
+    pkg_scripts_dir: str = "",
+    installer_p12_file: str = "",
+    installer_p12_base64: str = "",
+    installer_p12_password: str = "",
+    build_xcframework: bool = False,
+    xcframework_name: str = "",
+    xcframework_slices: str = "",
+    xcframework_headers: str = "",
+    xcframework_modulemap: str = "",
+    generate_homebrew: bool = False,
+    homebrew_url_arm64: str = "",
+    homebrew_url_x64: str = "",
+    homebrew_homepage: str = "",
+    homebrew_desc: str = "",
+    build_updater_archive: bool = False,
     cache_dir: str | Path | None = None,
     mounts_text: str | None = None,
 ) -> dict[str, str]:
-    """Package, sign, optionally notarize, and build UDIF .dmg artifacts (CI & local/WSL2)."""
+    """Package, sign, optionally notarize, and build macOS distribution artifacts (CI & local/WSL2)."""
     if not app_name.strip():
         raise ValueError("Missing required input: app-name")
     if not bundle_id.strip():
         raise ValueError("Missing required input: bundle-id")
 
+    norm_btype, norm_bext, cf_pkg_type = resolve_bundle_format(bundle_type, bundle_extension)
     min_macos_version, _ = resolve_effective_min_macos_version(min_macos_version)
 
     cfg = SigningConfig() if signing_cfg is None else signing_cfg
@@ -1191,14 +1490,64 @@ def package_macos(
     slug = sanitize_filename(app_name)
     # Built artifacts keyed by variant: 'arm64', 'x64', 'universal', or 'bundle'.
     built_apps: list[tuple[str, Path]] = []
+    dsym_paths: list[str] = []
+
+    def _deliver_aux_file(staged_file: Path) -> Path:
+        if on_drvfs:
+            final_output_dir.mkdir(parents=True, exist_ok=True)
+            dst = final_output_dir / staged_file.name
+            shutil.copy2(staged_file, dst)
+            return dst
+        return staged_file
+
+    def _assemble_target_bundle(binary_path: Path, dst_bundle: Path) -> Path:
+        if norm_btype == "framework":
+            return assemble_framework_bundle(
+                binary_path=binary_path,
+                framework_bundle=dst_bundle,
+                framework_name=app_name,
+                bundle_id=bundle_id,
+                version=version,
+                short_version=short_version,
+                min_macos_version=min_macos_version,
+                info_plist_path=info_plist_path,
+                resources_dir=resources_dir,
+            )
+        return assemble_native_app_bundle(
+            binary_path=binary_path,
+            app_bundle=dst_bundle,
+            app_name=app_name,
+            bundle_id=bundle_id,
+            version=version,
+            short_version=short_version,
+            min_macos_version=min_macos_version,
+            icon_path=icon_path,
+            info_plist_path=info_plist_path,
+            resources_dir=resources_dir,
+            frameworks_dir=frameworks_dir,
+            package_type=cf_pkg_type,
+        )
 
     try:
+        has_bundle_inputs = bool(app_bundle or jvm_jars_dir or arm64_binary or x64_binary)
+        if not has_bundle_inputs and not build_xcframework:
+            raise ValueError(
+                "No package input specified. Provide arm64-binary/x64-binary (Native mode), "
+                "app-bundle (Pre-Built bundle mode), jvm-jars-dir (JVM jlink mode), "
+                "or build-xcframework='true' with xcframework-slices."
+            )
+
         if app_bundle:
-            # Mode 2: Pre-Built .app (e.g. Electron)
+            # Mode 2: Pre-Built .app / plugin bundle (Electron, Unity, Godot 4, LOVE, Avalonia, audio plugins)
             src_app = Path(app_bundle).resolve()
             if not src_app.is_dir():
                 raise FileNotFoundError(f"Pre-built app-bundle not found: {src_app}")
-            dst_app = active_out_dir / f"{app_name}.app"
+            effective_ext = (
+                norm_bext
+                if bundle_extension.strip() or norm_btype != "app"
+                else (src_app.suffix or ".app")
+            )
+            dst_app = active_out_dir / f"{app_name}{effective_ext}"
             if dst_app.exists():
                 shutil.rmtree(dst_app)
             shutil.copytree(src_app, dst_app, symlinks=True)
@@ -1208,6 +1557,17 @@ def package_macos(
                 resources_dir=resources_dir,
                 frameworks_dir=frameworks_dir,
             )
+            fixed_execs = normalize_bundle_executables(dst_app)
+            if fixed_execs:
+                log_info(f"Normalized 0o755 permissions on {fixed_execs} Contents/MacOS executable(s)")
+            if extract_dsym:
+                main_candidates = list((dst_app / "Contents" / "MacOS").glob("*")) if (dst_app / "Contents" / "MacOS").is_dir() else []
+                for cand in sorted(main_candidates):
+                    if is_macho_file(cand):
+                        staged_dsym = active_out_dir / f"{slug}-bundle.dSYM.zip"
+                        extract_dsym_archive(cand, staged_dsym, work_dir=work_dir)
+                        dsym_paths.append(str(_deliver_aux_file(staged_dsym)))
+                        break
             if strip_symbols:
                 strip_app_bundle_machos(dst_app)
             built_apps.append(("bundle", dst_app))
@@ -1218,7 +1578,7 @@ def package_macos(
             for arch in arches:
                 variant_dir = active_out_dir / arch if len(arches) > 1 else active_out_dir
                 variant_dir.mkdir(parents=True, exist_ok=True)
-                dst_app = variant_dir / f"{app_name}.app"
+                dst_app = variant_dir / f"{app_name}{norm_bext}"
                 build_jvm_jlink_app(
                     arch=arch,
                     app_bundle=dst_app,
@@ -1254,6 +1614,11 @@ def package_macos(
                 copied = work_dir / f"{slug}-{arch_key}"
                 shutil.copy2(src_bin, copied)
                 ensure_executable([copied])
+                # Extract .dSYM from original unstripped binary BEFORE stripping DWARF/local symbols.
+                if extract_dsym:
+                    staged_dsym = active_out_dir / f"{slug}-{arch_key}.dSYM.zip"
+                    extract_dsym_archive(src_bin, staged_dsym, work_dir=work_dir)
+                    dsym_paths.append(str(_deliver_aux_file(staged_dsym)))
                 if strip_symbols:
                     strip_macho_binary(copied)
                 staged_bins[arch_key] = copied
@@ -1268,20 +1633,8 @@ def package_macos(
                     staged_bins["x64"],
                     work_dir / f"{slug}-universal",
                 )
-                dst_app = active_out_dir / f"{app_name}.app"
-                assemble_native_app_bundle(
-                    binary_path=uni_bin,
-                    app_bundle=dst_app,
-                    app_name=app_name,
-                    bundle_id=bundle_id,
-                    version=version,
-                    short_version=short_version,
-                    min_macos_version=min_macos_version,
-                    icon_path=icon_path,
-                    info_plist_path=info_plist_path,
-                    resources_dir=resources_dir,
-                    frameworks_dir=frameworks_dir,
-                )
+                dst_app = active_out_dir / f"{app_name}{norm_bext}"
+                _assemble_target_bundle(uni_bin, dst_app)
                 built_apps.append(("universal", dst_app))
             else:
                 multi = len(staged_bins) > 1
@@ -1290,32 +1643,19 @@ def package_macos(
                         continue
                     variant_dir = active_out_dir / arch_key if multi else active_out_dir
                     variant_dir.mkdir(parents=True, exist_ok=True)
-                    dst_app = variant_dir / f"{app_name}.app"
-                    assemble_native_app_bundle(
-                        binary_path=staged_bins[arch_key],
-                        app_bundle=dst_app,
-                        app_name=app_name,
-                        bundle_id=bundle_id,
-                        version=version,
-                        short_version=short_version,
-                        min_macos_version=min_macos_version,
-                        icon_path=icon_path,
-                        info_plist_path=info_plist_path,
-                        resources_dir=resources_dir,
-                        frameworks_dir=frameworks_dir,
-                    )
+                    dst_app = variant_dir / f"{app_name}{norm_bext}"
+                    _assemble_target_bundle(staged_bins[arch_key], dst_app)
                     built_apps.append((arch_key, dst_app))
-        else:
-            raise ValueError(
-                "No package input specified. Provide arm64-binary/x64-binary (Native mode), "
-                "app-bundle (Pre-Built .app mode), or jvm-jars-dir (JVM jlink mode)."
-            )
 
         app_paths: list[str] = []
         dmg_paths: list[str] = []
+        pkg_paths: list[str] = []
+        updater_archive_paths: list[str] = []
         dmg_arm64 = ""
         dmg_x64 = ""
         dmg_universal = ""
+        pkg_by_arch: dict[str, str] = {}
+        dmg_by_arch: dict[str, str] = {}
 
         for variant, app_path in built_apps:
             sign_app_bundle(app_path, cfg, work_dir)
@@ -1325,11 +1665,25 @@ def package_macos(
                 require_code_signature=True,
             )
             log_info(
-                f"Verified signed .app bundle {app_path.name} "
+                f"Verified signed bundle {app_path.name} "
                 f"({len(verified)} Mach-O binary/binaries checked)"
             )
 
-            # Copy .app out of ephemeral ext4 staging when output_dir is requested on another mount.
+            # Determine arch label for output filenames.
+            if variant == "bundle":
+                slices = {s.arch for res in verified for s in res.slices}
+                if slices == {"arm64"}:
+                    arch_label = "arm64"
+                elif slices == {"x86_64"}:
+                    arch_label = "x64"
+                elif slices == {"arm64", "x86_64"}:
+                    arch_label = "universal"
+                else:
+                    arch_label = "bundle"
+            else:
+                arch_label = variant
+
+            # Copy bundle out of ephemeral ext4 staging when output_dir is requested on another mount.
             delivered_app = app_path
             if on_drvfs:
                 rel_app = app_path.relative_to(active_out_dir)
@@ -1341,30 +1695,17 @@ def package_macos(
                     shutil.copytree(app_path, target_app, symlinks=True)
                     delivered_app = target_app
                 except OSError as copy_err:
-                    if build_dmg:
+                    if build_dmg or build_pkg or build_updater_archive:
                         log_warn(
-                            f"Skipped copying .app bundle to DrvFS ({target_app}): {copy_err}; "
-                            "delivering finished .dmg instead."
+                            f"Skipped copying bundle to DrvFS ({target_app}): {copy_err}; "
+                            "delivering archive/installer outputs instead."
                         )
                     else:
                         raise
             app_paths.append(str(delivered_app))
 
             if build_dmg:
-                if variant == "bundle":
-                    slices = {s.arch for res in verified for s in res.slices}
-                    if slices == {"arm64"}:
-                        dmg_label = "arm64"
-                    elif slices == {"x86_64"}:
-                        dmg_label = "x64"
-                    elif slices == {"arm64", "x86_64"}:
-                        dmg_label = "universal"
-                    else:
-                        dmg_label = "bundle"
-                else:
-                    dmg_label = variant
-
-                staged_dmg = active_out_dir / f"{slug}-macos-{dmg_label}.dmg"
+                staged_dmg = active_out_dir / f"{slug}-macos-{arch_label}.dmg"
                 create_dmg(app_path, staged_dmg, volume_name=app_name, work_dir=work_dir)
 
                 if cfg.notarize:
@@ -1378,14 +1719,110 @@ def package_macos(
                     on_drvfs=on_drvfs,
                 )
                 dmg_paths.append(str(final_dmg))
-                if dmg_label == "arm64":
+                dmg_by_arch[arch_label] = str(final_dmg)
+                if arch_label == "arm64":
                     dmg_arm64 = str(final_dmg)
-                elif dmg_label == "x64":
+                elif arch_label == "x64":
                     dmg_x64 = str(final_dmg)
-                elif dmg_label == "universal":
+                elif arch_label == "universal":
                     dmg_universal = str(final_dmg)
-            elif cfg.notarize:
+            elif cfg.notarize and not build_pkg:
                 notarize_artifact(app_path, cfg, work_dir)
+
+            if build_pkg:
+                pkg_mod = importlib.import_module("src.pkg_builder")
+                staged_pkg = active_out_dir / f"{slug}-macos-{arch_label}.pkg"
+                pkg_mod.build_flat_pkg(
+                    app_path,
+                    staged_pkg,
+                    bundle_id=bundle_id,
+                    version=version,
+                    install_location=pkg_install_location.strip() or "/Applications",
+                    scripts_dir=pkg_scripts_dir.strip() or None,
+                    distribution_title=app_name,
+                    p12_file=installer_p12_file.strip() or None,
+                    p12_base64=installer_p12_base64.strip() or None,
+                    p12_password=installer_p12_password if installer_p12_password != "" else None,
+                    notarize_opts=cfg if cfg.notarize else None,
+                    work_dir=work_dir,
+                )
+                final_pkg = _deliver_aux_file(staged_pkg)
+                pkg_paths.append(str(final_pkg))
+                pkg_by_arch[arch_label] = str(final_pkg)
+
+            if build_updater_archive:
+                dist_mod = importlib.import_module("src.dist_generators")
+                staged_upd = active_out_dir / f"{slug}-macos-{arch_label}.app.tar.gz"
+                dist_mod.build_updater_archive(app_path, staged_upd)
+                final_upd = _deliver_aux_file(staged_upd)
+                updater_archive_paths.append(str(final_upd))
+
+        xcfw_path = ""
+        xcfw_checksum = ""
+        if build_xcframework:
+            if not xcframework_slices.strip():
+                raise ValueError(
+                    "build-xcframework='true' requires xcframework-slices (e.g. macos-arm64=/path/libfoo.a)."
+                )
+            xcfw_mod = importlib.import_module("src.xcframework_builder")
+            xcfw_res = xcfw_mod.build_xcframework(
+                xcframework_name.strip() or app_name,
+                xcframework_slices,
+                active_out_dir,
+                headers_dir=xcframework_headers.strip() or None,
+                modulemap_path=xcframework_modulemap.strip() or None,
+                sign_fn=lambda target_p: sign_xcframework_bundle(target_p, cfg, work_dir)
+                if target_p.is_dir()
+                else None,
+            )
+            staged_xcfw_zip = Path(xcfw_res["xcframework_zip"])
+            final_xcfw_zip = _deliver_aux_file(staged_xcfw_zip)
+            xcfw_path = str(final_xcfw_zip)
+            xcfw_checksum = str(xcfw_res.get("checksum", ""))
+
+        homebrew_path = ""
+        if generate_homebrew:
+            dist_mod = importlib.import_module("src.dist_generators")
+            rb_out = active_out_dir / f"{slug.lower()}.rb"
+            prefer_pkg = bool(pkg_by_arch) and (not dmg_by_arch or norm_btype != "app")
+            if prefer_pkg:
+                arm_art = pkg_by_arch.get("arm64") or pkg_by_arch.get("universal") or pkg_by_arch.get("bundle")
+                x64_art = pkg_by_arch.get("x64")
+                art_type = "pkg"
+            else:
+                arm_art = dmg_by_arch.get("arm64") or dmg_by_arch.get("universal") or dmg_by_arch.get("bundle")
+                x64_art = dmg_by_arch.get("x64")
+                art_type = "app"
+            if arm_art or x64_art:
+                dist_mod.generate_homebrew_cask(
+                    app_name=app_name,
+                    version=version,
+                    url_arm64=homebrew_url_arm64.strip(),
+                    url_x64=homebrew_url_x64.strip(),
+                    artifact_arm64_path=arm_art,
+                    artifact_x64_path=x64_art,
+                    homepage=homebrew_homepage.strip(),
+                    desc=homebrew_desc.strip(),
+                    bundle_id=bundle_id,
+                    artifact_type=art_type,
+                    artifact_name=f"{app_name}{norm_bext}" if art_type == "app" else Path(arm_art or x64_art or "").name,
+                    min_macos=min_macos_version,
+                    output_path=rb_out,
+                )
+            else:
+                dist_mod.generate_homebrew_formula(
+                    name=app_name,
+                    version=version,
+                    binary_name=slug.lower(),
+                    url_arm64=homebrew_url_arm64.strip(),
+                    url_x64=homebrew_url_x64.strip(),
+                    artifact_arm64_path=arm64_binary.strip() or None,
+                    artifact_x64_path=x64_binary.strip() or None,
+                    homepage=homebrew_homepage.strip(),
+                    desc=homebrew_desc.strip(),
+                    output_path=rb_out,
+                )
+            homebrew_path = str(_deliver_aux_file(rb_out))
 
         outputs = {
             "app-path": app_paths[0] if app_paths else "",
@@ -1394,12 +1831,36 @@ def package_macos(
             "dmg-arm64-path": dmg_arm64,
             "dmg-x64-path": dmg_x64,
             "dmg-universal-path": dmg_universal,
+            "dsym-paths": ",".join(dsym_paths),
+            "pkg-paths": ",".join(pkg_paths),
+            "xcframework-path": xcfw_path,
+            "xcframework-checksum": xcfw_checksum,
+            "homebrew-path": homebrew_path,
+            "updater-archive-paths": ",".join(updater_archive_paths),
         }
         for key, value in outputs.items():
             set_github_output(key, value)
 
+        # Append optional collapsible companion signposting to $GITHUB_STEP_SUMMARY.
+        summary_artifacts = [
+            *dmg_paths,
+            *pkg_paths,
+            *([xcfw_path] if xcfw_path else []),
+            *updater_archive_paths,
+            *dsym_paths,
+            *(app_paths if not (dmg_paths or pkg_paths) else []),
+        ]
+        if summary_artifacts and os.environ.get("GITHUB_STEP_SUMMARY", "").strip():
+            try:
+                signpost_mod = importlib.import_module("src.signpost")
+                signpost_mod.append_step_summary_signpost(summary_artifacts)
+            except Exception as sp_err:
+                log_warn(f"Skipped step summary signpost: {sp_err}")
+
         log_info(
-            f"Packaging complete: {len(app_paths)} .app bundle(s), {len(dmg_paths)} .dmg image(s)."
+            f"Packaging complete: {len(app_paths)} bundle(s), {len(dmg_paths)} .dmg, "
+            f"{len(pkg_paths)} .pkg, {len(dsym_paths)} .dSYM.zip, "
+            f"{len(updater_archive_paths)} updater archive(s)."
         )
         return outputs
     finally:
@@ -1427,6 +1888,8 @@ def run() -> None:
             version=get_input("version", "1.0.0"),
             short_version=get_input("short-version", ""),
             min_macos_version=get_input("min-macos-version", "13.0"),
+            bundle_type=get_input("bundle-type", "app"),
+            bundle_extension=get_input("bundle-extension", ""),
             arm64_binary=get_input("arm64-binary", ""),
             x64_binary=get_input("x64-binary", ""),
             universal=get_bool_input("universal", False),
@@ -1443,10 +1906,28 @@ def run() -> None:
             resources_dir=get_input("resources-dir", ""),
             frameworks_dir=get_input("frameworks-dir", ""),
             strip_symbols=get_bool_input("strip-symbols", True),
+            extract_dsym=get_bool_input("extract-dsym", False),
             signing_cfg=signing_cfg,
             output_dir=get_input("output-dir", "dist-macos"),
             dmg_out=get_input("dmg-out", ""),
             build_dmg=get_bool_input("build-dmg", True),
+            build_pkg=get_bool_input("build-pkg", False),
+            pkg_install_location=get_input("pkg-install-location", "/Applications"),
+            pkg_scripts_dir=get_input("pkg-scripts-dir", ""),
+            installer_p12_file=get_input("installer-p12-file", ""),
+            installer_p12_base64=get_input("installer-p12-base64", ""),
+            installer_p12_password=get_input("installer-p12-password", ""),
+            build_xcframework=get_bool_input("build-xcframework", False),
+            xcframework_name=get_input("xcframework-name", ""),
+            xcframework_slices=get_input("xcframework-slices", ""),
+            xcframework_headers=get_input("xcframework-headers", ""),
+            xcframework_modulemap=get_input("xcframework-modulemap", ""),
+            generate_homebrew=get_bool_input("generate-homebrew", False),
+            homebrew_url_arm64=get_input("homebrew-url-arm64", ""),
+            homebrew_url_x64=get_input("homebrew-url-x64", ""),
+            homebrew_homepage=get_input("homebrew-homepage", ""),
+            homebrew_desc=get_input("homebrew-desc", ""),
+            build_updater_archive=get_bool_input("build-updater-archive", False),
             cache_dir=get_input("cache-dir", "") or os.environ.get("MACOS_CROSS_LOCAL_CACHE_DIR", "").strip() or None,
         )
     except Exception as exc:

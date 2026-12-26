@@ -55,6 +55,17 @@ _NON_RESPONSE_PREV_FLAGS = frozenset(
 
 # Apple ld64 driver selection flags not accepted by ld64.lld.
 _DROPPED_FLAGS = frozenset({"-ld_classic", "-ld_new"})
+_PROBE_FLAGS = frozenset({"--version", "-v", "-V", "--help", "-h"})
+_LLVM_PREFERRED_VERSIONS: tuple[str, ...] = ("21", "20", "19", "18")
+
+_VERSION_MIN_TO_PLATFORM_META: dict[str, tuple[str, str]] = {
+    "-macos_version_min": ("macos", "13.0"),
+    "-macosx_version_min": ("macos", "13.0"),
+    "-ios_version_min": ("ios", "15.0"),
+    "-iphoneos_version_min": ("ios", "15.0"),
+    "-ios_simulator_version_min": ("ios-simulator", "15.0"),
+    "-iphonesimulator_version_min": ("ios-simulator", "15.0"),
+}
 
 # Windows DrvFS mount prefix under WSL (e.g. /mnt/c, /mnt/c/Program Files (x86)/...).
 _WSL_DRVFS_PREFIX_RE = re.compile(r"^/mnt/[a-zA-Z](?:/|$)")
@@ -482,16 +493,61 @@ def _collect_all_tokens_for_inspection(argv: Sequence[str]) -> list[str]:
     return flat
 
 
+def _swift_bin_dir(env: Mapping[str, str] | None = None) -> Path | None:
+    swift = which_linux_tool("swift", environ=env)
+    if not swift:
+        return None
+    try:
+        return Path(swift).resolve().parent
+    except OSError:
+        return Path(swift).parent
+
+
+def _read_sdk_version_json(sdk_path: Path, fallback: str) -> str:
+    settings = sdk_path / "SDKSettings.json"
+    try:
+        text = settings.read_text(encoding="utf-8")
+    except OSError:
+        return fallback
+    match = re.search(r'"Version"\s*:\s*"([0-9]+(?:\.[0-9]+)*)"', text)
+    return match.group(1) if match else fallback
+
+
+def _is_probe_invocation(argv: Sequence[str]) -> bool:
+    return not argv or any(tok in _PROBE_FLAGS for tok in argv)
+
+
+def _infer_platform_version_from_legacy_flags(
+    tokens: Sequence[str], sdk_path: str
+) -> list[str] | None:
+    """Infer `-platform_version <plat> <min> <sdk>` when legacy `*_version_min` is passed without it."""
+    if "-platform_version" in tokens:
+        return None
+    for idx, tok in enumerate(tokens):
+        if tok in _VERSION_MIN_TO_PLATFORM_META:
+            plat, default_min = _VERSION_MIN_TO_PLATFORM_META[tok]
+            min_ver = (
+                tokens[idx + 1]
+                if idx + 1 < len(tokens) and not tokens[idx + 1].startswith("-")
+                else default_min
+            )
+            sdk_ver = (
+                _read_sdk_version_json(Path(sdk_path), min_ver) if sdk_path else min_ver
+            )
+            return ["-platform_version", plat, min_ver, sdk_ver]
+    return None
+
+
 def build_linker_args(
     argv: Sequence[str],
     env: Mapping[str, str] | None = None,
 ) -> tuple[list[str], LinkerContext]:
-    """Rewrite argv and append SDK library paths, Swift lib dir, and libclang_rt.osx.a."""
+    """Rewrite argv and append SDK/toolchain Swift lib paths and libclang_rt.osx.a."""
     ctx = build_context(argv, env=env)
     rewritten = rewrite_args_recursive(argv, ctx)
 
-    # Relocatable object pre-linking (`ld -r`) must not receive library paths or runtime archives.
-    if "-r" in rewritten:
+    # Relocatable object pre-linking (`ld -r`) and version/help probes must not receive library flags.
+    if "-r" in rewritten or _is_probe_invocation(rewritten):
         return rewritten, ctx
 
     inspected = _collect_all_tokens_for_inspection(rewritten)
@@ -501,6 +557,12 @@ def build_linker_args(
         lib_flag = f"-L{sdk_usr_lib}"
         if lib_flag not in inspected:
             rewritten.append(lib_flag)
+
+        sdk_swift_lib = Path(sdk) / "usr" / "lib" / "swift"
+        if sdk_swift_lib.is_dir():
+            sdk_swift_flag = f"-L{sdk_swift_lib}"
+            if sdk_swift_flag not in inspected:
+                rewritten.append(sdk_swift_flag)
 
         sdk_frameworks = f"{sdk.rstrip('/')}/System/Library/Frameworks"
         fw_flag = f"-F{sdk_frameworks}"
@@ -513,26 +575,90 @@ def build_linker_args(
         if swift_flag not in inspected:
             rewritten.append(swift_flag)
 
+    # Also check sibling <toolchain>/lib/swift/<platform> when run inside staged apple-linux-toolchain/bin/ld.
+    plat_leaf = (
+        "iphonesimulator"
+        if ctx.platform == "ios-simulator"
+        else ("iphoneos" if ctx.platform == "ios" else "macosx")
+    )
+    tc_env = (os.environ if env is None else env).get("KONAN_APPLE_TOOLCHAIN", "").strip()
+    tc_roots = [Path(tc_env)] if tc_env else []
+    tc_roots.append(Path(__file__).resolve().parent.parent)
+    for tc_root in tc_roots:
+        tc_swift = tc_root / "lib" / "swift" / plat_leaf
+        if tc_swift.is_dir():
+            tc_swift_flag = f"-L{tc_swift}"
+            if tc_swift_flag not in inspected and tc_swift_flag not in rewritten:
+                rewritten.append(tc_swift_flag)
+            break
+
     if ctx.platform == "macos" and ctx.clang_rt_osx:
         has_rt = any("libclang_rt.osx.a" in tok for tok in inspected)
         if not has_rt:
             rewritten.append(ctx.clang_rt_osx)
 
+    inferred_pv = _infer_platform_version_from_legacy_flags(inspected, sdk)
+    if inferred_pv is not None:
+        rewritten = [*inferred_pv, *rewritten]
+
     return rewritten, ctx
 
 
-def find_ld64_lld(env: Mapping[str, str] | None = None) -> str:
-    """Locate native Linux ld64.lld-18 (or ld64.lld fallback), skipping Windows .exe on WSL."""
+def find_ld64_lld(
+    env: Mapping[str, str] | None = None,
+    *,
+    preferred_versions: Sequence[str] = _LLVM_PREFERRED_VERSIONS,
+) -> str:
+    """Locate native Linux ld64.lld via descending LLVM probe (21 -> 20 -> 19 -> 18 -> unversioned).
+
+    Skips Windows .exe on WSL and prefers a real LLVM ld64.lld over Swift's bundled ld64.lld.
+    """
     environ = os.environ if env is None else env
     explicit = environ.get("LD64_LLD_BIN", "").strip()
     if explicit:
         return explicit
-    for candidate in ("ld64.lld-18", "ld64.lld", "/usr/bin/ld64.lld-18", "/usr/lib/llvm-18/bin/ld64.lld"):
-        found = which_linux_tool(candidate, environ=environ)
-        if found:
-            return found
+
+    swift_dir = _swift_bin_dir(environ)
+    fallback_swift_lld: str | None = None
+
+    def _is_in_swift_dir(path_str: str) -> bool:
+        if swift_dir is None:
+            return False
+        try:
+            return Path(path_str).resolve().parent == swift_dir
+        except OSError:
+            return Path(path_str).parent == swift_dir
+
+    # 1. Check standard versioned /usr/lib/llvm-<ver>/bin/ld64.lld descending 21 -> 18.
+    for ver in preferred_versions:
+        for candidate in (
+            f"/usr/lib/llvm-{ver}/bin/ld64.lld",
+            f"/usr/bin/ld64.lld-{ver}",
+            f"ld64.lld-{ver}",
+        ):
+            found = which_linux_tool(candidate, environ=environ)
+            if found:
+                if _is_in_swift_dir(found):
+                    if fallback_swift_lld is None:
+                        fallback_swift_lld = found
+                else:
+                    return found
+
+    # 2. Unversioned ld64.lld fallback on WSL-sanitized PATH.
+    found_unversioned = which_linux_tool("ld64.lld", environ=environ)
+    if found_unversioned:
+        if _is_in_swift_dir(found_unversioned):
+            if fallback_swift_lld is None:
+                fallback_swift_lld = found_unversioned
+        else:
+            return found_unversioned
+
+    if fallback_swift_lld is not None:
+        return fallback_swift_lld
+
     raise FileNotFoundError(
-        "Unable to locate ld64.lld-18 or ld64.lld in PATH. Ensure lld-18 is installed."
+        "Unable to locate ld64.lld (probed LLVM 21 -> 20 -> 19 -> 18 -> unversioned) in PATH. "
+        "Ensure lld (e.g. lld-21 / lld-18) is installed."
     )
 
 

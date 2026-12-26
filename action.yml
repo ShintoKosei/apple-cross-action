@@ -1,5 +1,5 @@
 name: "macOS Cross-Compile & DMG Packager (Linux)"
-description: "Cross-compile, sign, notarize & package native macOS .app and .dmg bundles on Linux & WSL2 without macOS runners."
+description: "Build, sign, notarize & package native macOS .app, .dmg, .pkg & .xcframework on Linux & WSL2 without macOS runners."
 author: "ShintoKosei"
 
 branding:
@@ -36,6 +36,10 @@ inputs:
     description: "MACOSX_DEPLOYMENT_TARGET version (e.g. '13.0')."
     required: false
     default: "13.0"
+  brew-deps:
+    description: "Optional comma-separated Homebrew Core formulas to stage as prebuilt macOS arm64/x86_64 sysroots (e.g. 'sdl3,libusb,zstd')."
+    required: false
+    default: ""
   install-swift:
     description: "Set to 'true' to install a matching swift.org Ubuntu 24.04 toolchain and generate a macOS Swift SDK bundle."
     required: false
@@ -88,6 +92,14 @@ inputs:
     description: "LSMinimumSystemVersion in Info.plist."
     required: false
     default: "13.0"
+  bundle-type:
+    description: "Bundle type: 'app' (default), 'plugin' (MH_BUNDLE e.g. .vst3/.clap/.component/.plugin/.driver), or 'framework' (MH_DYLIB)."
+    required: false
+    default: "app"
+  bundle-extension:
+    description: "Optional bundle file extension override (e.g. '.vst3', '.clap', '.component', '.plugin', '.driver', '.framework')."
+    required: false
+    default: ""
   arm64-binary:
     description: "Path to compiled arm64 Mach-O executable."
     required: false
@@ -149,9 +161,13 @@ inputs:
     required: false
     default: ""
   strip-symbols:
-    description: "Strip local symbols with llvm-strip-18 -x before signing."
+    description: "Strip local symbols with llvm-strip -x before signing."
     required: false
     default: "true"
+  extract-dsym:
+    description: "Extract crash symbolication .dSYM.zip archives via dsymutil before stripping."
+    required: false
+    default: "false"
   codesign-identity:
     description: "Signing mode: 'adhoc' (default) or Developer ID certificate identity."
     required: false
@@ -200,6 +216,74 @@ inputs:
     description: "Set to 'true' to generate compressed UDIF UDZO .dmg disk images."
     required: false
     default: "true"
+  build-pkg:
+    description: "Set to 'true' to generate pure-Linux Apple Flat .pkg installers."
+    required: false
+    default: "false"
+  pkg-install-location:
+    description: "Install destination path inside Flat .pkg PackageInfo (e.g. '/Applications' or '/Library/Audio/Plug-Ins/VST3')."
+    required: false
+    default: "/Applications"
+  pkg-scripts-dir:
+    description: "Optional directory containing executable preinstall/postinstall scripts for Flat .pkg."
+    required: false
+    default: ""
+  installer-p12-file:
+    description: "Optional Developer ID Installer PKCS#12 (.p12) certificate file for signing Flat .pkg."
+    required: false
+    default: ""
+  installer-p12-base64:
+    description: "Optional base64-encoded Developer ID Installer PKCS#12 (.p12) certificate for signing Flat .pkg."
+    required: false
+    default: ""
+  installer-p12-password:
+    description: "Optional password for the Developer ID Installer .p12 certificate."
+    required: false
+    default: ""
+  build-xcframework:
+    description: "Set to 'true' to assemble a multi-slice .xcframework + .xcframework.zip + SwiftPM SHA-256 checksum."
+    required: false
+    default: "false"
+  xcframework-name:
+    description: "Name of the generated .xcframework bundle (defaults to app-name)."
+    required: false
+    default: ""
+  xcframework-slices:
+    description: "JSON or comma-separated slice_id=path mappings (e.g. 'macos-arm64=/path/libfoo.a,ios-arm64=/path/libfoo-ios.a')."
+    required: false
+    default: ""
+  xcframework-headers:
+    description: "Optional headers directory to bundle inside each .xcframework slice."
+    required: false
+    default: ""
+  xcframework-modulemap:
+    description: "Optional module.modulemap file to embed inside each .xcframework slice."
+    required: false
+    default: ""
+  generate-homebrew:
+    description: "Set to 'true' to generate a Homebrew Cask (or Formula) .rb file with arm64/x64 SHA-256 digests."
+    required: false
+    default: "false"
+  homebrew-url-arm64:
+    description: "Download URL template for the arm64 release artifact in the generated Homebrew Cask/Formula."
+    required: false
+    default: ""
+  homebrew-url-x64:
+    description: "Download URL template for the x86_64 release artifact in the generated Homebrew Cask/Formula."
+    required: false
+    default: ""
+  homebrew-homepage:
+    description: "Homepage URL for the generated Homebrew Cask/Formula."
+    required: false
+    default: ""
+  homebrew-desc:
+    description: "One-line description for the generated Homebrew Cask/Formula."
+    required: false
+    default: ""
+  build-updater-archive:
+    description: "Set to 'true' to generate signed <App>.app.tar.gz auto-updater archives (Tauri v2 / NSH / Sparkle 2)."
+    required: false
+    default: "false"
 
 outputs:
   sdk-path:
@@ -210,6 +294,10 @@ outputs:
     description: "Path to the generated macOS arm64 CMake toolchain file."
   cmake-toolchain-x64:
     description: "Path to the generated macOS x86_64 CMake toolchain file."
+  meson-cross-arm64:
+    description: "Path to the generated macOS arm64 Meson cross file (.ini)."
+  meson-cross-x64:
+    description: "Path to the generated macOS x86_64 Meson cross file (.ini)."
   rcodesign-path:
     description: "Path to the verified rcodesign binary."
   dmg-path:
@@ -230,6 +318,18 @@ outputs:
     description: "Path to the generated x86_64 thin .dmg (if produced)."
   dmg-universal-path:
     description: "Path to the generated Universal .dmg (if produced)."
+  dsym-paths:
+    description: "Comma-separated list of generated .dSYM.zip archive paths."
+  pkg-paths:
+    description: "Comma-separated list of generated Flat .pkg installer paths."
+  xcframework-path:
+    description: "Path to the generated .xcframework.zip archive."
+  xcframework-checksum:
+    description: "SwiftPM Package.swift SHA-256 checksum for the generated .xcframework.zip."
+  homebrew-path:
+    description: "Path to the generated Homebrew Cask/Formula .rb file."
+  updater-archive-paths:
+    description: "Comma-separated list of generated .app.tar.gz updater archive paths."
 
 runs:
   using: "node24"

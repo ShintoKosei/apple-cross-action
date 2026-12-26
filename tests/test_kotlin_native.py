@@ -591,3 +591,157 @@ def test_parse_pom_dependencies_includes_compiler_runtime_jars(tmp_path: Path):
     assert ("org.jetbrains.kotlin", "kotlin-reflect", "1.6.10", True) in deps
     assert ("org.jetbrains.kotlinx", "kotlinx-coroutines-core-jvm", "1.8.0", False) in deps
     assert all(a not in ("junit", "optional-lib", "kotlin-stdlib-common") for _, a, _, _ in deps)
+
+
+def test_maven_artifact_download_falls_back_on_http_429_and_uses_gradle_cache(
+    tmp_path: Path, monkeypatch
+):
+    import urllib.error
+
+    monkeypatch.setattr(skn, "_PREFERRED_MAVEN_MIRROR", None)
+    empty_gradle_home = tmp_path / "empty-gradle"
+    empty_gradle_home.mkdir()
+
+    attempted_urls: list[str] = []
+
+    def _fake_http(url, **kwargs):
+        attempted_urls.append(url)
+        if url.startswith("https://repo1.maven.org/"):
+            raise urllib.error.HTTPError(url, 429, "Too Many Requests", hdrs=None, fp=None)
+        if url.startswith("https://maven-central.storage-download.googleapis.com/"):
+            return io.BytesIO(b"PK\x05\x06" + b"\x00" * 18)
+        raise AssertionError(f"Unexpected mirror URL: {url}")
+
+    monkeypatch.setattr(skn, "http_request_with_retry", _fake_http)
+
+    dl_dir = tmp_path / "downloads"
+    jar = skn._download_maven_artifact(
+        dl_dir,
+        "org.jetbrains.kotlin",
+        "kotlin-native-utils",
+        "2.5.0",
+        "jar",
+        gradle_user_home=empty_gradle_home,
+    )
+    assert jar.is_file()
+    assert len(attempted_urls) == 2
+    assert attempted_urls[0].startswith("https://repo1.maven.org/maven2/")
+    assert attempted_urls[1].startswith(
+        "https://maven-central.storage-download.googleapis.com/maven2/"
+    )
+    # Working fallback mirror should now be preferred first for subsequent downloads.
+    assert (
+        skn._PREFERRED_MAVEN_MIRROR
+        == "https://maven-central.storage-download.googleapis.com/maven2"
+    )
+
+    # Verify local Gradle cache hit avoids all network calls.
+    gradle_home = tmp_path / "gradle-home"
+    cached_pom = (
+        gradle_home
+        / "caches"
+        / "modules-2"
+        / "files-2.1"
+        / "org.jetbrains.kotlin"
+        / "kotlin-native-utils"
+        / "2.5.0"
+        / "abc123"
+        / "kotlin-native-utils-2.5.0.pom"
+    )
+    cached_pom.parent.mkdir(parents=True)
+    cached_pom.write_text("<project/>", encoding="utf-8")
+
+    monkeypatch.setattr(
+        skn,
+        "http_request_with_retry",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("Should use local Gradle cache")),
+    )
+    pom = skn._download_maven_artifact(
+        dl_dir,
+        "org.jetbrains.kotlin",
+        "kotlin-native-utils",
+        "2.5.0",
+        "pom",
+        gradle_user_home=gradle_home,
+    )
+    assert pom.read_text(encoding="utf-8") == "<project/>"
+
+
+def test_descending_llvm_probe_and_konan_os_min_sdk_version(tmp_path: Path):
+    bin_dir = tmp_path / "llvm-multi"
+    bin_dir.mkdir()
+    for tool_name in ("llvm-strip-18", "llvm-strip-21", "ld64.lld-18", "ld64.lld-21"):
+        f = bin_dir / tool_name
+        f.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        if skn.os.name != "nt":
+            f.chmod(0o755)
+
+    # Ensure LLVM 21 beats LLVM 18 in descending probe.
+    found_strip = skn._find_llvm_tool_descending("llvm-strip", path=str(bin_dir), is_wsl=False)
+    assert found_strip is not None and Path(found_strip).name == "llvm-strip-21"
+
+    # Ensure Swift's bundled ld64.lld is skipped when a real LLVM ld64.lld exists.
+    swift_bin = tmp_path / "swift-bin"
+    swift_bin.mkdir()
+    for name in ("swift", "ld64.lld"):
+        p = swift_bin / name
+        p.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        if skn.os.name != "nt":
+            p.chmod(0o755)
+    sep = ";" if skn.os.name == "nt" else ":"
+    found_lld = skn._find_llvm_tool_descending(
+        "ld64.lld", path=sep.join([str(swift_bin), str(bin_dir)]), is_wsl=False
+    )
+    assert found_lld is not None and Path(found_lld).parent == bin_dir
+
+    # Verify _konan_os_min_format and sdkVersion.<target> in update_konan_properties.
+    assert skn._konan_os_min_format("13") == "13.0"
+    assert skn._konan_os_min_format("13.0.0") == "13.0"
+    assert skn._konan_os_min_format("14.2") == "14.2"
+
+    fake_sdk = tmp_path / "MacOSX26.4.sdk"
+    fake_sdk.mkdir()
+    (fake_sdk / "SDKSettings.json").write_text('{"Version": "26.4"}', encoding="utf-8")
+    props = tmp_path / "konan.properties"
+    props.write_text("", encoding="utf-8")
+    tc = tmp_path / "tc"
+    tc.mkdir()
+    skn.update_konan_properties(
+        props,
+        tc,
+        ["macos_arm64"],
+        sdk_paths={"macos_arm64": str(fake_sdk)},
+        macos_deployment_target="14.0.0",
+    )
+    txt = props.read_text(encoding="utf-8")
+    assert "osVersionMin.macos_arm64 = 14.0" in txt
+    assert "sdkVersion.macos_arm64 = 26.4" in txt
+
+
+def test_stage_apple_linux_toolchain_stages_clang_rt_includes_and_swift_libs(
+    tmp_path: Path, monkeypatch
+):
+    konan_dist = tmp_path / "konan-dist"
+    konan_dist.mkdir()
+
+    # Fake Apple CLT layout: lib/clang/17/lib/darwin/libclang_rt.osx.a + include/stddef.h
+    clt_clang = tmp_path / "clt" / "lib" / "clang" / "17"
+    (clt_clang / "lib" / "darwin").mkdir(parents=True)
+    (clt_clang / "include").mkdir(parents=True)
+    rt_file = clt_clang / "lib" / "darwin" / "libclang_rt.osx.a"
+    rt_file.write_bytes(b"!<arch>\n")
+    (clt_clang / "include" / "stddef.h").write_text("typedef unsigned long size_t;\n", encoding="utf-8")
+
+    swift_macosx = tmp_path / "clt" / "lib" / "swift" / "macosx"
+    swift_macosx.mkdir(parents=True)
+    (swift_macosx / "libswiftCore.tbd").write_text("--- !tapi-tbd\n", encoding="utf-8")
+
+    monkeypatch.setenv("APPLE_SWIFT_LIB_DIR", str(swift_macosx))
+    monkeypatch.setenv("APPLE_CLANG_INCLUDE_DIR", str(clt_clang / "include"))
+
+    tc = skn.stage_apple_linux_toolchain(konan_dist, clang_rt_osx=str(rt_file))
+    assert (tc / "bin" / "ld").is_file()
+    assert (tc / "bin" / "ld64_wrapper.py").is_file()
+    assert (tc / "lib" / "clang" / "17" / "lib" / "darwin" / "libclang_rt.osx.a").is_file()
+    assert (tc / "lib" / "clang" / "17" / "include" / "stddef.h").is_file()
+    assert (tc / "lib" / "swift" / "macosx" / "libswiftCore.tbd").is_file()

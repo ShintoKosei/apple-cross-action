@@ -63,6 +63,11 @@ on:
         type: string
         required: false
         default: ""
+      brew-deps:
+        description: "Optional comma-separated Homebrew macOS bottle formulas (e.g. sdl3,libusb,zstd)"
+        type: string
+        required: false
+        default: ""
       setup-kotlin-native:
         description: "Enable Kotlin/Native Linux linker unlocker (actions/setup-kotlin-native)"
         type: boolean
@@ -241,6 +246,91 @@ on:
         type: boolean
         required: false
         default: true
+      bundle-type:
+        description: "Bundle type: app (default), plugin (.vst3/.clap/.component/.bundle), or framework"
+        type: string
+        required: false
+        default: "app"
+      bundle-extension:
+        description: "Optional explicit bundle extension (e.g. .vst3, .clap, .component, .plugin, .driver)"
+        type: string
+        required: false
+        default: ""
+      extract-dsym:
+        description: "Extract crash symbolication .dSYM.zip archive before stripping symbols"
+        type: boolean
+        required: false
+        default: false
+      build-pkg:
+        description: "Build pure-Linux Apple Flat .pkg installer archive"
+        type: boolean
+        required: false
+        default: false
+      pkg-install-location:
+        description: "Target installation path for Flat .pkg (e.g. /Applications or /Library/Audio/Plug-Ins/VST3)"
+        type: string
+        required: false
+        default: "/Applications"
+      pkg-scripts-dir:
+        description: "Optional directory containing preinstall/postinstall scripts for Flat .pkg"
+        type: string
+        required: false
+        default: ""
+      build-xcframework:
+        description: "Assemble multi-slice .xcframework.zip and compute SwiftPM SHA-256 checksum"
+        type: boolean
+        required: false
+        default: false
+      xcframework-name:
+        description: "Output XCFramework module name"
+        type: string
+        required: false
+        default: ""
+      xcframework-slices:
+        description: "Comma-separated or JSON slice mapping (e.g. macos-arm64=path/libfoo.a)"
+        type: string
+        required: false
+        default: ""
+      xcframework-headers:
+        description: "Optional public C/ObjC headers directory for XCFramework"
+        type: string
+        required: false
+        default: ""
+      xcframework-modulemap:
+        description: "Optional module.modulemap file for XCFramework"
+        type: string
+        required: false
+        default: ""
+      generate-homebrew:
+        description: "Generate ready-to-commit Homebrew Cask or Formula .rb file"
+        type: boolean
+        required: false
+        default: false
+      homebrew-url-arm64:
+        description: "Download URL template for arm64 Homebrew stanza"
+        type: string
+        required: false
+        default: ""
+      homebrew-url-x64:
+        description: "Download URL template for x86_64 Homebrew stanza"
+        type: string
+        required: false
+        default: ""
+      homebrew-homepage:
+        description: "Homepage URL for Homebrew Cask/Formula"
+        type: string
+        required: false
+        default: ""
+      homebrew-desc:
+        description: "Short description for Homebrew Cask/Formula"
+        type: string
+        required: false
+        default: ""
+      build-updater-archive:
+        description: "Create signed .app.tar.gz auto-updater archive for Tauri v2, NSH, or Sparkle 2"
+        type: boolean
+        required: false
+        default: false
       artifact-name:
         description: "Name of the uploaded GitHub Actions artifact"
         type: string
@@ -264,6 +354,12 @@ on:
       sdk_archive_url:
         description: "Optional private URL to a pre-packaged MacOSX.sdk archive"
         required: false
+      installer_p12_base64:
+        description: "Optional Base64-encoded Developer ID Installer .p12 certificate for Flat .pkg signing"
+        required: false
+      installer_p12_password:
+        description: "Password protecting installer_p12_base64"
+        required: false
     outputs:
       dmg-arm64-path:
         description: "Path to packaged arm64 .dmg artifact (if produced)"
@@ -277,6 +373,24 @@ on:
       app-path:
         description: "Primary packaged .app bundle path"
         value: ${{ jobs.build-and-package.outputs.app-path }}
+      dsym-paths:
+        description: "Comma-separated paths to extracted .dSYM.zip archives (if produced)"
+        value: ${{ jobs.build-and-package.outputs.dsym-paths }}
+      pkg-paths:
+        description: "Comma-separated paths to Flat .pkg installers (if produced)"
+        value: ${{ jobs.build-and-package.outputs.pkg-paths }}
+      xcframework-path:
+        description: "Path to packaged .xcframework.zip (if produced)"
+        value: ${{ jobs.build-and-package.outputs.xcframework-path }}
+      xcframework-checksum:
+        description: "SwiftPM SHA-256 checksum for .xcframework.zip (if produced)"
+        value: ${{ jobs.build-and-package.outputs.xcframework-checksum }}
+      homebrew-path:
+        description: "Path to generated Homebrew .rb Cask/Formula (if produced)"
+        value: ${{ jobs.build-and-package.outputs.homebrew-path }}
+      updater-archive-paths:
+        description: "Comma-separated paths to signed .app.tar.gz updater archives (if produced)"
+        value: ${{ jobs.build-and-package.outputs.updater-archive-paths }}
 
 jobs:
   build-and-package:
@@ -289,6 +403,12 @@ jobs:
       dmg-x64-path: ${{ steps.package.outputs.dmg-x64-path }}
       dmg-universal-path: ${{ steps.package.outputs.dmg-universal-path }}
       app-path: ${{ steps.package.outputs.app-path }}
+      dsym-paths: ${{ steps.package.outputs.dsym-paths }}
+      pkg-paths: ${{ steps.package.outputs.pkg-paths }}
+      xcframework-path: ${{ steps.package.outputs.xcframework-path }}
+      xcframework-checksum: ${{ steps.package.outputs.xcframework-checksum }}
+      homebrew-path: ${{ steps.package.outputs.homebrew-path }}
+      updater-archive-paths: ${{ steps.package.outputs.updater-archive-paths }}
 
     steps:
       - name: Checkout caller repository
@@ -335,6 +455,7 @@ jobs:
           install-codesign-shim: ${{ inputs.install-codesign-shim }}
           work-dir: ${{ inputs.work-dir }}
           sdk-cache-dir: ${{ inputs.sdk-cache-dir }}
+          brew-deps: ${{ inputs.brew-deps }}
 
       - name: Setup Kotlin/Native Linux linker unlocker
         id: kotlin-native
@@ -389,6 +510,25 @@ jobs:
           output-dir: ${{ inputs.output-dir }}
           dmg-out: ${{ inputs.dmg-out }}
           build-dmg: ${{ inputs.build-dmg }}
+          bundle-type: ${{ inputs.bundle-type }}
+          bundle-extension: ${{ inputs.bundle-extension }}
+          extract-dsym: ${{ inputs.extract-dsym }}
+          build-pkg: ${{ inputs.build-pkg }}
+          pkg-install-location: ${{ inputs.pkg-install-location }}
+          pkg-scripts-dir: ${{ inputs.pkg-scripts-dir }}
+          installer-p12-base64: ${{ secrets.installer_p12_base64 }}
+          installer-p12-password: ${{ secrets.installer_p12_password }}
+          build-xcframework: ${{ inputs.build-xcframework }}
+          xcframework-name: ${{ inputs.xcframework-name }}
+          xcframework-slices: ${{ inputs.xcframework-slices }}
+          xcframework-headers: ${{ inputs.xcframework-headers }}
+          xcframework-modulemap: ${{ inputs.xcframework-modulemap }}
+          generate-homebrew: ${{ inputs.generate-homebrew }}
+          homebrew-url-arm64: ${{ inputs.homebrew-url-arm64 }}
+          homebrew-url-x64: ${{ inputs.homebrew-url-x64 }}
+          homebrew-homepage: ${{ inputs.homebrew-homepage }}
+          homebrew-desc: ${{ inputs.homebrew-desc }}
+          build-updater-archive: ${{ inputs.build-updater-archive }}
 
       - name: Upload macOS release artifacts
         uses: actions/upload-artifact@v7

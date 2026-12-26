@@ -10,10 +10,12 @@ import tarfile
 from pathlib import Path
 
 from src.common import (
+    LLVM_PREFERRED_VERSIONS,
     append_github_env,
     append_github_path,
     download_file,
     ensure_executable,
+    find_llvm_tool,
     get_host_arch,
     http_request_with_retry,
     is_github_actions,
@@ -26,6 +28,13 @@ from src.common import (
 )
 from src.fetch_apple_clt import sanitize_archive_path
 
+APT_BASE_PACKAGES: tuple[str, ...] = (
+    "cmake",
+    "zlib1g-dev",
+    "genisoimage",
+    "pkg-config",
+    "cpio",
+)
 APT_PACKAGES: tuple[str, ...] = (
     "clang-18",
     "lld-18",
@@ -33,6 +42,8 @@ APT_PACKAGES: tuple[str, ...] = (
     "cmake",
     "zlib1g-dev",
     "genisoimage",
+    "pkg-config",
+    "cpio",
 )
 
 RCODESIGN_VERSION = "0.29.0"
@@ -84,32 +95,59 @@ def _resolve_tool_cache(explicit: Path | None = None, fallback: Path | None = No
     return Path.home() / ".cache" / "macos-cross-action"
 
 
+def _select_apt_llvm_version(env: dict[str, str]) -> str:
+    """Return the highest APT-available LLVM major version from 21 -> 20 -> 19 -> 18."""
+    for ver in LLVM_PREFERRED_VERSIONS:
+        res = run_cmd(
+            ["apt-cache", "show", f"clang-{ver}"],
+            env=env,
+            check=False,
+            capture_output=True,
+        )
+        if res.returncode == 0 and f"Package: clang-{ver}" in res.stdout:
+            lld_res = run_cmd(
+                ["apt-cache", "show", f"lld-{ver}"],
+                env=env,
+                check=False,
+                capture_output=True,
+            )
+            if lld_res.returncode == 0 and f"Package: lld-{ver}" in lld_res.stdout:
+                return ver
+    return "18"
+
+
 def install_apt_packages() -> None:
-    """Install LLVM 18, CMake, zlib1g-dev, and genisoimage via APT on Ubuntu/Debian."""
+    """Install highest available LLVM (21->18), CMake, zlib1g-dev, genisoimage, pkg-config, and cpio."""
     if os.name == "nt" or which_linux_tool("apt-get") is None:
         log_warn("apt-get not available on this host; skipping APT package installation.")
         return
 
-    needed = []
+    needed: list[str] = []
+    need_llvm = (
+        find_llvm_tool("clang") is None
+        or find_llvm_tool("ld64.lld") is None
+        or find_llvm_tool("llvm-lipo") is None
+    )
+
     binary_checks = {
-        "clang-18": "clang-18",
-        "lld-18": "ld64.lld-18",
-        "llvm-18": "llvm-lipo-18",
         "cmake": "cmake",
         "genisoimage": "genisoimage",
+        "pkg-config": "pkg-config",
+        "cpio": "cpio",
     }
-    for pkg in APT_PACKAGES:
+    for pkg in APT_BASE_PACKAGES:
         bin_name = binary_checks.get(pkg)
         if bin_name is None:
-            # Always ensure zlib1g-dev is present via dpkg check
             res = run_cmd(["dpkg", "-s", pkg], check=False, capture_output=True)
             if res.returncode != 0:
                 needed.append(pkg)
         elif which_linux_tool(bin_name) is None:
             needed.append(pkg)
 
-    if not needed:
-        log_info("All required APT packages (LLVM 18, CMake, zlib1g-dev, genisoimage) already installed.")
+    if not need_llvm and not needed:
+        log_info(
+            "All required APT packages (LLVM 21-18, CMake, zlib1g-dev, genisoimage, pkg-config, cpio) already installed."
+        )
         return
 
     prefix = []
@@ -118,8 +156,13 @@ def install_apt_packages() -> None:
 
     env = dict(os.environ)
     env["DEBIAN_FRONTEND"] = "noninteractive"
-    log_info(f"Installing APT packages: {', '.join(needed)}")
     run_cmd([*prefix, "apt-get", "update", "-qq"], env=env)
+
+    if need_llvm:
+        llvm_ver = _select_apt_llvm_version(env)
+        needed = [f"clang-{llvm_ver}", f"lld-{llvm_ver}", f"llvm-{llvm_ver}", *needed]
+
+    log_info(f"Installing APT packages: {', '.join(needed)}")
     run_cmd(
         [*prefix, "apt-get", "install", "-y", "--no-install-recommends", *needed],
         env=env,

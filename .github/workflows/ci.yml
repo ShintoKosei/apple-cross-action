@@ -21,10 +21,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Setup Python 3.12
+      - name: Setup Python 3.13
         uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
+          python-version: "3.13"
 
       - name: Setup Node.js 24
         uses: actions/setup-node@v7
@@ -37,14 +37,14 @@ jobs:
       - name: Run pytest unit suite
         run: pytest -v
 
-      - name: Verify Node 24 ESM, Bash CLI, and Python syntax
+      - name: Verify Node 24 ESM, Bash CLI/Scripts, and Python syntax
         run: |
           node --check dist/*.mjs
-          bash -n bin/macos-cross
+          bash -n bin/macos-cross scripts/install.sh
           ./bin/macos-cross --help
           python3 -m py_compile src/*.py tests/*.py tests/fixtures/generate_electron_fixture.py
 
-      - name: Validate Action, Workflow, Marketplace, and Governance YAML schemas
+      - name: Validate Action, Workflow, Marketplace, Example, and Governance YAML schemas
         run: |
           python3 - <<'PY'
           import re
@@ -89,11 +89,13 @@ jobs:
               *sorted(Path(".github/workflows").glob("*.yml")),
               Path(".github/dependabot.yml"),
               *sorted(Path(".github/ISSUE_TEMPLATE").glob("*.yml")),
+              *sorted(Path("examples").glob("*.yml")),
           ]
+          assert Path("examples/build-and-test-on-idroid.yml").is_file(), "Missing examples/build-and-test-on-idroid.yml"
           for wf in extra_yaml:
               assert wf.is_file(), f"Missing expected YAML file: {wf}"
               yaml.safe_load(wf.read_text(encoding="utf-8"))
-          print("All action, Marketplace, workflow, and governance YAML files validated cleanly.")
+          print("All action, Marketplace, workflow, example, and governance YAML files validated cleanly.")
           PY
 
       - name: Verify fail-closed Apple SDK license gate
@@ -201,12 +203,17 @@ jobs:
           sdk-cache-dir: "/tmp/macos-cross-sdk-cache"
 
   smoke-rust:
-    name: Smoke Lane 1 - Rust (AppKit + CoreFoundation + @available)
+    name: Smoke Lane 1 - Rust 2024 (AppKit + CoreFoundation + @available)
     runs-on: ubuntu-24.04
     needs: [unit-tests, stage-sdk]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+
+      - name: Install Rust stable toolchain with Apple Darwin targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
 
       - name: Restore cached Apple SDK and toolchain
         uses: actions/cache/restore@v6
@@ -220,9 +227,6 @@ jobs:
         with:
           accept-apple-sdk-license: "true"
           sdk-cache-dir: "/tmp/macos-cross-sdk-cache"
-
-      - name: Install Rust Apple Darwin targets
-        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
 
       - name: Cross-compile Rust smoke app for arm64 and x86_64
         run: |
@@ -273,6 +277,7 @@ jobs:
             test -d "$SDKROOT"
             test -x "$CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER"
             test -f "$CMAKE_TOOLCHAIN_MACOS_ARM64"
+            test -f "$MESON_CROSS_MACOS_ARM64"
             command -v macos-arm64-clang >/dev/null
             command -v rcodesign >/dev/null
             command -v dmg >/dev/null
@@ -296,7 +301,7 @@ jobs:
           PY
 
   smoke-cmake-objc:
-    name: Smoke Lane 2 - CMake Objective-C (AppKit + Metal)
+    name: Smoke Lane 2 - CMake 3.28 Objective-C (AppKit + Metal)
     runs-on: ubuntu-24.04
     needs: [unit-tests, stage-sdk]
     steps:
@@ -355,17 +360,17 @@ jobs:
           PY
 
   smoke-go-cgo:
-    name: Smoke Lane 3 - Go CGO (Cocoa + CoreFoundation + @available)
+    name: Smoke Lane 3 - Go 1.26 CGO (Cocoa + CoreFoundation + @available)
     runs-on: ubuntu-24.04
     needs: [unit-tests, stage-sdk]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Setup Go
+      - name: Setup Go 1.26
         uses: actions/setup-go@v7
         with:
-          go-version: "1.23"
+          go-version: "1.26.x"
           cache: false
 
       - name: Restore cached Apple SDK and toolchain
@@ -427,7 +432,7 @@ jobs:
           PY
 
   smoke-kotlin-compose:
-    name: Smoke Lane 4 - Kotlin 2.5.0 + Compose 1.13.0 Native macOS arm64
+    name: Smoke Lane 4 - Kotlin 2.5.0 + Compose 1.13.0 + Gradle 9.9.4 macOS arm64
     runs-on: ubuntu-24.04
     needs: [unit-tests, stage-sdk]
     steps:
@@ -440,10 +445,10 @@ jobs:
           distribution: "temurin"
           java-version: "21"
 
-      - name: Setup Gradle 9.3.1
+      - name: Setup Gradle 9.9.4
         uses: gradle/actions/setup-gradle@v6
         with:
-          gradle-version: "9.3.1"
+          gradle-version: "9.9.4"
 
       - name: Restore cached Apple SDK and toolchain
         uses: actions/cache/restore@v6
@@ -513,7 +518,7 @@ jobs:
           PY
 
   smoke-electron-app:
-    name: Smoke Lane 5 - Nested Electron-Style .app Signing & DMG
+    name: Smoke Lane 5 - Nested Electron-Style .app Signing, codesign Shim & DMG
     runs-on: ubuntu-24.04
     needs: [unit-tests, stage-sdk]
     steps:
@@ -601,6 +606,145 @@ jobs:
               ("electron-arm64-dmg", dmg_path),
           ]
           for label, p in artifacts:
+              b = p.stat().st_size
+              print(f"ARTIFACT_SIZE: {label} {b} bytes ({b / (1024 * 1024):.2f} MiB)")
+          PY
+
+  smoke-v1-pillars:
+    name: Smoke Lane 6 - v1.0 Pillars (Meson VST3, dSYM, Flat .pkg, XCFramework, Homebrew, Updater)
+    runs-on: ubuntu-24.04
+    needs: [unit-tests, stage-sdk]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Restore cached Apple SDK and toolchain
+        uses: actions/cache/restore@v6
+        with:
+          path: /tmp/macos-cross-sdk-cache
+          key: macos-sdk-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/fetch_apple_clt.py', 'src/setup_tools.py') }}
+          fail-on-cache-miss: true
+
+      - name: Setup macOS cross-compilation toolchain
+        uses: ./actions/setup
+        with:
+          accept-apple-sdk-license: "true"
+          sdk-cache-dir: "/tmp/macos-cross-sdk-cache"
+
+      - name: Ensure Meson and Ninja are installed
+        run: |
+          if ! command -v meson >/dev/null 2>&1 || ! command -v ninja >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends meson ninja-build
+          fi
+
+      - name: Cross-compile Meson MH_BUNDLE VST3 plugin and static SDK slice
+        run: |
+          meson setup build-meson tests/fixtures/meson-vst3-plugin \
+            --cross-file "$MESON_CROSS_MACOS_ARM64" \
+            --buildtype=release
+          ninja -C build-meson
+          macos-arm64-clang -O2 -I tests/fixtures/meson-vst3-plugin/include \
+            -c tests/fixtures/meson-vst3-plugin/src/slice_lib.c \
+            -o build-meson/slice_lib.o
+          AR_BIN="$(command -v llvm-ar || command -v llvm-ar-18 || echo ar)"
+          "$AR_BIN" rcs build-meson/libSmokeSdk.a build-meson/slice_lib.o
+
+      - name: Package VST3 plugin, dSYM, Flat .pkg, XCFramework, Homebrew Cask, and Updater Archive
+        id: pkg
+        uses: ./actions/package
+        with:
+          app-name: "SmokeVst3Plugin"
+          bundle-id: "org.example.smokevst3"
+          version: "1.0.0"
+          arm64-binary: "build-meson/SmokeVst3Plugin.bundle"
+          bundle-type: "plugin"
+          bundle-extension: ".vst3"
+          extract-dsym: "true"
+          build-dmg: "true"
+          build-pkg: "true"
+          pkg-install-location: "/Library/Audio/Plug-Ins/VST3"
+          build-xcframework: "true"
+          xcframework-name: "SmokeSdk"
+          xcframework-slices: "macos-arm64=build-meson/libSmokeSdk.a"
+          xcframework-headers: "tests/fixtures/meson-vst3-plugin/include"
+          xcframework-modulemap: "tests/fixtures/meson-vst3-plugin/include/module.modulemap"
+          generate-homebrew: "true"
+          homebrew-url-arm64: "https://example.com/releases/v1.0.0/SmokeVst3Plugin-macos-arm64.dmg"
+          homebrew-homepage: "https://github.com/ShintoKosei/macos-cross-action"
+          homebrew-desc: "Smoke VST3 plugin built on Linux"
+          build-updater-archive: "true"
+          codesign-identity: "adhoc"
+          output-dir: "dist-v1-pillars"
+
+      - name: Verify signed MH_BUNDLE .vst3, .dSYM.zip, Flat .pkg, .xcframework.zip, Homebrew Cask, and updater archive
+        env:
+          BUNDLE_PATH: ${{ steps.pkg.outputs.app-path }}
+          DMG_PATH: ${{ steps.pkg.outputs.dmg-arm64-path }}
+          DSYM_PATHS: ${{ steps.pkg.outputs.dsym-paths }}
+          PKG_PATHS: ${{ steps.pkg.outputs.pkg-paths }}
+          XCFW_PATH: ${{ steps.pkg.outputs.xcframework-path }}
+          XCFW_SHA: ${{ steps.pkg.outputs.xcframework-checksum }}
+          HB_PATH: ${{ steps.pkg.outputs.homebrew-path }}
+          UPDATER_PATHS: ${{ steps.pkg.outputs.updater-archive-paths }}
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import os
+          import plistlib
+          import tarfile
+          import zipfile
+          from pathlib import Path
+          from src.pkg_builder import verify_flat_pkg
+          from src.verify_artifacts import verify_dmg, verify_macho
+
+          bundle_path = Path(os.environ["BUNDLE_PATH"])
+          assert bundle_path.name.endswith(".vst3"), f"Expected .vst3 bundle, got {bundle_path}"
+          vst3_bin = bundle_path / "Contents" / "MacOS" / "SmokeVst3Plugin"
+          macho_res = verify_macho(vst3_bin, expected_archs=["arm64"], require_code_signature=True)
+          assert macho_res.slices[0].filetype == 0x8, f"Expected MH_BUNDLE (0x8), got {hex(macho_res.slices[0].filetype)}"
+
+          dmg_path = Path(os.environ["DMG_PATH"])
+          verify_dmg(dmg_path)
+
+          dsym_path = Path(os.environ["DSYM_PATHS"].split(",")[0].strip())
+          assert dsym_path.is_file(), f"Missing dSYM zip: {dsym_path}"
+          with zipfile.ZipFile(dsym_path, "r") as zf:
+              names = zf.namelist()
+              assert any(".dSYM" in n for n in names), f"Invalid dSYM archive contents: {names}"
+
+          pkg_path = Path(os.environ["PKG_PATHS"].split(",")[0].strip())
+          pkg_info = verify_flat_pkg(pkg_path)
+          print("Verified Flat .pkg:", pkg_info)
+
+          xcfw_path = Path(os.environ["XCFW_PATH"])
+          assert xcfw_path.is_file(), f"Missing xcframework zip: {xcfw_path}"
+          actual_sha = hashlib.sha256(xcfw_path.read_bytes()).hexdigest()
+          assert actual_sha == os.environ["XCFW_SHA"].strip().lower(), "XCFramework SHA-256 mismatch"
+          with zipfile.ZipFile(xcfw_path, "r") as zf:
+              plist_entries = [n for n in zf.namelist() if n.endswith("SmokeSdk.xcframework/Info.plist")]
+              assert plist_entries, f"Missing XCFramework Info.plist in {zf.namelist()}"
+              xc_plist = plistlib.loads(zf.read(plist_entries[0]))
+              assert xc_plist.get("CFBundlePackageType") == "XFWK"
+
+          hb_path = Path(os.environ["HB_PATH"])
+          hb_text = hb_path.read_text(encoding="utf-8")
+          assert "cask" in hb_text and "sha256" in hb_text, f"Invalid Homebrew cask at {hb_path}"
+
+          updater_path = Path(os.environ["UPDATER_PATHS"].split(",")[0].strip())
+          assert updater_path.is_file(), f"Missing updater archive: {updater_path}"
+          with tarfile.open(updater_path, "r:gz") as tf:
+              members = tf.getnames()
+              assert any("SmokeVst3Plugin.vst3" in m for m in members), f"Unexpected updater entries: {members[:10]}"
+
+          for label, p in [
+              ("vst3-arm64-macho", vst3_bin),
+              ("vst3-arm64-dmg", dmg_path),
+              ("vst3-arm64-dsym-zip", dsym_path),
+              ("vst3-arm64-pkg", pkg_path),
+              ("smokesdk-xcframework-zip", xcfw_path),
+              ("vst3-arm64-updater-tar-gz", updater_path),
+          ]:
               b = p.stat().st_size
               print(f"ARTIFACT_SIZE: {label} {b} bytes ({b / (1024 * 1024):.2f} MiB)")
           PY

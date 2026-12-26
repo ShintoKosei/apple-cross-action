@@ -3,25 +3,33 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib
 import json
 import os
 import shlex
 import shutil
+import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from src.brew_deps import parse_brew_deps_list, stage_brew_deps
 from src.common import (
     enforce_apple_sdk_license,
     get_host_arch,
+    is_drvfs_or_9p_path,
     is_wsl_environment,
     log_error,
     log_info,
+    log_warn,
     resolve_effective_deployment_target,
     resolve_local_cache_dir,
+    run_cmd,
     sanitize_wsl_path,
+    which_linux_tool,
 )
 from src.export_env import export_toolchain_env
 from src.fetch_apple_clt import stage_sdk
@@ -64,6 +72,21 @@ def _save_state(cache_dir: Path, state: Mapping[str, Any]) -> Path:
     return state_path
 
 
+def _maybe_check_signpost(workspace: Path, *, has_native_inputs: bool = False) -> None:
+    try:
+        signpost = importlib.import_module("src.signpost")
+    except ImportError:
+        return
+    try:
+        signpost.check_workspace_signpost(
+            workspace,
+            requested_ipa=False,
+            has_native_inputs=has_native_inputs,
+        )
+    except Exception:
+        pass
+
+
 def _core_cache_is_valid(
     state: Mapping[str, Any],
     args: argparse.Namespace,
@@ -92,6 +115,8 @@ def _core_cache_is_valid(
         state.get("bin_dir", ""),
         state.get("cmake_toolchain_arm64", ""),
         state.get("cmake_toolchain_x64", ""),
+        state.get("meson_cross_arm64", ""),
+        state.get("meson_cross_x64", ""),
     )
     if not all(p and Path(p).exists() for p in required_paths):
         return False
@@ -115,6 +140,11 @@ def _core_cache_is_valid(
         req_nsh = getattr(args, "nsh_version", "").strip() or "latest"
         if nsh_info.get("nsh_version") != req_nsh:
             return False
+
+    req_brew = parse_brew_deps_list(getattr(args, "brew_deps", ""))
+    cached_brew = state.get("brew_deps") or []
+    if req_brew != cached_brew:
+        return False
 
     return True
 
@@ -205,7 +235,6 @@ def _run_kotlin_native_local(
 
     saved_env = dict(os.environ)
     try:
-        # Ensure is_github_actions() stays False during local CLI Kotlin/Native setup
         os.environ.pop("GITHUB_ACTIONS", None)
         os.environ.pop("GITHUB_ENV", None)
         os.environ["GITHUB_OUTPUT"] = str(out_file)
@@ -219,7 +248,6 @@ def _run_kotlin_native_local(
         os.environ["INPUT_IOS-SDK-PATH"] = ios_sdk
         os.environ["INPUT_IOS-SIMULATOR-SDK-PATH"] = ios_sim_sdk
 
-        # Seed staged toolchain env so setup_kotlin_native finds libclang_rt.osx.a & Swift/C++ dirs
         for k, v in env_vars.items():
             if v:
                 os.environ[k] = str(v)
@@ -344,6 +372,19 @@ def cmd_setup(args: argparse.Namespace) -> int:
             tool_cache_dir=dmg_cache_dir, work_dir=tools_dir
         )
 
+        brew_formulas = parse_brew_deps_list(getattr(args, "brew_deps", ""))
+        brew_arm64: Path | None = None
+        brew_x64: Path | None = None
+        if brew_formulas:
+            brew_res = stage_brew_deps(
+                brew_formulas,
+                cache_dir / "brew-sysroot",
+                work_dir=tools_dir,
+                persist_cache=True,
+            )
+            brew_arm64 = brew_res.arm64_dir
+            brew_x64 = brew_res.x86_64_dir
+
         exported = export_toolchain_env(
             work_dir=env_dir,
             staged=staged,
@@ -353,6 +394,8 @@ def cmd_setup(args: argparse.Namespace) -> int:
             write_github_files=False,
             install_codesign_shim=not getattr(args, "no_codesign_shim", False),
             nsh_detected=nsh_detected,
+            brew_sysroot_arm64=brew_arm64,
+            brew_sysroot_x64=brew_x64,
         )
 
         swift_state: dict[str, str] = {}
@@ -414,6 +457,13 @@ def cmd_setup(args: argparse.Namespace) -> int:
             ),
             "cmake_toolchain_arm64": str(exported.cmake_toolchain_arm64),
             "cmake_toolchain_x64": str(exported.cmake_toolchain_x64),
+            "meson_cross_arm64": (
+                str(exported.meson_cross_arm64) if exported.meson_cross_arm64 else ""
+            ),
+            "meson_cross_x64": (
+                str(exported.meson_cross_x64) if exported.meson_cross_x64 else ""
+            ),
+            "brew_deps": brew_formulas,
             "env_vars": env_vars,
             "swift": swift_state,
             "nsh": nsh_state,
@@ -426,6 +476,10 @@ def cmd_setup(args: argparse.Namespace) -> int:
         state["kotlin_native"] = kn_state
 
     _save_state(cache_dir, state)
+    _maybe_check_signpost(
+        Path(os.getcwd()),
+        has_native_inputs=bool(args.install_swift or args.install_nsh or args.kotlin_native),
+    )
     log_info(
         f"macOS cross-compilation cache ready at {cache_dir}. "
         f'Run: eval "$(./bin/macos-cross env --cache-dir {shlex.quote(str(cache_dir))})"'
@@ -505,10 +559,22 @@ def render_env_exports(
         "BINDGEN_EXTRA_CLANG_ARGS_x86_64_apple_darwin",
         "CMAKE_TOOLCHAIN_MACOS_ARM64",
         "CMAKE_TOOLCHAIN_MACOS_X86_64",
+        "MESON_CROSS_MACOS_ARM64",
+        "MESON_CROSS_MACOS_X86_64",
         "ZIG_MACOS_SDK_ARGS",
         "PYO3_CROSS_MACOS_SDKROOT",
         "ARCHFLAGS_MACOS_ARM64",
         "ARCHFLAGS_MACOS_X86_64",
+        "_PYTHON_HOST_PLATFORM",
+        "_PYTHON_HOST_PLATFORM_ARM64",
+        "_PYTHON_HOST_PLATFORM_X86_64",
+        "BREW_SYSROOT_ARM64",
+        "BREW_SYSROOT_X86_64",
+        "PKG_CONFIG_SYSROOT_DIR_ARM64",
+        "PKG_CONFIG_LIBDIR_ARM64",
+        "PKG_CONFIG_SYSROOT_DIR_X86_64",
+        "PKG_CONFIG_LIBDIR_X86_64",
+        "PKG_CONFIG_PATH",
         "NSH_INSTALL_DIR",
         "MACOS_CROSS_NSH_DETECTED",
         "SWIFT_SDK_BUNDLE",
@@ -519,7 +585,6 @@ def render_env_exports(
         if key in env_vars and env_vars[key] is not None:
             exports[key] = str(env_vars[key])
 
-    # Include any additional custom env vars stored in state
     for key, val in env_vars.items():
         if key not in exports and val is not None:
             exports[key] = str(val)
@@ -573,6 +638,205 @@ def cmd_env(args: argparse.Namespace) -> int:
     return 0
 
 
+def compute_workspace_ext4_cache(cache_dir: Path, workspace_dir: str | Path) -> Path:
+    """Return a deterministic native ext4 workspace build-cache dir `<cache>/workspaces/<sha256-12>`."""
+    norm = str(workspace_dir).strip().replace("\\", "/")
+    digest = hashlib.sha256(norm.encode("utf-8")).hexdigest()[:12]
+    return cache_dir / "workspaces" / digest
+
+
+def build_local_build_env(
+    *,
+    cache_dir: Path,
+    state: Mapping[str, Any],
+    workspace_dir: str | Path,
+    base_env: Mapping[str, str] | None = None,
+    mounts_text: str | None = None,
+) -> dict[str, str]:
+    """Assemble cross-build env pinning Cargo/Gradle/CMake caches on native ext4 when on DrvFS."""
+    env = dict(os.environ if base_env is None else base_env)
+    env["PATH"] = _build_sanitized_tool_path(state, base_path=env.get("PATH", ""))
+
+    for k, v in (state.get("env_vars") or {}).items():
+        if v is not None:
+            env[k] = str(v)
+
+    kn = state.get("kotlin_native")
+    if isinstance(kn, dict) and kn:
+        if kn.get("konan_dir"):
+            env["KONAN_DATA_DIR"] = str(kn["konan_dir"])
+        if kn.get("init_script"):
+            env["KMP_MACOS_INIT_GRADLE"] = str(kn["init_script"])
+        if kn.get("gradle_args"):
+            env["KMP_MACOS_GRADLE_ARGS"] = str(kn["gradle_args"])
+        if kn.get("apple_toolchain"):
+            env["KONAN_APPLE_TOOLCHAIN"] = str(kn["apple_toolchain"])
+
+    ws_cache = compute_workspace_ext4_cache(cache_dir, workspace_dir)
+    on_drvfs = is_drvfs_or_9p_path(str(workspace_dir), mounts_text=mounts_text)
+    env["MACOS_CROSS_WORKSPACE_CACHE"] = str(ws_cache)
+    env.setdefault("MACOS_CROSS_CMAKE_BUILD_DIR", str(ws_cache / "cmake-build"))
+
+    if on_drvfs or not env.get("CARGO_TARGET_DIR"):
+        if on_drvfs or not env.get("CARGO_TARGET_DIR", "").strip():
+            env["CARGO_TARGET_DIR"] = str(ws_cache / "cargo-target")
+    if on_drvfs or not env.get("GRADLE_USER_HOME", "").strip():
+        env["GRADLE_USER_HOME"] = str(ws_cache / "gradle-user-home")
+
+    return env
+
+
+def cmd_build(args: argparse.Namespace) -> int:
+    """Run a build command with cached macOS cross env and native ext4 project build caches."""
+    command = list(args.build_cmd)
+    if command and command[0] == "--":
+        command = command[1:]
+    if not command:
+        log_error("macos-cross build requires a command after `--`, e.g. `macos-cross build -- cargo build --release --target aarch64-apple-darwin`")
+        return 2
+
+    try:
+        cache_dir = resolve_local_cache_dir(
+            args.cache_dir,
+            strict_drvfs=args.strict_cache_dir,
+        )
+    except ValueError as exc:
+        log_error(str(exc))
+        return 1
+
+    state = _load_state(cache_dir)
+    if state is None:
+        log_error(
+            f"No cached toolchain state found at {cache_dir / STATE_FILE_NAME}. "
+            "Run `macos-cross setup --accept-apple-sdk-license` first."
+        )
+        return 1
+
+    workspace = Path(os.path.abspath(args.workspace)) if args.workspace else Path(os.getcwd())
+    _maybe_check_signpost(workspace, has_native_inputs=True)
+
+    proc_env = build_local_build_env(
+        cache_dir=cache_dir,
+        state=state,
+        workspace_dir=workspace,
+    )
+    ws_cache = Path(proc_env["MACOS_CROSS_WORKSPACE_CACHE"])
+    for sub in ("cargo-target", "gradle-user-home", "cmake-build"):
+        (ws_cache / sub).mkdir(parents=True, exist_ok=True)
+
+    log_info(
+        f"Running cross-build in {workspace} (ext4 build cache: {ws_cache})"
+    )
+    res = subprocess.run(command, cwd=str(workspace), env=proc_env, check=False)
+    return int(res.returncode)
+
+
+def cmd_remote_test(args: argparse.Namespace) -> int:
+    """Trigger a remote GitHub Actions Apple-OS test workflow via `gh`, poll gently, and download artifacts."""
+    gh_exe = which_linux_tool("gh") or shutil.which("gh")
+    if not gh_exe:
+        log_error(
+            "`gh` CLI is required for `macos-cross remote-test`. "
+            "Install GitHub CLI (`https://cli.github.com/`) and run `gh auth login`."
+        )
+        return 1
+
+    repo = args.repo.strip()
+    workflow = args.workflow.strip()
+    ref = args.ref.strip()
+    out_dir = Path(os.path.abspath(args.out_dir))
+    poll_seconds = max(10, int(args.poll_seconds))
+    deadline = time.monotonic() + max(60, int(args.timeout_minutes) * 60)
+
+    dispatch_cmd = [gh_exe, "workflow", "run", workflow, "--repo", repo]
+    if ref:
+        dispatch_cmd.extend(["--ref", ref])
+    for kv in args.input or []:
+        if "=" not in kv:
+            log_error(f"Invalid --input {kv!r}: expected KEY=VALUE")
+            return 2
+        dispatch_cmd.extend(["-f", kv])
+
+    log_info(f"Dispatching remote workflow {workflow} on {repo}...")
+    run_cmd(dispatch_cmd)
+
+    # Locate the newly created run via `gh run list`
+    run_id: int | None = None
+    run_url = ""
+    for _ in range(6):
+        list_res = run_cmd(
+            [
+                gh_exe,
+                "run",
+                "list",
+                "--repo",
+                repo,
+                "--workflow",
+                workflow,
+                "--limit",
+                "5",
+                "--json",
+                "databaseId,status,conclusion,url,createdAt",
+            ],
+            capture_output=True,
+        )
+        runs = json.loads(list_res.stdout or "[]")
+        if runs:
+            run_id = int(runs[0]["databaseId"])
+            run_url = str(runs[0].get("url", ""))
+            break
+        time.sleep(min(5, poll_seconds))
+
+    if run_id is None:
+        log_error(f"Could not locate workflow run for {workflow} on {repo}")
+        return 1
+
+    log_info(f"Tracking remote Apple OS test run #{run_id} ({run_url})...")
+    conclusion = ""
+    while True:
+        view_res = run_cmd(
+            [
+                gh_exe,
+                "run",
+                "view",
+                str(run_id),
+                "--repo",
+                repo,
+                "--json",
+                "status,conclusion,url",
+            ],
+            capture_output=True,
+        )
+        info = json.loads(view_res.stdout or "{}")
+        status = str(info.get("status", ""))
+        conclusion = str(info.get("conclusion", "") or "")
+        if status == "completed":
+            break
+        if time.monotonic() >= deadline:
+            log_error(f"Timed out waiting for remote run #{run_id} ({run_url})")
+            return 1
+        log_info(f"Run #{run_id} status={status}; polling again in {poll_seconds}s...")
+        time.sleep(poll_seconds)
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dl_cmd = [gh_exe, "run", "download", str(run_id), "--repo", repo, "--dir", str(out_dir)]
+    if args.artifact.strip():
+        dl_cmd.extend(["--name", args.artifact.strip()])
+    dl_res = run_cmd(dl_cmd, check=False, capture_output=True)
+    if dl_res.returncode == 0:
+        log_info(f"Downloaded remote Apple OS test artifacts (screenshots/audio/logs) -> {out_dir}")
+    else:
+        log_warn(
+            f"No downloadable artifacts or download warning for run #{run_id}: {dl_res.stderr.strip()}"
+        )
+
+    if conclusion == "success":
+        log_info(f"Remote Apple OS test run #{run_id} succeeded ({run_url})")
+        return 0
+    log_error(f"Remote Apple OS test run #{run_id} finished with conclusion={conclusion!r} ({run_url})")
+    return 1
+
+
 def cmd_package(args: argparse.Namespace) -> int:
     """Invoke `src.package_macos.run()` using cached local tools; supports DrvFS output paths."""
     try:
@@ -607,6 +871,8 @@ def cmd_package(args: argparse.Namespace) -> int:
             "version": args.version,
             "short-version": args.short_version,
             "min-macos-version": args.min_macos_version,
+            "bundle-type": args.bundle_type,
+            "bundle-extension": args.bundle_extension,
             "arm64-binary": args.arm64_binary,
             "x64-binary": args.x64_binary,
             "universal": "true" if args.universal else "false",
@@ -623,6 +889,7 @@ def cmd_package(args: argparse.Namespace) -> int:
             "resources-dir": args.resources_dir,
             "frameworks-dir": args.frameworks_dir,
             "strip-symbols": "false" if args.no_strip_symbols else "true",
+            "extract-dsym": "true" if args.extract_dsym else "false",
             "codesign-identity": args.codesign_identity,
             "p12-file": args.p12_file,
             "p12-base64": args.p12_base64,
@@ -635,6 +902,23 @@ def cmd_package(args: argparse.Namespace) -> int:
             "output-dir": args.output_dir,
             "dmg-out": args.dmg_out,
             "build-dmg": "false" if args.no_dmg else "true",
+            "build-pkg": "true" if args.build_pkg else "false",
+            "pkg-install-location": args.pkg_install_location,
+            "pkg-scripts-dir": args.pkg_scripts_dir,
+            "installer-p12-file": args.installer_p12_file,
+            "installer-p12-base64": args.installer_p12_base64,
+            "installer-p12-password": args.installer_p12_password,
+            "build-xcframework": "true" if args.build_xcframework else "false",
+            "xcframework-name": args.xcframework_name,
+            "xcframework-slices": args.xcframework_slices,
+            "xcframework-headers": args.xcframework_headers,
+            "xcframework-modulemap": args.xcframework_modulemap,
+            "generate-homebrew": "true" if args.generate_homebrew else "false",
+            "homebrew-url-arm64": args.homebrew_url_arm64,
+            "homebrew-url-x64": args.homebrew_url_x64,
+            "homebrew-homepage": args.homebrew_homepage,
+            "homebrew-desc": args.homebrew_desc,
+            "build-updater-archive": "true" if args.build_updater_archive else "false",
         }
         for key, val in input_map.items():
             env_name = f"INPUT_{key.upper()}"
@@ -660,8 +944,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="macos-cross",
         description=(
-            "Cross-compile, sign, notarize, and package macOS .app/.dmg apps "
-            "locally on Linux and Windows WSL2."
+            "Cross-compile, sign, notarize, and package macOS .app/.dmg/.pkg/.xcframework "
+            "apps locally on Linux and Windows WSL2."
         ),
     )
     sub = parser.add_subparsers(dest="command", required=True)
@@ -669,7 +953,7 @@ def build_parser() -> argparse.ArgumentParser:
     # --- setup ---
     p_setup = sub.add_parser(
         "setup",
-        help="Stage macOS SDK, LLVM 18 wrappers, rcodesign, dmg, and optional Swift/Kotlin/Native into persistent native ext4 cache.",
+        help="Stage macOS SDK, LLVM wrappers, rcodesign, dmg, brew-deps, and optional Swift/NSH/Kotlin/Native into persistent native ext4 cache.",
     )
     p_setup.add_argument(
         "--accept-apple-sdk-license",
@@ -691,6 +975,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_setup.add_argument("--sdk-archive-url", default="")
     p_setup.add_argument("--sdk-archive-sha256", default="")
     p_setup.add_argument("--local-sdk-path", default="")
+    p_setup.add_argument(
+        "--brew-deps",
+        default="",
+        help="Comma-separated Homebrew Core formulas to stage as prebuilt macOS arm64/x86_64 sysroots (e.g. 'sdl3,libusb,zstd').",
+    )
     p_setup.add_argument("--install-swift", action="store_true")
     p_setup.add_argument("--swift-version", default="")
     p_setup.add_argument(
@@ -731,10 +1020,57 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_env.set_defaults(handler=cmd_env)
 
+    # --- build ---
+    p_build = sub.add_parser(
+        "build",
+        help="Execute a build command with cached macOS cross env and native WSL2 ext4 Cargo/Gradle/CMake build caches.",
+    )
+    p_build.add_argument("--cache-dir", default=None)
+    p_build.add_argument("--strict-cache-dir", action="store_true")
+    p_build.add_argument(
+        "--workspace",
+        default="",
+        help="Workspace directory to execute the build command in (defaults to current directory).",
+    )
+    p_build.add_argument(
+        "build_cmd",
+        nargs=argparse.REMAINDER,
+        help="Build command to execute (pass after `--`).",
+    )
+    p_build.set_defaults(handler=cmd_build)
+
+    # --- remote-test ---
+    p_remote = sub.add_parser(
+        "remote-test",
+        help="Dispatch a remote GitHub Actions Apple-OS test workflow (e.g. xcode-linux-arm-action) and download screenshots/audio/logs.",
+    )
+    p_remote.add_argument("--repo", required=True, help="Target GitHub repository (`owner/repo`).")
+    p_remote.add_argument(
+        "--workflow",
+        default="build-and-test-on-idroid.yml",
+        help="Workflow filename or ID to dispatch via `gh workflow run`.",
+    )
+    p_remote.add_argument("--ref", default="", help="Optional git branch or tag ref.")
+    p_remote.add_argument("--artifact", default="", help="Optional specific artifact name to download.")
+    p_remote.add_argument(
+        "--out-dir",
+        default="remote-test-artifacts",
+        help="Local output directory for downloaded screenshots, .wav audio, and symbolicated logs.",
+    )
+    p_remote.add_argument("--poll-seconds", type=int, default=30)
+    p_remote.add_argument("--timeout-minutes", type=int, default=30)
+    p_remote.add_argument(
+        "--input",
+        action="append",
+        default=[],
+        help="Optional workflow_dispatch input as KEY=VALUE (repeatable).",
+    )
+    p_remote.set_defaults(handler=cmd_remote_test)
+
     # --- package ---
     p_pkg = sub.add_parser(
         "package",
-        help="Bundle, strip, sign, optionally notarize, and build a UDIF .dmg using cached tools.",
+        help="Bundle, strip, sign, optionally notarize, and build .dmg/.pkg/.xcframework/Homebrew/updater artifacts using cached tools.",
     )
     p_pkg.add_argument("--cache-dir", default=None)
     p_pkg.add_argument("--strict-cache-dir", action="store_true")
@@ -743,6 +1079,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_pkg.add_argument("--version", default="1.0.0")
     p_pkg.add_argument("--short-version", default="")
     p_pkg.add_argument("--min-macos-version", default="13.0")
+    p_pkg.add_argument("--bundle-type", default="app")
+    p_pkg.add_argument("--bundle-extension", default="")
     p_pkg.add_argument("--arm64-binary", default="")
     p_pkg.add_argument("--x64-binary", default="")
     p_pkg.add_argument("--universal", action="store_true")
@@ -762,6 +1100,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pkg.add_argument("--resources-dir", default="")
     p_pkg.add_argument("--frameworks-dir", default="")
     p_pkg.add_argument("--no-strip-symbols", action="store_true")
+    p_pkg.add_argument("--extract-dsym", action="store_true")
     p_pkg.add_argument("--codesign-identity", default="adhoc")
     p_pkg.add_argument("--p12-file", default="")
     p_pkg.add_argument("--p12-base64", default="")
@@ -778,6 +1117,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional exact destination file path for the final .dmg (supports /mnt/c/... on WSL2).",
     )
     p_pkg.add_argument("--no-dmg", action="store_true")
+    p_pkg.add_argument("--build-pkg", action="store_true")
+    p_pkg.add_argument("--pkg-install-location", default="/Applications")
+    p_pkg.add_argument("--pkg-scripts-dir", default="")
+    p_pkg.add_argument("--installer-p12-file", default="")
+    p_pkg.add_argument("--installer-p12-base64", default="")
+    p_pkg.add_argument("--installer-p12-password", default="")
+    p_pkg.add_argument("--build-xcframework", action="store_true")
+    p_pkg.add_argument("--xcframework-name", default="")
+    p_pkg.add_argument("--xcframework-slices", default="")
+    p_pkg.add_argument("--xcframework-headers", default="")
+    p_pkg.add_argument("--xcframework-modulemap", default="")
+    p_pkg.add_argument("--generate-homebrew", action="store_true")
+    p_pkg.add_argument("--homebrew-url-arm64", default="")
+    p_pkg.add_argument("--homebrew-url-x64", default="")
+    p_pkg.add_argument("--homebrew-homepage", default="")
+    p_pkg.add_argument("--homebrew-desc", default="")
+    p_pkg.add_argument("--build-updater-archive", action="store_true")
     p_pkg.set_defaults(handler=cmd_package)
 
     return parser

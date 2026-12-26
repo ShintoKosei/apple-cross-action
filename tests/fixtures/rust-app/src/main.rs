@@ -1,5 +1,5 @@
 #[cfg(target_os = "macos")]
-extern "C" {
+unsafe extern "C" {
     fn smoke_check_macos_runtime() -> i32;
 }
 

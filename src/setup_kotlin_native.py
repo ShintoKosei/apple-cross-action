@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import plistlib
 import re
 import shutil
 import stat
@@ -61,7 +62,14 @@ UPSTREAM_TARGET_REL_PATH = "native/utils/src/org/jetbrains/kotlin/konan/target"
 UPSTREAM_PATCH_FILES: tuple[str, ...] = ("HostManager.kt", "Apple.kt", "ClangArgs.kt")
 
 MAVEN_CENTRAL_BASE = "https://repo1.maven.org/maven2"
+MAVEN_CENTRAL_MIRRORS: tuple[str, ...] = (
+    "https://repo1.maven.org/maven2",
+    "https://maven-central.storage-download.googleapis.com/maven2",
+    "https://repo.maven.apache.org/maven2",
+)
 KOTLIN_RELEASE_BASE = "https://github.com/JetBrains/kotlin/releases/download"
+
+_PREFERRED_MAVEN_MIRROR: str | None = None
 
 TARGET_ALIASES: dict[str, str] = {
     "macos_arm64": "macos_arm64",
@@ -108,6 +116,101 @@ ABI_CHECK_CLASSES: tuple[str, ...] = (
 KONAN_PROPS_BEGIN = "# BEGIN macos-cross-action"
 KONAN_PROPS_END = "# END macos-cross-action"
 KMP_CACHE_STATE_FILENAME = ".macos-cross-kmp-state.json"
+LLVM_PREFERRED_VERSIONS: tuple[str, ...] = ("21", "20", "19", "18")
+
+
+def _find_llvm_tool_descending(
+    stem: str,
+    *,
+    preferred_versions: Sequence[str] = LLVM_PREFERRED_VERSIONS,
+    path: str | None = None,
+    is_wsl: bool | None = None,
+) -> str | None:
+    """Probe LLVM tools descending 21 -> 20 -> 19 -> 18 -> unversioned, avoiding Swift's bundled ld64.lld."""
+    try:
+        from src.common import find_llvm_tool as _common_find_llvm_tool
+    except ImportError:
+        _common_find_llvm_tool = None
+
+    if _common_find_llvm_tool is not None and path is None:
+        return _common_find_llvm_tool(stem, preferred_versions=preferred_versions, is_wsl=is_wsl)
+
+    wsl = is_wsl_environment() if is_wsl is None else is_wsl
+    swift_bin = which_linux_tool("swift", path=path, is_wsl=wsl)
+    swift_dir = Path(swift_bin).resolve().parent if swift_bin else None
+    fallback: str | None = None
+
+    def _is_swift_bundled(found_path: str) -> bool:
+        if swift_dir is None:
+            return False
+        try:
+            return Path(found_path).resolve().parent == swift_dir
+        except OSError:
+            return Path(found_path).parent == swift_dir
+
+    candidates: list[str] = []
+    for ver in preferred_versions:
+        candidates.extend(
+            [
+                f"/usr/lib/llvm-{ver}/bin/{stem}",
+                f"/usr/bin/{stem}-{ver}",
+                f"{stem}-{ver}",
+            ]
+        )
+    candidates.append(stem)
+
+    for cand in candidates:
+        found = _find_linux_tool((cand,), path=path, is_wsl=wsl)
+        if not found:
+            continue
+        if stem == "ld64.lld" and _is_swift_bundled(found):
+            if fallback is None:
+                fallback = found
+            continue
+        return found
+    return fallback
+
+
+def _konan_os_min_format(version: str) -> str:
+    """Normalize OS deployment target for konan.properties osVersionMin.<target>.
+
+    Kotlin/Native's MacOSBasedLinker appends '.0' when constructing
+    '-platform_version <plat> <osVersionMin>.0 <sdkVersion>', so normalize
+    '13' -> '13.0' and '13.0.0' -> '13.0' to avoid invalid 4-part versions.
+    """
+    cleaned = version.strip()
+    if not cleaned:
+        return "13.0"
+    parts = cleaned.split(".")
+    if len(parts) == 1:
+        return f"{parts[0]}.0"
+    if len(parts) == 3 and parts[2] == "0":
+        return f"{parts[0]}.{parts[1]}"
+    return cleaned
+
+
+def _read_sdk_version(sdk_path: str | Path, fallback: str = "15.0") -> str:
+    """Read SDK Version string from SDKSettings.json or SDKSettings.plist."""
+    sdk_root = Path(sdk_path)
+    json_file = sdk_root / "SDKSettings.json"
+    if json_file.is_file():
+        try:
+            data = json.loads(json_file.read_text(encoding="utf-8"))
+            ver = str(data.get("Version", "")).strip()
+            if ver:
+                return ver
+        except (OSError, ValueError):
+            pass
+    plist_file = sdk_root / "SDKSettings.plist"
+    if plist_file.is_file():
+        try:
+            data = plistlib.loads(plist_file.read_bytes())
+            ver = str(data.get("Version", "")).strip()
+            if ver:
+                return ver
+        except Exception:
+            pass
+    return fallback
 
 
 def _find_linux_tool(
@@ -655,20 +758,91 @@ def parse_pom_dependencies(pom_path: Path) -> list[tuple[str, str, str, bool]]:
     return deps
 
 
+def _find_in_local_gradle_cache(
+    group_id: str,
+    artifact_id: str,
+    version: str,
+    ext: str,
+    *,
+    gradle_user_home: Path | None = None,
+) -> Path | None:
+    """Return an existing artifact from ~/.gradle/caches/modules-2/files-2.1 if already cached."""
+    if gradle_user_home is None:
+        env_home = os.environ.get("GRADLE_USER_HOME", "").strip()
+        gradle_user_home = Path(env_home) if env_home else (Path.home() / ".gradle")
+    base = gradle_user_home / "caches" / "modules-2" / "files-2.1" / group_id / artifact_id / version
+    if not base.is_dir():
+        return None
+    expected_name = f"{artifact_id}-{version}.{ext}"
+    for candidate in sorted(base.glob(f"*/{expected_name}")):
+        if candidate.is_file() and candidate.stat().st_size > 0:
+            return candidate
+    return None
+
+
 def _download_maven_artifact(
     dl_dir: Path,
     group_id: str,
     artifact_id: str,
     version: str,
     ext: str = "jar",
+    *,
+    mirrors: Sequence[str] | None = None,
+    gradle_user_home: Path | None = None,
 ) -> Path:
-    group_path = group_id.replace(".", "/")
-    url = f"{MAVEN_CENTRAL_BASE}/{group_path}/{artifact_id}/{version}/{artifact_id}-{version}.{ext}"
+    """Download a Maven artifact with local Gradle cache check and fast mirror failover on HTTP 429."""
+    global _PREFERRED_MAVEN_MIRROR
+
+    dl_dir.mkdir(parents=True, exist_ok=True)
     dest = dl_dir / f"{artifact_id}-{version}.{ext}"
-    if not dest.is_file():
-        log_info(f"Downloading {group_id}:{artifact_id}:{version} (.{ext}) from Maven Central")
-        download_file(url, dest)
-    return dest
+    if dest.is_file():
+        return dest
+
+    cached_local = _find_in_local_gradle_cache(
+        group_id, artifact_id, version, ext, gradle_user_home=gradle_user_home
+    )
+    if cached_local is not None:
+        log_info(
+            f"Reusing {group_id}:{artifact_id}:{version} (.{ext}) from local Gradle cache"
+        )
+        shutil.copy2(cached_local, dest)
+        return dest
+
+    base_mirrors = list(MAVEN_CENTRAL_MIRRORS if mirrors is None else mirrors)
+    if mirrors is None and _PREFERRED_MAVEN_MIRROR in base_mirrors:
+        base_mirrors.remove(_PREFERRED_MAVEN_MIRROR)
+        base_mirrors.insert(0, _PREFERRED_MAVEN_MIRROR)
+
+    group_path = group_id.replace(".", "/")
+    rel_url = f"{group_path}/{artifact_id}/{version}/{artifact_id}-{version}.{ext}"
+    last_error: Exception | None = None
+
+    for mirror in base_mirrors:
+        url = f"{mirror.rstrip('/')}/{rel_url}"
+        part_path = dest.with_name(f"{dest.name}.part")
+        try:
+            log_info(f"Downloading {group_id}:{artifact_id}:{version} (.{ext}) from {mirror}")
+            # Fail over immediately on HTTP 429 instead of burning retries against a rate-limited mirror.
+            with http_request_with_retry(
+                url,
+                timeout=120.0,
+                max_retries=1,
+                base_delay=0.5,
+                retry_statuses=(408, 500, 502, 503, 504),
+            ) as resp:
+                with open(part_path, "wb") as out_fh:
+                    shutil.copyfileobj(resp, out_fh, length=1024 * 1024)
+            os.replace(part_path, dest)
+            if mirrors is None:
+                _PREFERRED_MAVEN_MIRROR = mirror
+            return dest
+        except (urllib.error.HTTPError, urllib.error.URLError, OSError) as exc:
+            part_path.unlink(missing_ok=True)
+            last_error = exc
+            log_warn(f"Maven mirror {mirror} failed for {artifact_id}-{version}.{ext} ({exc}); trying next mirror")
+
+    assert last_error is not None
+    raise last_error
 
 
 def resolve_maven_runtime_jars(
@@ -894,6 +1068,7 @@ def extract_apple_platform_libs(
     extracted = 0
     with tarfile.open(fileobj=macos_tarball_stream, mode="r|gz") as tar:
         for member in tar:
+            tar.members = []
             raw_name = member.name.lstrip("./")
             parts = raw_name.split("/", 1)
             if len(parts) < 2:
@@ -964,12 +1139,28 @@ def merge_macos_platform_libs(
     return count
 
 
+def _link_or_copy_dir(src: Path, dst: Path) -> None:
+    if os.path.lexists(dst):
+        if dst.is_symlink() or dst.is_file():
+            dst.unlink()
+        else:
+            shutil.rmtree(dst)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.symlink(src.resolve(), dst, target_is_directory=True)
+    except OSError:
+        shutil.copytree(src, dst, symlinks=True)
+
+
 def stage_apple_linux_toolchain(
     konan_dist_dir: Path,
     *,
     clang_rt_osx: str = "",
 ) -> Path:
-    """Stage a synthetic Linux toolchain dir exposing bin/ld -> ld64_wrapper.py and LLVM 18 tools."""
+    """Stage a synthetic Linux toolchain dir exposing bin/ld -> ld64_wrapper.py,
+    descending-probed LLVM tools (21 -> 20 -> 19 -> 18 -> unversioned), and
+    lib/{clang,swift} layout (stddef.h + libclang_rt.osx.a + Swift libs).
+    """
     toolchain_dir = konan_dist_dir / "apple-linux-toolchain"
     bin_dir = toolchain_dir / "bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
@@ -989,17 +1180,21 @@ def stage_apple_linux_toolchain(
     )
     ensure_executable([wrapper_dst, ld_shim])
 
-    tool_candidates: dict[str, tuple[str, ...]] = {
-        "libtool": ("llvm-libtool-darwin-18", "llvm-libtool-darwin"),
-        "strip": ("llvm-strip-18", "llvm-strip", "strip"),
-        "dsymutil": ("dsymutil-18", "dsymutil"),
-        "clang": ("clang-18", "clang"),
-        "clang++": ("clang++-18", "clang++"),
-        "llvm-ar": ("llvm-ar-18", "llvm-ar"),
-        "ar": ("llvm-ar-18", "llvm-ar", "ar"),
+    tool_stems: dict[str, tuple[str, ...]] = {
+        "libtool": ("llvm-libtool-darwin",),
+        "strip": ("llvm-strip", "strip"),
+        "dsymutil": ("dsymutil",),
+        "clang": ("clang",),
+        "clang++": ("clang++",),
+        "llvm-ar": ("llvm-ar",),
+        "ar": ("llvm-ar", "ar"),
     }
-    for alias, candidates in tool_candidates.items():
-        resolved = _find_linux_tool(candidates)
+    for alias, stems in tool_stems.items():
+        resolved = None
+        for stem in stems:
+            resolved = _find_llvm_tool_descending(stem)
+            if resolved:
+                break
         if resolved:
             shim = bin_dir / alias
             shim.write_text(
@@ -1008,13 +1203,46 @@ def stage_apple_linux_toolchain(
             )
             ensure_executable([shim])
 
-    # Provide lib/clang/18/lib/darwin/libclang_rt.osx.a so MacOSBasedLinker.compilerRtDir succeeds.
-    darwin_rt_dir = toolchain_dir / "lib" / "clang" / "18" / "lib" / "darwin"
-    darwin_rt_dir.mkdir(parents=True, exist_ok=True)
+    # Stage lib/clang/<ver>/{lib/darwin/libclang_rt.osx.a, include/stddef.h} and lib/swift/.
     rt_source = clang_rt_osx.strip() or os.environ.get("APPLE_CLANG_RT_OSX", "").strip()
+    swift_lib_env = (
+        os.environ.get("APPLE_SWIFT_LIB_DIR", "").strip()
+        or os.environ.get("APPLE_SWIFT_MACOSX_LIB", "").strip()
+    )
+    clang_inc_env = os.environ.get("APPLE_CLANG_INCLUDE_DIR", "").strip()
+
+    lib_dir = toolchain_dir / "lib"
+    lib_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Stage lib/clang/<ver>/lib/darwin/libclang_rt.osx.a + include/ (stddef.h).
+    clang_staged = False
     if rt_source and Path(rt_source).is_file():
-        dst_rt = darwin_rt_dir / Path(rt_source).name
-        shutil.copy2(rt_source, dst_rt)
+        rt_path = Path(rt_source).resolve()
+        # Expected Apple CLT layout: .../lib/clang/<ver>/lib/darwin/libclang_rt.osx.a
+        if rt_path.parent.name == "darwin" and rt_path.parent.parent.name == "lib":
+            ver_dir = rt_path.parent.parent.parent
+            if ver_dir.parent.name == "clang":
+                _link_or_copy_dir(ver_dir.parent, lib_dir / "clang")
+                clang_staged = True
+        if not clang_staged:
+            darwin_rt_dir = lib_dir / "clang" / "current" / "lib" / "darwin"
+            darwin_rt_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(rt_path, darwin_rt_dir / rt_path.name)
+            if clang_inc_env and Path(clang_inc_env).is_dir():
+                _link_or_copy_dir(Path(clang_inc_env), lib_dir / "clang" / "current" / "include")
+            clang_staged = True
+    if not clang_staged:
+        (lib_dir / "clang" / "current" / "lib" / "darwin").mkdir(parents=True, exist_ok=True)
+        if clang_inc_env and Path(clang_inc_env).is_dir():
+            _link_or_copy_dir(Path(clang_inc_env), lib_dir / "clang" / "current" / "include")
+
+    # 2. Stage lib/swift/<platform> (and swift/clang/include when present).
+    if swift_lib_env and Path(swift_lib_env).is_dir():
+        swift_dir_path = Path(swift_lib_env).resolve()
+        if swift_dir_path.parent.name == "swift":
+            _link_or_copy_dir(swift_dir_path.parent, lib_dir / "swift")
+        else:
+            _link_or_copy_dir(swift_dir_path, lib_dir / "swift" / "macosx")
 
     return toolchain_dir
 
@@ -1025,6 +1253,8 @@ def update_konan_properties(
     targets: Sequence[str],
     *,
     sdk_paths: Mapping[str, str] | None = None,
+    macos_deployment_target: str | None = None,
+    ios_deployment_target: str | None = None,
 ) -> Path:
     """Idempotently wire Apple Linux cross-link properties into konan.properties."""
     existing = konan_properties_path.read_text(encoding="utf-8") if konan_properties_path.is_file() else ""
@@ -1036,6 +1266,16 @@ def update_konan_properties(
 
     tc_posix = toolchain_dir.as_posix()
     ld_posix = (toolchain_dir / "bin" / "ld").as_posix()
+    macos_min = _konan_os_min_format(
+        macos_deployment_target
+        or os.environ.get("MACOSX_DEPLOYMENT_TARGET", "").strip()
+        or "13.0"
+    )
+    ios_min = _konan_os_min_format(
+        ios_deployment_target
+        or os.environ.get("IPHONEOS_DEPLOYMENT_TARGET", "").strip()
+        or "15.0"
+    )
 
     lines = [
         "",
@@ -1047,8 +1287,13 @@ def update_konan_properties(
         lines.append(f"additionalToolsDir.linux_x64-{target} = {tc_posix}")
         lines.append(f"dependencies.linux_x64-{target} =")
         lines.append(f"linker.linux_x64-{target} = {ld_posix}")
+        os_min = macos_min if target.startswith("macos_") else ios_min
+        lines.append(f"osVersionMin.{target} = {os_min}")
         if sdk_paths and sdk_paths.get(target):
-            lines.append(f"targetSysRoot.linux_x64-{target} = {sdk_paths[target]}")
+            sdk_str = sdk_paths[target]
+            lines.append(f"targetSysRoot.linux_x64-{target} = {sdk_str}")
+            sdk_ver = _read_sdk_version(sdk_str, fallback=os_min)
+            lines.append(f"sdkVersion.{target} = {sdk_ver}")
     lines.append(KONAN_PROPS_END)
     lines.append("")
 

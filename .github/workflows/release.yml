@@ -50,10 +50,10 @@ jobs:
           ref: ${{ steps.meta.outputs.tag }}
           fetch-depth: 0
 
-      - name: Setup Python 3.12
+      - name: Setup Python 3.13
         uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
+          python-version: "3.13"
 
       - name: Setup Node.js 24
         uses: actions/setup-node@v7
@@ -65,7 +65,7 @@ jobs:
           python3 -m pip install --upgrade pytest Pillow pyyaml
           pytest -q
           node --check dist/*.mjs
-          bash -n bin/macos-cross
+          bash -n bin/macos-cross scripts/install.sh
 
       - name: Extract release notes from CHANGELOG.md
         env:

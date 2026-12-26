@@ -8,6 +8,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from src.brew_deps import stage_brew_deps
 from src.common import (
     enforce_apple_sdk_license,
     get_bool_input,
@@ -32,6 +33,26 @@ from src.setup_tools import (
 )
 
 
+def _maybe_check_signpost(*, has_native_inputs: bool = False) -> None:
+    try:
+        signpost = importlib.import_module("src.signpost")
+    except ImportError:
+        return
+    workspace = Path(os.environ.get("GITHUB_WORKSPACE", "").strip() or os.getcwd())
+    requested_ipa = any(
+        get_input(k, "").lower().endswith(".ipa")
+        for k in ("dmg-out", "output-dir", "app-bundle")
+    )
+    try:
+        signpost.check_workspace_signpost(
+            workspace,
+            requested_ipa=requested_ipa,
+            has_native_inputs=has_native_inputs,
+        )
+    except Exception:
+        pass
+
+
 def run_setup() -> dict[str, str]:
     """Execute the `setup` action workflow: license gate, SDK staging, tools, and env exports."""
     accept_license = get_input("accept-apple-sdk-license", "false")
@@ -46,6 +67,7 @@ def run_setup() -> dict[str, str]:
     should_install_nsh = get_bool_input("install-nsh", False)
     nsh_version = get_input("nsh-version", "")
     install_codesign_shim = get_bool_input("install-codesign-shim", True)
+    brew_deps = get_input("brew-deps", "")
     explicit_work_dir = get_input("work-dir", "")
 
     enforce_apple_sdk_license(accept_license, local_sdk_path)
@@ -80,6 +102,23 @@ def run_setup() -> dict[str, str]:
         tool_cache_dir=tool_cache_dir, work_dir=work_dir
     )
 
+    brew_arm64: Path | None = None
+    brew_x64: Path | None = None
+    if brew_deps.strip():
+        brew_base = (
+            Path(os.path.abspath(sdk_cache_dir.strip())) / "brew-sysroot"
+            if sdk_cache_dir.strip()
+            else work_dir / "brew-sysroot"
+        )
+        brew_res = stage_brew_deps(
+            brew_deps,
+            brew_base,
+            work_dir=work_dir,
+            persist_cache=bool(sdk_cache_dir.strip()),
+        )
+        brew_arm64 = brew_res.arm64_dir
+        brew_x64 = brew_res.x86_64_dir
+
     exported = export_toolchain_env(
         work_dir=work_dir,
         staged=staged,
@@ -88,6 +127,8 @@ def run_setup() -> dict[str, str]:
         dmg_path=dmg_path,
         install_codesign_shim=install_codesign_shim,
         nsh_detected=nsh_detected,
+        brew_sysroot_arm64=brew_arm64,
+        brew_sysroot_x64=brew_x64,
     )
 
     if install_swift:
@@ -111,11 +152,31 @@ def run_setup() -> dict[str, str]:
         )
         nsh_path = nsh_info["nsh_path"]
 
+    _maybe_check_signpost(
+        has_native_inputs=bool(
+            install_swift
+            or should_install_nsh
+            or brew_deps.strip()
+            or get_input("build-command", "")
+            or get_input("arm64-binary", "")
+            or get_input("x64-binary", "")
+            or get_input("app-bundle", "")
+            or get_input("jvm-jars-dir", "")
+            or get_input("xcframework-slices", "")
+        )
+    )
+
     outputs = {
         "sdk-path": str(staged.sdk_path),
         "clang-rt-path": str(staged.clang_rt_path) if staged.clang_rt_path else "",
         "cmake-toolchain-arm64": str(exported.cmake_toolchain_arm64),
         "cmake-toolchain-x64": str(exported.cmake_toolchain_x64),
+        "meson-cross-arm64": (
+            str(exported.meson_cross_arm64) if exported.meson_cross_arm64 else ""
+        ),
+        "meson-cross-x64": (
+            str(exported.meson_cross_x64) if exported.meson_cross_x64 else ""
+        ),
         "rcodesign-path": str(rcodesign_path),
         "dmg-path": str(dmg_path),
         "nsh-path": nsh_path,
@@ -145,12 +206,20 @@ def _run_build_command(command: str) -> None:
 
 
 def _should_run_package() -> bool:
+    if get_bool_input("build-xcframework", False) and get_input("xcframework-slices", ""):
+        return True
     app_name = get_input("app-name", "")
     if not app_name:
         return False
     return any(
         get_input(field, "")
-        for field in ("arm64-binary", "x64-binary", "app-bundle", "jvm-jars-dir")
+        for field in (
+            "arm64-binary",
+            "x64-binary",
+            "app-bundle",
+            "jvm-jars-dir",
+            "xcframework-slices",
+        )
     )
 
 

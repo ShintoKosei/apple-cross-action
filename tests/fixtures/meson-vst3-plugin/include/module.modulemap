@@ -1,0 +1,4 @@
+module SmokeSdk {
+    header "smoke_sdk.h"
+    export *
+}

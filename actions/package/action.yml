@@ -120,8 +120,20 @@ inputs:
     description: "App Store Connect API .p8 private key (PEM text or base64-encoded PEM)."
     required: false
     default: ""
+  bundle-type:
+    description: "Output bundle kind: 'app' (default .app), 'plugin' (.vst3/.clap/.component/.plugin/.driver/.bundle), or 'framework' (.framework)."
+    required: false
+    default: "app"
+  bundle-extension:
+    description: "Optional explicit bundle extension override (e.g. .vst3, .clap, .component, .plugin, .driver, .bundle, .framework)."
+    required: false
+    default: ""
+  extract-dsym:
+    description: "Extract crash symbolication .dSYM.zip archives via dsymutil before stripping Mach-O binaries."
+    required: false
+    default: "false"
   output-dir:
-    description: "Output directory for produced .app bundles and .dmg images."
+    description: "Output directory for produced bundles, .dmg, .pkg, .dSYM.zip, and distribution artifacts."
     required: false
     default: "dist-macos"
   dmg-out:
@@ -132,12 +144,80 @@ inputs:
     description: "Package each signed .app bundle into a compressed UDIF UDZO .dmg image."
     required: false
     default: "true"
+  build-pkg:
+    description: "Build a pure-Linux Apple Flat .pkg installer archive (XAR + Payload + BOMStore + PackageInfo)."
+    required: false
+    default: "false"
+  pkg-install-location:
+    description: "Target macOS install-location for Flat .pkg installers (e.g. /Applications, /Library/Audio/Plug-Ins/VST3, /usr/local/bin)."
+    required: false
+    default: "/Applications"
+  pkg-scripts-dir:
+    description: "Optional directory containing preinstall/postinstall scripts packed into Flat .pkg Scripts."
+    required: false
+    default: ""
+  installer-p12-file:
+    description: "Optional Developer ID Installer PKCS#12 (.p12) file for signing Flat .pkg installers."
+    required: false
+    default: ""
+  installer-p12-base64:
+    description: "Optional base64-encoded Developer ID Installer .p12 certificate (scrubbed by post.mjs)."
+    required: false
+    default: ""
+  installer-p12-password:
+    description: "Optional password protecting the Developer ID Installer .p12 certificate."
+    required: false
+    default: ""
+  build-xcframework:
+    description: "Build a multi-slice Apple .xcframework.zip SDK with SwiftPM SHA-256 checksum."
+    required: false
+    default: "false"
+  xcframework-name:
+    description: "Framework name for .xcframework output (defaults to app-name)."
+    required: false
+    default: ""
+  xcframework-slices:
+    description: "JSON array or comma-separated list of slice_id=binary_path entries (e.g. macos-arm64=/path/libfoo.a,ios-arm64=/path/libfoo-ios.a)."
+    required: false
+    default: ""
+  xcframework-headers:
+    description: "Optional public C/ObjC headers directory to embed inside each .xcframework slice."
+    required: false
+    default: ""
+  xcframework-modulemap:
+    description: "Optional module.modulemap file to embed inside each .xcframework slice."
+    required: false
+    default: ""
+  generate-homebrew:
+    description: "Generate a ready-to-commit Homebrew Cask (for apps/DMGs/PKGs) or Formula (for CLI binaries) Ruby file."
+    required: false
+    default: "false"
+  homebrew-url-arm64:
+    description: "Release download URL for the arm64 artifact used in Homebrew Cask/Formula generation."
+    required: false
+    default: ""
+  homebrew-url-x64:
+    description: "Release download URL for the x86_64 artifact used in Homebrew Cask/Formula generation."
+    required: false
+    default: ""
+  homebrew-homepage:
+    description: "Project homepage URL for generated Homebrew Cask/Formula."
+    required: false
+    default: ""
+  homebrew-desc:
+    description: "Short one-line description for generated Homebrew Cask/Formula."
+    required: false
+    default: ""
+  build-updater-archive:
+    description: "Create a post-signing <App>.app.tar.gz archive preserving symlinks and LC_CODE_SIGNATURE for Tauri v2/NSH/Sparkle 2 updaters."
+    required: false
+    default: "false"
 
 outputs:
   app-path:
-    description: "Primary packaged .app bundle path."
+    description: "Primary packaged bundle path (.app, plugin bundle, or .framework)."
   app-paths:
-    description: "Comma-separated list of all packaged .app bundle paths."
+    description: "Comma-separated list of all packaged bundle paths."
   dmg-paths:
     description: "Comma-separated list of all packaged .dmg paths."
   dmg-arm64-path:
@@ -146,6 +226,18 @@ outputs:
     description: "Path to the x86_64 thin .dmg image, if built."
   dmg-universal-path:
     description: "Path to the Universal fat .dmg image, if built."
+  dsym-paths:
+    description: "Comma-separated list of extracted .dSYM.zip symbol archive paths."
+  pkg-paths:
+    description: "Comma-separated list of built Flat .pkg installer paths."
+  xcframework-path:
+    description: "Path to the generated .xcframework.zip archive, if built."
+  xcframework-checksum:
+    description: "SwiftPM Package.swift SHA-256 checksum for the generated .xcframework.zip."
+  homebrew-path:
+    description: "Path to the generated Homebrew Cask or Formula .rb file, if generated."
+  updater-archive-paths:
+    description: "Comma-separated list of generated .app.tar.gz auto-updater archive paths."
 
 runs:
   using: "node24"
