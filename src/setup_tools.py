@@ -244,11 +244,12 @@ def install_libdmg_hfsplus(
                 "-DCMAKE_BUILD_TYPE=Release",
             ]
         )
-        run_cmd(["cmake", "--build", str(cmake_build_dir), "--target", "dmg", "-j", jobs])
+        run_cmd(["cmake", "--build", str(cmake_build_dir), "--target", "dmg-bin", "-j", jobs])
 
         built_dmg: Path | None = None
         for candidate in (
             cmake_build_dir / "dmg" / "dmg",
+            cmake_build_dir / "dmg" / "dmg-bin",
             cmake_build_dir / "dmg",
         ):
             if candidate.is_file():

@@ -231,7 +231,9 @@ def test_rcodesign_pinned_hashes_and_verification(
     assert installed.read_bytes() == b"#!/bin/sh\necho rcodesign\n"
 
 
-def test_libdmg_constants_and_cache_hit(tmp_path: Path) -> None:
+def test_libdmg_constants_and_cache_hit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     assert LIBDMG_BRANCH == "only_what_core_needs"
     assert LIBDMG_COMMIT_SHA == "1cc791e4173da9cb0b0cc16c5a1aaa25d5eb5efa"
 
@@ -251,6 +253,32 @@ def test_libdmg_constants_and_cache_hit(tmp_path: Path) -> None:
         arch="aarch64", tool_cache_dir=tmp_path / "tool-cache", work_dir=tmp_path
     )
     assert found == cached_dmg
+
+    # Verify fresh build uses CMake target `dmg-bin` (executable output `dmg/dmg`)
+    recorded_cmds: list[list[str]] = []
+
+    def fake_run_cmd(args, *, cwd=None, env=None, check=True, capture_output=False):
+        cmd = list(args)
+        recorded_cmds.append(cmd)
+        if cmd[:2] == ["git", "rev-parse"]:
+            return type("Res", (), {"stdout": LIBDMG_COMMIT_SHA + "\n", "returncode": 0})()
+        if cmd[:2] == ["cmake", "--build"]:
+            build_dir = Path(cmd[2])
+            out_bin = build_dir / "dmg" / "dmg"
+            out_bin.parent.mkdir(parents=True, exist_ok=True)
+            out_bin.write_bytes(b"\x7fELF-dmg")
+        return type("Res", (), {"stdout": "", "returncode": 0})()
+
+    monkeypatch.setattr("src.setup_tools.run_cmd", fake_run_cmd)
+    built = install_libdmg_hfsplus(
+        arch="x86_64", tool_cache_dir=tmp_path / "tool-cache-fresh", work_dir=tmp_path / "w"
+    )
+    assert built.is_file()
+    assert built.read_bytes() == b"\x7fELF-dmg"
+    build_cmds = [c for c in recorded_cmds if c[:2] == ["cmake", "--build"]]
+    assert len(build_cmds) == 1
+    assert "--target" in build_cmds[0]
+    assert build_cmds[0][build_cmds[0].index("--target") + 1] == "dmg-bin"
 
 
 def test_swift_version_detection_and_sdk_bundle(tmp_path: Path) -> None:
