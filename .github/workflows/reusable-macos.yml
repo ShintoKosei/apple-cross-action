@@ -1,0 +1,369 @@
+name: Reusable macOS Cross-Build & Package
+
+on:
+  workflow_call:
+    inputs:
+      accept-apple-sdk-license:
+        description: "Set to true to confirm acceptance of the Apple Xcode and Apple SDKs Agreement"
+        type: boolean
+        required: false
+        default: false
+      sdk-archive-sha256:
+        description: "Optional SHA-256 hex digest for secrets.sdk_archive_url"
+        type: string
+        required: false
+        default: ""
+      local-sdk-path:
+        description: "Optional pre-staged local MacOSX.sdk directory path"
+        type: string
+        required: false
+        default: ""
+      sdk-major-version:
+        description: "Optional macOS SDK major version pin when fetching from Apple Software Update"
+        type: string
+        required: false
+        default: ""
+      deployment-target:
+        description: "MACOSX_DEPLOYMENT_TARGET version (e.g. 13.0)"
+        type: string
+        required: false
+        default: "13.0"
+      install-swift:
+        description: "Install official Linux Swift toolchain and Swift macOS cross-SDK bundle"
+        type: boolean
+        required: false
+        default: false
+      swift-version:
+        description: "Optional explicit Swift toolchain version"
+        type: string
+        required: false
+        default: ""
+      work-dir:
+        description: "Optional working directory for ephemeral SDK staging"
+        type: string
+        required: false
+        default: ""
+      setup-kotlin-native:
+        description: "Enable Kotlin/Native Linux linker unlocker (actions/setup-kotlin-native)"
+        type: boolean
+        required: false
+        default: false
+      kotlin-version:
+        description: "Kotlin version for setup-kotlin-native (default: 2.5.0)"
+        type: string
+        required: false
+        default: "2.5.0"
+      compose-version:
+        description: "Optional Compose Multiplatform version for preflight validation"
+        type: string
+        required: false
+        default: ""
+      kotlin-targets:
+        description: "Comma-separated Kotlin/Native targets (e.g. macos_arm64 or ios_arm64)"
+        type: string
+        required: false
+        default: "macos_arm64"
+      konan-data-dir:
+        description: "Optional custom KONAN_DATA_DIR path"
+        type: string
+        required: false
+        default: ""
+      build-command:
+        description: "Shell command executed after toolchain setup to build your macOS binaries or .app"
+        type: string
+        required: false
+        default: ""
+      working-directory:
+        description: "Working directory for build-command"
+        type: string
+        required: false
+        default: "."
+      app-name:
+        description: "Application display and bundle name (without .app suffix)"
+        type: string
+        required: true
+      bundle-id:
+        description: "Reverse-DNS CFBundleIdentifier (e.g. com.example.myapp)"
+        type: string
+        required: true
+      version:
+        description: "CFBundleVersion string"
+        type: string
+        required: false
+        default: "1.0.0"
+      short-version:
+        description: "CFBundleShortVersionString (defaults to version)"
+        type: string
+        required: false
+        default: ""
+      min-macos-version:
+        description: "LSMinimumSystemVersion in Info.plist"
+        type: string
+        required: false
+        default: "13.0"
+      arm64-binary:
+        description: "Path to compiled arm64 Mach-O binary"
+        type: string
+        required: false
+        default: ""
+      x64-binary:
+        description: "Path to compiled x86_64 Mach-O binary"
+        type: string
+        required: false
+        default: ""
+      universal:
+        description: "Combine arm64 and x64 binaries into one fat Universal binary instead of split thin releases"
+        type: boolean
+        required: false
+        default: false
+      app-bundle:
+        description: "Path to pre-built .app bundle (e.g. Electron output) to sign and package"
+        type: string
+        required: false
+        default: ""
+      jvm-jars-dir:
+        description: "Directory containing application JARs for JVM jlink packaging mode"
+        type: string
+        required: false
+        default: ""
+      main-class:
+        description: "Main class for JVM jlink packaging mode"
+        type: string
+        required: false
+        default: ""
+      main-jar:
+        description: "Main executable JAR for JVM jlink packaging mode"
+        type: string
+        required: false
+        default: ""
+      jdk-version:
+        description: "Temurin JDK major version for JVM jlink mode"
+        type: string
+        required: false
+        default: "21"
+      jdk-modules:
+        description: "Comma-separated JDK modules for jlink"
+        type: string
+        required: false
+        default: "java.base,java.desktop,java.logging,jdk.unsupported"
+      jvm-options:
+        description: "Extra JVM flags passed to the native launcher"
+        type: string
+        required: false
+        default: ""
+      jvm-arch:
+        description: "Target architecture(s) for JVM jlink mode (arm64, x64, arm64,x64, or both)"
+        type: string
+        required: false
+        default: "arm64"
+      icon-path:
+        description: "Path to 1024x1024 .png or pre-built .icns icon"
+        type: string
+        required: false
+        default: ""
+      info-plist-path:
+        description: "Optional custom Info.plist template path"
+        type: string
+        required: false
+        default: ""
+      resources-dir:
+        description: "Optional directory of extra files copied into Contents/Resources"
+        type: string
+        required: false
+        default: ""
+      frameworks-dir:
+        description: "Optional directory of frameworks/dylibs copied into Contents/Frameworks"
+        type: string
+        required: false
+        default: ""
+      strip-symbols:
+        description: "Strip local symbols with llvm-strip-18 -x before signing"
+        type: boolean
+        required: false
+        default: true
+      codesign-identity:
+        description: "Signing mode: adhoc (default) or Developer ID identity when paired with p12 credentials"
+        type: string
+        required: false
+        default: "adhoc"
+      entitlements-path:
+        description: "Optional entitlements .plist path"
+        type: string
+        required: false
+        default: ""
+      notarize:
+        description: "Submit signed artifacts to Apple Notary API and staple ticket"
+        type: boolean
+        required: false
+        default: false
+      app-store-connect-key-id:
+        description: "App Store Connect API Key ID for notarization"
+        type: string
+        required: false
+        default: ""
+      app-store-connect-issuer-id:
+        description: "App Store Connect API Issuer ID for notarization"
+        type: string
+        required: false
+        default: ""
+      output-dir:
+        description: "Directory where packaged .app and .dmg artifacts are written"
+        type: string
+        required: false
+        default: "dist-macos"
+      build-dmg:
+        description: "Build compressed UDIF UDZO .dmg disk image(s)"
+        type: boolean
+        required: false
+        default: true
+      artifact-name:
+        description: "Name of the uploaded GitHub Actions artifact"
+        type: string
+        required: false
+        default: "macos-release-artifacts"
+      artifact-retention-days:
+        description: "Artifact retention period in days"
+        type: number
+        required: false
+        default: 14
+    secrets:
+      p12_base64:
+        description: "Base64-encoded Developer ID Application .p12 certificate"
+        required: false
+      p12_password:
+        description: "Password protecting p12_base64"
+        required: false
+      app_store_connect_private_key:
+        description: "App Store Connect AuthKey .p8 PEM contents for notarization"
+        required: false
+      sdk_archive_url:
+        description: "Optional private URL to a pre-packaged MacOSX.sdk archive"
+        required: false
+    outputs:
+      dmg-arm64-path:
+        description: "Path to packaged arm64 .dmg artifact (if produced)"
+        value: ${{ jobs.build-and-package.outputs.dmg-arm64-path }}
+      dmg-x64-path:
+        description: "Path to packaged x86_64 .dmg artifact (if produced)"
+        value: ${{ jobs.build-and-package.outputs.dmg-x64-path }}
+      dmg-universal-path:
+        description: "Path to packaged Universal .dmg artifact (if produced)"
+        value: ${{ jobs.build-and-package.outputs.dmg-universal-path }}
+      app-path:
+        description: "Primary packaged .app bundle path"
+        value: ${{ jobs.build-and-package.outputs.app-path }}
+
+jobs:
+  build-and-package:
+    name: Build and package macOS release on Linux
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      dmg-arm64-path: ${{ steps.package.outputs.dmg-arm64-path }}
+      dmg-x64-path: ${{ steps.package.outputs.dmg-x64-path }}
+      dmg-universal-path: ${{ steps.package.outputs.dmg-universal-path }}
+      app-path: ${{ steps.package.outputs.app-path }}
+
+    steps:
+      - name: Checkout caller repository
+        uses: actions/checkout@v4
+
+      - name: Resolve macos-cross-action repository and ref
+        id: resolve-action
+        shell: bash
+        env:
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+        run: |
+          if [[ "$WORKFLOW_REF" == *"/.github/workflows/"*"@"* ]]; then
+            ACTION_REPO="${WORKFLOW_REF%%/.github/workflows/*}"
+            ACTION_REF="${WORKFLOW_REF##*@}"
+          else
+            ACTION_REPO="${GITHUB_REPOSITORY}"
+            ACTION_REF="${GITHUB_SHA}"
+          fi
+          echo "action_repo=${ACTION_REPO}" >> "$GITHUB_OUTPUT"
+          echo "action_ref=${ACTION_REF}" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout macos-cross-action runtime (retained for post.mjs teardown)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ steps.resolve-action.outputs.action_repo }}
+          ref: ${{ steps.resolve-action.outputs.action_ref }}
+          path: .github/_macos-cross-action
+          persist-credentials: false
+
+      - name: Setup macOS cross-compilation toolchain
+        id: setup
+        uses: ./.github/_macos-cross-action/actions/setup
+        with:
+          accept-apple-sdk-license: ${{ inputs.accept-apple-sdk-license }}
+          sdk-archive-url: ${{ secrets.sdk_archive_url }}
+          sdk-archive-sha256: ${{ inputs.sdk-archive-sha256 }}
+          local-sdk-path: ${{ inputs.local-sdk-path }}
+          sdk-major-version: ${{ inputs.sdk-major-version }}
+          deployment-target: ${{ inputs.deployment-target }}
+          install-swift: ${{ inputs.install-swift }}
+          swift-version: ${{ inputs.swift-version }}
+          work-dir: ${{ inputs.work-dir }}
+
+      - name: Setup Kotlin/Native Linux linker unlocker
+        id: kotlin-native
+        if: ${{ inputs.setup-kotlin-native }}
+        uses: ./.github/_macos-cross-action/actions/setup-kotlin-native
+        with:
+          kotlin-version: ${{ inputs.kotlin-version }}
+          compose-version: ${{ inputs.compose-version }}
+          targets: ${{ inputs.kotlin-targets }}
+          konan-data-dir: ${{ inputs.konan-data-dir }}
+          sdk-path: ${{ steps.setup.outputs.sdk-path }}
+
+      - name: Run caller build command
+        if: ${{ inputs.build-command != '' }}
+        working-directory: ${{ inputs.working-directory }}
+        shell: bash
+        run: ${{ inputs.build-command }}
+
+      - name: Package, sign, and build macOS DMG
+        id: package
+        uses: ./.github/_macos-cross-action/actions/package
+        with:
+          app-name: ${{ inputs.app-name }}
+          bundle-id: ${{ inputs.bundle-id }}
+          version: ${{ inputs.version }}
+          short-version: ${{ inputs.short-version }}
+          min-macos-version: ${{ inputs.min-macos-version }}
+          arm64-binary: ${{ inputs.arm64-binary }}
+          x64-binary: ${{ inputs.x64-binary }}
+          universal: ${{ inputs.universal }}
+          app-bundle: ${{ inputs.app-bundle }}
+          jvm-jars-dir: ${{ inputs.jvm-jars-dir }}
+          main-class: ${{ inputs.main-class }}
+          main-jar: ${{ inputs.main-jar }}
+          jdk-version: ${{ inputs.jdk-version }}
+          jdk-modules: ${{ inputs.jdk-modules }}
+          jvm-options: ${{ inputs.jvm-options }}
+          jvm-arch: ${{ inputs.jvm-arch }}
+          icon-path: ${{ inputs.icon-path }}
+          info-plist-path: ${{ inputs.info-plist-path }}
+          resources-dir: ${{ inputs.resources-dir }}
+          frameworks-dir: ${{ inputs.frameworks-dir }}
+          strip-symbols: ${{ inputs.strip-symbols }}
+          codesign-identity: ${{ inputs.codesign-identity }}
+          p12-base64: ${{ secrets.p12_base64 }}
+          p12-password: ${{ secrets.p12_password }}
+          entitlements-path: ${{ inputs.entitlements-path }}
+          notarize: ${{ inputs.notarize }}
+          app-store-connect-key-id: ${{ inputs.app-store-connect-key-id }}
+          app-store-connect-issuer-id: ${{ inputs.app-store-connect-issuer-id }}
+          app-store-connect-private-key: ${{ secrets.app_store_connect_private_key }}
+          output-dir: ${{ inputs.output-dir }}
+          build-dmg: ${{ inputs.build-dmg }}
+
+      - name: Upload macOS release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.artifact-name }}
+          path: ${{ inputs.output-dir }}
+          if-no-files-found: error
+          retention-days: ${{ inputs.artifact-retention-days }}

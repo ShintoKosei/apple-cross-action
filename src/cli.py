@@ -1,0 +1,154 @@
+"""CLI dispatcher for macos-cross-action modes (`all`, `setup`, `setup-kotlin-native`, `package`)."""
+
+from __future__ import annotations
+
+import importlib
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+from src.common import (
+    enforce_apple_sdk_license,
+    get_bool_input,
+    get_input,
+    get_work_dir,
+    log_error,
+    log_info,
+    set_github_output,
+)
+from src.export_env import export_toolchain_env
+from src.fetch_apple_clt import stage_sdk
+from src.setup_tools import (
+    install_apt_packages,
+    install_libdmg_hfsplus,
+    install_rcodesign,
+    install_swift_toolchain,
+)
+
+
+def run_setup() -> dict[str, str]:
+    """Execute the `setup` action workflow: license gate, SDK staging, tools, and env exports."""
+    accept_license = get_input("accept-apple-sdk-license", "false")
+    local_sdk_path = get_input("local-sdk-path", "")
+    sdk_archive_url = get_input("sdk-archive-url", "")
+    sdk_archive_sha256 = get_input("sdk-archive-sha256", "")
+    sdk_major_version = get_input("sdk-major-version", "")
+    deployment_target = get_input("deployment-target", "13.0")
+    install_swift = get_bool_input("install-swift", False)
+    swift_version = get_input("swift-version", "")
+    explicit_work_dir = get_input("work-dir", "")
+
+    enforce_apple_sdk_license(accept_license, local_sdk_path)
+
+    work_dir = get_work_dir(explicit_work_dir)
+    install_apt_packages()
+
+    staged = stage_sdk(
+        work_dir,
+        local_sdk_path=local_sdk_path,
+        sdk_archive_url=sdk_archive_url,
+        sdk_archive_sha256=sdk_archive_sha256,
+        sdk_major_version=sdk_major_version,
+    )
+
+    rcodesign_path = install_rcodesign(work_dir=work_dir)
+    dmg_path = install_libdmg_hfsplus(work_dir=work_dir)
+
+    exported = export_toolchain_env(
+        work_dir=work_dir,
+        staged=staged,
+        deployment_target=deployment_target,
+        rcodesign_path=rcodesign_path,
+        dmg_path=dmg_path,
+    )
+
+    if install_swift:
+        install_swift_toolchain(
+            work_dir=work_dir,
+            sdk_path=staged.sdk_path,
+            bin_dir=exported.bin_dir,
+            deployment_target=deployment_target,
+            swift_version=swift_version,
+            clang_rt_path=staged.clang_rt_path,
+            swift_macosx_dir=staged.swift_macosx_dir,
+        )
+
+    outputs = {
+        "sdk-path": str(staged.sdk_path),
+        "clang-rt-path": str(staged.clang_rt_path) if staged.clang_rt_path else "",
+        "cmake-toolchain-arm64": str(exported.cmake_toolchain_arm64),
+        "cmake-toolchain-x64": str(exported.cmake_toolchain_x64),
+        "rcodesign-path": str(rcodesign_path),
+        "dmg-path": str(dmg_path),
+    }
+    for key, val in outputs.items():
+        set_github_output(key, val)
+    return outputs
+
+
+def _run_build_command(command: str) -> None:
+    log_info("Running build-command...")
+    bash_exe = shutil.which("bash")
+    if os.name != "nt" and bash_exe:
+        subprocess.run([bash_exe, "-eo", "pipefail", "-c", command], check=True)
+    else:
+        subprocess.run(command, shell=True, check=True)
+
+
+def _should_run_package() -> bool:
+    app_name = get_input("app-name", "")
+    if not app_name:
+        return False
+    return any(
+        get_input(field, "")
+        for field in ("arm64-binary", "x64-binary", "app-bundle", "jvm-jars-dir")
+    )
+
+
+def run_all() -> None:
+    """Execute root all-in-one action: setup -> optional build-command -> optional package."""
+    run_setup()
+
+    build_command = get_input("build-command", "")
+    if build_command:
+        _run_build_command(build_command)
+
+    if _should_run_package():
+        pkg_mod = importlib.import_module("src.package_macos")
+        pkg_mod.run()
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    if not args:
+        log_error(
+            "Missing mode argument. Expected one of: all, setup, setup-kotlin-native, package"
+        )
+        return 2
+
+    mode = args[0].strip()
+    if mode == "setup":
+        run_setup()
+        return 0
+    if mode == "all":
+        run_all()
+        return 0
+    if mode == "setup-kotlin-native":
+        mod = importlib.import_module("src.setup_kotlin_native")
+        mod.run()
+        return 0
+    if mode == "package":
+        mod = importlib.import_module("src.package_macos")
+        mod.run()
+        return 0
+
+    log_error(
+        f"Unknown mode: {mode!r}. Expected one of: all, setup, setup-kotlin-native, package"
+    )
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

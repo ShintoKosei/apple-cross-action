@@ -1,0 +1,421 @@
+"""Unit tests for src.setup_kotlin_native."""
+
+from __future__ import annotations
+
+import io
+import re
+import sys
+import tarfile
+import zipfile
+from functools import reduce
+from pathlib import Path
+
+import pytest
+
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from src import setup_kotlin_native as skn
+
+# Realistic upstream HostManager.kt snippet matching JetBrains/kotlin 2.5.0
+# (commit 9e595e8c8769c928d75875e38cf9daa27f10105e: MACOS_X64 removed).
+UPSTREAM_HOST_MANAGER_2_5_0 = """\
+package org.jetbrains.kotlin.konan.target
+
+import org.jetbrains.kotlin.konan.target.KonanTarget.*
+
+open class HostManager() {
+    private val commonTargets = setOf(
+        LINUX_X64,
+        LINUX_ARM32_HFP,
+        LINUX_ARM64,
+        MINGW_X64,
+        ANDROID_X86,
+        ANDROID_X64,
+        ANDROID_ARM32,
+        ANDROID_ARM64,
+    )
+
+    private val appleTargets = setOf(
+        MACOS_ARM64,
+        IOS_ARM64,
+        IOS_X64,
+        IOS_SIMULATOR_ARM64,
+        WATCHOS_ARM64,
+        WATCHOS_X64,
+        WATCHOS_SIMULATOR_ARM64,
+        WATCHOS_DEVICE_ARM64,
+        TVOS_ARM64,
+        TVOS_X64,
+        TVOS_SIMULATOR_ARM64,
+    )
+
+    val enabledByHost: Map<KonanTarget, Set<KonanTarget>> = mapOf(
+        LINUX_X64 to commonTargets,
+        MINGW_X64 to commonTargets,
+        MACOS_ARM64 to commonTargets + appleTargets
+    )
+}
+"""
+
+# Realistic upstream HostManager.kt snippet matching JetBrains/kotlin 2.4.21
+# (commit 9180ce6a7a7d3627f88b424717583f28ddca052d: includes MACOS_X64).
+UPSTREAM_HOST_MANAGER_2_4_21 = """\
+package org.jetbrains.kotlin.konan.target
+
+import org.jetbrains.kotlin.konan.target.KonanTarget.*
+
+open class HostManager() {
+    private val commonTargets = setOf(
+        LINUX_X64,
+        LINUX_ARM32_HFP,
+        LINUX_ARM64,
+        MINGW_X64,
+        ANDROID_X86,
+        ANDROID_X64,
+        ANDROID_ARM32,
+        ANDROID_ARM64,
+    )
+
+    private val appleTargets = setOf(
+        MACOS_X64,
+        MACOS_ARM64,
+        IOS_ARM64,
+        IOS_X64,
+        IOS_SIMULATOR_ARM64,
+    )
+
+    val enabledByHost: Map<KonanTarget, Set<KonanTarget>> = mapOf(
+        LINUX_X64 to commonTargets,
+        MINGW_X64 to commonTargets,
+        MACOS_X64 to commonTargets + appleTargets,
+        MACOS_ARM64 to commonTargets + appleTargets
+    )
+}
+"""
+
+# Realistic upstream Apple.kt snippet matching JetBrains/kotlin 2.5.0.
+UPSTREAM_APPLE_2_5_0 = """\
+package org.jetbrains.kotlin.konan.target
+
+class AppleConfigurablesImpl(
+    target: KonanTarget,
+    properties: Properties,
+    dependenciesDir: String?,
+    progressCallback: ProgressCallback,
+) : AppleConfigurables, KonanPropertiesLoader(target, properties, dependenciesDir, progressCallback = progressCallback) {
+
+    private val sdkDependency = this.targetSysRoot!!
+    private val toolchainDependency = this.targetToolchain!!
+    private val xcodeAddonDependency = this.additionalToolsDir!!
+
+    override val absoluteTargetSysRoot: String get() = when (val provider = xcodePartsProvider) {
+        is XcodePartsProvider.Local -> {
+            val platformName = if (targetTriple.isMacabi) "MacOSX" else platformName()
+            provider.xcode.pathToPlatformSdk(platformName)
+        }
+        XcodePartsProvider.InternalServer -> absolute(sdkDependency)
+    }
+
+    override val absoluteTargetToolchain: String get() = when (val provider = xcodePartsProvider) {
+        is XcodePartsProvider.Local -> provider.xcode.toolchain
+        XcodePartsProvider.InternalServer -> "${absolute(toolchainDependency)}/usr"
+    }
+
+    override val absoluteAdditionalToolsDir: String get() = when (val provider = xcodePartsProvider) {
+        is XcodePartsProvider.Local -> provider.xcode.additionalTools
+        XcodePartsProvider.InternalServer -> absolute(additionalToolsDir)
+    }
+}
+"""
+
+# Realistic upstream ClangArgs.kt snippets (2.2.21 single-line branch & 2.5.0 block branch).
+UPSTREAM_CLANG_ARGS_2_2_21 = """\
+package org.jetbrains.kotlin.konan.target
+
+sealed class ClangArgs(private val configurables: Configurables, private val forJni: Boolean) {
+    private val commonClangArgs: List<String> = mutableListOf<List<String>>().apply {
+        if (!hasCustomSysroot) {
+            when (configurables) {
+                is AppleConfigurables -> add(listOf("-isysroot", absoluteTargetSysRoot))
+                else -> add(listOf("--sysroot=$absoluteTargetSysRoot"))
+            }
+        }
+    }.flatten()
+
+    val clangXXArgs: Array<String> = clangArgs + when (configurables) {
+        is AppleConfigurables -> arrayOf(
+                "-stdlib=libc++"
+        )
+        else -> emptyArray()
+    }
+}
+"""
+
+UPSTREAM_CLANG_ARGS_2_5_0 = """\
+package org.jetbrains.kotlin.konan.target
+
+sealed class ClangArgs(private val configurables: Configurables, private val forJni: Boolean) {
+    private val commonClangArgs: List<String> = mutableListOf<List<String>>().apply {
+        if (!hasCustomSysroot) {
+            when (configurables) {
+                is AppleConfigurables -> {
+                    add(listOf("-isysroot", absoluteTargetSysRoot))
+                    if (targetTriple.isMacabi) {
+                        add(listOf("-F$absoluteTargetSysRoot/System/iOSSupport/System/Library/Frameworks"))
+                    }
+                }
+                else -> add(listOf("--sysroot=$absoluteTargetSysRoot"))
+            }
+        }
+    }.flatten()
+
+    val clangXXArgs: Array<String> = clangArgs + when (configurables) {
+        is AppleConfigurables -> arrayOf(
+                "-stdlib=libc++"
+        )
+        else -> emptyArray()
+    }
+}
+"""
+
+
+def _evaluate_enabled_by_host(source: str) -> dict[str, set[str]]:
+    """Parse commonTargets, appleTargets, and enabledByHost sets from HostManager.kt source."""
+    def _extract_set(var_name: str) -> set[str]:
+        m = re.search(rf"private\s+val\s+{var_name}\s*=\s*setOf\(([\s\S]*?)\)", source)
+        assert m, f"{var_name} not found"
+        return {tok.strip() for tok in m.group(1).replace("\n", ",").split(",") if tok.strip()}
+
+    common = _extract_set("commonTargets")
+    apple = _extract_set("appleTargets")
+
+    block_m = re.search(r"val\s+enabledByHost[^=]*=\s*mapOf\(([\s\S]*?)\n    \)", source)
+    assert block_m, "enabledByHost map not found"
+
+    result: dict[str, set[str]] = {}
+    for line in block_m.group(1).splitlines():
+        entry = line.strip().rstrip(",")
+        if not entry or " to " not in entry:
+            continue
+        host, expr = entry.split(" to ", 1)
+        targets: set[str] = set()
+        for part in [p.strip() for p in expr.split("+")]:
+            if part == "commonTargets":
+                targets |= common
+            elif part == "appleTargets":
+                targets |= apple
+            elif part.startswith("setOf(") and part.endswith(")"):
+                inner = part[len("setOf(") : -1]
+                targets |= {t.strip() for t in inner.split(",") if t.strip()}
+            else:
+                raise AssertionError(f"Unexpected enabledByHost expression: {part!r}")
+        result[host.strip()] = targets
+    return result
+
+
+def test_patch_host_manager_2_5_0_preserves_mingw_and_p2pkit614_intersection():
+    patched = skn.patch_host_manager_kt(UPSTREAM_HOST_MANAGER_2_5_0, ["macos_arm64", "ios_arm64"])
+    enabled = _evaluate_enabled_by_host(patched)
+
+    assert "MACOS_ARM64" in enabled["LINUX_X64"]
+    assert "IOS_ARM64" in enabled["LINUX_X64"]
+    # P2pKit#614 safety invariant: MINGW_X64 MUST remain untouched!
+    assert "MACOS_ARM64" not in enabled["MINGW_X64"]
+    assert "IOS_ARM64" not in enabled["MINGW_X64"]
+    assert "MINGW_X64 to commonTargets," in patched
+
+    # enabledByHost.values.reduce(intersect) MUST exclude all Apple targets.
+    intersection = reduce(set.intersection, enabled.values())
+    assert "MACOS_ARM64" not in intersection
+    assert "IOS_ARM64" not in intersection
+    assert "LINUX_X64" in intersection
+    assert "MINGW_X64" in intersection
+
+
+def test_patch_host_manager_2_4_21_allows_macos_x64_only_on_linux():
+    patched = skn.patch_host_manager_kt(
+        UPSTREAM_HOST_MANAGER_2_4_21, ["macos_arm64", "macos_x64"]
+    )
+    enabled = _evaluate_enabled_by_host(patched)
+
+    assert {"MACOS_ARM64", "MACOS_X64"}.issubset(enabled["LINUX_X64"])
+    assert "MACOS_X64" not in enabled["MINGW_X64"]
+    assert "MACOS_ARM64" not in enabled["MINGW_X64"]
+
+    intersection = reduce(set.intersection, enabled.values())
+    assert "MACOS_X64" not in intersection
+    assert "MACOS_ARM64" not in intersection
+
+
+def test_patch_apple_and_clang_args():
+    patched_apple = skn.patch_apple_kt(UPSTREAM_APPLE_2_5_0)
+    assert 'this.targetSysRoot ?: ""' in patched_apple
+    assert 'System.getenv("MACOSX_SDKROOT")' in patched_apple
+    assert 'System.getenv("IPHONEOS_SDKROOT")' in patched_apple
+    assert 'System.getenv("IPHONESIMULATOR_SDKROOT")' in patched_apple
+    assert 'System.getenv("KONAN_APPLE_TOOLCHAIN")' in patched_apple
+    assert "if (HostManager.hostIsLinux)" in patched_apple
+
+    for src in (UPSTREAM_CLANG_ARGS_2_2_21, UPSTREAM_CLANG_ARGS_2_5_0):
+        patched_clang = skn.patch_clang_args_kt(src)
+        assert '-F$absoluteTargetSysRoot/System/Library/Frameworks' in patched_clang
+        assert 'java.io.File(sdkCxx).isDirectory' in patched_clang
+        assert 'APPLE_CXX_INCLUDE_DIR' in patched_clang
+
+
+def test_preflight_macos_x64_guards():
+    # Kotlin >= 2.5.0 must reject macos_x64 (and alias macosX64).
+    with pytest.raises(ValueError, match="2.5.0"):
+        skn.validate_version_and_targets("2.5.0", "", "macos_x64")
+    with pytest.raises(ValueError, match="2.5.0"):
+        skn.validate_version_and_targets("2.5.1", "", "macos_arm64,macosX64")
+
+    # Compose Multiplatform >= 1.11.0 must reject macos_x64 even on Kotlin 2.4.21.
+    with pytest.raises(ValueError, match="1.11"):
+        skn.validate_version_and_targets("2.4.21", "1.11.0", "macos_x64")
+    with pytest.raises(ValueError, match="1.11"):
+        skn.validate_version_and_targets("2.4.21", "1.13.0", "macos_arm64,macos_x64")
+
+    # Kotlin <= 2.4.21 with CMP unset or < 1.11.0 must allow macos_x64.
+    assert skn.validate_version_and_targets("2.4.21", "", "macos_arm64,macos_x64") == [
+        "macos_arm64",
+        "macos_x64",
+    ]
+    assert skn.validate_version_and_targets("2.4.21", "1.10.2", "macosX64") == ["macos_x64"]
+
+    # Kotlin 2.5.0 with CMP 1.13.0 and macos_arm64 (+ optional iOS) must pass.
+    assert skn.validate_version_and_targets(
+        "2.5.0", "1.13.0", "macos_arm64,ios_arm64"
+    ) == ["macos_arm64", "ios_arm64"]
+
+
+def test_host_arch_guard(monkeypatch):
+    monkeypatch.setattr(skn, "get_host_arch", lambda: "aarch64")
+    with pytest.raises(RuntimeError, match="kotlin-native-prebuilt-linux-x86_64"):
+        skn.validate_host_arch()
+
+    monkeypatch.setattr(skn, "get_host_arch", lambda: "x86_64")
+    assert skn.validate_host_arch() == "x86_64"
+
+
+def test_pinned_upstream_commits_and_dynamic_ref():
+    expected_pins = {
+        "2.2.21": "2146684dcba708e5a304758b41a9e4ec9c7eff71",
+        "2.4.10": "5687445832cd835b4509b9fbc264cdf1a8201093",
+        "2.4.20": "890ac1d94fdb80eb85f0eeb5be5e4352df987b2f",
+        "2.4.21": "9180ce6a7a7d3627f88b424717583f28ddca052d",
+        "2.5.0": "9e595e8c8769c928d75875e38cf9daa27f10105e",
+    }
+    for ver, sha in expected_pins.items():
+        assert skn.resolve_upstream_ref(ver) == sha
+        url = skn.upstream_raw_url(ver, "HostManager.kt")
+        assert sha in url
+        assert url.endswith(
+            "native/utils/src/org/jetbrains/kotlin/konan/target/HostManager.kt"
+        )
+
+    assert skn.resolve_upstream_ref("2.5.20") == "v2.5.20"
+
+
+def test_gradle_init_script_uses_add_first_and_include_version(tmp_path: Path):
+    overlay_repo = tmp_path / "maven-overlay"
+    overlay_repo.mkdir()
+    init_script = tmp_path / "kmp-macos-init.gradle"
+
+    skn.generate_gradle_init_script(overlay_repo, "2.5.0", init_script)
+    text = init_script.read_text(encoding="utf-8")
+
+    assert "repositories.addFirst(repo)" in text
+    assert 'includeVersion("org.jetbrains.kotlin", "kotlin-native-utils", kotlinOverlayVersion)' in text
+    assert 'includeVersion("org.jetbrains.kotlin", "kotlin-compiler-embeddable", kotlinOverlayVersion)' in text
+    assert "mavenPom()" in text
+    assert "settings.pluginManagement.repositories" in text
+    assert "settings.dependencyResolutionManagement.repositories" in text
+    assert 'kotlinOverlayVersion = "2.5.0"' in text
+
+
+def test_selective_apple_platform_libs_extraction(tmp_path: Path):
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        members = {
+            "kotlin-native-prebuilt-macos-aarch64-2.5.0/konan/targets/macos_arm64/runtime.bc": b"rt",
+            "kotlin-native-prebuilt-macos-aarch64-2.5.0/klib/platform/macos_arm64/Foundation/manifest": b"fd",
+            "kotlin-native-prebuilt-macos-aarch64-2.5.0/klib/common/stdlib/default/targets/macos_arm64/included/a": b"st",
+            "kotlin-native-prebuilt-macos-aarch64-2.5.0/bin/konanc": b"host-macos-script",
+            "kotlin-native-prebuilt-macos-aarch64-2.5.0/klib/platform/tvos_arm64/UIKit/manifest": b"skip",
+        }
+        for name, data in members.items():
+            info = tarfile.TarInfo(name=name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+
+    buf.seek(0)
+    konan_dist = tmp_path / "kotlin-native-prebuilt-linux-x86_64-2.5.0"
+    konan_dist.mkdir()
+
+    extracted = skn.extract_apple_platform_libs(buf, konan_dist, ["macos_arm64"])
+    assert extracted == 3
+    assert (konan_dist / "konan/targets/macos_arm64/runtime.bc").read_bytes() == b"rt"
+    assert (konan_dist / "klib/platform/macos_arm64/Foundation/manifest").read_bytes() == b"fd"
+    assert (
+        konan_dist / "klib/common/stdlib/default/targets/macos_arm64/included/a"
+    ).read_bytes() == b"st"
+    assert not (konan_dist / "bin/konanc").exists()
+    assert not (konan_dist / "klib/platform/tvos_arm64").exists()
+
+
+def test_javap_descriptor_parser_and_jar_overlay(tmp_path: Path):
+    sample_javap = """\
+Compiled from "HostManager.kt"
+public class org.jetbrains.kotlin.konan.target.HostManager {
+  private final java.util.Set<org.jetbrains.kotlin.konan.target.KonanTarget> commonTargets;
+    descriptor: Ljava/util/Set;
+  public final java.util.Map<org.jetbrains.kotlin.konan.target.KonanTarget, java.util.Set<org.jetbrains.kotlin.konan.target.KonanTarget>> getEnabledByHost();
+    descriptor: ()Ljava/util/Map;
+  public final boolean isEnabled(org.jetbrains.kotlin.konan.target.KonanTarget);
+    descriptor: (Lorg/jetbrains/kotlin/konan/target/KonanTarget;)Z
+}
+"""
+    parsed = skn.parse_javap_descriptors(sample_javap)
+    assert len(parsed["non_private"]) == 2
+    assert len(parsed["all"]) == 3
+
+    # Test JAR overlay replaces owned classes and preserves unrelated entries.
+    orig_jar = tmp_path / "orig.jar"
+    with zipfile.ZipFile(orig_jar, "w") as zf:
+        zf.writestr("org/jetbrains/kotlin/konan/target/HostManager.class", b"OLD_HM")
+        zf.writestr("org/jetbrains/kotlin/konan/target/Other.class", b"KEEP_OTHER")
+
+    classes_dir = tmp_path / "classes"
+    hm_cls = classes_dir / "org/jetbrains/kotlin/konan/target/HostManager.class"
+    hm_cls.parent.mkdir(parents=True)
+    hm_cls.write_bytes(b"NEW_HM")
+
+    out_jar = tmp_path / "out.jar"
+    skn.overlay_jar_classes(orig_jar, out_jar, classes_dir)
+    skn.write_maven_checksums(out_jar)
+
+    with zipfile.ZipFile(out_jar, "r") as zf:
+        assert zf.read("org/jetbrains/kotlin/konan/target/HostManager.class") == b"NEW_HM"
+        assert zf.read("org/jetbrains/kotlin/konan/target/Other.class") == b"KEEP_OTHER"
+    assert out_jar.with_name("out.jar.sha256").is_file()
+    assert out_jar.with_name("out.jar.sha1").is_file()
+
+
+def test_update_konan_properties_is_idempotent(tmp_path: Path):
+    props = tmp_path / "konan.properties"
+    props.write_text("dependenciesUrl = https://download.jetbrains.com/kotlin/native\n", encoding="utf-8")
+    tc = tmp_path / "apple-linux-toolchain"
+    tc.mkdir()
+
+    skn.update_konan_properties(props, tc, ["macos_arm64"], sdk_paths={"macos_arm64": "/sdk/MacOSX.sdk"})
+    first = props.read_text(encoding="utf-8")
+    skn.update_konan_properties(props, tc, ["macos_arm64"], sdk_paths={"macos_arm64": "/sdk/MacOSX.sdk"})
+    second = props.read_text(encoding="utf-8")
+
+    assert first == second
+    assert "ignoreXcodeVersionCheck = true" in second
+    assert "dependencies.linux_x64-macos_arm64 =" in second
+    assert f"linker.linux_x64-macos_arm64 = {(tc / 'bin' / 'ld').as_posix()}" in second

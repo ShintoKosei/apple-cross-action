@@ -1,0 +1,444 @@
+#!/usr/bin/env python3
+"""Executable ld64 wrapper for Linux -> Apple cross-linking via ld64.lld-18.
+
+Rewrites hardcoded macOS Xcode.app and CommandLineTools paths across direct
+argv entries, nested @responsefiles, and -filelist manifests to point at the
+runner's staged Apple SDK, Swift runtime libraries, and libclang_rt.osx.a,
+then invokes ld64.lld-18 and cleans up all temporary response files.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Mapping, Sequence
+
+# Match Xcode.app SDK paths (including versioned Xcode_16.2.app etc.).
+_XCODE_SDK_RE = re.compile(
+    r"/Applications/Xcode[^/\s\"']*\.app/Contents/Developer/Platforms/"
+    r"(MacOSX|iPhoneOS|iPhoneSimulator)\.platform/Developer/SDKs/[^/\s\"']+\.sdk"
+    r"(/[^\s\"']*)?"
+)
+
+# Match CommandLineTools SDK paths.
+_CLT_SDK_RE = re.compile(
+    r"/Library/Developer/CommandLineTools/SDKs/[^/\s\"']+\.sdk(/[^\s\"']*)?"
+)
+
+# Match Xcode or CommandLineTools Swift library directories.
+_XCODE_SWIFT_RE = re.compile(
+    r"(?:/Applications/Xcode[^/\s\"']*\.app/Contents/Developer/Toolchains/"
+    r"XcodeDefault\.xctoolchain|/Library/Developer/CommandLineTools)"
+    r"/usr/lib/swift/(macosx|iphoneos|iphonesimulator)(/[^\s\"']*)?"
+)
+
+# Match Xcode or CommandLineTools Darwin compiler-rt archives.
+_XCODE_CLANG_RT_RE = re.compile(
+    r"(?:/Applications/Xcode[^/\s\"']*\.app/Contents/Developer/Toolchains/"
+    r"XcodeDefault\.xctoolchain|/Library/Developer/CommandLineTools)"
+    r"/usr/lib/clang/[^/\s\"']+/lib/darwin/(libclang_rt\.[^\s\"']+)"
+)
+
+# Flags whose immediately following argument may start with '@' as a Darwin
+# dynamic loader token (@executable_path, @loader_path, @rpath) rather than
+# a response file.
+_NON_RESPONSE_PREV_FLAGS = frozenset(
+    {"-rpath", "-install_name", "-id", "-alias", "-reexported_symbols_list"}
+)
+
+# Apple ld64 driver selection flags not accepted by ld64.lld.
+_DROPPED_FLAGS = frozenset({"-ld_classic", "-ld_new"})
+
+
+@dataclass
+class LinkerContext:
+    """Resolved Apple SDK, Swift lib, and compiler-rt locations for rewriting."""
+
+    platform: str
+    macosx_sdk: str = ""
+    iphoneos_sdk: str = ""
+    iphonesimulator_sdk: str = ""
+    swift_lib_dir: str = ""
+    clang_rt_osx: str = ""
+    temp_files: list[Path] = field(default_factory=list)
+
+    def sdk_for_platform(self, plat: str | None = None) -> str:
+        target = (plat or self.platform).lower()
+        if target in ("iphonesimulator", "ios-simulator", "ios_simulator"):
+            return self.iphonesimulator_sdk or self.macosx_sdk
+        if target in ("iphoneos", "ios"):
+            return self.iphoneos_sdk or self.macosx_sdk
+        return self.macosx_sdk
+
+    def swift_dir_for_platform(self, plat: str | None = None) -> str:
+        target = (plat or self.platform).lower()
+        if target in ("macos", "macosx"):
+            if self.swift_lib_dir:
+                return self.swift_lib_dir
+        sdk = self.sdk_for_platform(target)
+        if sdk:
+            sdk_path = Path(sdk)
+            plat_leaf = (
+                "iphonesimulator"
+                if target in ("iphonesimulator", "ios-simulator", "ios_simulator")
+                else ("iphoneos" if target in ("iphoneos", "ios") else "macosx")
+            )
+            candidates = [
+                sdk_path.parent / "usr" / "lib" / "swift" / plat_leaf,
+                sdk_path.parent.parent / "usr" / "lib" / "swift" / plat_leaf,
+                sdk_path / "usr" / "lib" / "swift",
+            ]
+            for cand in candidates:
+                if cand.is_dir():
+                    return str(cand)
+        return self.swift_lib_dir
+
+    def cleanup(self) -> None:
+        for path in self.temp_files:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        self.temp_files.clear()
+
+
+def detect_target_platform(argv: Sequence[str]) -> str:
+    """Infer Apple linker platform ('macos', 'ios', or 'ios-simulator') from argv."""
+    idx = 0
+    while idx < len(argv):
+        arg = argv[idx]
+        if arg == "-platform_version" and idx + 1 < len(argv):
+            plat = argv[idx + 1].strip().lower()
+            if "ios-simulator" in plat or "iphonesimulator" in plat:
+                return "ios-simulator"
+            if plat == "ios" or "iphoneos" in plat:
+                return "ios"
+            return "macos"
+        if arg in ("-ios_simulator_version_min", "-iphonesimulator_version_min"):
+            return "ios-simulator"
+        if arg in ("-ios_version_min", "-iphoneos_version_min"):
+            return "ios"
+        if "iPhoneSimulator" in arg:
+            return "ios-simulator"
+        if "iPhoneOS" in arg:
+            return "ios"
+        idx += 1
+    return "macos"
+
+
+def build_context(
+    argv: Sequence[str], env: Mapping[str, str] | None = None
+) -> LinkerContext:
+    """Construct a LinkerContext from process environment and argv hints."""
+    environ = os.environ if env is None else env
+    platform = detect_target_platform(argv)
+
+    macosx_sdk = (
+        environ.get("MACOSX_SDKROOT", "").strip()
+        or environ.get("SDKROOT", "").strip()
+    )
+    iphoneos_sdk = environ.get("IPHONEOS_SDKROOT", "").strip()
+    iphonesimulator_sdk = environ.get("IPHONESIMULATOR_SDKROOT", "").strip()
+    clang_rt_osx = environ.get("APPLE_CLANG_RT_OSX", "").strip()
+
+    swift_lib_dir = (
+        environ.get("APPLE_SWIFT_LIB_DIR", "").strip()
+        or environ.get("APPLE_SWIFT_MACOSX_LIB", "").strip()
+    )
+    if not swift_lib_dir:
+        search_roots: list[Path] = []
+        if clang_rt_osx:
+            rt_path = Path(clang_rt_osx)
+            # .../usr/lib/clang/<ver>/lib/darwin/libclang_rt.osx.a -> .../usr/lib/swift/macosx
+            for ancestor in rt_path.parents:
+                cand = ancestor / "swift" / "macosx"
+                if cand.is_dir():
+                    swift_lib_dir = str(cand)
+                    break
+        if not swift_lib_dir and macosx_sdk:
+            sdk_path = Path(macosx_sdk)
+            search_roots.extend([sdk_path.parent, sdk_path.parent.parent])
+            for root in search_roots:
+                for rel in (
+                    Path("usr/lib/swift/macosx"),
+                    Path("clt/usr/lib/swift/macosx"),
+                    Path("swift/macosx"),
+                ):
+                    cand = root / rel
+                    if cand.is_dir():
+                        swift_lib_dir = str(cand)
+                        break
+                if swift_lib_dir:
+                    break
+
+    return LinkerContext(
+        platform=platform,
+        macosx_sdk=macosx_sdk,
+        iphoneos_sdk=iphoneos_sdk,
+        iphonesimulator_sdk=iphonesimulator_sdk,
+        swift_lib_dir=swift_lib_dir,
+        clang_rt_osx=clang_rt_osx,
+    )
+
+
+def rewrite_path_token(token: str, ctx: LinkerContext) -> str:
+    """Rewrite any Xcode.app or CommandLineTools path inside a single argument token."""
+
+    def _replace_xcode_sdk(match: re.Match[str]) -> str:
+        plat = match.group(1)
+        rest = match.group(2) or ""
+        sdk = ctx.sdk_for_platform(plat)
+        if not sdk:
+            return match.group(0)
+        return f"{sdk.rstrip('/')}{rest}"
+
+    def _replace_clt_sdk(match: re.Match[str]) -> str:
+        rest = match.group(1) or ""
+        sdk = ctx.sdk_for_platform("macos")
+        if not sdk:
+            return match.group(0)
+        return f"{sdk.rstrip('/')}{rest}"
+
+    def _replace_swift(match: re.Match[str]) -> str:
+        plat = match.group(1)
+        rest = match.group(2) or ""
+        swift_dir = ctx.swift_dir_for_platform(plat)
+        if not swift_dir:
+            return match.group(0)
+        return f"{swift_dir.rstrip('/')}{rest}"
+
+    def _replace_clang_rt(match: re.Match[str]) -> str:
+        lib_name = match.group(1)
+        if lib_name == "libclang_rt.osx.a" and ctx.clang_rt_osx:
+            return ctx.clang_rt_osx
+        if ctx.clang_rt_osx:
+            sibling = Path(ctx.clang_rt_osx).parent / lib_name
+            if sibling.exists():
+                return str(sibling)
+        return match.group(0)
+
+    updated = _XCODE_SDK_RE.sub(_replace_xcode_sdk, token)
+    updated = _CLT_SDK_RE.sub(_replace_clt_sdk, updated)
+    updated = _XCODE_SWIFT_RE.sub(_replace_swift, updated)
+    updated = _XCODE_CLANG_RT_RE.sub(_replace_clang_rt, updated)
+    return updated
+
+
+def _is_response_file_arg(arg: str, prev_arg: str | None) -> bool:
+    """Return True if arg references an existing @responsefile rather than @rpath/@loader_path."""
+    if not arg.startswith("@") or len(arg) <= 1:
+        return False
+    if prev_arg in _NON_RESPONSE_PREV_FLAGS:
+        return False
+    candidate = arg[1:]
+    if candidate.startswith(("executable_path", "loader_path", "rpath")):
+        return False
+    return Path(candidate).is_file()
+
+
+def _split_response_tokens(raw_text: str) -> list[str]:
+    """Parse response-file tokens portably on both POSIX and Windows."""
+    if os.name == "nt":
+        tokens: list[str] = []
+        for tok in shlex.split(raw_text, posix=False):
+            if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ("'", '"'):
+                tok = tok[1:-1]
+            tokens.append(tok)
+        return tokens
+    return shlex.split(raw_text, posix=True)
+
+
+def _format_response_token(token: str) -> str:
+    """Quote a token safely for ld64.lld @responsefile parsing."""
+    if token == "":
+        return '""'
+    if os.name == "nt":
+        if any(ch.isspace() or ch in "\"'" for ch in token):
+            escaped = token.replace('"', '\\"')
+            return f'"{escaped}"'
+        return token
+    if any(ch.isspace() or ch in "\"'\\" for ch in token):
+        escaped = token.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+    return token
+
+
+def _rewrite_filelist_file(
+    filelist_path: Path, ctx: LinkerContext
+) -> Path:
+    """Rewrite any Xcode/CLT paths in an ld64 -filelist manifest into a temp file."""
+    lines = filelist_path.read_text(encoding="utf-8").splitlines()
+    rewritten_lines = [rewrite_path_token(line, ctx) for line in lines]
+    fd, tmp_name = tempfile.mkstemp(prefix="ld64-filelist-", suffix=".txt")
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    tmp_path.write_text("\n".join(rewritten_lines) + "\n", encoding="utf-8")
+    ctx.temp_files.append(tmp_path)
+    return tmp_path
+
+
+def _rewrite_response_file(
+    resp_path: Path,
+    ctx: LinkerContext,
+    visited: set[Path],
+) -> Path:
+    """Recursively rewrite a @responsefile and any nested @responsefiles it contains."""
+    resolved = resp_path.resolve()
+    if resolved in visited:
+        raise RuntimeError(f"Cyclic @responsefile reference detected: {resolved}")
+    visited.add(resolved)
+    try:
+        raw_text = resp_path.read_text(encoding="utf-8")
+        tokens = _split_response_tokens(raw_text)
+        rewritten_tokens = rewrite_args_recursive(tokens, ctx, visited)
+        fd, tmp_name = tempfile.mkstemp(prefix="ld64-rsp-", suffix=".rsp")
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        tmp_path.write_text(
+            "\n".join(_format_response_token(tok) for tok in rewritten_tokens) + "\n",
+            encoding="utf-8",
+        )
+        ctx.temp_files.append(tmp_path)
+        return tmp_path
+    finally:
+        visited.discard(resolved)
+
+
+def rewrite_args_recursive(
+    argv: Sequence[str],
+    ctx: LinkerContext,
+    visited: set[Path] | None = None,
+) -> list[str]:
+    """Rewrite direct args, nested @responsefiles, and -filelist paths recursively."""
+    seen = set() if visited is None else visited
+    out: list[str] = []
+    idx = 0
+    prev: str | None = None
+
+    while idx < len(argv):
+        arg = argv[idx]
+        if arg in _DROPPED_FLAGS:
+            prev = arg
+            idx += 1
+            continue
+
+        if arg == "-filelist" and idx + 1 < len(argv):
+            fl_raw = rewrite_path_token(argv[idx + 1], ctx)
+            fl_path = Path(fl_raw)
+            if fl_path.is_file():
+                rewritten_fl = _rewrite_filelist_file(fl_path, ctx)
+                out.extend(["-filelist", str(rewritten_fl)])
+            else:
+                out.extend(["-filelist", fl_raw])
+            prev = fl_raw
+            idx += 2
+            continue
+
+        if _is_response_file_arg(arg, prev):
+            rsp_path = Path(arg[1:])
+            rewritten_rsp = _rewrite_response_file(rsp_path, ctx, seen)
+            out.append(f"@{rewritten_rsp}")
+            prev = arg
+            idx += 1
+            continue
+
+        rewritten = rewrite_path_token(arg, ctx)
+        out.append(rewritten)
+        prev = arg
+        idx += 1
+
+    return out
+
+
+def _collect_all_tokens_for_inspection(argv: Sequence[str]) -> list[str]:
+    """Flatten top-level args and one level of response files for presence checks."""
+    flat: list[str] = []
+    prev: str | None = None
+    for arg in argv:
+        if _is_response_file_arg(arg, prev):
+            try:
+                flat.extend(_split_response_tokens(Path(arg[1:]).read_text(encoding="utf-8")))
+            except OSError:
+                flat.append(arg)
+        else:
+            flat.append(arg)
+        prev = arg
+    return flat
+
+
+def build_linker_args(
+    argv: Sequence[str],
+    env: Mapping[str, str] | None = None,
+) -> tuple[list[str], LinkerContext]:
+    """Rewrite argv and append SDK library paths, Swift lib dir, and libclang_rt.osx.a."""
+    ctx = build_context(argv, env=env)
+    rewritten = rewrite_args_recursive(argv, ctx)
+
+    # Relocatable object pre-linking (`ld -r`) must not receive library paths or runtime archives.
+    if "-r" in rewritten:
+        return rewritten, ctx
+
+    inspected = _collect_all_tokens_for_inspection(rewritten)
+    sdk = ctx.sdk_for_platform()
+    if sdk:
+        sdk_usr_lib = f"{sdk.rstrip('/')}/usr/lib"
+        lib_flag = f"-L{sdk_usr_lib}"
+        if lib_flag not in inspected:
+            rewritten.append(lib_flag)
+
+        sdk_frameworks = f"{sdk.rstrip('/')}/System/Library/Frameworks"
+        fw_flag = f"-F{sdk_frameworks}"
+        if fw_flag not in inspected:
+            rewritten.append(fw_flag)
+
+    swift_dir = ctx.swift_dir_for_platform()
+    if swift_dir:
+        swift_flag = f"-L{swift_dir.rstrip('/')}"
+        if swift_flag not in inspected:
+            rewritten.append(swift_flag)
+
+    if ctx.platform == "macos" and ctx.clang_rt_osx:
+        has_rt = any("libclang_rt.osx.a" in tok for tok in inspected)
+        if not has_rt:
+            rewritten.append(ctx.clang_rt_osx)
+
+    return rewritten, ctx
+
+
+def find_ld64_lld(env: Mapping[str, str] | None = None) -> str:
+    """Locate ld64.lld-18 (or ld64.lld fallback)."""
+    environ = os.environ if env is None else env
+    explicit = environ.get("LD64_LLD_BIN", "").strip()
+    if explicit:
+        return explicit
+    for candidate in ("ld64.lld-18", "ld64.lld", "/usr/bin/ld64.lld-18", "/usr/lib/llvm-18/bin/ld64.lld"):
+        found = shutil.which(candidate)
+        if found:
+            return found
+        if Path(candidate).is_file():
+            return candidate
+    raise FileNotFoundError(
+        "Unable to locate ld64.lld-18 or ld64.lld in PATH. Ensure lld-18 is installed."
+    )
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    raw_args = list(sys.argv[1:] if argv is None else argv)
+    rewritten, ctx = build_linker_args(raw_args)
+    try:
+        lld = find_ld64_lld()
+        completed = subprocess.run([lld, *rewritten], check=False)
+        return completed.returncode
+    finally:
+        ctx.cleanup()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

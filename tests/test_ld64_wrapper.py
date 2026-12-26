@@ -1,0 +1,184 @@
+"""Unit tests for src.ld64_wrapper recursive path rewriting and runtime injection."""
+
+from __future__ import annotations
+
+import shlex
+import sys
+from pathlib import Path
+
+import pytest
+
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from src import ld64_wrapper as ldw
+
+
+def _make_fake_sdk_env(tmp_path: Path) -> dict[str, str]:
+    sdk = tmp_path / "MacOSX15.2.sdk"
+    (sdk / "usr" / "lib").mkdir(parents=True)
+    (sdk / "System" / "Library" / "Frameworks").mkdir(parents=True)
+
+    ios_sdk = tmp_path / "iPhoneOS18.2.sdk"
+    (ios_sdk / "usr" / "lib").mkdir(parents=True)
+
+    swift_dir = tmp_path / "clt" / "usr" / "lib" / "swift" / "macosx"
+    swift_dir.mkdir(parents=True)
+
+    clang_rt = tmp_path / "clt" / "usr" / "lib" / "clang" / "16" / "lib" / "darwin" / "libclang_rt.osx.a"
+    clang_rt.parent.mkdir(parents=True)
+    clang_rt.write_bytes(b"!<arch>\n")
+
+    return {
+        "MACOSX_SDKROOT": str(sdk),
+        "IPHONEOS_SDKROOT": str(ios_sdk),
+        "APPLE_SWIFT_LIB_DIR": str(swift_dir),
+        "APPLE_CLANG_RT_OSX": str(clang_rt),
+    }
+
+
+def test_direct_argv_rewriting_and_injection(tmp_path: Path):
+    env = _make_fake_sdk_env(tmp_path)
+    raw_argv = [
+        "-arch",
+        "arm64",
+        "-platform_version",
+        "macos",
+        "13.0.0",
+        "15.2",
+        "-syslibroot",
+        "/Applications/Xcode_16.2.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX15.2.sdk",
+        "-F/Library/Developer/CommandLineTools/SDKs/MacOSX15.sdk/System/Library/Frameworks",
+        "-L/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/macosx",
+        "-rpath",
+        "@executable_path/../Frameworks",
+        "-o",
+        str(tmp_path / "app"),
+        str(tmp_path / "main.o"),
+    ]
+
+    rewritten, ctx = ldw.build_linker_args(raw_argv, env=env)
+    try:
+        assert env["MACOSX_SDKROOT"] in rewritten
+        assert f"-F{env['MACOSX_SDKROOT']}/System/Library/Frameworks" in rewritten
+        assert f"-L{env['MACOSX_SDKROOT']}/usr/lib" in rewritten
+        assert f"-L{env['APPLE_SWIFT_LIB_DIR']}" in rewritten
+        assert env["APPLE_CLANG_RT_OSX"] in rewritten
+        # Ensure @executable_path is preserved verbatim (never treated as response file).
+        assert "@executable_path/../Frameworks" in rewritten
+        # Ensure zero unrewritten Xcode/CommandLineTools paths remain.
+        assert not any("/Applications/Xcode" in a for a in rewritten)
+        assert not any("/Library/Developer/CommandLineTools" in a for a in rewritten)
+    finally:
+        ctx.cleanup()
+
+
+def test_nested_response_file_recursive_rewriting_and_cleanup(tmp_path: Path):
+    env = _make_fake_sdk_env(tmp_path)
+
+    inner_rsp = tmp_path / "inner.rsp"
+    inner_rsp.write_text(
+        "\n".join(
+            [
+                "-L/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/usr/lib",
+                "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/clang/16/lib/darwin/libclang_rt.osx.a",
+                "-framework",
+                "Foundation",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    outer_rsp = tmp_path / "outer.rsp"
+    outer_rsp.write_text(
+        f"-syslibroot\n"
+        f"/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk\n"
+        f"@{inner_rsp}\n",
+        encoding="utf-8",
+    )
+
+    rewritten, ctx = ldw.build_linker_args(["-arch", "arm64", f"@{outer_rsp}"], env=env)
+    temp_paths = list(ctx.temp_files)
+    assert len(temp_paths) == 2
+
+    try:
+        outer_arg = next(a for a in rewritten if a.startswith("@"))
+        rewritten_outer = Path(outer_arg[1:])
+        assert rewritten_outer.is_file()
+        outer_tokens = ldw._split_response_tokens(rewritten_outer.read_text(encoding="utf-8"))
+        assert env["MACOSX_SDKROOT"] in outer_tokens
+
+        nested_arg = next(t for t in outer_tokens if t.startswith("@"))
+        rewritten_inner = Path(nested_arg[1:])
+        assert rewritten_inner.is_file()
+        inner_tokens = ldw._split_response_tokens(rewritten_inner.read_text(encoding="utf-8"))
+        assert f"-L{env['MACOSX_SDKROOT']}/usr/lib" in inner_tokens
+        assert env["APPLE_CLANG_RT_OSX"] in inner_tokens
+        assert not any("/Applications/Xcode" in t for t in inner_tokens)
+        assert not any("/Library/Developer/CommandLineTools" in t for t in inner_tokens)
+    finally:
+        ctx.cleanup()
+
+    for p in temp_paths:
+        assert not p.exists()
+
+
+def test_filelist_rewriting_and_ios_platform_detection(tmp_path: Path):
+    env = _make_fake_sdk_env(tmp_path)
+    fl = tmp_path / "libs.txt"
+    fl.write_text(
+        "/Applications/Xcode.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS18.2.sdk/usr/lib/libz.tbd\n",
+        encoding="utf-8",
+    )
+
+    rewritten, ctx = ldw.build_linker_args(
+        ["-platform_version", "ios", "15.0.0", "18.2", "-filelist", str(fl)],
+        env=env,
+    )
+    try:
+        fl_idx = rewritten.index("-filelist")
+        rewritten_fl = Path(rewritten[fl_idx + 1])
+        content = rewritten_fl.read_text(encoding="utf-8")
+        assert f"{env['IPHONEOS_SDKROOT']}/usr/lib/libz.tbd" in content
+        # macOS libclang_rt.osx.a must NOT be injected into an iOS link.
+        assert env["APPLE_CLANG_RT_OSX"] not in rewritten
+    finally:
+        ctx.cleanup()
+
+
+def test_relocatable_prelink_skips_library_injection(tmp_path: Path):
+    env = _make_fake_sdk_env(tmp_path)
+    rewritten, ctx = ldw.build_linker_args(
+        ["-r", "-arch", "arm64", "-o", "merged.o", "a.o", "b.o"],
+        env=env,
+    )
+    try:
+        assert env["APPLE_CLANG_RT_OSX"] not in rewritten
+        assert not any(a.startswith("-L") for a in rewritten)
+    finally:
+        ctx.cleanup()
+
+
+def test_cyclic_response_file_raises(tmp_path: Path):
+    env = _make_fake_sdk_env(tmp_path)
+    rsp_a = tmp_path / "a.rsp"
+    rsp_b = tmp_path / "b.rsp"
+    rsp_a.write_text(f"@{rsp_b}\n", encoding="utf-8")
+    rsp_b.write_text(f"@{rsp_a}\n", encoding="utf-8")
+
+    with pytest.raises(RuntimeError, match="Cyclic @responsefile"):
+        ldw.build_linker_args([f"@{rsp_a}"], env=env)
+
+
+def test_apple_swift_macosx_lib_env_fallback(tmp_path: Path):
+    env = _make_fake_sdk_env(tmp_path)
+    swift_dir = env.pop("APPLE_SWIFT_LIB_DIR")
+    env["APPLE_SWIFT_MACOSX_LIB"] = swift_dir
+
+    rewritten, ctx = ldw.build_linker_args(["-arch", "arm64", "main.o"], env=env)
+    try:
+        assert f"-L{swift_dir}" in rewritten
+    finally:
+        ctx.cleanup()

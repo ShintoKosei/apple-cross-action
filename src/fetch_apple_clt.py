@@ -1,0 +1,1213 @@
+"""Pure-Python Apple Command Line Tools catalog parser and XAR/PBZX/CPIO unpacker.
+
+Zero redistributed Apple binaries: fetches official Apple CLT packages on demand
+(after explicit SLA acceptance) or stages user-supplied SDK archives / local paths.
+"""
+
+from __future__ import annotations
+
+import bz2
+import dataclasses
+import datetime
+import gzip
+import hashlib
+import hmac
+import io
+import lzma
+import os
+import plistlib
+import re
+import shutil
+import struct
+import tarfile
+import xml.etree.ElementTree as ET
+import zlib
+from pathlib import Path
+from typing import BinaryIO, Callable, Iterator, Mapping
+
+from src.common import (
+    download_file,
+    http_request_with_retry,
+    log_info,
+    log_warn,
+    register_scrub_path,
+    run_cmd,
+)
+
+DEFAULT_SUCATALOG_URL = (
+    "https://swscan.apple.com/content/catalogs/others/"
+    "index-27-26-15-14-13-12-10.16-10.15-10.14-10.13-10.12-10.11-"
+    "10.10-10.9-mountainlion-lion-snowleopard-leopard.merged-1.sucatalog.gz"
+)
+
+SDK_PKG_NAME = "CLTools_macOSNMOS_SDK.pkg"
+EXEC_PKG_NAMES = ("CLTools_Executables.pkg", "CLTools_Executables_Universal.pkg")
+
+XAR_MAGIC = b"xar!"
+PBZX_MAGIC = b"pbzx"
+XZ_MAGIC = b"\xfd7zXZ\x00"
+CPIO_ODC_MAGIC = b"070707"
+CPIO_TRAILER = "TRAILER!!!"
+
+MACHO_MAGICS = frozenset(
+    {
+        b"\xfe\xed\xfa\xce",
+        b"\xce\xfa\xed\xfe",
+        b"\xfe\xed\xfa\xcf",
+        b"\xcf\xfa\xed\xfe",
+        b"\xca\xfe\xba\xbe",
+        b"\xbe\xba\xfe\xca",
+    }
+)
+
+XAR_CHECKSUM_ALGS: dict[int, str] = {
+    0: "none",
+    1: "sha1",
+    2: "md5",
+    3: "sha256",
+    4: "sha512",
+}
+
+# Known Xcode major -> macOS SDK major mappings before unified version numbering
+XCODE_TO_MACOS_MAJOR: dict[str, str] = {
+    "16": "15",
+    "15": "14",
+    "14": "13",
+    "13": "12",
+}
+
+_SDK_PREFIX_RE = re.compile(
+    r"^Library/Developer/CommandLineTools/SDKs/(MacOSX[^/]*\.sdk)(?:/(.*))?$"
+)
+_CLANG_INCLUDE_RE = re.compile(
+    r"^Library/Developer/CommandLineTools/usr/lib/clang/([^/]+)/include(?:/(.*))?$"
+)
+_CLANG_RT_RE = re.compile(
+    r"^Library/Developer/CommandLineTools/usr/lib/clang/([^/]+)/lib/darwin/libclang_rt\.osx\.a$"
+)
+_SWIFT_MACOSX_RE = re.compile(
+    r"^Library/Developer/CommandLineTools/usr/lib/swift/macosx(?:/(.*))?$"
+)
+_SWIFT_ANY_RE = re.compile(
+    r"^Library/Developer/CommandLineTools/usr/lib/swift(?:/(.*))?$"
+)
+_CXX_INCLUDE_RE = re.compile(
+    r"^Library/Developer/CommandLineTools/usr/include/c\+\+(?:/(.*))?$"
+)
+
+_SWIFT_INTEROP_ALLOWED_EXTS = frozenset(
+    {
+        ".h",
+        ".hpp",
+        ".hh",
+        ".inc",
+        ".def",
+        ".modulemap",
+        ".apinotes",
+        ".swiftinterface",
+        ".private.swiftinterface",
+        ".swiftdoc",
+        ".swiftmodule",
+        ".swiftsourceinfo",
+        ".abi.json",
+        ".json",
+        ".tbd",
+        ".yaml",
+        ".yml",
+    }
+)
+
+
+@dataclasses.dataclass
+class CLTProduct:
+    """Resolved Apple Command Line Tools product from a Software Update catalog."""
+
+    product_id: str
+    sdk_pkg_url: str
+    executables_pkg_url: str
+    post_date: datetime.datetime
+    version: str = ""
+    sdk_major: str = ""
+    distribution_url: str = ""
+    server_metadata_url: str = ""
+
+
+@dataclasses.dataclass
+class SDKStageResult:
+    """Paths discovered or staged for macOS (and optional iOS) cross-compilation."""
+
+    sdk_path: Path
+    sdk_version: str = ""
+    clang_rt_path: Path | None = None
+    swift_macosx_dir: Path | None = None
+    cxx_include_dir: Path | None = None
+    clang_include_dir: Path | None = None
+    iphoneos_sdk_path: Path | None = None
+    iphonesimulator_sdk_path: Path | None = None
+
+
+@dataclasses.dataclass
+class CpioEntry:
+    """A single parsed cpio ODC archive member."""
+
+    name: str
+    mode: int
+    size: int
+    data: bytes
+
+    @property
+    def file_type(self) -> int:
+        return self.mode & 0o170000
+
+    @property
+    def is_dir(self) -> bool:
+        return self.file_type == 0o040000
+
+    @property
+    def is_regular(self) -> bool:
+        return self.file_type == 0o100000
+
+    @property
+    def is_symlink(self) -> bool:
+        return self.file_type == 0o120000
+
+
+def _normalize_hash_name(style: str) -> str:
+    cleaned = style.strip().lower().replace("-", "").replace("_", "")
+    if cleaned not in ("sha1", "sha256", "sha512", "md5"):
+        raise ValueError(f"Unsupported XAR checksum algorithm: {style!r}")
+    return cleaned
+
+
+def _new_hasher(style: str) -> hashlib._Hash:
+    return hashlib.new(_normalize_hash_name(style))
+
+
+def _parse_version_tuple(version_str: str) -> tuple[int, ...]:
+    nums = re.findall(r"\d+", version_str)
+    if not nums:
+        return (0,)
+    return tuple(int(n) for n in nums[:4])
+
+
+def _extract_major_from_dist_xml(dist_text: str) -> tuple[str, str]:
+    """Extract (full_version, major_version) from an Apple .dist XML document."""
+    pkg_match = re.search(
+        r'id="com\.apple\.pkg\.CLTools_SDK_macOS_NMOS"[^>]*version="([^"]+)"',
+        dist_text,
+    )
+    if not pkg_match:
+        pkg_match = re.search(
+            r'version="([^"]+)"[^>]*id="com\.apple\.pkg\.CLTools_SDK_macOS_NMOS"',
+            dist_text,
+        )
+    if pkg_match:
+        ver = pkg_match.group(1)
+        major = ver.split(".")[0]
+        return ver, major
+
+    group_match = re.search(
+        r'Command Line Tools for Xcode\s+(\d+(?:\.\d+)*)', dist_text
+    )
+    if group_match:
+        ver = group_match.group(1)
+        return ver, ver.split(".")[0]
+
+    sdk_match = re.search(r"MacOSX(\d+)(?:\.\d+)?\.sdk", dist_text)
+    if sdk_match:
+        return sdk_match.group(1), sdk_match.group(1)
+
+    return "", ""
+
+
+def _version_matches_major(
+    version: str, sdk_major: str, requested_major: str
+) -> bool:
+    req = requested_major.strip()
+    if not req:
+        return True
+    candidates: set[str] = set()
+    if sdk_major:
+        candidates.add(sdk_major.split(".")[0])
+    if version:
+        first = version.split(".")[0]
+        candidates.add(first)
+        if first in XCODE_TO_MACOS_MAJOR:
+            candidates.add(XCODE_TO_MACOS_MAJOR[first])
+    return req in candidates
+
+
+def parse_sucatalog(
+    catalog_bytes: bytes,
+    *,
+    sdk_major_version: str = "",
+    dist_fetcher: Callable[[str], str] | None = None,
+) -> CLTProduct:
+    """Parse an Apple Software Update catalog (raw or gzipped plist) and select CLT."""
+    raw = (
+        gzip.decompress(catalog_bytes)
+        if catalog_bytes[:2] == b"\x1f\x8b"
+        else catalog_bytes
+    )
+    plist = plistlib.loads(raw)
+    products = plist.get("Products")
+    if not isinstance(products, dict):
+        raise ValueError("Invalid Apple Software Update catalog: missing Products dict")
+
+    candidates: list[CLTProduct] = []
+    for product_id, product in products.items():
+        if not isinstance(product, dict):
+            continue
+        packages = product.get("Packages")
+        if not isinstance(packages, list):
+            continue
+
+        sdk_url = ""
+        exec_url = ""
+        for pkg in packages:
+            if not isinstance(pkg, dict):
+                continue
+            url = str(pkg.get("URL", "")).strip()
+            if not url:
+                continue
+            base = url.rsplit("/", 1)[-1]
+            if base == SDK_PKG_NAME:
+                sdk_url = url
+            elif base in EXEC_PKG_NAMES and not exec_url:
+                exec_url = url
+
+        if not sdk_url or not exec_url:
+            continue
+
+        post_date = product.get("PostDate")
+        if not isinstance(post_date, datetime.datetime):
+            post_date = datetime.datetime(1970, 1, 1)
+        elif post_date.tzinfo is not None:
+            post_date = post_date.replace(tzinfo=None)
+
+        distributions = product.get("Distributions") or {}
+        dist_url = ""
+        if isinstance(distributions, dict):
+            dist_url = str(
+                distributions.get("English")
+                or distributions.get("en")
+                or next(iter(distributions.values()), "")
+            )
+
+        version = str(product.get("Version") or "").strip()
+        sdk_major = str(product.get("SDKMajorVersion") or "").strip()
+        if not sdk_major and version:
+            sdk_major = version.split(".")[0]
+
+        ext_meta = product.get("ExtendedMetaInfo")
+        if not version and isinstance(ext_meta, dict):
+            for key in ("ProductVersion", "CFBundleShortVersionString", "Version"):
+                if ext_meta.get(key):
+                    version = str(ext_meta[key]).strip()
+                    break
+
+        candidates.append(
+            CLTProduct(
+                product_id=str(product_id),
+                sdk_pkg_url=sdk_url,
+                executables_pkg_url=exec_url,
+                post_date=post_date,
+                version=version,
+                sdk_major=sdk_major,
+                distribution_url=dist_url,
+                server_metadata_url=str(product.get("ServerMetadataURL") or ""),
+            )
+        )
+
+    if not candidates:
+        raise ValueError(
+            "No Command Line Tools product containing both "
+            f"{SDK_PKG_NAME} and {EXEC_PKG_NAMES} found in catalog"
+        )
+
+    candidates.sort(
+        key=lambda item: (
+            item.post_date,
+            _parse_version_tuple(item.version),
+            item.product_id,
+        ),
+        reverse=True,
+    )
+
+    req_major = sdk_major_version.strip()
+    if not req_major:
+        return candidates[0]
+
+    # First check products with inline version metadata
+    for candidate in candidates:
+        if (candidate.version or candidate.sdk_major) and _version_matches_major(
+            candidate.version, candidate.sdk_major, req_major
+        ):
+            return candidate
+
+    # Fall back to inspecting .dist XML metadata when requested major version is set
+    if dist_fetcher is not None:
+        for candidate in candidates:
+            if not candidate.distribution_url:
+                continue
+            try:
+                dist_text = dist_fetcher(candidate.distribution_url)
+            except Exception as exc:
+                log_warn(
+                    f"Failed fetching distribution metadata {candidate.distribution_url}: {exc}"
+                )
+                continue
+            dist_ver, dist_major = _extract_major_from_dist_xml(dist_text)
+            if dist_ver:
+                candidate.version = dist_ver
+            if dist_major:
+                candidate.sdk_major = dist_major
+            if _version_matches_major(candidate.version, candidate.sdk_major, req_major):
+                return candidate
+
+    summary = ", ".join(
+        f"{c.product_id}(ver={c.version or 'unknown'})" for c in candidates[:10]
+    )
+    raise ValueError(
+        f"No Apple Command Line Tools release matching sdk-major-version={req_major!r}. "
+        f"Available products: {summary}"
+    )
+
+
+def _fetch_text_url(url: str) -> str:
+    with http_request_with_retry(url, timeout=30.0) as resp:
+        return resp.read().decode("utf-8", errors="replace")
+
+
+def resolve_latest_clt(
+    *,
+    catalog_url: str = DEFAULT_SUCATALOG_URL,
+    sdk_major_version: str = "",
+) -> CLTProduct:
+    """Download Apple's Software Update catalog and resolve the target CLT product."""
+    log_info(f"Fetching Apple Software Update catalog: {catalog_url}")
+    with http_request_with_retry(catalog_url, timeout=60.0) as resp:
+        catalog_bytes = resp.read()
+    product = parse_sucatalog(
+        catalog_bytes,
+        sdk_major_version=sdk_major_version,
+        dist_fetcher=_fetch_text_url,
+    )
+    log_info(
+        f"Selected Apple CLT product {product.product_id} "
+        f"(post_date={product.post_date.isoformat()}, version={product.version or 'latest'})"
+    )
+    return product
+
+
+def _verify_file_slice_checksum(
+    fp: BinaryIO,
+    start_offset: int,
+    length: int,
+    style: str,
+    expected_hex: str,
+    label: str,
+) -> None:
+    hasher = _new_hasher(style)
+    fp.seek(start_offset)
+    remaining = length
+    while remaining > 0:
+        chunk = fp.read(min(remaining, 1024 * 1024))
+        if not chunk:
+            raise ValueError(f"Unexpected EOF while verifying {label} checksum")
+        hasher.update(chunk)
+        remaining -= len(chunk)
+    actual = hasher.hexdigest().lower()
+    expected = expected_hex.strip().lower()
+    if not hmac.compare_digest(actual, expected):
+        raise ValueError(
+            f"XAR {label} checksum mismatch ({style}): expected {expected}, got {actual}"
+        )
+
+
+def _iter_xar_payload_elements(toc_root: ET.Element) -> Iterator[ET.Element]:
+    for file_el in toc_root.iter("file"):
+        name_el = file_el.find("name")
+        if name_el is not None and (name_el.text or "").strip() == "Payload":
+            data_el = file_el.find("data")
+            if data_el is not None:
+                yield data_el
+
+
+class _BoundedStream:
+    """Read-only file wrapper exposing exactly `length` bytes from `start_offset`."""
+
+    def __init__(self, fp: BinaryIO, start_offset: int, length: int) -> None:
+        self._fp = fp
+        self._fp.seek(start_offset)
+        self._remaining = length
+
+    def read(self, size: int = -1) -> bytes:
+        if self._remaining <= 0:
+            return b""
+        if size < 0 or size > self._remaining:
+            size = self._remaining
+        data = self._fp.read(size)
+        self._remaining -= len(data)
+        return data
+
+
+def _read_exact(stream: BinaryIO | _BoundedStream, count: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < count:
+        chunk = stream.read(count - len(buf))
+        if not chunk:
+            break
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def iter_xar_payloads(pkg_fp: BinaryIO) -> Iterator[tuple[BinaryIO, int]]:
+    """Parse XAR header & TOC, verify all TOC and Payload checksums, yield Payload streams."""
+    pkg_fp.seek(0)
+    header = pkg_fp.read(28)
+    if len(header) != 28:
+        raise ValueError("Invalid XAR archive: truncated 28-byte header")
+
+    magic, header_size, version, toc_comp_len, toc_uncomp_len, checksum_alg = (
+        struct.unpack(">4sHHQQI", header)
+    )
+    if magic != XAR_MAGIC:
+        raise ValueError(f"Invalid XAR magic: {magic!r}")
+    if header_size < 28:
+        raise ValueError(f"Invalid XAR header size: {header_size}")
+
+    pkg_fp.seek(header_size)
+    toc_compressed = pkg_fp.read(toc_comp_len)
+    if len(toc_compressed) != toc_comp_len:
+        raise ValueError("Truncated XAR compressed TOC")
+
+    try:
+        toc_xml_bytes = zlib.decompress(toc_compressed)
+    except zlib.error as exc:
+        raise ValueError(f"Failed to decompress XAR TOC: {exc}") from exc
+
+    if len(toc_xml_bytes) != toc_uncomp_len:
+        raise ValueError(
+            f"XAR TOC uncompressed size mismatch: expected {toc_uncomp_len}, "
+            f"got {len(toc_xml_bytes)}"
+        )
+
+    heap_offset = header_size + toc_comp_len
+    try:
+        root = ET.fromstring(toc_xml_bytes)
+    except ET.ParseError as exc:
+        raise ValueError(f"Malformed XAR TOC XML: {exc}") from exc
+
+    toc_el = root.find("toc")
+    if toc_el is None:
+        raise ValueError("Malformed XAR TOC XML: missing <toc> element")
+
+    # Verify TOC checksum stored in heap if declared
+    toc_cksum_el = toc_el.find("checksum")
+    if toc_cksum_el is not None and checksum_alg != 0:
+        style = toc_cksum_el.attrib.get("style") or XAR_CHECKSUM_ALGS.get(
+            checksum_alg, ""
+        )
+        ck_off_text = toc_cksum_el.findtext("offset")
+        ck_size_text = toc_cksum_el.findtext("size")
+        if style and ck_off_text is not None and ck_size_text is not None:
+            ck_offset = int(ck_off_text)
+            ck_size = int(ck_size_text)
+            pkg_fp.seek(heap_offset + ck_offset)
+            expected_digest = pkg_fp.read(ck_size)
+            if len(expected_digest) != ck_size:
+                raise ValueError("Truncated XAR TOC checksum in heap")
+            actual_digest = _new_hasher(style)
+            actual_digest.update(toc_compressed)
+            if not hmac.compare_digest(actual_digest.digest(), expected_digest):
+                raise ValueError(
+                    f"XAR TOC checksum mismatch ({style}): archive TOC was tampered"
+                )
+
+    payload_elements = list(_iter_xar_payload_elements(toc_el))
+    if not payload_elements:
+        raise ValueError("No Payload entry found in XAR archive")
+
+    for data_el in payload_elements:
+        offset_text = data_el.findtext("offset")
+        length_text = data_el.findtext("length")
+        size_text = data_el.findtext("size")
+        if offset_text is None or length_text is None or size_text is None:
+            raise ValueError("Incomplete XAR Payload <data> metadata")
+
+        rel_offset = int(offset_text)
+        archived_len = int(length_text)
+        extracted_size = int(size_text)
+        abs_offset = heap_offset + rel_offset
+
+        encoding_el = data_el.find("encoding")
+        encoding_style = (
+            encoding_el.attrib.get("style", "application/octet-stream").strip().lower()
+            if encoding_el is not None
+            else "application/octet-stream"
+        )
+
+        arch_ck_el = data_el.find("archived-checksum")
+        ext_ck_el = data_el.find("extracted-checksum")
+
+        if arch_ck_el is not None and (arch_ck_el.text or "").strip():
+            _verify_file_slice_checksum(
+                pkg_fp,
+                abs_offset,
+                archived_len,
+                arch_ck_el.attrib.get("style", "sha1"),
+                arch_ck_el.text or "",
+                "Payload archived-checksum",
+            )
+
+        if encoding_style in ("application/octet-stream", ""):
+            if ext_ck_el is not None and (ext_ck_el.text or "").strip():
+                _verify_file_slice_checksum(
+                    pkg_fp,
+                    abs_offset,
+                    archived_len,
+                    ext_ck_el.attrib.get("style", "sha1"),
+                    ext_ck_el.text or "",
+                    "Payload extracted-checksum",
+                )
+            if archived_len != extracted_size:
+                raise ValueError(
+                    f"XAR Payload size mismatch: length={archived_len}, size={extracted_size}"
+                )
+            yield _BoundedStream(pkg_fp, abs_offset, archived_len), extracted_size  # type: ignore[misc]
+        else:
+            pkg_fp.seek(abs_offset)
+            raw_bytes = pkg_fp.read(archived_len)
+            if len(raw_bytes) != archived_len:
+                raise ValueError("Truncated XAR Payload bytes")
+            if encoding_style in ("application/x-gzip", "application/gzip"):
+                decoded = gzip.decompress(raw_bytes)
+            elif encoding_style == "application/x-bzip2":
+                decoded = bz2.decompress(raw_bytes)
+            elif encoding_style in ("application/x-xz", "application/x-lzma"):
+                decoded = lzma.decompress(raw_bytes)
+            else:
+                raise ValueError(f"Unsupported XAR Payload encoding: {encoding_style!r}")
+
+            if len(decoded) != extracted_size:
+                raise ValueError(
+                    f"XAR Payload extracted size mismatch: expected {extracted_size}, "
+                    f"got {len(decoded)}"
+                )
+            if ext_ck_el is not None and (ext_ck_el.text or "").strip():
+                style = ext_ck_el.attrib.get("style", "sha1")
+                actual = _new_hasher(style)
+                actual.update(decoded)
+                expected = (ext_ck_el.text or "").strip().lower()
+                if not hmac.compare_digest(actual.hexdigest().lower(), expected):
+                    raise ValueError(
+                        f"XAR Payload extracted-checksum mismatch ({style}): "
+                        f"expected {expected}, got {actual.hexdigest().lower()}"
+                    )
+            yield io.BytesIO(decoded), extracted_size
+
+
+def iter_pbzx_chunks(stream: BinaryIO) -> Iterator[bytes]:
+    """Stream decompressed bytes from a pbzx (or gzip/raw cpio) Payload stream."""
+    magic = _read_exact(stream, 4)
+    if not magic:
+        return
+
+    if magic == PBZX_MAGIC:
+        flags_raw = _read_exact(stream, 8)
+        if len(flags_raw) != 8:
+            raise ValueError("Truncated pbzx flags header")
+        # 64-bit flags (typically 0x01000000 max uncompressed chunk size)
+        _flags = struct.unpack(">Q", flags_raw)[0]
+
+        while True:
+            chunk_hdr = _read_exact(stream, 16)
+            if not chunk_hdr:
+                break
+            if len(chunk_hdr) != 16:
+                raise ValueError("Truncated pbzx chunk header")
+            uncompressed_len, compressed_len = struct.unpack(">QQ", chunk_hdr)
+            if compressed_len == 0 and uncompressed_len == 0:
+                continue
+
+            if compressed_len == uncompressed_len:
+                remaining = compressed_len
+                while remaining > 0:
+                    data = stream.read(min(remaining, 1024 * 1024))
+                    if not data:
+                        raise ValueError("Truncated raw pbzx chunk")
+                    remaining -= len(data)
+                    yield data
+            else:
+                compressed_data = _read_exact(stream, compressed_len)
+                if len(compressed_data) != compressed_len:
+                    raise ValueError(
+                        f"Truncated XZ pbzx chunk: expected {compressed_len}, "
+                        f"got {len(compressed_data)}"
+                    )
+                if not compressed_data.startswith(XZ_MAGIC):
+                    raise ValueError(
+                        f"Invalid pbzx compressed chunk magic: {compressed_data[:6]!r}"
+                    )
+                decompressed = lzma.decompress(compressed_data)
+                if len(decompressed) != uncompressed_len:
+                    raise ValueError(
+                        f"pbzx chunk uncompressed size mismatch: expected "
+                        f"{uncompressed_len}, got {len(decompressed)}"
+                    )
+                yield decompressed
+        return
+
+    # Support gzip-compressed or uncompressed cpio Payloads as fallback
+    if magic[:2] == b"\x1f\x8b":
+        rest = stream.read()
+        yield gzip.decompress(magic + rest)
+        return
+
+    yield magic
+    while True:
+        chunk = stream.read(1024 * 1024)
+        if not chunk:
+            break
+        yield chunk
+
+
+class _ChunkByteReader:
+    """Buffered streaming reader over an iterator of byte chunks."""
+
+    def __init__(self, chunks: Iterator[bytes]) -> None:
+        self._chunks = chunks
+        self._buf = bytearray()
+        self._pos = 0
+        self._eof = False
+
+    def _fill(self, needed: int) -> None:
+        while (len(self._buf) - self._pos) < needed and not self._eof:
+            try:
+                nxt = next(self._chunks)
+            except StopIteration:
+                self._eof = True
+                break
+            if nxt:
+                if self._pos > 0:
+                    del self._buf[: self._pos]
+                    self._pos = 0
+                self._buf.extend(nxt)
+
+    def read_exact(self, count: int) -> bytes:
+        if count == 0:
+            return b""
+        self._fill(count)
+        available = len(self._buf) - self._pos
+        if available < count:
+            raise ValueError(
+                f"Unexpected EOF in cpio stream (needed {count} bytes, got {available})"
+            )
+        start = self._pos
+        self._pos += count
+        data = bytes(self._buf[start : self._pos])
+        if self._pos >= 1024 * 1024 and self._pos == len(self._buf):
+            self._buf.clear()
+            self._pos = 0
+        return data
+
+    def skip_exact(self, count: int) -> None:
+        remaining = count
+        while remaining > 0:
+            available = len(self._buf) - self._pos
+            if available > 0:
+                take = min(available, remaining)
+                self._pos += take
+                remaining -= take
+                if self._pos == len(self._buf):
+                    self._buf.clear()
+                    self._pos = 0
+            else:
+                try:
+                    nxt = next(self._chunks)
+                except StopIteration as exc:
+                    raise ValueError(
+                        f"Unexpected EOF while skipping {remaining} bytes in cpio stream"
+                    ) from exc
+                if not nxt:
+                    continue
+                if len(nxt) <= remaining:
+                    remaining -= len(nxt)
+                else:
+                    self._buf.extend(nxt[remaining:])
+                    self._pos = 0
+                    remaining = 0
+
+
+def sanitize_archive_path(raw_name: str) -> str:
+    """Normalize an archive path and strictly reject path traversal or absolute paths."""
+    if "\x00" in raw_name:
+        raise ValueError(f"Null byte in archive path: {raw_name!r}")
+    if "\\" in raw_name:
+        raise ValueError(f"Backslash not allowed in archive path: {raw_name!r}")
+    if raw_name.startswith("/"):
+        raise ValueError(f"Absolute path rejected in archive: {raw_name!r}")
+
+    normalized = raw_name
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    if normalized in ("", "."):
+        return ""
+
+    parts = normalized.split("/")
+    for part in parts:
+        if part == "..":
+            raise ValueError(f"Path traversal ('..') rejected in archive: {raw_name!r}")
+        if ":" in part and len(part) >= 2 and part[1] == ":":
+            raise ValueError(f"Drive prefix rejected in archive: {raw_name!r}")
+
+    cleaned_parts = [p for p in parts if p and p != "."]
+    return "/".join(cleaned_parts)
+
+
+def iter_cpio_odc(
+    chunks: Iterator[bytes],
+    *,
+    should_read_data: Callable[[str, int], bool] | None = None,
+) -> Iterator[CpioEntry]:
+    """Incrementally parse cpio ODC ('070707') entries from a byte-chunk stream.
+
+    When `should_read_data(clean_name, mode)` returns False for an entry, its
+    file payload is skipped without buffering into memory.
+    """
+    reader = _ChunkByteReader(chunks)
+    while True:
+        hdr = reader.read_exact(76)
+        if hdr[:6] != CPIO_ODC_MAGIC:
+            raise ValueError(f"Invalid cpio ODC magic: {hdr[:6]!r}")
+        mode = int(hdr[18:24].decode("ascii"), 8)
+        namesize = int(hdr[59:65].decode("ascii"), 8)
+        filesize = int(hdr[65:76].decode("ascii"), 8)
+
+        raw_name_bytes = reader.read_exact(namesize)
+        raw_name = raw_name_bytes.rstrip(b"\x00").decode("utf-8", errors="surrogateescape")
+        if raw_name == CPIO_TRAILER:
+            break
+
+        clean_name = sanitize_archive_path(raw_name)
+        if not clean_name:
+            reader.skip_exact(filesize)
+            continue
+
+        if should_read_data is not None and not should_read_data(clean_name, mode):
+            reader.skip_exact(filesize)
+            continue
+
+        data = reader.read_exact(filesize)
+        yield CpioEntry(name=clean_name, mode=mode, size=filesize, data=data)
+
+
+def _safe_write_entry(
+    dest_root: Path, rel_path: str, entry: CpioEntry
+) -> Path:
+    dest_root_resolved = dest_root.resolve()
+    target = (dest_root_resolved / rel_path)
+    # Check parent containment without following final symlink
+    parent_resolved = target.parent.resolve()
+    if not parent_resolved.is_relative_to(dest_root_resolved):
+        raise ValueError(f"Refusing to write outside extraction root: {rel_path!r}")
+
+    if entry.is_dir:
+        target.mkdir(parents=True, exist_ok=True)
+        return target
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.is_symlink() or target.exists():
+        if target.is_dir() and not target.is_symlink():
+            shutil.rmtree(target)
+        else:
+            target.unlink()
+
+    if entry.is_symlink:
+        link_target = entry.data.decode("utf-8", errors="surrogateescape")
+        os.symlink(link_target, target)
+        return target
+
+    if entry.is_regular:
+        target.write_bytes(entry.data)
+        if os.name != "nt":
+            perms = entry.mode & 0o777
+            if perms:
+                os.chmod(target, perms)
+        return target
+
+    return target
+
+
+def _sdk_entry_relpath(clean_name: str, mode: int) -> tuple[str | None, str]:
+    """Map an SDK pkg cpio path into relative path inside MacOSX.sdk and SDK dir name."""
+    match = _SDK_PREFIX_RE.match(clean_name)
+    if not match:
+        return None, ""
+    sdk_dir_name = match.group(1)
+    subpath = match.group(2) or ""
+    is_symlink = (mode & 0o170000) == 0o120000
+    # Skip top-level alias symlinks like MacOSX.sdk -> MacOSX15.2.sdk
+    if not subpath:
+        if is_symlink:
+            return None, ""
+        return ".", sdk_dir_name
+    return subpath, sdk_dir_name
+
+
+def _executables_entry_relpath(clean_name: str, mode: int) -> str | None:
+    """Selective allowlist for CLTools_Executables*.pkg.
+
+    Extracts ONLY:
+    - usr/lib/swift/macosx/**
+    - usr/lib/swift/** C++ interop headers & module definitions (skipping host Mach-O)
+    - usr/include/c++/**
+    - usr/lib/clang/<ver>/include/**
+    - usr/lib/clang/<ver>/lib/darwin/libclang_rt.osx.a
+    Skips all Mach-O host executables (usr/bin, usr/libexec, host dylibs, etc.).
+    """
+    prefix = "Library/Developer/CommandLineTools/"
+    if not clean_name.startswith(prefix):
+        return None
+    rel = clean_name[len(prefix) :]
+
+    if _SWIFT_MACOSX_RE.match(clean_name):
+        return rel
+    if _CXX_INCLUDE_RE.match(clean_name):
+        return rel
+    if _CLANG_INCLUDE_RE.match(clean_name):
+        return rel
+    if _CLANG_RT_RE.match(clean_name):
+        return rel
+
+    if _SWIFT_ANY_RE.match(clean_name):
+        # Never extract host-only swift binaries
+        if rel.startswith("usr/lib/swift/host/") or rel == "usr/lib/swift/host":
+            return None
+        file_type = mode & 0o170000
+        if file_type == 0o040000:
+            return rel
+        lower_rel = rel.lower()
+        if any(lower_rel.endswith(ext) for ext in _SWIFT_INTEROP_ALLOWED_EXTS):
+            return rel
+        # Also allow extensionless C++ interop header files under known header dirs
+        if rel.startswith(
+            (
+                "usr/lib/swift/shims/",
+                "usr/lib/swift/swiftToCxx/",
+                "usr/lib/swift/bridging",
+                "usr/lib/swift/clang/",
+            )
+        ):
+            return rel
+        return None
+
+    return None
+
+
+def extract_sdk_pkg(pkg_path: str | Path, dest_sdk_dir: str | Path) -> tuple[Path, str]:
+    """Extract MacOSX*.sdk from CLTools_macOSNMOS_SDK.pkg into dest_sdk_dir."""
+    dest_dir = Path(dest_sdk_dir)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    detected_sdk_dir_names: list[str] = []
+    extracted_count = 0
+
+    def _want(name: str, mode: int) -> bool:
+        rel, _ = _sdk_entry_relpath(name, mode)
+        return rel is not None
+
+    with open(pkg_path, "rb") as fp:
+        for payload_stream, _payload_size in iter_xar_payloads(fp):
+            chunks = iter_pbzx_chunks(payload_stream)
+            for entry in iter_cpio_odc(chunks, should_read_data=_want):
+                rel, sdk_dir_name = _sdk_entry_relpath(entry.name, entry.mode)
+                if rel is None:
+                    continue
+                if sdk_dir_name and sdk_dir_name not in detected_sdk_dir_names:
+                    detected_sdk_dir_names.append(sdk_dir_name)
+                if rel == ".":
+                    continue
+                _safe_write_entry(dest_dir, rel, entry)
+                extracted_count += 1
+
+    if extracted_count == 0:
+        raise ValueError(
+            f"No MacOSX*.sdk files were extracted from {pkg_path}"
+        )
+
+    sdk_version = _detect_sdk_version_from_dir(dest_dir, detected_sdk_dir_names)
+    return dest_dir, sdk_version
+
+
+def extract_executables_pkg(
+    pkg_path: str | Path, dest_runtime_dir: str | Path
+) -> dict[str, Path | None]:
+    """Selectively extract Swift/C++/Clang headers and libclang_rt.osx.a from CLTools_Executables*.pkg."""
+    dest_dir = Path(dest_runtime_dir)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+
+    def _want(name: str, mode: int) -> bool:
+        return _executables_entry_relpath(name, mode) is not None
+
+    clang_rt_path: Path | None = None
+    swift_macosx_dir: Path | None = None
+    cxx_include_dir: Path | None = None
+    clang_include_dir: Path | None = None
+
+    with open(pkg_path, "rb") as fp:
+        for payload_stream, _payload_size in iter_xar_payloads(fp):
+            chunks = iter_pbzx_chunks(payload_stream)
+            for entry in iter_cpio_odc(chunks, should_read_data=_want):
+                rel = _executables_entry_relpath(entry.name, entry.mode)
+                if rel is None:
+                    continue
+                # Guard against accidentally writing host Mach-O binaries outside usr/lib/swift/macosx and libclang_rt.osx.a
+                if (
+                    entry.is_regular
+                    and not rel.startswith("usr/lib/swift/macosx/")
+                    and not rel.endswith("/lib/darwin/libclang_rt.osx.a")
+                    and len(entry.data) >= 4
+                    and entry.data[:4] in MACHO_MAGICS
+                ):
+                    continue
+
+                written = _safe_write_entry(dest_dir, rel, entry)
+                if rel.endswith("/lib/darwin/libclang_rt.osx.a"):
+                    clang_rt_path = written
+                elif rel.startswith("usr/lib/swift/macosx"):
+                    swift_macosx_dir = dest_dir / "usr" / "lib" / "swift" / "macosx"
+                elif rel.startswith("usr/include/c++"):
+                    cxx_include_dir = dest_dir / "usr" / "include" / "c++"
+                elif _CLANG_INCLUDE_RE.match(entry.name):
+                    m = _CLANG_INCLUDE_RE.match(entry.name)
+                    if m:
+                        clang_include_dir = (
+                            dest_dir / "usr" / "lib" / "clang" / m.group(1) / "include"
+                        )
+
+    if cxx_include_dir and (cxx_include_dir / "v1").is_dir():
+        cxx_include_dir = cxx_include_dir / "v1"
+
+    return {
+        "clang_rt_path": clang_rt_path,
+        "swift_macosx_dir": swift_macosx_dir
+        if swift_macosx_dir and swift_macosx_dir.exists()
+        else None,
+        "cxx_include_dir": cxx_include_dir
+        if cxx_include_dir and cxx_include_dir.exists()
+        else None,
+        "clang_include_dir": clang_include_dir
+        if clang_include_dir and clang_include_dir.exists()
+        else None,
+    }
+
+
+def _detect_sdk_version_from_dir(
+    sdk_dir: Path, name_hints: list[str] | None = None
+) -> str:
+    """Detect macOS SDK version from SDKSettings.json, SDKSettings.plist, or directory name."""
+    settings_json = sdk_dir / "SDKSettings.json"
+    if settings_json.is_file():
+        try:
+            import json
+
+            parsed = json.loads(settings_json.read_text(encoding="utf-8"))
+            ver = str(parsed.get("Version") or "").strip()
+            if ver:
+                return ver
+        except Exception:
+            pass
+
+    settings_plist = sdk_dir / "SDKSettings.plist"
+    if settings_plist.is_file():
+        try:
+            parsed = plistlib.loads(settings_plist.read_bytes())
+            ver = str(parsed.get("Version") or "").strip()
+            if ver:
+                return ver
+        except Exception:
+            pass
+
+    candidates = [sdk_dir.name] + (name_hints or [])
+    for hint in candidates:
+        m = re.search(r"MacOSX(\d+(?:\.\d+)*)\.sdk", hint)
+        if m:
+            return m.group(1)
+    return ""
+
+
+def _discover_staged_sdks(root_dir: Path) -> SDKStageResult:
+    """Locate MacOSX*.sdk and optional iPhoneOS*/iPhoneSimulator* SDKs and runtime files."""
+    macos_sdk: Path | None = None
+    iphoneos_sdk: Path | None = None
+    iphonesim_sdk: Path | None = None
+    clang_rt: Path | None = None
+    swift_macosx: Path | None = None
+    cxx_inc: Path | None = None
+    clang_inc: Path | None = None
+
+    def _is_sdk_dir(p: Path) -> bool:
+        return (
+            (p / "SDKSettings.json").exists()
+            or (p / "SDKSettings.plist").exists()
+            or (p / "System" / "Library" / "Frameworks").is_dir()
+            or (p / "usr" / "include").is_dir()
+        )
+
+    if root_dir.is_dir() and root_dir.name.startswith("MacOSX") and root_dir.name.endswith(".sdk"):
+        macos_sdk = root_dir
+    elif root_dir.is_dir() and _is_sdk_dir(root_dir):
+        macos_sdk = root_dir
+
+    # Walk shallow-to-deep preferring real directories over symlinks
+    sdk_candidates: list[Path] = []
+    iphoneos_candidates: list[Path] = []
+    iphonesim_candidates: list[Path] = []
+
+    for current_root, dirs, files in os.walk(root_dir, followlinks=False):
+        cur = Path(current_root)
+        # Do not descend inside already-matched .sdk bundles for nested SDK search
+        pruned_dirs: list[str] = []
+        for d in dirs:
+            full = cur / d
+            if d.startswith("MacOSX") and d.endswith(".sdk") and not full.is_symlink():
+                sdk_candidates.append(full)
+                continue
+            if d.startswith("iPhoneOS") and d.endswith(".sdk") and not full.is_symlink():
+                iphoneos_candidates.append(full)
+                continue
+            if d.startswith("iPhoneSimulator") and d.endswith(".sdk") and not full.is_symlink():
+                iphonesim_candidates.append(full)
+                continue
+            pruned_dirs.append(d)
+
+        if "libclang_rt.osx.a" in files and clang_rt is None:
+            clang_rt = cur / "libclang_rt.osx.a"
+        if cur.name == "macosx" and cur.parent.name == "swift" and swift_macosx is None:
+            swift_macosx = cur
+        if cur.name == "v1" and cur.parent.name == "c++" and cxx_inc is None:
+            cxx_inc = cur
+        if cur.name == "include" and cur.parent.parent.name == "clang" and clang_inc is None:
+            clang_inc = cur
+
+        dirs[:] = pruned_dirs
+
+    if macos_sdk is None and sdk_candidates:
+        sdk_candidates.sort(key=lambda p: (len(p.name), p.name), reverse=True)
+        macos_sdk = sdk_candidates[0]
+    if iphoneos_candidates:
+        iphoneos_candidates.sort(key=lambda p: (len(p.name), p.name), reverse=True)
+        iphoneos_sdk = iphoneos_candidates[0]
+    if iphonesim_candidates:
+        iphonesim_candidates.sort(key=lambda p: (len(p.name), p.name), reverse=True)
+        iphonesim_sdk = iphonesim_candidates[0]
+
+    if macos_sdk is None:
+        raise ValueError(
+            f"Could not locate a MacOSX*.sdk directory inside {root_dir}"
+        )
+
+    return SDKStageResult(
+        sdk_path=macos_sdk.resolve(),
+        sdk_version=_detect_sdk_version_from_dir(macos_sdk),
+        clang_rt_path=clang_rt.resolve() if clang_rt else None,
+        swift_macosx_dir=swift_macosx.resolve() if swift_macosx else None,
+        cxx_include_dir=cxx_inc.resolve() if cxx_inc else None,
+        clang_include_dir=clang_inc.resolve() if clang_inc else None,
+        iphoneos_sdk_path=iphoneos_sdk.resolve() if iphoneos_sdk else None,
+        iphonesimulator_sdk_path=iphonesim_sdk.resolve() if iphonesim_sdk else None,
+    )
+
+
+def _safe_extract_tar(archive_path: Path, dest_dir: Path) -> None:
+    """Safely extract .tar.gz / .tar.xz / .tar.zst archives rejecting traversal."""
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    lower = archive_path.name.lower()
+
+    if lower.endswith(".tar.zst") or lower.endswith(".tzst"):
+        tar_exe = shutil.which("tar")
+        if not tar_exe:
+            raise RuntimeError("`tar` executable is required to extract .tar.zst archives")
+        # Validate member paths before extraction
+        listing = run_cmd([tar_exe, "--zstd", "-tf", str(archive_path)], capture_output=True)
+        for line in listing.stdout.splitlines():
+            if line.strip():
+                sanitize_archive_path(line.strip())
+        run_cmd([tar_exe, "--zstd", "-xf", str(archive_path), "-C", str(dest_dir)])
+        return
+
+    with tarfile.open(archive_path, mode="r:*") as tf:
+        for member in tf.getmembers():
+            sanitize_archive_path(member.name)
+        tf.extractall(path=dest_dir, filter="tar")
+
+
+def stage_sdk(
+    work_dir: Path,
+    *,
+    local_sdk_path: str = "",
+    sdk_archive_url: str = "",
+    sdk_archive_sha256: str = "",
+    sdk_major_version: str = "",
+    catalog_url: str = DEFAULT_SUCATALOG_URL,
+) -> SDKStageResult:
+    """Stage macOS SDK from local path, archive URL, or Apple Software Update CLT."""
+    if local_sdk_path.strip():
+        local_root = Path(os.path.abspath(local_sdk_path.strip()))
+        if not local_root.exists():
+            raise FileNotFoundError(f"local-sdk-path does not exist: {local_root}")
+        log_info(f"Using pre-staged local SDK: {local_root}")
+        return _discover_staged_sdks(local_root)
+
+    if sdk_archive_url.strip():
+        url = sdk_archive_url.strip()
+        filename = url.split("?", 1)[0].rsplit("/", 1)[-1] or "sdk-archive.tar.gz"
+        archive_path = work_dir / filename
+        extract_dir = work_dir / "sdk-archive-extracted"
+        register_scrub_path(archive_path)
+        register_scrub_path(extract_dir)
+
+        log_info(f"Downloading SDK archive from {url}")
+        download_file(url, archive_path, expected_sha256=sdk_archive_sha256)
+        log_info(f"Extracting SDK archive to {extract_dir}")
+        _safe_extract_tar(archive_path, extract_dir)
+        archive_path.unlink(missing_ok=True)
+        return _discover_staged_sdks(extract_dir)
+
+    product = resolve_latest_clt(
+        catalog_url=catalog_url,
+        sdk_major_version=sdk_major_version,
+    )
+    pkg_dir = work_dir / "clt-pkgs"
+    sdk_dest = work_dir / "MacOSX.sdk"
+    runtime_dest = work_dir / "clt-runtime"
+    register_scrub_path(pkg_dir)
+    register_scrub_path(sdk_dest)
+    register_scrub_path(runtime_dest)
+
+    sdk_pkg_path = pkg_dir / SDK_PKG_NAME
+    exec_pkg_name = product.executables_pkg_url.rsplit("/", 1)[-1]
+    exec_pkg_path = pkg_dir / exec_pkg_name
+
+    log_info(f"Downloading {SDK_PKG_NAME} from Apple Software Update...")
+    download_file(product.sdk_pkg_url, sdk_pkg_path)
+    log_info(f"Extracting {SDK_PKG_NAME} -> {sdk_dest}")
+    staged_sdk, sdk_version = extract_sdk_pkg(sdk_pkg_path, sdk_dest)
+    sdk_pkg_path.unlink(missing_ok=True)
+
+    log_info(f"Downloading {exec_pkg_name} from Apple Software Update...")
+    download_file(product.executables_pkg_url, exec_pkg_path)
+    log_info(f"Selectively extracting runtime libraries & headers from {exec_pkg_name}...")
+    runtime_info = extract_executables_pkg(exec_pkg_path, runtime_dest)
+    exec_pkg_path.unlink(missing_ok=True)
+    shutil.rmtree(pkg_dir, ignore_errors=True)
+
+    return SDKStageResult(
+        sdk_path=staged_sdk.resolve(),
+        sdk_version=sdk_version,
+        clang_rt_path=runtime_info["clang_rt_path"],
+        swift_macosx_dir=runtime_info["swift_macosx_dir"],
+        cxx_include_dir=runtime_info["cxx_include_dir"],
+        clang_include_dir=runtime_info["clang_include_dir"],
+    )

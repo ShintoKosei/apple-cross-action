@@ -1,0 +1,1081 @@
+"""Kotlin/Native Apple cross-compilation setup for Linux x86_64 runners.
+
+Performs host/version preflight guards, fetches exact upstream JetBrains/kotlin
+HostManager.kt / Apple.kt / ClangArgs.kt sources, applies targeted Linux-only
+patches (preserving MINGW_X64 untouched to prevent KGP metadata omission),
+compiles and ABI-verifies classes via javap -p -s, overlays runner-local Maven
+and konan/lib JARs, selectively merges macOS platform klibs, wires ld64_wrapper
+into konan.properties, and writes a Gradle 8/9 safe --init-script.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import shutil
+import stat
+import struct
+import tarfile
+import tempfile
+import urllib.error
+import zipfile
+from pathlib import Path
+from typing import Iterable, Mapping, Sequence
+
+from src.common import (
+    append_github_env,
+    download_file,
+    ensure_executable,
+    get_host_arch,
+    get_input,
+    get_work_dir,
+    http_request_with_retry,
+    log_error,
+    log_info,
+    log_warn,
+    register_scrub_path,
+    run_cmd,
+    set_github_output,
+)
+
+# Exact pinned upstream JetBrains/kotlin commits for verified releases.
+KOTLIN_UPSTREAM_COMMITS: dict[str, str] = {
+    "2.2.21": "2146684dcba708e5a304758b41a9e4ec9c7eff71",
+    "2.4.10": "5687445832cd835b4509b9fbc264cdf1a8201093",
+    "2.4.20": "890ac1d94fdb80eb85f0eeb5be5e4352df987b2f",
+    "2.4.21": "9180ce6a7a7d3627f88b424717583f28ddca052d",
+    "2.5.0": "9e595e8c8769c928d75875e38cf9daa27f10105e",
+}
+
+UPSTREAM_TARGET_REL_PATH = "native/utils/src/org/jetbrains/kotlin/konan/target"
+UPSTREAM_PATCH_FILES: tuple[str, ...] = ("HostManager.kt", "Apple.kt", "ClangArgs.kt")
+
+MAVEN_CENTRAL_BASE = "https://repo1.maven.org/maven2"
+KOTLIN_RELEASE_BASE = "https://github.com/JetBrains/kotlin/releases/download"
+
+TARGET_ALIASES: dict[str, str] = {
+    "macos_arm64": "macos_arm64",
+    "macosarm64": "macos_arm64",
+    "macos-arm64": "macos_arm64",
+    "macos_x64": "macos_x64",
+    "macosx64": "macos_x64",
+    "macos-x64": "macos_x64",
+    "ios_arm64": "ios_arm64",
+    "iosarm64": "ios_arm64",
+    "ios-arm64": "ios_arm64",
+    "ios_simulator_arm64": "ios_simulator_arm64",
+    "iossimulatorarm64": "ios_simulator_arm64",
+    "ios-simulator-arm64": "ios_simulator_arm64",
+}
+
+TARGET_TO_KONAN_ENUM: dict[str, str] = {
+    "macos_arm64": "MACOS_ARM64",
+    "macos_x64": "MACOS_X64",
+    "ios_arm64": "IOS_ARM64",
+    "ios_simulator_arm64": "IOS_SIMULATOR_ARM64",
+}
+
+# Class prefixes owned by HostManager.kt, Apple.kt, and ClangArgs.kt.
+OWNED_CLASS_PREFIXES: tuple[str, ...] = (
+    "org/jetbrains/kotlin/konan/target/HostManager",
+    "org/jetbrains/kotlin/konan/target/TargetSupportException",
+    "org/jetbrains/kotlin/konan/target/AppleConfigurablesImpl",
+    "org/jetbrains/kotlin/konan/target/AppleKt",
+    "org/jetbrains/kotlin/konan/target/ClangArgs",
+    "org/jetbrains/kotlin/konan/target/Android",
+)
+
+ABI_CHECK_CLASSES: tuple[str, ...] = (
+    "org/jetbrains/kotlin/konan/target/HostManager.class",
+    "org/jetbrains/kotlin/konan/target/HostManager$Companion.class",
+    "org/jetbrains/kotlin/konan/target/AppleConfigurablesImpl.class",
+    "org/jetbrains/kotlin/konan/target/AppleKt.class",
+    "org/jetbrains/kotlin/konan/target/ClangArgs.class",
+    "org/jetbrains/kotlin/konan/target/ClangArgs$Native.class",
+    "org/jetbrains/kotlin/konan/target/ClangArgs$Jni.class",
+)
+
+KONAN_PROPS_BEGIN = "# BEGIN macos-cross-action"
+KONAN_PROPS_END = "# END macos-cross-action"
+
+
+def parse_semver(version: str) -> tuple[int, int, int]:
+    """Parse a semantic version string (e.g. '2.5.0', '1.11.0-alpha01') into (major, minor, patch)."""
+    cleaned = version.strip().lstrip("vV")
+    match = re.match(r"^(\d+)\.(\d+)(?:\.(\d+))?", cleaned)
+    if not match:
+        raise ValueError(f"Invalid version string: {version!r}")
+    major = int(match.group(1))
+    minor = int(match.group(2))
+    patch = int(match.group(3)) if match.group(3) is not None else 0
+    return (major, minor, patch)
+
+
+def normalize_targets(raw_targets: str | Sequence[str]) -> list[str]:
+    """Normalize comma/whitespace-separated Apple target names into canonical Konan names."""
+    if isinstance(raw_targets, str):
+        parts = [tok for tok in re.split(r"[\s,;]+", raw_targets.strip()) if tok]
+    else:
+        parts = [str(tok).strip() for tok in raw_targets if str(tok).strip()]
+
+    if not parts:
+        return ["macos_arm64"]
+
+    normalized: list[str] = []
+    for raw in parts:
+        key = raw.lower()
+        canonical = TARGET_ALIASES.get(key)
+        if canonical is None:
+            supported = ", ".join(sorted(TARGET_TO_KONAN_ENUM.keys()))
+            raise ValueError(
+                f"Unsupported Apple Konan target {raw!r}. Supported targets: {supported}"
+            )
+        if canonical not in normalized:
+            normalized.append(canonical)
+    return normalized
+
+
+def validate_host_arch(host_arch: str | None = None) -> str:
+    """Assert host architecture is x86_64 because JetBrains only publishes linux-x86_64 K/N."""
+    arch = get_host_arch() if host_arch is None else host_arch.strip().lower()
+    if arch != "x86_64":
+        raise RuntimeError(
+            f"Unsupported host architecture {arch!r} for setup-kotlin-native. "
+            "JetBrains only publishes kotlin-native-prebuilt-linux-x86_64 (no linux-aarch64 "
+            "Kotlin/Native compiler exists). Run Kotlin/Native jobs on an x86_64 Linux runner "
+            "such as ubuntu-24.04."
+        )
+    return arch
+
+
+def validate_version_and_targets(
+    kotlin_version: str,
+    compose_version: str = "",
+    targets: str | Sequence[str] = "macos_arm64",
+) -> list[str]:
+    """Enforce Kotlin 2.5.0 and Compose Multiplatform 1.11+ macos_x64 removal guards."""
+    normalized = normalize_targets(targets)
+    kt_ver = parse_semver(kotlin_version)
+
+    if "macos_x64" in normalized:
+        if kt_ver >= (2, 5, 0):
+            raise ValueError(
+                f"Target 'macos_x64' is not supported on Kotlin {kotlin_version}: "
+                "JetBrains removed MACOS_X64 from Kotlin/Native in Kotlin 2.5.0. "
+                "Use targets: 'macos_arm64' on Kotlin >= 2.5.0, or pin kotlin-version <= 2.4.21 "
+                "if you require legacy Intel macOS binaries."
+            )
+        if compose_version.strip():
+            cmp_ver = parse_semver(compose_version)
+            if cmp_ver >= (1, 11, 0):
+                raise ValueError(
+                    f"Target 'macos_x64' is not supported with Compose Multiplatform {compose_version}: "
+                    "Compose Multiplatform 1.11.0+ stopped publishing macosx64 artifacts. "
+                    "Drop 'macos_x64' from targets or pin compose-version < 1.11.0 with Kotlin <= 2.4.21."
+                )
+
+    return normalized
+
+
+def resolve_upstream_ref(kotlin_version: str) -> str:
+    """Return pinned upstream JetBrains/kotlin commit SHA, or 'v<ver>' tag for newer releases."""
+    ver = kotlin_version.strip()
+    if ver in KOTLIN_UPSTREAM_COMMITS:
+        return KOTLIN_UPSTREAM_COMMITS[ver]
+    return f"v{ver}"
+
+
+def upstream_raw_url(kotlin_version: str, filename: str) -> str:
+    """Construct raw.githubusercontent.com URL for an upstream Kotlin target source file."""
+    ref = resolve_upstream_ref(kotlin_version)
+    return f"https://raw.githubusercontent.com/JetBrains/kotlin/{ref}/{UPSTREAM_TARGET_REL_PATH}/{filename}"
+
+
+def fetch_upstream_sources(kotlin_version: str, dest_dir: Path) -> dict[str, Path]:
+    """Download HostManager.kt, Apple.kt, and ClangArgs.kt at the pinned commit or v<ver> tag."""
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    paths: dict[str, Path] = {}
+    for filename in UPSTREAM_PATCH_FILES:
+        url = upstream_raw_url(kotlin_version, filename)
+        out_path = dest_dir / filename
+        log_info(f"Fetching upstream {filename} from {url}")
+        download_file(url, out_path)
+        paths[filename] = out_path
+    return paths
+
+
+def patch_host_manager_kt(source: str, targets: Sequence[str]) -> str:
+    """Patch HostManager.kt to unlock requested Apple targets ONLY on LINUX_X64.
+
+    CRITICAL (P2pKit#614 safety): MINGW_X64 MUST remain untouched (`commonTargets`)
+    so `enabledByHost.values.reduce(intersect)` still excludes Apple targets and
+    Kotlin Gradle Plugin continues emitting host-specific `-metadata.jar` artifacts.
+    """
+    normalized = normalize_targets(targets)
+    konan_enums = [TARGET_TO_KONAN_ENUM[t] for t in normalized]
+    target_set_expr = f"setOf({', '.join(konan_enums)})"
+
+    pattern = re.compile(
+        r"(?m)^([ \t]*)LINUX_X64\s+to\s+commonTargets\s*,[ \t]*$"
+    )
+    matches = list(pattern.finditer(source))
+    if len(matches) != 1:
+        raise RuntimeError(
+            f"Expected exactly 1 'LINUX_X64 to commonTargets,' entry in HostManager.kt, found {len(matches)}"
+        )
+
+    patched = pattern.sub(
+        rf"\1LINUX_X64 to commonTargets + {target_set_expr},",
+        source,
+        count=1,
+    )
+
+    # Verify MINGW_X64 remained strictly commonTargets (P2pKit#614 invariant).
+    mingw_ok = re.search(
+        r"(?m)^[ \t]*MINGW_X64\s+to\s+commonTargets\s*,[ \t]*$", patched
+    )
+    if not mingw_ok:
+        raise RuntimeError(
+            "Safety invariant violated: MINGW_X64 entry in HostManager.kt must remain 'MINGW_X64 to commonTargets,'."
+        )
+
+    return patched
+
+
+def patch_apple_kt(source: str) -> str:
+    """Patch Apple.kt so AppleConfigurablesImpl resolves SDK and toolchain paths on Linux
+    from staged environment variables without ever invoking macOS xcrun/xcode-select.
+    """
+    patched = source
+
+    # 1. Avoid NPE during AppleConfigurablesImpl init for targets lacking host-specific keys.
+    for prop_name in ("targetSysRoot", "targetToolchain", "additionalToolsDir"):
+        patched = re.sub(
+            rf"(private\s+val\s+\w+\s*=\s*this\.{prop_name})!!",
+            r'\1 ?: ""',
+            patched,
+        )
+
+    # 2. Patch absoluteTargetSysRoot getter.
+    sysroot_pattern = re.compile(
+        r"(override\s+val\s+absoluteTargetSysRoot:\s*String\s+get\(\)\s*=\s*)"
+        r"(when\s*\(val\s+provider\s*=\s*xcodePartsProvider\)\s*\{[\s\S]*?\n    \})",
+    )
+    sysroot_guard = (
+        "override val absoluteTargetSysRoot: String get() {\n"
+        "        if (HostManager.hostIsLinux) {\n"
+        "            val plat = platformName()\n"
+        "            val envSdk = when (plat) {\n"
+        '                "MacOSX" -> System.getenv("MACOSX_SDKROOT") ?: System.getenv("SDKROOT")\n'
+        '                "iPhoneOS" -> System.getenv("IPHONEOS_SDKROOT")\n'
+        '                "iPhoneSimulator" -> System.getenv("IPHONESIMULATOR_SDKROOT")\n'
+        '                else -> System.getenv("SDKROOT")\n'
+        "            }?.takeIf { it.isNotBlank() }\n"
+        '            if (envSdk != null) return envSdk\n'
+        '            val propSdk = properties.getProperty("targetSysRoot.linux_x64-${target.name}")?.takeIf { it.isNotBlank() }\n'
+        '            if (propSdk != null && propSdk.startsWith("/")) return propSdk\n'
+        '            error("Missing staged Apple SDK environment variable for $plat ($target). Set MACOSX_SDKROOT / IPHONEOS_SDKROOT / IPHONESIMULATOR_SDKROOT.")\n'
+        "        }\n"
+        "        return \\2\n"
+        "    }"
+    )
+    patched, count_sys = sysroot_pattern.subn(sysroot_guard, patched, count=1)
+    if count_sys != 1:
+        raise RuntimeError(
+            f"Failed to patch absoluteTargetSysRoot in Apple.kt (matches={count_sys})"
+        )
+
+    # 3. Patch absoluteTargetToolchain getter.
+    toolchain_pattern = re.compile(
+        r"(override\s+val\s+absoluteTargetToolchain:\s*String\s+get\(\)\s*=\s*)"
+        r"(when\s*\(val\s+provider\s*=\s*xcodePartsProvider\)\s*\{[\s\S]*?\n    \})",
+    )
+    toolchain_guard = (
+        "override val absoluteTargetToolchain: String get() {\n"
+        "        if (HostManager.hostIsLinux) {\n"
+        '            val envTc = System.getenv("KONAN_APPLE_TOOLCHAIN")?.takeIf { it.isNotBlank() }\n'
+        "            if (envTc != null) return envTc\n"
+        '            val propTc = properties.getProperty("targetToolchain.linux_x64-${target.name}")?.takeIf { it.isNotBlank() }\n'
+        '            if (propTc != null && propTc.startsWith("/")) return propTc\n'
+        '            return "/usr/lib/llvm-18"\n'
+        "        }\n"
+        "        return \\2\n"
+        "    }"
+    )
+    patched, count_tc = toolchain_pattern.subn(toolchain_guard, patched, count=1)
+    if count_tc != 1:
+        raise RuntimeError(
+            f"Failed to patch absoluteTargetToolchain in Apple.kt (matches={count_tc})"
+        )
+
+    # 4. Patch absoluteAdditionalToolsDir getter.
+    tools_pattern = re.compile(
+        r"(override\s+val\s+absoluteAdditionalToolsDir:\s*String\s+get\(\)\s*=\s*)"
+        r"(when\s*\(val\s+provider\s*=\s*xcodePartsProvider\)\s*\{[\s\S]*?\n    \})",
+    )
+    tools_guard = (
+        "override val absoluteAdditionalToolsDir: String get() {\n"
+        "        if (HostManager.hostIsLinux) {\n"
+        '            return System.getenv("KONAN_APPLE_ADDITIONAL_TOOLS")?.takeIf { it.isNotBlank() }\n'
+        "                ?: absoluteTargetToolchain\n"
+        "        }\n"
+        "        return \\2\n"
+        "    }"
+    )
+    patched, count_tools = tools_pattern.subn(tools_guard, patched, count=1)
+    if count_tools != 1:
+        raise RuntimeError(
+            f"Failed to patch absoluteAdditionalToolsDir in Apple.kt (matches={count_tools})"
+        )
+
+    return patched
+
+
+def patch_clang_args_kt(source: str) -> str:
+    """Patch ClangArgs.kt for Apple cross-compilation on Linux hosts."""
+    patched = source
+
+    # 1. Append explicit -F<sdk>/System/Library/Frameworks when compiling Apple targets on Linux.
+    block_apple_pattern = re.compile(
+        r"(is\s+AppleConfigurables\s*->\s*\{\s*\n\s*add\(listOf\(\"-isysroot\",\s*absoluteTargetSysRoot\)\))"
+    )
+    single_apple_pattern = re.compile(
+        r"(is\s+AppleConfigurables\s*->\s*)add\(listOf\(\"-isysroot\",\s*absoluteTargetSysRoot\)\)"
+    )
+
+    if block_apple_pattern.search(patched):
+        patched, count_fw = block_apple_pattern.subn(
+            r'\1\n                    if (HostManager.hostIsLinux) {\n'
+            r'                        add(listOf("-F$absoluteTargetSysRoot/System/Library/Frameworks"))\n'
+            r"                    }",
+            patched,
+            count=1,
+        )
+    else:
+        patched, count_fw = single_apple_pattern.subn(
+            r"\1{\n"
+            r'                    add(listOf("-isysroot", absoluteTargetSysRoot))\n'
+            r"                    if (HostManager.hostIsLinux) {\n"
+            r'                        add(listOf("-F$absoluteTargetSysRoot/System/Library/Frameworks"))\n'
+            r"                    }\n"
+            r"                }",
+            patched,
+            count=1,
+        )
+
+    if count_fw != 1:
+        raise RuntimeError(
+            f"Failed to patch AppleConfigurables sysroot branch in ClangArgs.kt (matches={count_fw})"
+        )
+
+    # 2. Ensure C++ compilation on Linux finds staged SDK / CLT libc++ headers.
+    cxx_pattern = re.compile(
+        r'is\s+AppleConfigurables\s*->\s*arrayOf\(\s*"-stdlib=libc\+\+"\s*\)'
+    )
+    cxx_replacement = (
+        "is AppleConfigurables -> if (HostManager.hostIsLinux) {\n"
+        '            val extra = mutableListOf("-stdlib=libc++")\n'
+        '            val sdkCxx = "$absoluteTargetSysRoot/usr/include/c++/v1"\n'
+        "            if (java.io.File(sdkCxx).isDirectory) {\n"
+        '                extra.add("-isystem")\n'
+        "                extra.add(sdkCxx)\n"
+        "            }\n"
+        '            val cltCxx = System.getenv("APPLE_CXX_INCLUDE_DIR")?.takeIf { it.isNotBlank() }\n'
+        "            if (cltCxx != null && java.io.File(cltCxx).isDirectory) {\n"
+        '                extra.add("-isystem")\n'
+        "                extra.add(cltCxx)\n"
+        "            }\n"
+        "            extra.toTypedArray()\n"
+        "        } else {\n"
+        '            arrayOf("-stdlib=libc++")\n'
+        "        }"
+    )
+    patched, count_cxx = cxx_pattern.subn(cxx_replacement, patched, count=1)
+    if count_cxx != 1:
+        raise RuntimeError(
+            f"Failed to patch clangXXArgs libc++ branch in ClangArgs.kt (matches={count_cxx})"
+        )
+
+    return patched
+
+
+def detect_class_jvm_target(jar_path: Path, class_entry: str = "org/jetbrains/kotlin/konan/target/HostManager.class") -> str:
+    """Inspect original .class bytecode major version and map to kotlinc -jvm-target."""
+    with zipfile.ZipFile(jar_path, "r") as zf:
+        data = zf.read(class_entry)
+    if len(data) < 8 or data[:4] != b"\xca\xfe\xba\xbe":
+        return "1.8"
+    major = struct.unpack_from(">H", data, 6)[0]
+    mapping = {52: "1.8", 53: "9", 54: "10", 55: "11", 56: "12", 57: "13", 58: "14", 59: "15", 60: "16", 61: "17", 65: "21"}
+    return mapping.get(major, "1.8" if major <= 52 else "17")
+
+
+def build_stripped_friend_jar(orig_jar: Path, dest_jar: Path) -> Path:
+    """Create a compile-only copy of kotlin-native-utils omitting the 3 patched source files' classes."""
+    dest_jar.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(orig_jar, "r") as zin, zipfile.ZipFile(
+        dest_jar, "w", compression=zipfile.ZIP_DEFLATED
+    ) as zout:
+        for info in zin.infolist():
+            name = info.filename
+            if name.endswith(".class") and any(
+                name == f"{prefix}.class" or name.startswith(f"{prefix}$")
+                for prefix in OWNED_CLASS_PREFIXES
+            ):
+                continue
+            zout.writestr(info, zin.read(name))
+    return dest_jar
+
+
+def parse_javap_descriptors(javap_output: str) -> dict[str, set[str]]:
+    """Parse `javap -p -s` output into {'header': ..., 'non_private': set, 'all': set}.
+
+    Extracts `(member_declaration, descriptor)` strings so ABI compatibility checks can
+    verify every non-private JVM method, constructor, and field descriptor matches verbatim.
+    """
+    lines = javap_output.splitlines()
+    header = ""
+    non_private: set[str] = set()
+    all_members: set[str] = set()
+
+    current_decl: str | None = None
+    for raw_line in lines:
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("Compiled from "):
+            continue
+        if stripped.endswith("{") and ("class " in stripped or "interface " in stripped):
+            header = stripped
+            continue
+        if stripped == "}":
+            continue
+        if stripped.startswith("descriptor:"):
+            desc = stripped.split(":", 1)[1].strip()
+            if current_decl is not None:
+                entry = f"{current_decl} :: {desc}"
+                all_members.add(entry)
+                if not current_decl.startswith("private "):
+                    non_private.add(entry)
+                current_decl = None
+            continue
+        if stripped.endswith(";"):
+            current_decl = stripped
+
+    return {
+        "header": {header} if header else set(),
+        "non_private": non_private,
+        "all": all_members,
+    }
+
+
+def verify_jvm_abi_compat(orig_jar: Path, compiled_classes_dir: Path) -> None:
+    """Run `javap -p -s` on original vs compiled classes and assert non-private JVM ABI identity."""
+    javap = shutil.which("javap")
+    if not javap:
+        raise FileNotFoundError(
+            "javap not found in PATH; a JDK (not JRE) is required to verify JVM ABI descriptors."
+        )
+
+    with tempfile.TemporaryDirectory(prefix="kmp-javap-") as tmp:
+        orig_dir = Path(tmp) / "orig"
+        with zipfile.ZipFile(orig_jar, "r") as zf:
+            available = set(zf.namelist())
+            for rel_class in ABI_CHECK_CLASSES:
+                if rel_class not in available:
+                    continue
+                patched_class = compiled_classes_dir / rel_class
+                if not patched_class.is_file():
+                    raise RuntimeError(
+                        f"ABI check failed: expected compiled class missing: {rel_class}"
+                    )
+                orig_class = orig_dir / rel_class
+                orig_class.parent.mkdir(parents=True, exist_ok=True)
+                orig_class.write_bytes(zf.read(rel_class))
+
+                orig_proc = run_cmd([javap, "-p", "-s", str(orig_class)], capture_output=True)
+                new_proc = run_cmd([javap, "-p", "-s", str(patched_class)], capture_output=True)
+
+                orig_abi = parse_javap_descriptors(orig_proc.stdout)
+                new_abi = parse_javap_descriptors(new_proc.stdout)
+
+                if orig_abi["header"] != new_abi["header"]:
+                    raise RuntimeError(
+                        f"JVM class header mismatch for {rel_class}: "
+                        f"original={orig_abi['header']} vs patched={new_abi['header']}"
+                    )
+
+                missing = orig_abi["non_private"] - new_abi["non_private"]
+                if missing:
+                    diff_text = "\n  - ".join(sorted(missing))
+                    raise RuntimeError(
+                        f"JVM ABI descriptor mismatch for {rel_class}; missing original members:\n  - {diff_text}"
+                    )
+
+    log_info("Verified JVM ABI compatibility via javap -p -s across all patched classes.")
+
+
+def overlay_jar_classes(
+    source_jar: Path,
+    dest_jar: Path,
+    compiled_classes_dir: Path,
+) -> Path:
+    """Write a copy of source_jar with all compiled .class files overlaid."""
+    replacements: dict[str, bytes] = {}
+    for cls_file in sorted(compiled_classes_dir.rglob("*.class")):
+        rel = cls_file.relative_to(compiled_classes_dir).as_posix()
+        replacements[rel] = cls_file.read_bytes()
+
+    if not replacements:
+        raise RuntimeError(f"No compiled .class files found under {compiled_classes_dir}")
+
+    dest_jar.parent.mkdir(parents=True, exist_ok=True)
+    tmp_jar = dest_jar.with_suffix(".jar.tmp")
+    with zipfile.ZipFile(source_jar, "r") as zin, zipfile.ZipFile(
+        tmp_jar, "w", compression=zipfile.ZIP_DEFLATED
+    ) as zout:
+        for info in zin.infolist():
+            name = info.filename
+            # Drop stale owned inner/lambda classes before writing freshly compiled set.
+            if name.endswith(".class") and any(
+                name == f"{prefix}.class" or name.startswith(f"{prefix}$")
+                for prefix in OWNED_CLASS_PREFIXES
+            ):
+                continue
+            if name in replacements:
+                continue
+            zout.writestr(info, zin.read(name))
+        for rel, content in sorted(replacements.items()):
+            zout.writestr(rel, content)
+
+    os.replace(tmp_jar, dest_jar)
+    return dest_jar
+
+
+def write_maven_checksums(artifact_path: Path) -> None:
+    """Write .md5, .sha1, and .sha256 sidecars for a local Maven repository artifact."""
+    data = artifact_path.read_bytes()
+    for algo in ("md5", "sha1", "sha256"):
+        digest = hashlib.new(algo, data).hexdigest()
+        sidecar = artifact_path.with_name(f"{artifact_path.name}.{algo}")
+        sidecar.write_text(digest, encoding="utf-8")
+
+
+def _jar_contains_host_manager(jar_path: Path) -> bool:
+    try:
+        with zipfile.ZipFile(jar_path, "r") as zf:
+            return "org/jetbrains/kotlin/konan/target/HostManager.class" in zf.namelist()
+    except zipfile.BadZipFile:
+        return False
+
+
+def compile_and_overlay_jars(
+    kotlin_version: str,
+    patched_sources: Mapping[str, Path],
+    work_dir: Path,
+    overlay_repo: Path,
+    konan_dist_dir: Path | None = None,
+) -> Path:
+    """Download official Kotlin JARs, compile the 3 patched .kt files, verify ABI, and overlay."""
+    dl_dir = work_dir / "maven-downloads"
+    dl_dir.mkdir(parents=True, exist_ok=True)
+
+    artifacts = [
+        ("kotlin-native-utils", "jar"),
+        ("kotlin-native-utils", "pom"),
+        ("kotlin-compiler-embeddable", "jar"),
+        ("kotlin-compiler-embeddable", "pom"),
+        ("kotlin-stdlib", "jar"),
+        ("kotlin-util-io", "jar"),
+        ("kotlin-util-klib", "jar"),
+    ]
+    downloaded: dict[tuple[str, str], Path] = {}
+    for artifact_id, ext in artifacts:
+        url = f"{MAVEN_CENTRAL_BASE}/org/jetbrains/kotlin/{artifact_id}/{kotlin_version}/{artifact_id}-{kotlin_version}.{ext}"
+        dest = dl_dir / f"{artifact_id}-{kotlin_version}.{ext}"
+        if not dest.is_file():
+            log_info(f"Downloading {artifact_id}-{kotlin_version}.{ext} from Maven Central")
+            download_file(url, dest)
+        downloaded[(artifact_id, ext)] = dest
+
+    orig_utils_jar = downloaded[("kotlin-native-utils", "jar")]
+    orig_compiler_jar = downloaded[("kotlin-compiler-embeddable", "jar")]
+
+    jvm_target = detect_class_jvm_target(orig_utils_jar)
+    friend_jar = build_stripped_friend_jar(orig_utils_jar, work_dir / "friend-kotlin-native-utils.jar")
+
+    classes_dir = work_dir / "compiled-classes"
+    if classes_dir.exists():
+        shutil.rmtree(classes_dir)
+    classes_dir.mkdir(parents=True, exist_ok=True)
+
+    java_bin = shutil.which("java")
+    if not java_bin:
+        raise FileNotFoundError("java binary not found in PATH.")
+
+    compile_cp = os.pathsep.join(
+        [
+            str(friend_jar),
+            str(downloaded[("kotlin-util-io", "jar")]),
+            str(downloaded[("kotlin-util-klib", "jar")]),
+            str(downloaded[("kotlin-stdlib", "jar")]),
+        ]
+    )
+    kt_files = [str(patched_sources[name]) for name in UPSTREAM_PATCH_FILES]
+
+    cmd = [
+        java_bin,
+        "-cp",
+        str(orig_compiler_jar),
+        "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler",
+        "-no-stdlib",
+        "-jvm-target",
+        jvm_target,
+        "-module-name",
+        "kotlin-native-utils",
+        f"-Xfriend-paths={friend_jar}",
+        "-cp",
+        compile_cp,
+        "-d",
+        str(classes_dir),
+        *kt_files,
+    ]
+    log_info(f"Compiling patched Kotlin/Native target classes (jvm-target={jvm_target})")
+    proc = run_cmd(cmd, check=False, capture_output=True)
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"K2JVMCompiler failed (rc={proc.returncode}):\n{proc.stdout}\n{proc.stderr}"
+        )
+
+    verify_jvm_abi_compat(orig_utils_jar, classes_dir)
+
+    # Publish overlaid kotlin-native-utils and kotlin-compiler-embeddable into local Maven overlay repo.
+    for artifact_id in ("kotlin-native-utils", "kotlin-compiler-embeddable"):
+        art_dir = overlay_repo / "org" / "jetbrains" / "kotlin" / artifact_id / kotlin_version
+        art_dir.mkdir(parents=True, exist_ok=True)
+        dst_jar = art_dir / f"{artifact_id}-{kotlin_version}.jar"
+        dst_pom = art_dir / f"{artifact_id}-{kotlin_version}.pom"
+        overlay_jar_classes(downloaded[(artifact_id, "jar")], dst_jar, classes_dir)
+        shutil.copy2(downloaded[(artifact_id, "pom")], dst_pom)
+        write_maven_checksums(dst_jar)
+        write_maven_checksums(dst_pom)
+
+    # Overlay every konan/lib/*.jar containing HostManager.class.
+    if konan_dist_dir is not None:
+        konan_lib_dir = konan_dist_dir / "konan" / "lib"
+        if konan_lib_dir.is_dir():
+            overlaid_count = 0
+            for jar_file in sorted(konan_lib_dir.glob("*.jar")):
+                if _jar_contains_host_manager(jar_file):
+                    log_info(f"Overlaying patched classes into {jar_file.name}")
+                    overlay_jar_classes(jar_file, jar_file, classes_dir)
+                    overlaid_count += 1
+            if overlaid_count == 0:
+                log_warn(f"No JARs containing HostManager.class found under {konan_lib_dir}")
+
+    return overlay_repo
+
+
+def _safe_extract_member(
+    tar: tarfile.TarFile,
+    member: tarfile.TarInfo,
+    dest_root: Path,
+    rel_path: str,
+) -> None:
+    """Safely extract one tar member under dest_root/rel_path preventing path traversal."""
+    normalized = Path(rel_path)
+    if normalized.is_absolute() or ".." in normalized.parts:
+        raise ValueError(f"Unsafe archive member path rejected: {rel_path!r}")
+
+    target_path = (dest_root / normalized).resolve()
+    root_resolved = dest_root.resolve()
+    if target_path != root_resolved and root_resolved not in target_path.parents:
+        raise ValueError(f"Archive path escapes destination root: {rel_path!r}")
+
+    if member.isdir():
+        target_path.mkdir(parents=True, exist_ok=True)
+        return
+
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    if member.issym():
+        if target_path.exists() or target_path.is_symlink():
+            target_path.unlink()
+        os.symlink(member.linkname, target_path)
+        return
+    if member.islnk():
+        link_parts = Path(member.linkname).parts
+        link_rel = Path(*link_parts[1:]) if len(link_parts) > 1 else Path(member.linkname)
+        link_target = (dest_root / link_rel).resolve()
+        if root_resolved not in link_target.parents:
+            raise ValueError(f"Unsafe hardlink target rejected: {member.linkname!r}")
+        if target_path.exists() or target_path.is_symlink():
+            target_path.unlink()
+        if link_target.exists():
+            os.link(link_target, target_path)
+        return
+    if member.isfile():
+        src_obj = tar.extractfile(member)
+        if src_obj is None:
+            return
+        with src_obj, open(target_path, "wb") as out_fh:
+            shutil.copyfileobj(src_obj, out_fh, length=1024 * 1024)
+        if os.name != "nt" and member.mode:
+            os.chmod(target_path, stat.S_IMODE(member.mode))
+
+
+def extract_apple_platform_libs(
+    macos_tarball_stream,
+    konan_dist_dir: Path,
+    targets: Sequence[str],
+) -> int:
+    """Stream-extract ONLY konan/targets/<t>/, klib/platform/<t>/, and
+    klib/common/stdlib/default/targets/<t>/ from the macOS Kotlin/Native tarball.
+    """
+    normalized = normalize_targets(targets)
+    allowed_prefixes = tuple(
+        prefix
+        for target in normalized
+        for prefix in (
+            f"konan/targets/{target}/",
+            f"klib/platform/{target}/",
+            f"klib/common/stdlib/default/targets/{target}/",
+        )
+    )
+    allowed_exact = {p.rstrip("/") for p in allowed_prefixes}
+
+    extracted = 0
+    with tarfile.open(fileobj=macos_tarball_stream, mode="r|gz") as tar:
+        for member in tar:
+            raw_name = member.name.lstrip("./")
+            parts = raw_name.split("/", 1)
+            if len(parts) < 2:
+                continue
+            rel = parts[1]
+            if rel in allowed_exact or rel.startswith(allowed_prefixes):
+                _safe_extract_member(tar, member, konan_dist_dir, rel)
+                extracted += 1
+    return extracted
+
+
+def ensure_linux_konan_dist(kotlin_version: str, konan_data_dir: Path, work_dir: Path) -> Path:
+    """Ensure kotlin-native-prebuilt-linux-x86_64-<ver> is installed under KONAN_DATA_DIR."""
+    dist_name = f"kotlin-native-prebuilt-linux-x86_64-{kotlin_version}"
+    dist_dir = konan_data_dir / dist_name
+    if (dist_dir / "konan" / "konan.properties").is_file():
+        log_info(f"Reusing existing Kotlin/Native Linux distribution at {dist_dir}")
+        return dist_dir
+
+    konan_data_dir.mkdir(parents=True, exist_ok=True)
+    tar_url = f"{KOTLIN_RELEASE_BASE}/v{kotlin_version}/{dist_name}.tar.gz"
+    tar_path = work_dir / f"{dist_name}.tar.gz"
+    log_info(f"Downloading {dist_name}.tar.gz")
+    download_file(tar_url, tar_path)
+
+    log_info(f"Extracting {dist_name} into {konan_data_dir}")
+    with tarfile.open(tar_path, mode="r:gz") as tar:
+        for member in tar.getmembers():
+            raw_name = member.name.lstrip("./")
+            if not raw_name:
+                continue
+            _safe_extract_member(tar, member, konan_data_dir, raw_name)
+
+    tar_path.unlink(missing_ok=True)
+    if not (dist_dir / "konan" / "konan.properties").is_file():
+        raise RuntimeError(f"Expected konan.properties missing after extracting {dist_name}")
+    return dist_dir
+
+
+def merge_macos_platform_libs(
+    kotlin_version: str,
+    konan_dist_dir: Path,
+    targets: Sequence[str],
+) -> int:
+    """Stream-merge Apple platform klibs from official macos-aarch64 prebuilt tarball."""
+    normalized = normalize_targets(targets)
+    already_present = all(
+        (konan_dist_dir / "klib" / "platform" / t).is_dir()
+        and (konan_dist_dir / "konan" / "targets" / t).is_dir()
+        for t in normalized
+    )
+    if already_present:
+        log_info(f"Apple platform libs already merged for {', '.join(normalized)}")
+        return 0
+
+    tar_url = (
+        f"{KOTLIN_RELEASE_BASE}/v{kotlin_version}/"
+        f"kotlin-native-prebuilt-macos-aarch64-{kotlin_version}.tar.gz"
+    )
+    log_info(f"Streaming Apple platform klibs ({', '.join(normalized)}) from {tar_url}")
+    with http_request_with_retry(tar_url, timeout=600.0) as resp:
+        count = extract_apple_platform_libs(resp, konan_dist_dir, normalized)
+    if count == 0:
+        raise RuntimeError(
+            f"No platform klibs were extracted for targets {normalized} from {tar_url}"
+        )
+    log_info(f"Merged {count} Apple platform entries into {konan_dist_dir}")
+    return count
+
+
+def stage_apple_linux_toolchain(
+    konan_dist_dir: Path,
+    *,
+    clang_rt_osx: str = "",
+) -> Path:
+    """Stage a synthetic Linux toolchain dir exposing bin/ld -> ld64_wrapper.py and LLVM 18 tools."""
+    toolchain_dir = konan_dist_dir / "apple-linux-toolchain"
+    bin_dir = toolchain_dir / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+
+    # Install standalone copy of ld64_wrapper.py + POSIX launcher shim at bin/ld.
+    wrapper_src = Path(__file__).resolve().parent / "ld64_wrapper.py"
+    wrapper_dst = bin_dir / "ld64_wrapper.py"
+    shutil.copy2(wrapper_src, wrapper_dst)
+
+    ld_shim = bin_dir / "ld"
+    ld_shim.write_text(
+        f'#!/usr/bin/env sh\nexec python3 "{wrapper_dst}" "$@"\n',
+        encoding="utf-8",
+    )
+    ensure_executable([wrapper_dst, ld_shim])
+
+    tool_candidates: dict[str, tuple[str, ...]] = {
+        "libtool": ("llvm-libtool-darwin-18", "llvm-libtool-darwin"),
+        "strip": ("llvm-strip-18", "llvm-strip", "strip"),
+        "dsymutil": ("dsymutil-18", "dsymutil"),
+        "clang": ("clang-18", "clang"),
+        "clang++": ("clang++-18", "clang++"),
+        "llvm-ar": ("llvm-ar-18", "llvm-ar"),
+        "ar": ("llvm-ar-18", "llvm-ar", "ar"),
+    }
+    for alias, candidates in tool_candidates.items():
+        resolved = next((shutil.which(c) for c in candidates if shutil.which(c)), None)
+        if resolved:
+            shim = bin_dir / alias
+            shim.write_text(
+                f'#!/usr/bin/env sh\nexec "{resolved}" "$@"\n',
+                encoding="utf-8",
+            )
+            ensure_executable([shim])
+
+    # Provide lib/clang/18/lib/darwin/libclang_rt.osx.a so MacOSBasedLinker.compilerRtDir succeeds.
+    darwin_rt_dir = toolchain_dir / "lib" / "clang" / "18" / "lib" / "darwin"
+    darwin_rt_dir.mkdir(parents=True, exist_ok=True)
+    rt_source = clang_rt_osx.strip() or os.environ.get("APPLE_CLANG_RT_OSX", "").strip()
+    if rt_source and Path(rt_source).is_file():
+        dst_rt = darwin_rt_dir / Path(rt_source).name
+        shutil.copy2(rt_source, dst_rt)
+
+    return toolchain_dir
+
+
+def update_konan_properties(
+    konan_properties_path: Path,
+    toolchain_dir: Path,
+    targets: Sequence[str],
+    *,
+    sdk_paths: Mapping[str, str] | None = None,
+) -> Path:
+    """Idempotently wire Apple Linux cross-link properties into konan.properties."""
+    existing = konan_properties_path.read_text(encoding="utf-8") if konan_properties_path.is_file() else ""
+    block_re = re.compile(
+        rf"\n?{re.escape(KONAN_PROPS_BEGIN)}[\s\S]*?{re.escape(KONAN_PROPS_END)}\n?",
+        re.MULTILINE,
+    )
+    cleaned = block_re.sub("\n", existing).rstrip() + "\n"
+
+    tc_posix = toolchain_dir.as_posix()
+    ld_posix = (toolchain_dir / "bin" / "ld").as_posix()
+
+    lines = [
+        "",
+        KONAN_PROPS_BEGIN,
+        "ignoreXcodeVersionCheck = true",
+    ]
+    for target in normalize_targets(targets):
+        lines.append(f"targetToolchain.linux_x64-{target} = {tc_posix}")
+        lines.append(f"additionalToolsDir.linux_x64-{target} = {tc_posix}")
+        lines.append(f"dependencies.linux_x64-{target} =")
+        lines.append(f"linker.linux_x64-{target} = {ld_posix}")
+        if sdk_paths and sdk_paths.get(target):
+            lines.append(f"targetSysRoot.linux_x64-{target} = {sdk_paths[target]}")
+    lines.append(KONAN_PROPS_END)
+    lines.append("")
+
+    konan_properties_path.write_text(cleaned + "\n".join(lines), encoding="utf-8")
+    return konan_properties_path
+
+
+def generate_gradle_init_script(
+    overlay_repo: Path,
+    kotlin_version: str,
+    dest_path: Path,
+) -> Path:
+    """Write a Gradle 8 & Gradle 9 compatible --init-script injecting the local overlay repo first."""
+    escaped_repo = overlay_repo.resolve().as_posix().replace('"', '\\"')
+    escaped_ver = kotlin_version.strip().replace('"', '\\"')
+    content = (
+        "// Auto-created by macos-cross-action (setup-kotlin-native)\n"
+        "// Injects the runner-local Kotlin overlay repository FIRST with strict version scoping\n"
+        "// so Gradle 8 and Gradle 9 resolve overlaid artifacts without shadowing gradlePluginPortal().\n"
+        f'def overlayRepoUri = new File("{escaped_repo}").toURI()\n'
+        f'def kotlinOverlayVersion = "{escaped_ver}"\n'
+        "\n"
+        "def configureOverlayRepo = { repositories ->\n"
+        "    def repo = repositories.maven {\n"
+        '        name = "MacosCrossKotlinOverlay"\n'
+        "        url = overlayRepoUri\n"
+        "        metadataSources {\n"
+        "            mavenPom()\n"
+        "            artifact()\n"
+        "        }\n"
+        "        content {\n"
+        '            includeVersion("org.jetbrains.kotlin", "kotlin-native-utils", kotlinOverlayVersion)\n'
+        '            includeVersion("org.jetbrains.kotlin", "kotlin-compiler-embeddable", kotlinOverlayVersion)\n'
+        "        }\n"
+        "    }\n"
+        "    repositories.remove(repo)\n"
+        "    repositories.addFirst(repo)\n"
+        "}\n"
+        "\n"
+        "gradle.settingsEvaluated { settings ->\n"
+        "    configureOverlayRepo(settings.pluginManagement.repositories)\n"
+        "    configureOverlayRepo(settings.dependencyResolutionManagement.repositories)\n"
+        "}\n"
+        "\n"
+        "gradle.allprojects { proj ->\n"
+        "    configureOverlayRepo(proj.buildscript.repositories)\n"
+        "    try {\n"
+        "        configureOverlayRepo(proj.repositories)\n"
+        "    } catch (Exception ignored) {\n"
+        "        // RepositoriesMode.FAIL_ON_PROJECT_REPOS relies on settings repositories above.\n"
+        "    }\n"
+        "}\n"
+    )
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    dest_path.write_text(content, encoding="utf-8")
+    return dest_path
+
+
+def run() -> None:
+    """Entry point invoked by `python -m src.cli setup-kotlin-native`."""
+    kotlin_version = get_input("kotlin-version", "2.5.0")
+    compose_version = get_input("compose-version", "")
+    raw_targets = get_input("targets", "macos_arm64")
+    konan_dir_input = get_input("konan-data-dir", "")
+    sdk_path = get_input("sdk-path", "") or os.environ.get("MACOSX_SDKROOT", "") or os.environ.get("SDKROOT", "")
+    ios_sdk_path = get_input("ios-sdk-path", "") or os.environ.get("IPHONEOS_SDKROOT", "")
+    ios_sim_sdk_path = get_input("ios-simulator-sdk-path", "") or os.environ.get("IPHONESIMULATOR_SDKROOT", "")
+
+    # Preflight checks: host x86_64 and Kotlin 2.5.0 / CMP 1.11+ macos_x64 guards.
+    try:
+        validate_host_arch()
+        targets = validate_version_and_targets(kotlin_version, compose_version, raw_targets)
+    except (RuntimeError, ValueError) as exc:
+        log_error(str(exc))
+        raise SystemExit(1) from exc
+
+    # Verify required SDKs exist for requested targets.
+    if any(t.startswith("macos_") for t in targets) and not sdk_path:
+        log_error(
+            "MacOSX SDK path is required for macOS Kotlin/Native targets. "
+            "Run actions/setup first or pass sdk-path / MACOSX_SDKROOT."
+        )
+        raise SystemExit(1)
+    if "ios_arm64" in targets and not ios_sdk_path:
+        log_error(
+            "iPhoneOS SDK path is required for ios_arm64 target. "
+            "Provide ios-sdk-path or export IPHONEOS_SDKROOT."
+        )
+        raise SystemExit(1)
+    if "ios_simulator_arm64" in targets and not ios_sim_sdk_path:
+        log_error(
+            "iPhoneSimulator SDK path is required for ios_simulator_arm64 target. "
+            "Provide ios-simulator-sdk-path or export IPHONESIMULATOR_SDKROOT."
+        )
+        raise SystemExit(1)
+
+    if sdk_path:
+        append_github_env("MACOSX_SDKROOT", sdk_path)
+        append_github_env("SDKROOT", sdk_path)
+    if ios_sdk_path:
+        append_github_env("IPHONEOS_SDKROOT", ios_sdk_path)
+    if ios_sim_sdk_path:
+        append_github_env("IPHONESIMULATOR_SDKROOT", ios_sim_sdk_path)
+
+    konan_data_dir = Path(
+        konan_dir_input
+        or os.environ.get("KONAN_DATA_DIR", "").strip()
+        or str(Path.home() / ".konan")
+    ).resolve()
+    konan_data_dir.mkdir(parents=True, exist_ok=True)
+
+    work_dir = get_work_dir(prefix="macos-cross-kmp-")
+    overlay_repo = work_dir / "maven-overlay"
+    overlay_repo.mkdir(parents=True, exist_ok=True)
+    register_scrub_path(overlay_repo)
+
+    # 1. Ensure Linux x86_64 Kotlin/Native prebuilt distribution + merge Apple platform klibs.
+    konan_dist_dir = ensure_linux_konan_dist(kotlin_version, konan_data_dir, work_dir)
+    merge_macos_platform_libs(kotlin_version, konan_dist_dir, targets)
+
+    # 2. Fetch upstream HostManager.kt, Apple.kt, ClangArgs.kt and apply clean patches.
+    sources_dir = work_dir / "upstream-kt"
+    fetched = fetch_upstream_sources(kotlin_version, sources_dir)
+
+    patched_dir = work_dir / "patched-kt"
+    patched_dir.mkdir(parents=True, exist_ok=True)
+    patched_paths: dict[str, Path] = {}
+
+    hm_patched = patch_host_manager_kt(fetched["HostManager.kt"].read_text(encoding="utf-8"), targets)
+    patched_paths["HostManager.kt"] = patched_dir / "HostManager.kt"
+    patched_paths["HostManager.kt"].write_text(hm_patched, encoding="utf-8")
+
+    apple_patched = patch_apple_kt(fetched["Apple.kt"].read_text(encoding="utf-8"))
+    patched_paths["Apple.kt"] = patched_dir / "Apple.kt"
+    patched_paths["Apple.kt"].write_text(apple_patched, encoding="utf-8")
+
+    clang_patched = patch_clang_args_kt(fetched["ClangArgs.kt"].read_text(encoding="utf-8"))
+    patched_paths["ClangArgs.kt"] = patched_dir / "ClangArgs.kt"
+    patched_paths["ClangArgs.kt"].write_text(clang_patched, encoding="utf-8")
+
+    # 3. Compile patched classes, verify ABI with javap -p -s, and overlay Maven + konan/lib JARs.
+    compile_and_overlay_jars(
+        kotlin_version,
+        patched_paths,
+        work_dir,
+        overlay_repo,
+        konan_dist_dir=konan_dist_dir,
+    )
+
+    # 4. Stage Linux Apple toolchain shim (bin/ld -> ld64_wrapper.py) and update konan.properties.
+    toolchain_dir = stage_apple_linux_toolchain(konan_dist_dir)
+    target_sdk_map = {
+        "macos_arm64": sdk_path,
+        "macos_x64": sdk_path,
+        "ios_arm64": ios_sdk_path,
+        "ios_simulator_arm64": ios_sim_sdk_path,
+    }
+    update_konan_properties(
+        konan_dist_dir / "konan" / "konan.properties",
+        toolchain_dir,
+        targets,
+        sdk_paths=target_sdk_map,
+    )
+
+    # 5. Generate Gradle init script and export env vars & step outputs.
+    init_script_path = work_dir / "kmp-macos-init.gradle"
+    generate_gradle_init_script(overlay_repo, kotlin_version, init_script_path)
+    gradle_args = f"--init-script={init_script_path}"
+
+    append_github_env("KONAN_DATA_DIR", konan_data_dir)
+    append_github_env("KONAN_APPLE_TOOLCHAIN", toolchain_dir)
+    append_github_env("KMP_MACOS_INIT_GRADLE", init_script_path)
+    append_github_env("KMP_MACOS_GRADLE_ARGS", gradle_args)
+
+    set_github_output("init-script", init_script_path)
+    set_github_output("gradle-args", gradle_args)
+    set_github_output("konan-dir", konan_data_dir)
+    set_github_output("overlay-repo", overlay_repo)
+
+    log_info(
+        f"Kotlin/Native {kotlin_version} unlocked on Linux x86_64 for targets: {', '.join(targets)}"
+    )

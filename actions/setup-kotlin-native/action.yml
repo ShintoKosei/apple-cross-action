@@ -1,0 +1,47 @@
+name: "Setup Kotlin/Native Apple Cross-Compilation"
+description: "Unlock Kotlin/Native macOS (and optional iOS) compilation on Linux x86_64 runners via bytecode overlay, platform klib merge, and ld64.lld wrapper."
+
+inputs:
+  kotlin-version:
+    description: "Kotlin / Kotlin/Native version to configure (pinned commits for 2.2.21, 2.4.10, 2.4.20, 2.4.21, 2.5.0; dynamic v<ver> lookup for newer 2.5.x point releases)."
+    required: false
+    default: "2.5.0"
+  compose-version:
+    description: "Optional Compose Multiplatform version used for preflight macos_x64 compatibility checks (CMP >= 1.11.0 removed macosx64 artifacts)."
+    required: false
+    default: ""
+  targets:
+    description: "Comma-separated Apple Konan targets to unlock on Linux x86_64 (e.g. macos_arm64, macos_x64 on Kotlin <= 2.4.21, ios_arm64, ios_simulator_arm64)."
+    required: false
+    default: "macos_arm64"
+  konan-data-dir:
+    description: "Custom KONAN_DATA_DIR path (defaults to $KONAN_DATA_DIR or ~/.konan)."
+    required: false
+    default: ""
+  sdk-path:
+    description: "Path to staged MacOSX.sdk (defaults to $MACOSX_SDKROOT or $SDKROOT)."
+    required: false
+    default: ""
+  ios-sdk-path:
+    description: "Optional path to staged iPhoneOS.sdk (defaults to $IPHONEOS_SDKROOT)."
+    required: false
+    default: ""
+  ios-simulator-sdk-path:
+    description: "Optional path to staged iPhoneSimulator.sdk (defaults to $IPHONESIMULATOR_SDKROOT)."
+    required: false
+    default: ""
+
+outputs:
+  init-script:
+    description: "Path to the Gradle init script injecting the local Kotlin overlay repository."
+  gradle-args:
+    description: "Gradle CLI arguments (--init-script=...) for Kotlin/Native Apple builds."
+  konan-dir:
+    description: "Path to the configured KONAN_DATA_DIR."
+  overlay-repo:
+    description: "Path to the runner-local Maven overlay repository."
+
+runs:
+  using: "node24"
+  main: "../../dist/kotlin-native-main.mjs"
+  post: "../../dist/post.mjs"

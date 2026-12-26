@@ -1,0 +1,395 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit-tests:
+    name: Unit Tests, Syntax & Hygiene
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Install Python test dependencies
+        run: python3 -m pip install --upgrade pytest Pillow pyyaml
+
+      - name: Run pytest unit suite
+        run: pytest -v
+
+      - name: Verify Node 24 ESM and Python syntax
+        run: |
+          node --check dist/*.mjs
+          python3 -m py_compile src/*.py tests/*.py tests/fixtures/generate_electron_fixture.py
+
+      - name: Validate Action and Workflow YAML schemas
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import yaml
+
+          action_files = [Path("action.yml"), *sorted(Path("actions").glob("*/action.yml"))]
+          for path in action_files:
+              data = yaml.safe_load(path.read_text(encoding="utf-8"))
+              runs = data.get("runs", {})
+              assert runs.get("using") == "node24", f"{path}: expected runs.using=node24"
+              for key in ("main", "post"):
+                  rel = runs.get(key)
+                  assert rel, f"{path}: missing runs.{key}"
+                  resolved = (path.parent / rel).resolve()
+                  assert resolved.is_file(), f"{path}: runs.{key} target missing: {resolved}"
+
+          for wf in sorted(Path(".github/workflows").glob("*.yml")):
+              yaml.safe_load(wf.read_text(encoding="utf-8"))
+          print("All action and workflow YAML files validated cleanly.")
+          PY
+
+      - name: Verify fail-closed Apple SDK license gate
+        run: |
+          set +e
+          TMP_GH="$(mktemp -d)"
+          OUTPUT=$(
+            GITHUB_ENV="$TMP_GH/env" \
+            GITHUB_PATH="$TMP_GH/path" \
+            GITHUB_OUTPUT="$TMP_GH/output" \
+            GITHUB_STATE="$TMP_GH/state" \
+            RUNNER_TEMP="$TMP_GH" \
+            INPUT_ACCEPT_APPLE_SDK_LICENSE="false" \
+            node dist/setup-main.mjs 2>&1
+          )
+          STATUS=$?
+          rm -rf "$TMP_GH"
+          set -e
+          echo "$OUTPUT"
+          if [ "$STATUS" -eq 0 ]; then
+            echo "ERROR: setup-main.mjs unexpectedly exited 0 when accept-apple-sdk-license=false"
+            exit 1
+          fi
+          echo "$OUTPUT" | grep -q "https://www.apple.com/legal/sla/docs/xcode.pdf"
+
+      - name: Clean-room repository hygiene audit
+        run: |
+          python3 - <<'PY'
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          tracked = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+          banned_exts = (
+              ".pkg", ".tbd", ".dylib", ".xip", ".ipsw", ".tar.zst",
+              ".dmg", ".ipa", ".p12", ".p8", ".mobileprovision", ".jar", ".class",
+          )
+          always_token_patterns = [
+              "Anti" + "gravity",
+              "Cla" + "ude",
+              "Anthro" + "pic",
+              "Open" + "AI",
+              "Chat" + "GPT",
+              "Gem" + "ini",
+              "Deep" + "Mind",
+              "Co" + "pilot",
+              "Co-" + "Authored-By",
+          ]
+          generated_by_re = re.compile(re.escape("Gener" + "ated by"), re.IGNORECASE)
+          path_patterns = [
+              r"[A-Za-z]:[\\/]" + "Users",
+              r"\ba:[\\/]" + "dev\b",
+          ]
+          token_re = re.compile("|".join(re.escape(p) for p in always_token_patterns), re.IGNORECASE)
+          path_re = re.compile("|".join(path_patterns), re.IGNORECASE)
+
+          failures = []
+          for rel in tracked:
+              lower = rel.lower()
+              if any(lower.endswith(ext) for ext in banned_exts):
+                  failures.append(f"banned binary tracked: {rel}")
+                  continue
+              path = Path(rel)
+              if not path.is_file():
+                  continue
+              try:
+                  text = path.read_text(encoding="utf-8")
+              except UnicodeDecodeError:
+                  continue
+              checks = [(token_re, "watermark token"), (path_re, "local workstation path")]
+              # Canonical Apache-2.0 Section 4(d) contains a standard legal display clause.
+              if rel != "LICENSE":
+                  checks.append((generated_by_re, "watermark token"))
+              for regex, label in checks:
+                  m = regex.search(text)
+                  if m:
+                      failures.append(f"{label} matched in {rel}: {m.group(0)!r}")
+
+          if failures:
+              for item in failures:
+                  print(f"HYGIENE FAIL: {item}", file=sys.stderr)
+              sys.exit(1)
+          print(f"Hygiene audit passed across {len(tracked)} tracked files.")
+          PY
+
+  smoke-rust:
+    name: Smoke Lane 1 - Rust (AppKit + CoreFoundation + @available)
+    runs-on: ubuntu-24.04
+    needs: unit-tests
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup macOS cross-compilation toolchain
+        uses: ./actions/setup
+        with:
+          accept-apple-sdk-license: "true"
+
+      - name: Install Rust Apple Darwin targets
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - name: Cross-compile Rust smoke app for arm64 and x86_64
+        run: |
+          cargo build --manifest-path tests/fixtures/rust-app/Cargo.toml --release --target aarch64-apple-darwin
+          cargo build --manifest-path tests/fixtures/rust-app/Cargo.toml --release --target x86_64-apple-darwin
+
+      - name: Package split signed macOS DMGs
+        id: pkg
+        uses: ./actions/package
+        with:
+          app-name: "RustSmokeApp"
+          bundle-id: "org.example.rustsmoke"
+          version: "1.0.0"
+          arm64-binary: "tests/fixtures/rust-app/target/aarch64-apple-darwin/release/rust-smoke-app"
+          x64-binary: "tests/fixtures/rust-app/target/x86_64-apple-darwin/release/rust-smoke-app"
+          universal: "false"
+          codesign-identity: "adhoc"
+          output-dir: "dist-rust"
+
+      - name: Verify split arm64 and x86_64 Mach-O signatures and UDIF koly v4 DMGs
+        run: |
+          python3 -m src.verify_artifacts \
+            --macho "dist-rust/arm64/RustSmokeApp.app/Contents/MacOS/RustSmokeApp" \
+            --arch arm64 \
+            --dmg "${{ steps.pkg.outputs.dmg-arm64-path }}"
+          python3 -m src.verify_artifacts \
+            --macho "dist-rust/x64/RustSmokeApp.app/Contents/MacOS/RustSmokeApp" \
+            --arch x86_64 \
+            --dmg "${{ steps.pkg.outputs.dmg-x64-path }}"
+
+  smoke-cmake-objc:
+    name: Smoke Lane 2 - CMake Objective-C (AppKit + Metal)
+    runs-on: ubuntu-24.04
+    needs: unit-tests
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup macOS cross-compilation toolchain
+        uses: ./actions/setup
+        with:
+          accept-apple-sdk-license: "true"
+
+      - name: Configure and build CMake Objective-C fixture
+        run: |
+          cmake -S tests/fixtures/cmake-objc-app -B build-cmake-arm64 \
+            -DCMAKE_TOOLCHAIN_FILE="$CMAKE_TOOLCHAIN_MACOS_ARM64" \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-cmake-arm64 --parallel
+
+      - name: Package signed macOS app and DMG
+        id: pkg
+        uses: ./actions/package
+        with:
+          app-name: "SmokeObjCApp"
+          bundle-id: "org.example.cmakeobjcsmoke"
+          version: "1.0.0"
+          arm64-binary: "build-cmake-arm64/SmokeObjCApp"
+          codesign-identity: "adhoc"
+          output-dir: "dist-cmake"
+
+      - name: Verify arm64 Mach-O and UDIF koly v4 DMG
+        run: |
+          python3 -m src.verify_artifacts \
+            --macho "${{ steps.pkg.outputs.app-path }}/Contents/MacOS/SmokeObjCApp" \
+            --arch arm64 \
+            --dmg "${{ steps.pkg.outputs.dmg-arm64-path }}"
+
+  smoke-go-cgo:
+    name: Smoke Lane 3 - Go CGO (Cocoa + CoreFoundation + @available)
+    runs-on: ubuntu-24.04
+    needs: unit-tests
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+
+      - name: Setup macOS cross-compilation toolchain
+        uses: ./actions/setup
+        with:
+          accept-apple-sdk-license: "true"
+
+      - name: Cross-compile Go CGO smoke app for arm64 and x86_64
+        run: |
+          mkdir -p build-go
+          (cd tests/fixtures/go-cgo-app && macos-go-arm64 build -o "$GITHUB_WORKSPACE/build-go/go-smoke-arm64" .)
+          (cd tests/fixtures/go-cgo-app && macos-go-x64 build -o "$GITHUB_WORKSPACE/build-go/go-smoke-x64" .)
+
+      - name: Package split signed macOS DMGs
+        id: pkg
+        uses: ./actions/package
+        with:
+          app-name: "GoCgoSmokeApp"
+          bundle-id: "org.example.gocgosmoke"
+          version: "1.0.0"
+          arm64-binary: "build-go/go-smoke-arm64"
+          x64-binary: "build-go/go-smoke-x64"
+          universal: "false"
+          codesign-identity: "adhoc"
+          output-dir: "dist-go"
+
+      - name: Verify Go CGO arm64 and x86_64 Mach-O binaries and DMGs
+        run: |
+          python3 -m src.verify_artifacts \
+            --macho "dist-go/arm64/GoCgoSmokeApp.app/Contents/MacOS/GoCgoSmokeApp" \
+            --arch arm64 \
+            --dmg "${{ steps.pkg.outputs.dmg-arm64-path }}"
+          python3 -m src.verify_artifacts \
+            --macho "dist-go/x64/GoCgoSmokeApp.app/Contents/MacOS/GoCgoSmokeApp" \
+            --arch x86_64 \
+            --dmg "${{ steps.pkg.outputs.dmg-x64-path }}"
+
+  smoke-kotlin-compose:
+    name: Smoke Lane 4 - Kotlin 2.5.0 + Compose 1.13.0 Native macOS arm64
+    runs-on: ubuntu-24.04
+    needs: unit-tests
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "21"
+
+      - name: Setup Gradle 9.3.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.3.1"
+
+      - name: Setup macOS cross-compilation toolchain
+        uses: ./actions/setup
+        with:
+          accept-apple-sdk-license: "true"
+
+      - name: Setup Kotlin/Native Linux linker unlocker
+        uses: ./actions/setup-kotlin-native
+        with:
+          kotlin-version: "2.5.0"
+          compose-version: "1.13.0"
+          targets: "macos_arm64"
+
+      - name: Build zero-JVM native Compose macosArm64 release executable
+        run: |
+          gradle -p tests/fixtures/kmp-compose-app \
+            --init-script "$KMP_MACOS_INIT_GRADLE" \
+            --no-daemon \
+            :linkReleaseExecutableMacosArm64
+
+      - name: Strip, sign, and package Compose macOS DMG
+        id: pkg
+        uses: ./actions/package
+        with:
+          app-name: "SmokeComposeApp"
+          bundle-id: "org.example.kmpcomposesmoke"
+          version: "1.0.0"
+          arm64-binary: "tests/fixtures/kmp-compose-app/build/bin/macosArm64/releaseExecutable/SmokeComposeApp.kexe"
+          strip-symbols: "true"
+          codesign-identity: "adhoc"
+          output-dir: "dist-kmp"
+
+      - name: Verify Compose DMG size (< 22 MiB), Mach-O signature, and koly v4 trailer
+        run: |
+          DMG_PATH="${{ steps.pkg.outputs.dmg-arm64-path }}"
+          DMG_BYTES=$(stat -c%s "$DMG_PATH")
+          echo "Packaged Compose macOS DMG size: ${DMG_BYTES} bytes"
+          if [ "$DMG_BYTES" -ge 23068672 ]; then
+            echo "ERROR: DMG size ${DMG_BYTES} bytes exceeds 22 MiB (23068672 bytes) limit"
+            exit 1
+          fi
+          python3 -m src.verify_artifacts \
+            --macho "${{ steps.pkg.outputs.app-path }}/Contents/MacOS/SmokeComposeApp" \
+            --arch arm64 \
+            --dmg "$DMG_PATH" \
+            --max-dmg-bytes 23068671
+
+  smoke-electron-app:
+    name: Smoke Lane 5 - Nested Electron-Style .app Signing & DMG
+    runs-on: ubuntu-24.04
+    needs: unit-tests
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup macOS cross-compilation toolchain
+        uses: ./actions/setup
+        with:
+          accept-apple-sdk-license: "true"
+
+      - name: Synthesize nested Electron-style .app bundle
+        run: |
+          python3 tests/fixtures/generate_electron_fixture.py \
+            --output build-electron/SampleApp.app \
+            --app-name SampleApp \
+            --bundle-id com.example.sampleelectronapp
+
+      - name: Sign nested bundles bottom-up and package DMG
+        id: pkg
+        uses: ./actions/package
+        with:
+          app-name: "SampleApp"
+          bundle-id: "com.example.sampleelectronapp"
+          version: "1.0.0"
+          app-bundle: "build-electron/SampleApp.app"
+          strip-symbols: "true"
+          codesign-identity: "adhoc"
+          output-dir: "dist-electron"
+
+      - name: Verify every nested Mach-O binary carries LC_CODE_SIGNATURE and valid koly v4 DMG
+        run: |
+          APP_ROOT="${{ steps.pkg.outputs.app-path }}"
+          DMG_PATH="${{ steps.pkg.outputs.dmg-arm64-path }}"
+          if [ -z "$DMG_PATH" ]; then
+            DMG_PATH=$(find dist-electron -maxdepth 2 -name '*.dmg' | head -n 1)
+          fi
+          for BIN in \
+            "$APP_ROOT/Contents/MacOS/SampleApp" \
+            "$APP_ROOT/Contents/Frameworks/libsample_native.dylib" \
+            "$APP_ROOT/Contents/Frameworks/SampleFramework.framework/Versions/A/SampleFramework" \
+            "$APP_ROOT/Contents/Frameworks/SampleApp Helper.app/Contents/MacOS/SampleApp Helper" \
+            "$APP_ROOT/Contents/Frameworks/SampleApp Helper (Renderer).app/Contents/MacOS/SampleApp Helper (Renderer)"; do
+            echo "Verifying signed Mach-O: $BIN"
+            python3 -m src.verify_artifacts --macho "$BIN" --arch arm64
+          done
+          python3 -m src.verify_artifacts --app "$APP_ROOT" --dmg "$DMG_PATH"

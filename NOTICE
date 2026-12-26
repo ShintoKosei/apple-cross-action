@@ -1,0 +1,59 @@
+macos-cross-action
+Copyright 2026 macos-cross-action Contributors
+
+This project is licensed under the Apache License, Version 2.0.
+See the LICENSE file for the full license text.
+
+========================================================================
+Third-Party Software Notices (Fetched/Built at Runtime, Not Redistributed)
+========================================================================
+
+This repository does NOT bundle or redistribute third-party binaries.
+At CI runtime, workflows may download or build the following external
+open-source tools under their respective licenses:
+
+1. indygreg/apple-platform-rs (apple-codesign / rcodesign)
+   - Upstream: https://github.com/indygreg/apple-platform-rs
+   - License: Mozilla Public License 2.0 (MPL-2.0)
+   - Used as a standalone CLI binary downloaded from official upstream
+     releases with pinned SHA-256 verification.
+
+2. fanquake/libdmg-hfsplus (branch: only_what_core_needs)
+   - Upstream: https://github.com/fanquake/libdmg-hfsplus
+   - License: GNU General Public License v3.0 (GPL-3.0)
+   - Built from upstream source at a pinned commit on the CI runner as
+     a standalone CLI binary (`dmg`) to compress HFS+ disk images into
+     UDIF UDZO `.dmg` containers.
+
+3. LLVM / Clang / LLD (clang-18, lld-18, llvm-18)
+   - Upstream: https://llvm.org/
+   - License: Apache License 2.0 with LLVM Exception
+   - Installed via Ubuntu APT repositories at runtime.
+
+4. genisoimage (cdrkit)
+   - License: GNU General Public License v2.0 (GPL-2.0)
+   - Installed via Ubuntu APT repositories at runtime.
+
+5. Swift Open-Source Toolchains (optional, when `install-swift: "true"`)
+   - Upstream: https://www.swift.org/
+   - License: Apache License 2.0 with Runtime Library Exception
+   - Downloaded from official swift.org releases at runtime.
+
+========================================================================
+Apple Xcode and Apple SDKs Agreement Compliance (Zero Redistribution)
+========================================================================
+
+This repository contains ZERO Apple proprietary binaries, SDK files,
+`.pkg` installers, `.tbd` stubs, `.dylib` libraries, or Xcode artifacts.
+
+Users remain solely responsible for reviewing and complying with the
+Apple Xcode and Apple SDKs Agreement:
+  https://www.apple.com/legal/sla/docs/xcode.pdf
+
+Dynamic staging of Apple Command Line Tools SDK files from Apple's
+official Software Update catalog is disabled by default and requires
+explicit opt-in via `accept-apple-sdk-license: "true"` (or supplying
+a privately staged SDK via `local-sdk-path`). All temporary SDK files,
+work directories, certificates, keys, and credential files created
+during a job are unconditionally scrubbed by the `post` lifecycle hook
+(`dist/post.mjs`) when the job completes, fails, or is cancelled.

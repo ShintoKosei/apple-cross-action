@@ -1,0 +1,149 @@
+name: "Package, Sign, Notarize, and Verify macOS App & DMG"
+description: "Bundle native binaries, pre-built .app directories, or JVM jlink runtimes into signed macOS .app bundles and UDIF UDZO .dmg images on Linux."
+
+inputs:
+  app-name:
+    description: "Application display and bundle name (produces <app-name>.app)."
+    required: true
+  bundle-id:
+    description: "Reverse-DNS CFBundleIdentifier (e.g. com.example.myapp)."
+    required: true
+  version:
+    description: "CFBundleVersion string."
+    required: false
+    default: "1.0.0"
+  short-version:
+    description: "CFBundleShortVersionString (defaults to version when omitted)."
+    required: false
+    default: ""
+  min-macos-version:
+    description: "Minimum supported macOS version (LSMinimumSystemVersion)."
+    required: false
+    default: "13.0"
+  arm64-binary:
+    description: "Path to an arm64 Mach-O executable for Native Binary mode."
+    required: false
+    default: ""
+  x64-binary:
+    description: "Path to an x86_64 Mach-O executable for Native Binary mode."
+    required: false
+    default: ""
+  universal:
+    description: "Combine arm64-binary and x64-binary into a single fat Universal binary via llvm-lipo-18 (default false emits separate thin .dmg images)."
+    required: false
+    default: "false"
+  app-bundle:
+    description: "Path to a pre-built .app bundle (e.g. Electron) for Pre-Built .app mode."
+    required: false
+    default: ""
+  jvm-jars-dir:
+    description: "Directory containing application JARs for JVM jlink mode."
+    required: false
+    default: ""
+  main-class:
+    description: "Fully-qualified main class for JVM jlink mode."
+    required: false
+    default: ""
+  main-jar:
+    description: "Primary executable JAR filename inside jvm-jars-dir for JVM jlink mode."
+    required: false
+    default: ""
+  jdk-version:
+    description: "Eclipse Temurin macOS JDK feature version for JVM jlink mode."
+    required: false
+    default: "21"
+  jdk-modules:
+    description: "Comma-separated JDK modules passed to jlink --add-modules."
+    required: false
+    default: "java.base,java.desktop,java.logging,jdk.unsupported"
+  jvm-options:
+    description: "Extra whitespace-separated JVM options passed to JLI_Launch."
+    required: false
+    default: ""
+  jvm-arch:
+    description: "Target macOS architecture(s) for JVM jlink mode (arm64, x64, or arm64,x64)."
+    required: false
+    default: "arm64"
+  icon-path:
+    description: "Path to a 1024x1024 .png (auto-converted to .icns) or an existing .icns file."
+    required: false
+    default: ""
+  info-plist-path:
+    description: "Optional custom Info.plist template to embed instead of auto-creating one."
+    required: false
+    default: ""
+  resources-dir:
+    description: "Optional directory whose contents are copied into Contents/Resources/."
+    required: false
+    default: ""
+  frameworks-dir:
+    description: "Optional directory whose contents are copied into Contents/Frameworks/."
+    required: false
+    default: ""
+  strip-symbols:
+    description: "Strip local symbols from Mach-O binaries using llvm-strip-18 -x."
+    required: false
+    default: "true"
+  codesign-identity:
+    description: "Code signing mode: 'adhoc' (default) or Developer ID identity when paired with p12 credentials."
+    required: false
+    default: "adhoc"
+  p12-file:
+    description: "Path to a PKCS#12 (.p12) Developer ID certificate file."
+    required: false
+    default: ""
+  p12-base64:
+    description: "Base64-encoded PKCS#12 (.p12) Developer ID certificate (staged temporarily and scrubbed by post.mjs)."
+    required: false
+    default: ""
+  p12-password:
+    description: "Password protecting the PKCS#12 (.p12) certificate."
+    required: false
+    default: ""
+  entitlements-path:
+    description: "Optional path to an entitlements XML plist for rcodesign."
+    required: false
+    default: ""
+  notarize:
+    description: "Submit signed artifacts to Apple Notary service and staple tickets via rcodesign."
+    required: false
+    default: "false"
+  app-store-connect-key-id:
+    description: "App Store Connect API Key ID for notarization."
+    required: false
+    default: ""
+  app-store-connect-issuer-id:
+    description: "App Store Connect API Issuer UUID for notarization."
+    required: false
+    default: ""
+  app-store-connect-private-key:
+    description: "App Store Connect API .p8 private key (PEM text or base64-encoded PEM)."
+    required: false
+    default: ""
+  output-dir:
+    description: "Output directory for produced .app bundles and .dmg images."
+    required: false
+    default: "dist-macos"
+  build-dmg:
+    description: "Package each signed .app bundle into a compressed UDIF UDZO .dmg image."
+    required: false
+    default: "true"
+
+outputs:
+  app-path:
+    description: "Primary packaged .app bundle path."
+  app-paths:
+    description: "Comma-separated list of all packaged .app bundle paths."
+  dmg-paths:
+    description: "Comma-separated list of all packaged .dmg paths."
+  dmg-arm64-path:
+    description: "Path to the arm64 thin .dmg image, if built."
+  dmg-x64-path:
+    description: "Path to the x86_64 thin .dmg image, if built."
+  dmg-universal-path:
+    description: "Path to the Universal fat .dmg image, if built."
+
+runs:
+  using: "node24"
+  main: "../../dist/package-main.mjs"
+  post: "../../dist/post.mjs"

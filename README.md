@@ -1,0 +1,582 @@
+# macos-cross-action
+
+**English** | [简体中文](README.zh-CN.md)
+
+Build, strip, code-sign, notarize, and package native **macOS** applications (`.app` and compressed UDIF `.dmg`) directly on standard Linux GitHub Actions runners (`ubuntu-24.04` and `ubuntu-24.04-arm`) — with **zero macOS runners**, **zero redistributed Apple binaries**, and **zero npm dependencies**.
+
+---
+
+## Highlights
+
+- **Full Native Toolchain on Linux**: Stages LLVM 18 (`clang-18`, `lld-18`, `llvm-strip-18`, `llvm-lipo-18`), `rcodesign` 0.29.0 (pinned SHA-256), and `libdmg-hfsplus` (pinned commit) on `ubuntu-24.04` (`x86_64`) and `ubuntu-24.04-arm` (`aarch64`).
+- **On-Demand Clean-Room Apple SDK Acquisition**: Fetches `CLTools_macOSNMOS_SDK` and selective compiler runtime artifacts (`libclang_rt.osx.a` for `@available` / `___isPlatformVersionAtLeast` and `usr/lib/swift/macosx`) directly from Apple's official `swscan.apple.com` catalog (or your own `sdk-archive-url` / `local-sdk-path`) at job runtime.
+- **Multi-Ecosystem Ready Out of the Box**:
+  - **Rust** (Cargo, Tauri, GPUI, `cc` / `bindgen`)
+  - **Go** (`CGO_ENABLED=1`, Wails, Fyne via `macos-go-arm64` & `macos-go-x64`)
+  - **C / C++ / Objective-C** (generated CMake toolchain files & Clang wrappers)
+  - **SwiftPM** (`install-swift: "true"` with matched official Swift Linux toolchain + macOS Swift SDK bundle)
+  - **Kotlin/Native & Compose Multiplatform** (`actions/setup-kotlin-native` compiles zero-JVM native `macosArm64` apps — and `iosArm64` frameworks — directly on Linux `x86_64`)
+  - **JVM Desktop (`jlink`)** (custom minimized macOS JDK runtime + lightweight native Mach-O C launcher)
+  - **Electron / Pre-Built `.app`** (bottom-up Mach-O signing of nested helpers, `.framework` bundles, and `.dylib`s)
+- **End-to-End Signing, Notarization & Packaging**: Ad-hoc or Developer ID Application (`.p12`) signing with Hardened Runtime via `rcodesign`, Apple Notary API submission + stapling via App Store Connect `.p8` key, automatic `1024x1024` PNG-to-`.icns` conversion, and UDIF `UDZO` (`koly` v4) `.dmg` creation.
+- **Guaranteed Post-Job Cleanup**: Pure Node 24 ESM (`runs.using: "node24"`, zero npm packages) with an unconditional `post:` hook (`dist/post.mjs`) that removes all temporary SDKs, staging directories, `.p12` certificates, `.p8` private keys, and password files even if a job fails or is cancelled.
+
+---
+
+## Architecture
+
+```text
+ubuntu-24.04 / ubuntu-24.04-arm (Node 24 ESM harness -> Python 3.12 engine)
+  |
+  +--> actions/setup
+  |      1. Fail-closed Apple SDK license gate (accept-apple-sdk-license == "true")
+  |      2. Direct Apple swscan fetch (xar/pbzx/cpio) OR sdk-archive-url / local-sdk-path
+  |      3. Install LLVM 18 + pinned rcodesign 0.29.0 + pinned libdmg-hfsplus
+  |      4. Export SDKROOT, Clang/Go wrappers, Cargo/Bindgen env vars, CMake toolchains, Swift SDK
+  |
+  +--> actions/setup-kotlin-native (optional, x86_64 runner)
+  |      1. Preflight host arch + Kotlin/Compose macosX64 compatibility guard
+  |      2. Compile 3-class upstream Kotlin overlay (HostManager/Apple/ClangArgs) on-runner
+  |      3. Install recursive @responsefile ld64 wrapper + emit Gradle init script
+  |
+  +--> Caller build step (cargo / cmake / go / swift / gradle / electron-builder)
+  |
+  +--> actions/package
+  |      1. Assemble .app (Native thin/universal, Pre-built .app, or JVM jlink)
+  |      2. Optional llvm-strip-18 -x + PNG -> .icns + Info.plist + PkgInfo
+  |      3. Bottom-up rcodesign signing (adhoc or Developer ID .p12) + optional Notary API staple
+  |      4. Build compressed UDIF UDZO .dmg (genisoimage + dmg build)
+  |
+  +--> dist/post.mjs (always runs)
+         Unconditionally scrubs staged SDKs, work dirs, .p12, .p8, and password files
+```
+
+---
+
+## Legal & Clean-Room Guarantees
+
+1. **Zero Apple or JetBrains Binary Redistribution**: This repository contains **zero** Apple SDK headers, `.pkg` installers, `.tbd` stubs, `.dylib` libraries, or modified JetBrains JARs/binaries. All third-party binaries and SDK components are fetched or compiled dynamically at CI runtime from their official upstream origins or user-controlled storage.
+2. **Explicit Apple License Gate (Fail-Closed)**: `actions/setup` and the root action refuse to run unless you explicitly pass `accept-apple-sdk-license: "true"`, confirming your organization has reviewed and accepted the [Apple Xcode and Apple SDKs Agreement](https://www.apple.com/legal/sla/docs/xcode.pdf). When omitted or `"false"`, the action exits non-zero immediately before performing any network download.
+3. **Ephemeral Per-Job Scrubbing (`node24` `post:`)**: Every action registers its temporary SDK staging directory, working directory, decoded `.p12`, `.p8`, and temporary password files in `$GITHUB_STATE` and a runner-temp manifest. GitHub Actions always invokes `dist/post.mjs` at job teardown—even on failure or cancellation—to delete all staged SDK files and signing secrets from the runner.
+
+---
+
+## Action Overview & Contracts
+
+| Entrypoint | Purpose |
+| --- | --- |
+| `<owner>/macos-cross-action@v1` | All-in-one action: `setup` -> optional `build-command` -> optional `package` |
+| `<owner>/macos-cross-action/actions/setup@v1` | Stages macOS SDK, LLVM 18, `rcodesign`, `dmg`, Clang/CMake/Cargo/Go/Swift toolchains |
+| `<owner>/macos-cross-action/actions/setup-kotlin-native@v1` | Unlocks Kotlin/Native macOS (and optional iOS) compilation/linking on Linux `x86_64` |
+| `<owner>/macos-cross-action/actions/package@v1` | Bundles `.app`, strips symbols, signs bottom-up, notarizes, and builds `.dmg` |
+| `<owner>/macos-cross-action/.github/workflows/reusable-macos.yml@v1` | Turnkey `workflow_call` pipeline including artifact upload |
+
+### `actions/setup` Inputs & Exports
+
+| Input | Default | Description |
+| --- | --- | --- |
+| `accept-apple-sdk-license` | `"false"` | **Required (`"true"`)** to confirm acceptance of the Apple Xcode & SDKs Agreement |
+| `sdk-archive-url` | `""` | Optional private `.tar.gz`/`.tar.xz`/`.tar.zst` URL containing `MacOSX*.sdk` (and optional `iPhoneOS*.sdk`) |
+| `sdk-archive-sha256` | `""` | Optional SHA-256 verification digest for `sdk-archive-url` |
+| `local-sdk-path` | `""` | Optional pre-staged local `MacOSX*.sdk` directory path |
+| `sdk-major-version` | `""` | Optional macOS SDK major version filter when fetching from Apple Software Update |
+| `deployment-target` | `"13.0"` | Sets `MACOSX_DEPLOYMENT_TARGET` and `-mmacosx-version-min` |
+| `install-swift` | `"false"` | Installs official Swift Ubuntu 24.04 toolchain + generates macOS Swift SDK bundle |
+| `swift-version` | `""` | Optional explicit Swift version (auto-matched to SDK `.swiftinterface` when empty) |
+| `work-dir` | `""` | Custom working directory (automatically scrubbed by `post.mjs`) |
+
+**Exported Environment & Binaries on `PATH`**:
+- `SDKROOT`, `MACOSX_SDKROOT`, `MACOSX_DEPLOYMENT_TARGET`, `APPLE_CLANG_RT_OSX` (plus `IPHONEOS_SDKROOT` / `IPHONESIMULATOR_SDKROOT` when present in `sdk-archive-url`)
+- Wrappers on `PATH`: `macos-arm64-clang`, `macos-arm64-clang++`, `macos-x64-clang`, `macos-x64-clang++`, `macos-ld64`, `macos-go-arm64`, `macos-go-x64`, `rcodesign`, `dmg`
+- CMake: `CMAKE_TOOLCHAIN_MACOS_ARM64`, `CMAKE_TOOLCHAIN_MACOS_X86_64`
+- Rust / Cargo / Bindgen: `CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER`, `CARGO_TARGET_X86_64_APPLE_DARWIN_LINKER`, `CARGO_TARGET_*_RUSTFLAGS`, `CC_*`, `CXX_*`, `CFLAGS_*`, `OBJCFLAGS_*`, `BINDGEN_EXTRA_CLANG_ARGS_*`
+- Swift (when `install-swift: "true"`): `SWIFT_SDK_ARM64`, `SWIFT_SDK_X86_64`
+
+### `actions/setup-kotlin-native` Inputs & Exports
+
+| Input | Default | Description |
+| --- | --- | --- |
+| `kotlin-version` | `"2.5.0"` | Target Kotlin version (pinned commits for `2.2.21`, `2.4.10`, `2.4.20`, `2.4.21`, `2.5.0`, plus dynamic `v<ver>` lookup for newer `2.5.x`) |
+| `compose-version` | `""` | Optional Compose Multiplatform version for preflight `macosX64` compatibility checks |
+| `targets` | `"macos_arm64"` | Comma-separated Apple targets (`macos_arm64`, `macos_x64` on Kotlin `<= 2.4.21`, `ios_arm64`, `ios_simulator_arm64`) |
+| `konan-data-dir` | `""` | Custom `KONAN_DATA_DIR` location |
+| `sdk-path` | `""` | Path to `MacOSX.sdk` (defaults to `$MACOSX_SDKROOT` / `$SDKROOT`) |
+| `ios-sdk-path` | `""` | Path to `iPhoneOS.sdk` (defaults to `$IPHONEOS_SDKROOT`) |
+| `ios-simulator-sdk-path` | `""` | Path to `iPhoneSimulator.sdk` (defaults to `$IPHONESIMULATOR_SDKROOT`) |
+
+**Exported Environment & Outputs**: `KMP_MACOS_INIT_GRADLE` (`init-script`), `KMP_MACOS_GRADLE_ARGS` (`gradle-args`), `KONAN_DATA_DIR` (`konan-dir`), `overlay-repo`.
+
+> **Important Kotlin/Native Compatibility Notes**:
+> - **Host Architecture**: Requires `ubuntu-24.04` (`x86_64`), because JetBrains publishes `kotlin-native-prebuilt-linux-x86_64` only.
+> - **`macosX64` Removal Guard**: JetBrains removed `MACOS_X64` in Kotlin `2.5.0` and stopped publishing `macosx64` Compose artifacts in Compose Multiplatform `1.11.0`. Requesting `macos_x64` on Kotlin `>= 2.5.0` or Compose `>= 1.11.0` fails fast with a clear diagnostic. Use Kotlin `<= 2.4.21` (and Compose `< 1.11.0` or non-Compose K/N) if you still need Intel macOS binaries.
+> - **Host-Intersection Metadata Safety (`P2pKit#614`)**: The runtime overlay enables Apple targets exclusively on `KonanTarget.LINUX_X64` (never `MINGW_X64`), preserving Gradle Kotlin Multiplatform's cross-host target-intersection invariants.
+
+### `actions/package` Inputs & Outputs
+
+| Input | Default | Description |
+| --- | --- | --- |
+| `app-name` | *(required)* | App name (without `.app`) |
+| `bundle-id` | *(required)* | Reverse-DNS `CFBundleIdentifier` |
+| `version` / `short-version` | `"1.0.0"` / `""` | `CFBundleVersion` and `CFBundleShortVersionString` |
+| `min-macos-version` | `"13.0"` | `LSMinimumSystemVersion` |
+| `arm64-binary` / `x64-binary` | `""` | Native Mach-O binaries (produces split thin `.dmg`s by default) |
+| `universal` | `"false"` | Set `"true"` to lipo into a single fat Universal binary |
+| `app-bundle` | `""` | Pre-built `.app` path (e.g., Electron) for bottom-up signing & DMG packaging |
+| `jvm-jars-dir`, `main-class`, `main-jar`, `jdk-version`, `jdk-modules`, `jvm-options`, `jvm-arch` | `""`, `""`, `""`, `"21"`, `"java.base,java.desktop,java.logging,jdk.unsupported"`, `""`, `"arm64"` | JVM `jlink` self-contained `.app` mode |
+| `icon-path`, `info-plist-path`, `resources-dir`, `frameworks-dir` | `""` | Optional icon (`.png` auto-converted to `.icns` or existing `.icns`), custom `Info.plist`, resources, and frameworks |
+| `strip-symbols` | `"true"` | Runs `llvm-strip-18 -x` before signing |
+| `codesign-identity` | `"adhoc"` | `"adhoc"` (default) or Developer ID identity when paired with `p12-file` / `p12-base64` |
+| `p12-file`, `p12-base64`, `p12-password`, `entitlements-path` | `""` | Developer ID signing certificate and entitlements |
+| `notarize`, `app-store-connect-key-id`, `app-store-connect-issuer-id`, `app-store-connect-private-key` | `"false"`, `""`, `""`, `""` | Apple Notary API submission + ticket stapling |
+| `output-dir` / `build-dmg` | `"dist-macos"` / `"true"` | Output directory and `.dmg` toggle |
+
+**Outputs**: `app-path`, `app-paths`, `dmg-paths`, `dmg-arm64-path`, `dmg-x64-path`, `dmg-universal-path`.
+
+---
+
+## Why Split Thin `arm64` / `x64` `.dmg` Releases Beat Fat Universal Binaries
+
+By default (`universal: "false"`), `actions/package` emits separate thin release installers (`<App>-macos-arm64.dmg` and `<App>-macos-x64.dmg`) when both architectures are provided:
+
+1. **~50% Smaller Downloads & Lower CDN Bandwidth**: Every Apple Silicon user downloads only `arm64` code, and Intel users download only `x86_64` code—avoiding shipping dead machine code that is never executed on the target Mac.
+2. **Lower Disk Footprint & Faster Launch**: Smaller bundles reduce extraction time, Spotlight indexing overhead, and memory-mapped binary footprint on user machines.
+3. **Aligned With Modern macOS Hardware & Toolchains**: Apple Silicon accounts for the overwhelming majority of active macOS desktops, while Intel Macs are sunsetting (Kotlin `2.5.0` and Compose Multiplatform `1.11+` have already dropped `macosX64`).
+4. **Faster Signing & Notarization in CI**: Half the bytes hashed for `LC_CODE_SIGNATURE` code directories and half the upload payload to Apple's Notary API.
+
+If your distribution channel strictly requires a single installer, set `universal: "true"` to combine both thin slices via `llvm-lipo-18 -create`.
+
+---
+
+## Workflow Recipes
+
+### 1. Rust (Cargo / Tauri / GPUI)
+
+```yaml
+name: Release macOS (Rust)
+
+on:
+  push:
+    tags: ["v*"]
+
+jobs:
+  build-macos:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: <owner>/macos-cross-action/actions/setup@v1
+        with:
+          accept-apple-sdk-license: "true"
+          deployment-target: "13.0"
+
+      - name: Install Rust Darwin targets and build
+        run: |
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          cargo build --release --target aarch64-apple-darwin
+          cargo build --release --target x86_64-apple-darwin
+
+      - uses: <owner>/macos-cross-action/actions/package@v1
+        with:
+          app-name: "MyRustApp"
+          bundle-id: "com.example.myrustapp"
+          version: "${{ github.ref_name }}"
+          arm64-binary: "target/aarch64-apple-darwin/release/my-rust-app"
+          x64-binary: "target/x86_64-apple-darwin/release/my-rust-app"
+          icon-path: "assets/icon-1024.png"
+          codesign-identity: "Developer ID Application"
+          p12-base64: ${{ secrets.MACOS_P12_BASE64 }}
+          p12-password: ${{ secrets.MACOS_P12_PASSWORD }}
+          notarize: "true"
+          app-store-connect-key-id: ${{ secrets.ASC_KEY_ID }}
+          app-store-connect-issuer-id: ${{ secrets.ASC_ISSUER_ID }}
+          app-store-connect-private-key: ${{ secrets.ASC_PRIVATE_KEY }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-rust-dmgs
+          path: dist-macos/*.dmg
+```
+
+### 2. Go (`CGO_ENABLED=1` / Wails / Fyne)
+
+```yaml
+name: Release macOS (Go CGO)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-macos:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+
+      - uses: <owner>/macos-cross-action/actions/setup@v1
+        with:
+          accept-apple-sdk-license: "true"
+
+      - name: Build arm64 and x86_64 macOS binaries with CGO enabled
+        run: |
+          mkdir -p build
+          macos-go-arm64 build -trimpath -ldflags="-s -w" -o build/myapp-arm64 .
+          macos-go-x64   build -trimpath -ldflags="-s -w" -o build/myapp-x64   .
+
+      - uses: <owner>/macos-cross-action/actions/package@v1
+        with:
+          app-name: "MyGoApp"
+          bundle-id: "com.example.mygoapp"
+          arm64-binary: "build/myapp-arm64"
+          x64-binary: "build/myapp-x64"
+          codesign-identity: "adhoc"
+```
+
+### 3. C / C++ / Objective-C (CMake)
+
+```yaml
+name: Release macOS (CMake)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-macos:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: <owner>/macos-cross-action/actions/setup@v1
+        with:
+          accept-apple-sdk-license: "true"
+          deployment-target: "13.0"
+
+      - name: Configure and build with generated CMake toolchains
+        run: |
+          cmake -S . -B build-arm64 -DCMAKE_TOOLCHAIN_FILE="$CMAKE_TOOLCHAIN_MACOS_ARM64" -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-arm64 --parallel
+          cmake -S . -B build-x64 -DCMAKE_TOOLCHAIN_FILE="$CMAKE_TOOLCHAIN_MACOS_X86_64" -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-x64 --parallel
+
+      - uses: <owner>/macos-cross-action/actions/package@v1
+        with:
+          app-name: "MyNativeApp"
+          bundle-id: "com.example.mynativeapp"
+          arm64-binary: "build-arm64/MyNativeApp"
+          x64-binary: "build-x64/MyNativeApp"
+```
+
+### 4. SwiftPM (`install-swift: "true"`)
+
+```yaml
+name: Release macOS (SwiftPM)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-macos:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: <owner>/macos-cross-action/actions/setup@v1
+        with:
+          accept-apple-sdk-license: "true"
+          install-swift: "true"
+
+      - name: Cross-compile SwiftPM executable for macOS arm64
+        run: |
+          swift build -c release --swift-sdk "$SWIFT_SDK_ARM64"
+
+      - uses: <owner>/macos-cross-action/actions/package@v1
+        with:
+          app-name: "MySwiftApp"
+          bundle-id: "com.example.myswiftapp"
+          arm64-binary: ".build/arm64-apple-macosx/release/MySwiftApp"
+```
+
+### 5. Kotlin/Native & Compose Multiplatform
+
+#### Modern Native `macosArm64` (Kotlin `2.5.0` + Compose Multiplatform `1.13.0`, Zero JVM, `< 22 MiB` DMG)
+
+```yaml
+name: Release macOS (Compose Multiplatform Native)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-macos:
+    runs-on: ubuntu-24.04 # x86_64 required by JetBrains prebuilt Kotlin/Native compiler
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "21"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.3.1"
+
+      - uses: <owner>/macos-cross-action/actions/setup@v1
+        with:
+          accept-apple-sdk-license: "true"
+
+      - uses: <owner>/macos-cross-action/actions/setup-kotlin-native@v1
+        with:
+          kotlin-version: "2.5.0"
+          compose-version: "1.13.0"
+          targets: "macos_arm64"
+
+      - name: Link native macOS arm64 Compose binary
+        run: |
+          gradle --init-script "$KMP_MACOS_INIT_GRADLE" --no-daemon :linkReleaseExecutableMacosArm64
+
+      - uses: <owner>/macos-cross-action/actions/package@v1
+        with:
+          app-name: "MyComposeApp"
+          bundle-id: "com.example.mycomposeapp"
+          arm64-binary: "build/bin/macosArm64/releaseExecutable/MyComposeApp.kexe"
+          strip-symbols: "true"
+          codesign-identity: "adhoc"
+```
+
+#### Legacy Intel `macosX64` Support (Kotlin `<= 2.4.21`)
+
+If your project must still publish Intel `macosX64` binaries alongside `macosArm64`, pin Kotlin to `2.4.21` (and Compose Multiplatform `< 1.11.0`, or omit Compose):
+
+```yaml
+      - uses: <owner>/macos-cross-action/actions/setup-kotlin-native@v1
+        with:
+          kotlin-version: "2.4.21"
+          targets: "macos_arm64,macos_x64"
+```
+
+### 6. JVM Desktop (`jlink` Self-Contained `.app` + Native Mach-O Launcher)
+
+```yaml
+name: Release macOS (JVM jlink)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-macos:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "21"
+
+      - name: Build application JARs
+        run: ./gradlew installDist
+
+      - uses: <owner>/macos-cross-action/actions/setup@v1
+        with:
+          accept-apple-sdk-license: "true"
+
+      - uses: <owner>/macos-cross-action/actions/package@v1
+        with:
+          app-name: "MyJvmDesktopApp"
+          bundle-id: "com.example.myjvmapp"
+          jvm-jars-dir: "build/install/app/lib"
+          main-class: "com.example.MainKt"
+          jdk-version: "21"
+          jdk-modules: "java.base,java.desktop,java.logging,java.net.http,jdk.unsupported"
+          jvm-options: "-Xmx512m -Xdock:name=MyJvmDesktopApp"
+          jvm-arch: "arm64"
+          icon-path: "assets/icon-1024.png"
+          codesign-identity: "adhoc"
+```
+
+### 7. Electron `.app` Signing, Notarization & DMG Packaging
+
+```yaml
+name: Release macOS (Electron)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-macos:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Build unpacked macOS arm64 Electron .app on Linux
+        run: |
+          npm ci
+          npx electron-builder --mac --arm64 --dir
+
+      - uses: <owner>/macos-cross-action/actions/setup@v1
+        with:
+          accept-apple-sdk-license: "true"
+
+      - uses: <owner>/macos-cross-action/actions/package@v1
+        with:
+          app-name: "MyElectronApp"
+          bundle-id: "com.example.myelectronapp"
+          app-bundle: "dist/mac-arm64/MyElectronApp.app"
+          entitlements-path: "build/entitlements.mac.plist"
+          codesign-identity: "Developer ID Application"
+          p12-base64: ${{ secrets.MACOS_P12_BASE64 }}
+          p12-password: ${{ secrets.MACOS_P12_PASSWORD }}
+          notarize: "true"
+          app-store-connect-key-id: ${{ secrets.ASC_KEY_ID }}
+          app-store-connect-issuer-id: ${{ secrets.ASC_ISSUER_ID }}
+          app-store-connect-private-key: ${{ secrets.ASC_PRIVATE_KEY }}
+```
+
+### 8. Reusable Workflow (`reusable-macos.yml`)
+
+```yaml
+name: Release via Reusable Workflow
+
+on:
+  push:
+    tags: ["v*"]
+
+jobs:
+  macos-release:
+    uses: <owner>/macos-cross-action/.github/workflows/reusable-macos.yml@v1
+    with:
+      accept-apple-sdk-license: true
+      build-command: |
+        rustup target add aarch64-apple-darwin x86_64-apple-darwin
+        cargo build --release --target aarch64-apple-darwin
+        cargo build --release --target x86_64-apple-darwin
+      app-name: "MyApp"
+      bundle-id: "com.example.myapp"
+      version: "1.0.0"
+      arm64-binary: "target/aarch64-apple-darwin/release/myapp"
+      x64-binary: "target/x86_64-apple-darwin/release/myapp"
+      codesign-identity: "Developer ID Application"
+      notarize: true
+      app-store-connect-key-id: ${{ vars.ASC_KEY_ID }}
+      app-store-connect-issuer-id: ${{ vars.ASC_ISSUER_ID }}
+    secrets:
+      p12_base64: ${{ secrets.MACOS_P12_BASE64 }}
+      p12_password: ${{ secrets.MACOS_P12_PASSWORD }}
+      app_store_connect_private_key: ${{ secrets.ASC_PRIVATE_KEY }}
+```
+
+---
+
+## 2-Job KMP `iosArm64` `.framework` Handoff (`macos-cross-action` + `xcode-linux-arm-action`)
+
+Running Gradle/JVM Kotlin/Native compilation inside an ARM64 guest emulator is slow and hits missing `MAP_JIT` APRR hardware support on Linux Neoverse runners. Splitting the build into **two zero-Mac Linux jobs** solves this cleanly:
+
+1. **Job 1 (`ubuntu-24.04` `x86_64`)**: Uses `<owner>/macos-cross-action` (`actions/setup` + `actions/setup-kotlin-native` with `targets: "ios_arm64"`) to compile and link your KMP / Compose Multiplatform `iosArm64` `.framework` natively on Linux JVM at full speed.
+2. **Job 2 (`ubuntu-24.04-arm` `aarch64`)**: Downloads the `.framework` artifact and invokes `<owner>/xcode-linux-arm-action` to run headless `xcodebuild` on your iOS Xcode project inside `iDroid` and sign the final `.ipa` on Linux with `rcodesign`.
+
+```yaml
+name: KMP + Compose iOS IPA (Zero macOS Runners)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-kmp-framework:
+    name: Build iosArm64 Framework on Linux x86_64
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "21"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.3.1"
+
+      - uses: <owner>/macos-cross-action/actions/setup@v1
+        with:
+          accept-apple-sdk-license: "true"
+          sdk-archive-url: ${{ secrets.APPLE_SDKS_ARCHIVE_URL }}
+          sdk-archive-sha256: ${{ secrets.APPLE_SDKS_ARCHIVE_SHA256 }}
+
+      - uses: <owner>/macos-cross-action/actions/setup-kotlin-native@v1
+        with:
+          kotlin-version: "2.5.0"
+          compose-version: "1.13.0"
+          targets: "ios_arm64"
+
+      - name: Compile KMP iosArm64 release framework
+        run: |
+          gradle --init-script "$KMP_MACOS_INIT_GRADLE" --no-daemon :shared:linkReleaseFrameworkIosArm64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kmp-ios-framework
+          path: shared/build/bin/iosArm64/releaseFramework/shared.framework
+
+  package-ios-ipa:
+    name: Build & Sign iOS IPA on Linux ARM64
+    runs-on: ubuntu-24.04-arm
+    needs: build-kmp-framework
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: kmp-ios-framework
+          path: iosApp/Frameworks/shared.framework
+
+      - uses: <owner>/xcode-linux-arm-action@v1
+        with:
+          accept-apple-license: "true"
+          toolchain-mode: "url"
+          xcode-archive-url: ${{ secrets.XCODE_ARCHIVE_URL }}
+          xcode-archive-sha256: ${{ secrets.XCODE_ARCHIVE_SHA256 }}
+          command: |
+            xcodebuild -project iosApp/iosApp.xcodeproj \
+              -scheme iosApp \
+              -sdk iphoneos \
+              -configuration Release \
+              -derivedDataPath build/DerivedData \
+              -skipMacroValidation \
+              -skipPackagePluginValidation \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGN_IDENTITY="" \
+              build
+          app-path: "build/DerivedData/Build/Products/Release-iphoneos/iosApp.app"
+          ipa-output-path: "dist-ios/iosApp.ipa"
+          signer: "rcodesign"
+          p12-base64: ${{ secrets.IOS_P12_BASE64 }}
+          p12-password: ${{ secrets.IOS_P12_PASSWORD }}
+          mobileprovision-base64: ${{ secrets.IOS_MOBILEPROVISION_BASE64 }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-ipa
+          path: dist-ios/iosApp.ipa
+```
+
+---
+
+## License, Third-Party Attributions & Compliance
+
+- **Repository License**: Licensed under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for full notices.
+- **Third-Party Tools (Fetched / Built Dynamically on Runners)**:
+  - [`rcodesign` (`indygreg/apple-platform-rs`)](https://github.com/indygreg/apple-platform-rs) — Mozilla Public License 2.0 (MPL-2.0), downloaded at pinned release `apple-codesign/0.29.0` with SHA-256 verification.
+  - [`libdmg-hfsplus` (`fanquake/libdmg-hfsplus`)](https://github.com/fanquake/libdmg-hfsplus) — Built dynamically from pinned commit on the runner for UDIF `UDZO` `.dmg` creation.
+  - **LLVM / Clang / LLD 18** — Apache-2.0 with LLVM Exception, installed from Ubuntu 24.04 APT repositories.
+  - **JetBrains Kotlin Compiler Sources** — Apache-2.0; upstream `HostManager.kt`, `Apple.kt`, and `ClangArgs.kt` are fetched at pinned commits and compiled locally into a transient Gradle overlay repo at runtime.
+- **Apple Xcode and Apple SDKs Agreement Compliance**:
+  - Users are solely responsible for ensuring their usage complies with the [Apple Xcode and Apple SDKs Agreement](https://www.apple.com/legal/sla/docs/xcode.pdf) and applicable Apple Developer Program terms.
+  - This project does not host, mirror, or redistribute Apple software; every runner fetches SDK materials directly on demand only after explicit opt-in (`accept-apple-sdk-license: "true"`) and automatically scrubs them upon job completion.

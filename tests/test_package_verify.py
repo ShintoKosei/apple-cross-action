@@ -1,0 +1,345 @@
+"""Unit tests for src.verify_artifacts, src.icns_gen, and src.package_macos."""
+
+from __future__ import annotations
+
+import base64
+import io
+import os
+import plistlib
+import struct
+import sys
+from pathlib import Path
+
+import pytest
+from PIL import Image
+
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from src import icns_gen
+from src import package_macos as pkg
+from src import verify_artifacts as va
+
+
+def _build_synthetic_macho64(
+    *,
+    cputype: int = va.CPU_TYPE_ARM64,
+    platform: int | None = va.PLATFORM_MACOS,
+    include_codesign: bool = True,
+    magic: int = va.MH_MAGIC_64,
+) -> bytes:
+    """Build a minimal valid 64-bit Mach-O binary with LC_BUILD_VERSION and LC_CODE_SIGNATURE."""
+    cmds = bytearray()
+    ncmds = 0
+
+    if platform is not None:
+        # build_version_command: cmd (4), cmdsize (4), platform (4), minos (4), sdk (4), ntools (4)
+        minos = (13 << 16) | (0 << 8) | 0
+        sdk = (15 << 16) | (2 << 8) | 0
+        cmds.extend(struct.pack("<IIIIII", va.LC_BUILD_VERSION, 24, platform, minos, sdk, 0))
+        ncmds += 1
+
+    # Reserve payload space for synthetic code signature data after load commands.
+    cs_blob = b"\xfa\xde\x0c\xc0" + b"\x00" * 60
+    if include_codesign:
+        cs_offset = 32 + len(cmds) + 16
+        cmds.extend(struct.pack("<IIII", va.LC_CODE_SIGNATURE, 16, cs_offset, len(cs_blob)))
+        ncmds += 1
+
+    header = struct.pack(
+        "<IIIIIIII",
+        magic,
+        cputype,
+        0,         # cpusubtype
+        2,         # MH_EXECUTE
+        ncmds,
+        len(cmds),
+        0,         # flags
+        0,         # reserved
+    )
+    body = header + bytes(cmds) + (cs_blob if include_codesign else b"\x00" * 16)
+    return body
+
+
+def _build_synthetic_fat_macho(slices: list[tuple[int, bytes]]) -> bytes:
+    """Wrap multiple thin 64-bit Mach-O slices in a big-endian FAT_MAGIC universal binary."""
+    header_size = 8 + 20 * len(slices)
+    # Align slices to 16-byte boundaries for realism.
+    cur_off = (header_size + 15) & ~15
+    fat_entries = bytearray()
+    slice_blobs = bytearray(b"\x00" * (cur_off - header_size))
+
+    for cputype, blob in slices:
+        fat_entries.extend(struct.pack(">IIIII", cputype, 0, cur_off, len(blob), 4))
+        slice_blobs.extend(blob)
+        cur_off += len(blob)
+        pad = ((cur_off + 15) & ~15) - cur_off
+        if pad:
+            slice_blobs.extend(b"\x00" * pad)
+            cur_off += pad
+
+    return struct.pack(">II", va.FAT_MAGIC, len(slices)) + bytes(fat_entries) + bytes(slice_blobs)
+
+
+def _build_synthetic_dmg(
+    *,
+    signature: bytes = va.KOLY_SIGNATURE,
+    version: int = va.KOLY_VERSION,
+    header_size: int = va.KOLY_HEADER_SIZE,
+    data_bytes: bytes = b"SYNTHETIC_UDZO_DATA" * 32,
+    xml_bytes: bytes = b'<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>resource-fork</key><dict><key>blkx</key><array/></dict></dict></plist>\n',
+    override_data_len: int | None = None,
+    override_xml_len: int | None = None,
+) -> bytes:
+    """Build a valid (or intentionally corrupted) UDIF koly v4 .dmg byte image."""
+    data_offset = 0
+    data_length = len(data_bytes) if override_data_len is None else override_data_len
+    xml_offset = len(data_bytes)
+    xml_length = len(xml_bytes) if override_xml_len is None else override_xml_len
+
+    trailer = bytearray(512)
+    trailer[0:4] = signature
+    struct.pack_into(">III", trailer, 4, version, header_size, 1)
+    struct.pack_into(">QQQ", trailer, 16, 0, data_offset, data_length)
+    struct.pack_into(">QQ", trailer, 216, xml_offset, xml_length)
+    struct.pack_into(">Q", trailer, 492, 64)  # sector_count
+
+    return data_bytes + xml_bytes + bytes(trailer)
+
+
+def test_verify_macho_positive_thin_and_universal(tmp_path: Path):
+    arm_bin = tmp_path / "app-arm64"
+    x64_bin = tmp_path / "app-x64"
+    uni_bin = tmp_path / "app-universal"
+
+    arm_bytes = _build_synthetic_macho64(cputype=va.CPU_TYPE_ARM64)
+    x64_bytes = _build_synthetic_macho64(cputype=va.CPU_TYPE_X86_64)
+    uni_bytes = _build_synthetic_fat_macho(
+        [(va.CPU_TYPE_ARM64, arm_bytes), (va.CPU_TYPE_X86_64, x64_bytes)]
+    )
+
+    arm_bin.write_bytes(arm_bytes)
+    x64_bin.write_bytes(x64_bytes)
+    uni_bin.write_bytes(uni_bytes)
+
+    res_arm = va.verify_macho(arm_bin, expected_archs=["arm64"])
+    assert not res_arm.is_universal
+    assert res_arm.archs == ("arm64",)
+    assert res_arm.slices[0].build_platform == va.PLATFORM_MACOS
+    assert res_arm.slices[0].has_code_signature is True
+
+    res_x64 = va.verify_macho(x64_bin, expected_archs=["x86_64"])
+    assert res_x64.archs == ("x86_64",)
+
+    res_uni = va.verify_macho(uni_bin, expected_archs=["universal"])
+    assert res_uni.is_universal is True
+    assert set(res_uni.archs) == {"arm64", "x86_64"}
+
+
+def test_verify_macho_negative_controls(tmp_path: Path):
+    # 1. Missing LC_CODE_SIGNATURE must fail.
+    unsigned = tmp_path / "unsigned"
+    unsigned.write_bytes(_build_synthetic_macho64(include_codesign=False))
+    with pytest.raises(va.VerificationError, match="LC_CODE_SIGNATURE"):
+        va.verify_macho(unsigned)
+
+    # 2. Wrong LC_BUILD_VERSION platform (iOS=2 instead of macOS=1) must fail.
+    ios_bin = tmp_path / "ios-bin"
+    ios_bin.write_bytes(_build_synthetic_macho64(platform=va.PLATFORM_IOS))
+    with pytest.raises(va.VerificationError, match="platform mismatch"):
+        va.verify_macho(ios_bin)
+
+    # 3. Missing LC_BUILD_VERSION must fail.
+    no_bv = tmp_path / "no-bv"
+    no_bv.write_bytes(_build_synthetic_macho64(platform=None))
+    with pytest.raises(va.VerificationError, match="LC_BUILD_VERSION"):
+        va.verify_macho(no_bv)
+
+    # 4. Wrong CPU slice must fail.
+    x64_only = tmp_path / "x64-only"
+    x64_only.write_bytes(_build_synthetic_macho64(cputype=va.CPU_TYPE_X86_64))
+    with pytest.raises(va.VerificationError, match="CPU slice mismatch"):
+        va.verify_macho(x64_only, expected_archs=["arm64"])
+
+    # 5. Non-Mach-O magic (e.g. ELF) must fail.
+    elf = tmp_path / "elf-bin"
+    elf.write_bytes(b"\x7fELF" + b"\x00" * 64)
+    with pytest.raises(va.VerificationError, match="unrecognized Mach-O magic"):
+        va.verify_macho(elf)
+
+
+def test_verify_dmg_positive_and_negative_controls(tmp_path: Path):
+    good_dmg = tmp_path / "good.dmg"
+    good_dmg.write_bytes(_build_synthetic_dmg())
+    res = va.verify_dmg(good_dmg, max_size_bytes=1024 * 1024)
+    assert res.version == 4
+    assert res.header_size == 512
+    assert res.data_fork_length > 0
+    assert res.xml_length > 0
+
+    # CLI integration check (exit 0 on valid Mach-O + valid DMG).
+    arm_bin = tmp_path / "cli-arm64"
+    arm_bin.write_bytes(_build_synthetic_macho64(cputype=va.CPU_TYPE_ARM64))
+    assert va.main(["--macho", str(arm_bin), "--arch", "arm64", "--dmg", str(good_dmg)]) == 0
+
+    # Negative 1: bad koly magic.
+    bad_magic = tmp_path / "bad-magic.dmg"
+    bad_magic.write_bytes(_build_synthetic_dmg(signature=b"NOPE"))
+    with pytest.raises(va.VerificationError, match="trailer signature"):
+        va.verify_dmg(bad_magic)
+
+    # Negative 2: bad koly version.
+    bad_ver = tmp_path / "bad-ver.dmg"
+    bad_ver.write_bytes(_build_synthetic_dmg(version=3))
+    with pytest.raises(va.VerificationError, match="koly version"):
+        va.verify_dmg(bad_ver)
+
+    # Negative 3: bad header_size.
+    bad_hdr = tmp_path / "bad-hdr.dmg"
+    bad_hdr.write_bytes(_build_synthetic_dmg(header_size=256))
+    with pytest.raises(va.VerificationError, match="header_size"):
+        va.verify_dmg(bad_hdr)
+
+    # Negative 4: truncated file < 512 bytes.
+    tiny = tmp_path / "tiny.dmg"
+    tiny.write_bytes(b"koly" + b"\x00" * 100)
+    with pytest.raises(va.VerificationError, match="too small"):
+        va.verify_dmg(tiny)
+
+    # Negative 5: out-of-bounds XML fork length.
+    bad_xml_len = tmp_path / "bad-xml-len.dmg"
+    bad_xml_len.write_bytes(_build_synthetic_dmg(override_xml_len=999999))
+    with pytest.raises(va.VerificationError, match="XML fork"):
+        va.verify_dmg(bad_xml_len)
+
+    # Negative 6: size limit exceeded.
+    with pytest.raises(va.VerificationError, match="exceeds max allowed"):
+        va.verify_dmg(good_dmg, max_size_bytes=100)
+
+
+def test_png_1024_to_icns_conversion(tmp_path: Path):
+    src_png = tmp_path / "icon.png"
+    img = Image.new("RGBA", (1024, 1024), (24, 118, 210, 255))
+    img.save(src_png, format="PNG")
+
+    out_icns = tmp_path / "AppIcon.icns"
+    icns_gen.generate_icns(src_png, out_icns)
+
+    chunks = icns_gen.parse_icns_chunks(out_icns)
+    expected_dims = {
+        b"ic11": (32, 32),
+        b"ic12": (64, 64),
+        b"ic07": (128, 128),
+        b"ic13": (256, 256),
+        b"ic08": (256, 256),
+        b"ic14": (512, 512),
+        b"ic09": (512, 512),
+        b"ic10": (1024, 1024),
+    }
+    assert set(chunks.keys()) == set(expected_dims.keys())
+    for ostype, expected_size in expected_dims.items():
+        with Image.open(io.BytesIO(chunks[ostype])) as decoded:
+            assert decoded.format == "PNG"
+            assert decoded.size == expected_size
+
+
+def test_bottom_up_nested_app_signing_order(tmp_path: Path):
+    macho = _build_synthetic_macho64(cputype=va.CPU_TYPE_ARM64)
+    app = tmp_path / "SampleApp.app"
+
+    # Root app
+    (app / "Contents" / "MacOS").mkdir(parents=True)
+    (app / "Contents" / "Info.plist").write_bytes(
+        pkg.build_info_plist(app_name="SampleApp", bundle_id="com.example.sample", version="1.0.0")
+    )
+    (app / "Contents" / "MacOS" / "SampleApp").write_bytes(macho)
+
+    # Top-level standalone dylib
+    fw_dir = app / "Contents" / "Frameworks"
+    fw_dir.mkdir(parents=True)
+    standalone_dylib = fw_dir / "libsample.dylib"
+    standalone_dylib.write_bytes(macho)
+
+    # Nested framework with versioned binary + Info.plist
+    framework = fw_dir / "SampleFramework.framework"
+    fw_ver_a = framework / "Versions" / "A"
+    (fw_ver_a / "Resources").mkdir(parents=True)
+    fw_bin = fw_ver_a / "SampleFramework"
+    fw_bin.write_bytes(macho)
+    (fw_ver_a / "Resources" / "Info.plist").write_bytes(
+        pkg.build_info_plist(app_name="SampleFramework", bundle_id="com.example.fw", version="1.0.0")
+    )
+
+    # Nested helper .app containing an even deeper .dylib
+    helper_app = fw_dir / "SampleApp Helper.app"
+    (helper_app / "Contents" / "MacOS").mkdir(parents=True)
+    (helper_app / "Contents" / "Frameworks").mkdir(parents=True)
+    (helper_app / "Contents" / "Info.plist").write_bytes(
+        pkg.build_info_plist(app_name="SampleApp Helper", bundle_id="com.example.helper", version="1.0.0")
+    )
+    (helper_app / "Contents" / "MacOS" / "SampleApp Helper").write_bytes(macho)
+    helper_dylib = helper_app / "Contents" / "Frameworks" / "libhelper.dylib"
+    helper_dylib.write_bytes(macho)
+
+    targets = pkg.collect_sign_targets(app)
+    resolved = [t.resolve() for t in targets]
+
+    # Deepest nested dylib inside Helper.app MUST be signed before Helper.app.
+    assert resolved.index(helper_dylib.resolve()) < resolved.index(helper_app.resolve())
+    # Framework binary MUST be signed before the framework bundle wrapper.
+    assert resolved.index(fw_bin.resolve()) < resolved.index(framework.resolve())
+    # Standalone dylib and nested bundles MUST ALL precede the outer .app.
+    assert resolved.index(standalone_dylib.resolve()) < resolved.index(app.resolve())
+    assert resolved.index(framework.resolve()) < resolved.index(app.resolve())
+    assert resolved.index(helper_app.resolve()) < resolved.index(app.resolve())
+    # Outer .app MUST ALWAYS be last!
+    assert resolved[-1] == app.resolve()
+
+    # verify_app_bundle should also find and verify all 5 Mach-O binaries inside the tree.
+    verified = va.verify_app_bundle(app)
+    assert len(verified) == 5
+
+
+def test_assemble_native_app_bundle_and_secret_scrub_registration(tmp_path: Path, monkeypatch):
+    manifest = tmp_path / ".scrub-manifest"
+    monkeypatch.setenv("MACOS_CROSS_SCRUB_MANIFEST", str(manifest))
+
+    binary = tmp_path / "demo"
+    binary.write_bytes(_build_synthetic_macho64(cputype=va.CPU_TYPE_ARM64))
+    icon_png = tmp_path / "icon.png"
+    Image.new("RGBA", (1024, 1024), (10, 200, 120, 255)).save(icon_png, format="PNG")
+
+    app_bundle = tmp_path / "out" / "DemoApp.app"
+    pkg.assemble_native_app_bundle(
+        binary_path=binary,
+        app_bundle=app_bundle,
+        app_name="DemoApp",
+        bundle_id="com.example.demo",
+        version="2.3.4",
+        min_macos_version="13.0",
+        icon_path=str(icon_png),
+    )
+
+    assert (app_bundle / "Contents" / "PkgInfo").read_bytes() == b"APPL????"
+    assert (app_bundle / "Contents" / "Resources" / "AppIcon.icns").is_file()
+    info = plistlib.loads((app_bundle / "Contents" / "Info.plist").read_bytes())
+    assert info["CFBundleIdentifier"] == "com.example.demo"
+    assert info["CFBundleVersion"] == "2.3.4"
+    assert info["CFBundleIconFile"] == "AppIcon"
+    assert info["LSMinimumSystemVersion"] == "13.0"
+
+    # Verify temporary .p12 and password files are registered in scrub manifest.
+    secrets_dir = tmp_path / "secrets"
+    cfg = pkg.SigningConfig(
+        identity="Developer ID Application",
+        p12_base64=base64.b64encode(b"FAKE-P12-BYTES").decode("ascii"),
+        p12_password="test-password",
+    )
+    p12_path, pw_path = pkg._prepare_signing_credentials(cfg, secrets_dir)
+    assert p12_path is not None and p12_path.is_file()
+    assert pw_path is not None and pw_path.is_file()
+
+    scrub_lines = [line.strip() for line in manifest.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert os.path.abspath(str(p12_path)) in scrub_lines
+    assert os.path.abspath(str(pw_path)) in scrub_lines

@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+.pytest_cache/
+*.pyc
+*.pyo
+*.p12
+*.p8
+*.mobileprovision
+*.sdk/
+*.pkg
+*.dmg
+dist-macos/
+.macos-cross-*
+.DS_Store

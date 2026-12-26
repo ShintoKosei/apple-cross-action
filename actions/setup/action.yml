@@ -1,0 +1,60 @@
+name: "Setup macOS Cross-Compilation Toolchain"
+description: "Stage Apple macOS SDK (zero redistribution), LLVM 18 wrappers, CMake toolchains, Rust/Go/SwiftPM cross env, rcodesign, and libdmg-hfsplus on Linux."
+author: "macos-cross-action Contributors"
+
+inputs:
+  accept-apple-sdk-license:
+    description: "Must be set to 'true' to accept the Apple Xcode and Apple SDKs Agreement (https://www.apple.com/legal/sla/docs/xcode.pdf) before downloading Apple CLT SDK components."
+    required: false
+    default: "false"
+  sdk-archive-url:
+    description: "Optional URL to a user-provided macOS SDK archive (.tar.gz, .tar.xz, or .tar.zst) instead of fetching from Apple Software Update."
+    required: false
+    default: ""
+  sdk-archive-sha256:
+    description: "Optional expected SHA-256 hex digest for sdk-archive-url."
+    required: false
+    default: ""
+  local-sdk-path:
+    description: "Optional path to a pre-staged local MacOSX*.sdk directory on the runner."
+    required: false
+    default: ""
+  sdk-major-version:
+    description: "Optional major SDK/Xcode version filter when selecting from Apple Software Update catalog."
+    required: false
+    default: ""
+  deployment-target:
+    description: "MACOSX_DEPLOYMENT_TARGET version (e.g. '13.0')."
+    required: false
+    default: "13.0"
+  install-swift:
+    description: "Set to 'true' to install a matching swift.org Ubuntu 24.04 toolchain and generate a macOS Swift SDK bundle."
+    required: false
+    default: "false"
+  swift-version:
+    description: "Optional explicit Swift toolchain version (e.g. '6.0.3'); auto-inferred from SDK .swiftinterface if omitted."
+    required: false
+    default: ""
+  work-dir:
+    description: "Optional working directory for staged SDK and wrappers (scrubbed automatically in post step)."
+    required: false
+    default: ""
+
+outputs:
+  sdk-path:
+    description: "Path to the staged MacOSX.sdk directory."
+  clang-rt-path:
+    description: "Path to the staged libclang_rt.osx.a runtime archive."
+  cmake-toolchain-arm64:
+    description: "Path to the generated macOS arm64 CMake toolchain file."
+  cmake-toolchain-x64:
+    description: "Path to the generated macOS x86_64 CMake toolchain file."
+  rcodesign-path:
+    description: "Path to the verified rcodesign binary."
+  dmg-path:
+    description: "Path to the built libdmg-hfsplus dmg binary."
+
+runs:
+  using: "node24"
+  main: "../../dist/setup-main.mjs"
+  post: "../../dist/post.mjs"

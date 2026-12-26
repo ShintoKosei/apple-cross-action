@@ -1,0 +1,213 @@
+name: "macOS Cross-Compilation & Packaging Action"
+description: "Cross-compile, sign, notarize, and package macOS apps (.app/.dmg) on Linux runners with zero redistributed Apple binaries."
+author: "macos-cross-action Contributors"
+
+branding:
+  icon: "package"
+  color: "gray-dark"
+
+inputs:
+  # --- Setup inputs ---
+  accept-apple-sdk-license:
+    description: "Must be set to 'true' to accept the Apple Xcode and Apple SDKs Agreement (https://www.apple.com/legal/sla/docs/xcode.pdf) before downloading Apple CLT SDK components."
+    required: false
+    default: "false"
+  sdk-archive-url:
+    description: "Optional URL to a user-provided macOS SDK archive (.tar.gz, .tar.xz, or .tar.zst) instead of fetching from Apple Software Update."
+    required: false
+    default: ""
+  sdk-archive-sha256:
+    description: "Optional expected SHA-256 hex digest for sdk-archive-url."
+    required: false
+    default: ""
+  local-sdk-path:
+    description: "Optional path to a pre-staged local MacOSX*.sdk directory on the runner."
+    required: false
+    default: ""
+  sdk-major-version:
+    description: "Optional major SDK/Xcode version filter when selecting from Apple Software Update catalog."
+    required: false
+    default: ""
+  deployment-target:
+    description: "MACOSX_DEPLOYMENT_TARGET version (e.g. '13.0')."
+    required: false
+    default: "13.0"
+  install-swift:
+    description: "Set to 'true' to install a matching swift.org Ubuntu 24.04 toolchain and generate a macOS Swift SDK bundle."
+    required: false
+    default: "false"
+  swift-version:
+    description: "Optional explicit Swift toolchain version (e.g. '6.0.3'); auto-inferred from SDK .swiftinterface if omitted."
+    required: false
+    default: ""
+  work-dir:
+    description: "Optional working directory for staged SDK and wrappers (scrubbed automatically in post step)."
+    required: false
+    default: ""
+
+  # --- Optional build command ---
+  build-command:
+    description: "Optional shell command to execute after toolchain setup and before packaging."
+    required: false
+    default: ""
+
+  # --- Optional package inputs (triggered when app-name + binary/bundle/jars are supplied) ---
+  app-name:
+    description: "Application display name (triggers packaging when combined with arm64-binary, x64-binary, app-bundle, or jvm-jars-dir)."
+    required: false
+    default: ""
+  bundle-id:
+    description: "macOS CFBundleIdentifier (e.g. 'com.example.myapp')."
+    required: false
+    default: ""
+  version:
+    description: "Bundle version (CFBundleVersion)."
+    required: false
+    default: "1.0.0"
+  short-version:
+    description: "Marketing version (CFBundleShortVersionString); defaults to version if empty."
+    required: false
+    default: ""
+  min-macos-version:
+    description: "LSMinimumSystemVersion in Info.plist."
+    required: false
+    default: "13.0"
+  arm64-binary:
+    description: "Path to compiled arm64 Mach-O executable."
+    required: false
+    default: ""
+  x64-binary:
+    description: "Path to compiled x86_64 Mach-O executable."
+    required: false
+    default: ""
+  universal:
+    description: "Set to 'true' to merge arm64-binary and x64-binary into a Universal fat binary via llvm-lipo-18."
+    required: false
+    default: "false"
+  app-bundle:
+    description: "Path to an existing pre-built .app bundle (e.g. from electron-builder --mac --dir) to strip, sign, notarize, and pack."
+    required: false
+    default: ""
+  jvm-jars-dir:
+    description: "Directory containing application JARs for JVM jlink packaging mode."
+    required: false
+    default: ""
+  main-class:
+    description: "Main Java class for JVM jlink mode."
+    required: false
+    default: ""
+  main-jar:
+    description: "Primary executable JAR filename inside jvm-jars-dir for JVM jlink mode."
+    required: false
+    default: ""
+  jdk-version:
+    description: "Temurin macOS JDK major version for JVM jlink mode."
+    required: false
+    default: "21"
+  jdk-modules:
+    description: "Comma-separated jlink module list for JVM mode."
+    required: false
+    default: "java.base,java.desktop,java.logging,jdk.unsupported"
+  jvm-options:
+    description: "Optional extra JVM flags passed by the native Mach-O launcher."
+    required: false
+    default: ""
+  jvm-arch:
+    description: "Target architecture for JVM jlink mode ('arm64', 'x64', or 'both')."
+    required: false
+    default: "arm64"
+  icon-path:
+    description: "Path to an .icns file or 1024x1024 .png image (auto-converted to multi-size .icns)."
+    required: false
+    default: ""
+  info-plist-path:
+    description: "Optional custom Info.plist template path."
+    required: false
+    default: ""
+  resources-dir:
+    description: "Optional directory of extra resources to copy into Contents/Resources/."
+    required: false
+    default: ""
+  frameworks-dir:
+    description: "Optional directory of extra frameworks/dylibs to copy into Contents/Frameworks/."
+    required: false
+    default: ""
+  strip-symbols:
+    description: "Strip local symbols with llvm-strip-18 -x before signing."
+    required: false
+    default: "true"
+  codesign-identity:
+    description: "Signing mode: 'adhoc' (default) or Developer ID certificate identity."
+    required: false
+    default: "adhoc"
+  p12-file:
+    description: "Path to a PKCS#12 (.p12) Developer ID signing certificate file."
+    required: false
+    default: ""
+  p12-base64:
+    description: "Base64-encoded PKCS#12 (.p12) Developer ID signing certificate."
+    required: false
+    default: ""
+  p12-password:
+    description: "Password for the PKCS#12 certificate."
+    required: false
+    default: ""
+  entitlements-path:
+    description: "Optional entitlements plist path for code signing."
+    required: false
+    default: ""
+  notarize:
+    description: "Set to 'true' to submit signed artifacts for Apple notarization and staple via rcodesign."
+    required: false
+    default: "false"
+  app-store-connect-key-id:
+    description: "App Store Connect API Key ID for notarization."
+    required: false
+    default: ""
+  app-store-connect-issuer-id:
+    description: "App Store Connect API Issuer ID for notarization."
+    required: false
+    default: ""
+  app-store-connect-private-key:
+    description: "App Store Connect API private key (.p8 PEM or base64) for notarization."
+    required: false
+    default: ""
+  output-dir:
+    description: "Output directory for packaged .app and .dmg artifacts."
+    required: false
+    default: "dist-macos"
+  build-dmg:
+    description: "Set to 'true' to generate compressed UDIF UDZO .dmg disk images."
+    required: false
+    default: "true"
+
+outputs:
+  sdk-path:
+    description: "Path to the staged MacOSX.sdk directory."
+  clang-rt-path:
+    description: "Path to the staged libclang_rt.osx.a runtime archive."
+  cmake-toolchain-arm64:
+    description: "Path to the generated macOS arm64 CMake toolchain file."
+  cmake-toolchain-x64:
+    description: "Path to the generated macOS x86_64 CMake toolchain file."
+  rcodesign-path:
+    description: "Path to the verified rcodesign binary."
+  dmg-path:
+    description: "Path to the built libdmg-hfsplus dmg binary."
+  app-path:
+    description: "Primary generated .app bundle path (when packaging ran)."
+  app-paths:
+    description: "Comma-separated list of generated .app bundle paths."
+  dmg-paths:
+    description: "Comma-separated list of generated .dmg paths."
+  dmg-arm64-path:
+    description: "Path to the generated arm64 thin .dmg (if produced)."
+  dmg-x64-path:
+    description: "Path to the generated x86_64 thin .dmg (if produced)."
+  dmg-universal-path:
+    description: "Path to the generated Universal .dmg (if produced)."
+
+runs:
+  using: "node24"
+  main: "dist/main.mjs"
+  post: "dist/post.mjs"
