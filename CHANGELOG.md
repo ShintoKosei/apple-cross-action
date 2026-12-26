@@ -2,6 +2,26 @@
 
 All notable changes to `macos-cross-action` are documented in this file.
 
+## [v1.0.1]
+
+### English
+
+#### Fixed
+- **Standalone `--init-script "$KMP_MACOS_INIT_GRADLE"` Visibility on Gradle 8 & Gradle 9**: Injected default cross-compilation properties (`kotlin.native.home`, `kotlin.disableSwiftPMImport`, `kotlin.native.cacheKind`, `kotlin.native.binary.enableDebugTransparentStepping`) via `putIfAbsent` into `settings.gradle.startParameter.projectProperties` inside a top-level `gradle.beforeSettings` block in the generated `kmp-macos-init.gradle`, ensuring full Gradle 8/9 `providers.gradleProperty(...)` visibility even when callers invoke Gradle with `--init-script "$KMP_MACOS_INIT_GRADLE"` alone and no extra `-P` flags, while retaining `gradle.beforeProject` `extraProperties` as a compatibility fallback.
+
+#### Improved
+- **CI Fixture Verification**: Removed pre-hardcoded injected keys from `tests/fixtures/kmp-compose-app/gradle.properties` so Smoke Lane 4 end-to-end validates pure `--init-script` zero-`-P` passthrough on Gradle `9.9.4` + Kotlin `2.5.0` + Compose Multiplatform `1.13.0`.
+- **Documentation & Examples**: Synchronized `README.md` and `README.zh-CN.md` and added [`examples/kmp-compose-macos.yml`](examples/kmp-compose-macos.yml) recommending `./gradlew $KMP_MACOS_GRADLE_ARGS --no-daemon :linkReleaseExecutableMacosArm64` while documenting standalone `--init-script "$KMP_MACOS_INIT_GRADLE"` equivalence in `v1.0.1+`.
+
+### 简体中文
+
+#### 修复
+- **Gradle 8/9 单独传 `--init-script "$KMP_MACOS_INIT_GRADLE"` 属性可见性**：在生成的 `kmp-macos-init.gradle` 顶层新增 `gradle.beforeSettings` 钩子，通过 `putIfAbsent` 将默认交叉编译属性（`kotlin.native.home`、`kotlin.disableSwiftPMImport`、`kotlin.native.cacheKind`、`kotlin.native.binary.enableDebugTransparentStepping`）注入 `settings.gradle.startParameter.projectProperties`，确保仅传 `--init-script "$KMP_MACOS_INIT_GRADLE"`（无额外 `-P` 参数）时也能被 Gradle 8/9 的 `providers.gradleProperty(...)` 正常读取，同时保留 `gradle.beforeProject` 的 `extraProperties` 兼容兜底。
+
+#### 改进
+- **CI 端到端防遮蔽加固**：移除了 `tests/fixtures/kmp-compose-app/gradle.properties` 中预硬编码的注入键，使 Smoke Lane 4 在 Gradle `9.9.4` + Kotlin `2.5.0` + Compose Multiplatform `1.13.0` 上真实检验零 `-P` 纯 `--init-script` 透传链路。
+- **文档与工作流示例**：同步更新 `README.md`、`README.zh-CN.md` 并新增 [`examples/kmp-compose-macos.yml`](examples/kmp-compose-macos.yml)，推荐使用 `./gradlew $KMP_MACOS_GRADLE_ARGS --no-daemon :linkReleaseExecutableMacosArm64`，并说明 `v1.0.1+` 下单独传递 `--init-script "$KMP_MACOS_INIT_GRADLE"` 完全等效。
+
 ## [v1.0.0]
 
 ### English

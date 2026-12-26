@@ -87,7 +87,9 @@ jobs:
 
 <details><summary><b>Kotlin/Native &amp; Compose Multiplatform (Kotlin 2.5.0 + CMP 1.13.0 + Gradle 9.9.4)</b></summary>
 
-Requires `ubuntu-24.04` (`x86_64`). JetBrains removed `macosX64` in Kotlin `2.5.0` and CMP `1.11.0` (guard fails fast; pin Kotlin `<= 2.4.21` for legacy Intel macOS). Full 2-job KMP iOS `.framework` -> `.ipa` relay: [`xcode-linux-arm-action/examples/kmp-compose-ios-relay.yml`](https://github.com/ShintoKosei/xcode-linux-arm-action/blob/main/examples/kmp-compose-ios-relay.yml). Real-OS test relay: [`examples/build-and-test-on-idroid.yml`](examples/build-and-test-on-idroid.yml).
+Requires `ubuntu-24.04` (`x86_64`). JetBrains removed `macosX64` in Kotlin `2.5.0` and CMP `1.11.0` (guard fails fast; pin Kotlin `<= 2.4.21` for legacy Intel macOS). Ready-to-use workflow: [`examples/kmp-compose-macos.yml`](examples/kmp-compose-macos.yml). Full 2-job KMP iOS `.framework` -> `.ipa` relay: [`xcode-linux-arm-action/examples/kmp-compose-ios-relay.yml`](https://github.com/ShintoKosei/xcode-linux-arm-action/blob/main/examples/kmp-compose-ios-relay.yml). Real-OS test relay: [`examples/build-and-test-on-idroid.yml`](examples/build-and-test-on-idroid.yml).
+
+> In `v1.0.1+`, passing `--init-script "$KMP_MACOS_INIT_GRADLE"` standalone without extra `-P` flags is equally supported: the generated init script injects default cross-compilation properties into `settings.gradle.startParameter.projectProperties` inside `gradle.beforeSettings` for Gradle 8/9 `providers.gradleProperty(...)` visibility.
 
 ```yaml
 - uses: actions/checkout@v7
@@ -102,7 +104,8 @@ Requires `ubuntu-24.04` (`x86_64`). JetBrains removed `macosX64` in Kotlin `2.5.
     kotlin-version: "2.5.0"
     compose-version: "1.13.0"
     targets: "macos_arm64"
-- run: gradle --init-script "$KMP_MACOS_INIT_GRADLE" --no-daemon :linkReleaseExecutableMacosArm64
+# Standalone `--init-script "$KMP_MACOS_INIT_GRADLE"` (without extra -P flags) is equally supported in v1.0.1+.
+- run: ./gradlew $KMP_MACOS_GRADLE_ARGS --no-daemon :linkReleaseExecutableMacosArm64
 - uses: ShintoKosei/macos-cross-action/actions/package@v1
   with:
     app-name: MyComposeApp

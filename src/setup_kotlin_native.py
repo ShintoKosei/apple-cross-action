@@ -1316,8 +1316,15 @@ def generate_gradle_init_script(
     Adds the overlay repository to `settings.pluginManagement.repositories` and
     `settings.dependencyResolutionManagement.repositories` without creating
     project-level repositories when a project delegates repository resolution to
-    settings (avoiding Gradle's PREFER_PROJECT override). Also wires
-    `kotlin.native.home` to the pre-merged Kotlin/Native distribution when provided.
+    settings (avoiding Gradle's PREFER_PROJECT override).
+
+    Also injects default Linux->Apple cross-compilation properties (`kotlin.native.home`,
+    `kotlin.disableSwiftPMImport`, `kotlin.native.cacheKind`, and
+    `kotlin.native.binary.enableDebugTransparentStepping`) via `gradle.beforeSettings`
+    into `settings.gradle.startParameter.projectProperties` using `putIfAbsent(...)` so
+    Gradle 8 and Gradle 9 `providers.gradleProperty(...)` sees them even when Gradle is
+    invoked solely with `--init-script "$KMP_MACOS_INIT_GRADLE"` without extra `-P` flags,
+    while keeping `gradle.beforeProject` `extraProperties` underneath as compatibility fallback.
     """
     escaped_repo = overlay_repo.resolve().as_posix().replace('"', '\\"')
     escaped_ver = kotlin_version.strip().replace('"', '\\"')
@@ -1327,9 +1334,40 @@ def generate_gradle_init_script(
         else ""
     )
 
+    konan_home_decl = (
+        f'def premergedKonanHome = "{escaped_konan}"\n'
+        if escaped_konan
+        else ""
+    )
+
+    before_settings_lines: list[str] = [
+        "    def startProps = settings.gradle.startParameter.projectProperties",
+    ]
+    if escaped_konan:
+        before_settings_lines.append(
+            '    startProps.putIfAbsent("kotlin.native.home", premergedKonanHome)'
+        )
+    before_settings_lines.append(
+        '    startProps.putIfAbsent("kotlin.disableSwiftPMImport", "true")'
+    )
+    before_settings_lines.append(
+        '    startProps.putIfAbsent("kotlin.native.cacheKind", "none")'
+    )
+    before_settings_lines.append(
+        '    startProps.putIfAbsent("kotlin.native.binary.enableDebugTransparentStepping", "false")'
+    )
+
+    before_settings_block = (
+        "// Inject default cross-compilation properties before Settings evaluation so\n"
+        "// Gradle 8 and Gradle 9 providers.gradleProperty(...) sees them when invoked\n"
+        '// solely with --init-script "$KMP_MACOS_INIT_GRADLE" (explicit -P flags win).\n'
+        "gradle.beforeSettings { settings ->\n"
+        + "\n".join(before_settings_lines)
+        + "\n}\n\n"
+    )
+
     before_project_lines: list[str] = []
     if escaped_konan:
-        before_project_lines.append(f'    def premergedKonanHome = "{escaped_konan}"')
         before_project_lines.append('    if (!proj.hasProperty("kotlin.native.home")) {')
         before_project_lines.append(
             '        proj.extensions.extraProperties.set("kotlin.native.home", premergedKonanHome)'
@@ -1369,7 +1407,9 @@ def generate_gradle_init_script(
         "// or triggering PREFER_PROJECT over settings.dependencyResolutionManagement.\n"
         f'def overlayRepoUri = new File("{escaped_repo}").toURI()\n'
         f'def kotlinOverlayVersion = "{escaped_ver}"\n'
-        "\n"
+        + konan_home_decl
+        + "\n"
+        + before_settings_block
         + before_project_block
         + "def configureOverlayRepo = { repositories ->\n"
         "    def repo = repositories.maven {\n"

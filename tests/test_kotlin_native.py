@@ -340,14 +340,55 @@ def test_gradle_init_script_uses_add_first_and_include_version(tmp_path: Path):
     assert 'kotlinOverlayVersion = "2.5.0"' in text
     # Must NOT unconditionally mutate proj.repositories (preserves settings.dependencyResolutionManagement in PREFER_PROJECT mode).
     assert "if (!proj.repositories.isEmpty())" in text
-    # Must wire kotlin.native.home & kotlin.disableSwiftPMImport via beforeProject extraProperties
-    # (priority #1 in KGP PropertiesBuildService, zero Gradle 9 warnings, prevents SwiftPM ldDump failure on Linux).
+    # Must inject defaults into settings.gradle.startParameter.projectProperties via putIfAbsent
+    # in gradle.beforeSettings BEFORE gradle.beforeProject so Gradle 8/9 providers.gradleProperty(...)
+    # sees them when invoked solely with --init-script (without calling deprecated setProjectProperties).
+    before_settings_idx = text.index("gradle.beforeSettings { settings ->")
+    before_project_idx = text.index("gradle.beforeProject { proj ->")
+    assert before_settings_idx < before_project_idx
+    assert "settings.gradle.startParameter.projectProperties" in text
+    assert 'startProps.putIfAbsent("kotlin.native.home", premergedKonanHome)' in text
+    assert 'startProps.putIfAbsent("kotlin.disableSwiftPMImport", "true")' in text
+    assert 'startProps.putIfAbsent("kotlin.native.cacheKind", "none")' in text
+    assert 'startProps.putIfAbsent("kotlin.native.binary.enableDebugTransparentStepping", "false")' in text
+    # Must keep beforeProject extraProperties fallback underneath as dual-layer compatibility insurance.
     assert 'proj.extensions.extraProperties.set("kotlin.native.home", premergedKonanHome)' in text
     assert 'proj.extensions.extraProperties.set("kotlin.disableSwiftPMImport", "true")' in text
     assert 'proj.extensions.extraProperties.set("kotlin.native.cacheKind", "none")' in text
     assert 'proj.extensions.extraProperties.set("kotlin.native.binary.enableDebugTransparentStepping", "false")' in text
     assert "setProjectProperties" not in text
     assert konan_dist.resolve().as_posix() in text
+
+    # When konan_dist_dir=None, kotlin.native.home & premergedKonanHome must be omitted cleanly.
+    init_no_konan = tmp_path / "kmp-macos-init-no-konan.gradle"
+    skn.generate_gradle_init_script(
+        overlay_repo, "2.5.0", init_no_konan, konan_dist_dir=None
+    )
+    text_no_konan = init_no_konan.read_text(encoding="utf-8")
+    assert "premergedKonanHome" not in text_no_konan
+    assert '"kotlin.native.home"' not in text_no_konan
+    assert 'startProps.putIfAbsent("kotlin.disableSwiftPMImport", "true")' in text_no_konan
+    assert 'startProps.putIfAbsent("kotlin.native.cacheKind", "none")' in text_no_konan
+    assert 'startProps.putIfAbsent("kotlin.native.binary.enableDebugTransparentStepping", "false")' in text_no_konan
+
+    # Prevent CI Smoke Lane 4 masking: fixture gradle.properties must NOT hardcode the 4 injected keys.
+    fixture_props_path = (
+        Path(__file__).resolve().parent / "fixtures" / "kmp-compose-app" / "gradle.properties"
+    )
+    fixture_props_keys = {
+        line.split("=", 1)[0].strip()
+        for line in fixture_props_path.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#") and "=" in line
+    }
+    for injected_key in (
+        "kotlin.native.home",
+        "kotlin.disableSwiftPMImport",
+        "kotlin.native.cacheKind",
+        "kotlin.native.binary.enableDebugTransparentStepping",
+    ):
+        assert injected_key not in fixture_props_keys, (
+            f"Fixture gradle.properties must not mask init-script injection of {injected_key}"
+        )
 
 
 def test_selective_apple_platform_libs_extraction(tmp_path: Path):

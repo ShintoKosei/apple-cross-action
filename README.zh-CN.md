@@ -87,7 +87,9 @@ jobs:
 
 <details><summary><b>Kotlin/Native 与 Compose Multiplatform（Kotlin 2.5.0 + CMP 1.13.0 + Gradle 9.9.4）</b></summary>
 
-需运行在 `ubuntu-24.04`（`x86_64`）。Kotlin `2.5.0` 与 CMP `1.11.0+` 已移除 `macosX64`（请求时会立即报错提示；如需旧版 Intel macOS 请锁定 Kotlin `<= 2.4.21`）。完整双 Job KMP iOS `.framework` -> `.ipa` 接力见 [`xcode-linux-arm-action/examples/kmp-compose-ios-relay.yml`](https://github.com/ShintoKosei/xcode-linux-arm-action/blob/main/examples/kmp-compose-ios-relay.yml)，编译并送第二仓真系统无头单测见 [`examples/build-and-test-on-idroid.yml`](examples/build-and-test-on-idroid.yml)。
+需运行在 `ubuntu-24.04`（`x86_64`）。Kotlin `2.5.0` 与 CMP `1.11.0+` 已移除 `macosX64`（请求时会立即报错提示；如需旧版 Intel macOS 请锁定 Kotlin `<= 2.4.21`）。开箱即用 macOS 工作流见 [`examples/kmp-compose-macos.yml`](examples/kmp-compose-macos.yml)，完整双 Job KMP iOS `.framework` -> `.ipa` 接力见 [`xcode-linux-arm-action/examples/kmp-compose-ios-relay.yml`](https://github.com/ShintoKosei/xcode-linux-arm-action/blob/main/examples/kmp-compose-ios-relay.yml)，编译并送第二仓真系统无头单测见 [`examples/build-and-test-on-idroid.yml`](examples/build-and-test-on-idroid.yml)。
+
+> 自 `v1.0.1+` 起，仅传 `--init-script "$KMP_MACOS_INIT_GRADLE"`（无需额外 `-P` 参数）同样完全等效：初始化脚本会在 `gradle.beforeSettings` 中将默认交叉编译属性注入 `settings.gradle.startParameter.projectProperties`，完整兼容 Gradle 8/9 的 `providers.gradleProperty(...)` 读取。
 
 ```yaml
 - uses: actions/checkout@v7
@@ -102,7 +104,8 @@ jobs:
     kotlin-version: "2.5.0"
     compose-version: "1.13.0"
     targets: "macos_arm64"
-- run: gradle --init-script "$KMP_MACOS_INIT_GRADLE" --no-daemon :linkReleaseExecutableMacosArm64
+# v1.0.1+ 中直接单独传 `--init-script "$KMP_MACOS_INIT_GRADLE"`（无需额外 -P）同样完全支持。
+- run: ./gradlew $KMP_MACOS_GRADLE_ARGS --no-daemon :linkReleaseExecutableMacosArm64
 - uses: ShintoKosei/macos-cross-action/actions/package@v1
   with:
     app-name: MyComposeApp

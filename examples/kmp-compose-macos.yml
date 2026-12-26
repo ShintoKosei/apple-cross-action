@@ -1,0 +1,63 @@
+name: Build & Package Native macOS Compose Multiplatform App on Linux
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-macos-compose:
+    name: Build Zero-JVM Native macOS arm64 Compose App on ubuntu-24.04
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup JDK 21 (Temurin)
+        uses: actions/setup-java@v6
+        with:
+          distribution: "temurin"
+          java-version: "21"
+
+      - name: Setup Gradle 9.9.4
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: "9.9.4"
+
+      - name: Setup macOS cross-compilation toolchain
+        uses: ShintoKosei/macos-cross-action/actions/setup@v1
+        with:
+          accept-apple-sdk-license: "true"
+
+      - name: Unlock Kotlin/Native macos_arm64 compilation on Linux x86_64
+        uses: ShintoKosei/macos-cross-action/actions/setup-kotlin-native@v1
+        with:
+          kotlin-version: "2.5.0"
+          compose-version: "1.13.0"
+          targets: "macos_arm64"
+
+      - name: Link native macOS arm64 Compose Multiplatform release executable
+        run: |
+          # Standalone `--init-script "$KMP_MACOS_INIT_GRADLE"` (without extra -P flags)
+          # is equally supported in v1.0.1+ via beforeSettings startParameter.projectProperties injection.
+          ./gradlew $KMP_MACOS_GRADLE_ARGS --no-daemon :linkReleaseExecutableMacosArm64
+
+      - name: Strip, sign, and package macOS .app and UDIF .dmg
+        id: pkg
+        uses: ShintoKosei/macos-cross-action/actions/package@v1
+        with:
+          app-name: "MyComposeApp"
+          bundle-id: "com.example.composeapp"
+          version: "1.0.0"
+          arm64-binary: "build/bin/macosArm64/releaseExecutable/MyComposeApp.kexe"
+          strip-symbols: "true"
+          codesign-identity: "adhoc"
+          output-dir: "dist-macos"
+
+      - name: Upload macOS arm64 DMG artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: macos-compose-arm64-dmg
+          path: ${{ steps.pkg.outputs.dmg-arm64-path }}
+          if-no-files-found: error
