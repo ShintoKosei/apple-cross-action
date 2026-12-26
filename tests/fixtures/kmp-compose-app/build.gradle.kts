@@ -20,7 +20,8 @@ kotlin {
     }
 
     sourceSets {
-        val macosMain by getting {
+        val macosArm64Main by getting {
+            kotlin.srcDir("src/macosMain/kotlin")
             dependencies {
                 implementation("org.jetbrains.compose.runtime:runtime:$composeVersion")
                 implementation("org.jetbrains.compose.foundation:foundation:$composeVersion")

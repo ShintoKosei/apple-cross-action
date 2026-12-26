@@ -9,7 +9,7 @@ target_compile_options(SmokeObjCApp PRIVATE
 )
 
 target_link_options(SmokeObjCApp PRIVATE
-    "-framework" "AppKit"
-    "-framework" "Foundation"
-    "-framework" "Metal"
+    "SHELL:-framework AppKit"
+    "SHELL:-framework Foundation"
+    "SHELL:-framework Metal"
 )

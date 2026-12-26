@@ -425,3 +425,49 @@ def test_drvfs_dmg_out_stages_intermediate_work_on_native_ext4(tmp_path: Path, m
     assert va.verify_dmg(final_dmg_out).version == 4
     # Ephemeral ext4 staging directory must be cleaned up afterwards.
     assert not recorded["dmg_work_dir"].exists()
+
+
+def test_create_dmg_invokes_libdmg_two_arg_cli(tmp_path: Path, monkeypatch):
+    app = tmp_path / "Sample.app"
+    (app / "Contents" / "MacOS").mkdir(parents=True)
+    (app / "Contents" / "MacOS" / "Sample").write_bytes(
+        _build_synthetic_macho64(cputype=va.CPU_TYPE_ARM64)
+    )
+    out_dmg = tmp_path / "Sample-macos-arm64.dmg"
+    work = tmp_path / "work"
+    work.mkdir()
+
+    invoked: list[list[str]] = []
+
+    def _fake_find_tool(candidates, env_var=""):
+        if "genisoimage" in candidates:
+            return "/usr/bin/genisoimage"
+        if "dmg" in candidates:
+            return "/opt/tools/dmg"
+        raise AssertionError(f"Unexpected tool lookup: {candidates}")
+
+    def _fake_run_cmd(args, **kwargs):
+        invoked.append(list(args))
+        if args[0] == "/usr/bin/genisoimage":
+            iso_path = Path(args[args.index("-o") + 1])
+            iso_path.write_bytes(b"FAKE_HFS_ISO")
+        elif args[0] == "/opt/tools/dmg":
+            Path(args[2]).write_bytes(_build_synthetic_dmg())
+
+    monkeypatch.setattr(pkg, "_find_tool", _fake_find_tool)
+    monkeypatch.setattr(pkg, "run_cmd", _fake_run_cmd)
+    if os.name == "nt":
+        # Avoid Windows symlink privilege requirement in unit test.
+        monkeypatch.setattr(os, "symlink", lambda src, dst: Path(dst).write_text(str(src), encoding="utf-8"))
+
+    res = pkg.create_dmg(app, out_dmg, volume_name="Sample", work_dir=work)
+    assert res == out_dmg
+    assert out_dmg.is_file()
+
+    dmg_cmds = [cmd for cmd in invoked if cmd[0] == "/opt/tools/dmg"]
+    assert len(dmg_cmds) == 1
+    # fanquake/libdmg-hfsplus@1cc791e4 dmg/dmg.c expects exact 2-arg syntax: `dmg <in.iso> <out.dmg>` (no `build` subcommand).
+    assert len(dmg_cmds[0]) == 3
+    assert "build" not in dmg_cmds[0]
+    assert dmg_cmds[0][1].endswith(".raw.iso")
+    assert Path(dmg_cmds[0][2]) == out_dmg

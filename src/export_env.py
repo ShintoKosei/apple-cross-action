@@ -188,7 +188,7 @@ def _render_clang_wrapper(
         "",
         "TAIL_ARGS=()",
         'if [ "$HAS_CLANG_RT" -eq 0 ] && [ -n "$CLANG_RT" ] && [ -f "$CLANG_RT" ]; then',
-        '  TAIL_ARGS+=("$CLANG_RT")',
+        '  TAIL_ARGS+=("-x" "none" "$CLANG_RT")',
         "fi",
         "",
         'exec "$COMPILER" "${COMMON_ARGS[@]}" "${LINK_ARGS[@]}" "$@" "${TAIL_ARGS[@]}"',
@@ -245,6 +245,37 @@ def _render_ld64_wrapper(
     return "\n".join(lines)
 
 
+def _create_go_helper_bin(work_dir: Path) -> Path:
+    """Create a Go-private helper dir exposing `strip -> llvm-strip-18` for Mach-O Go CGO builds."""
+    go_bin_dir = work_dir / "go-bin"
+    go_bin_dir.mkdir(parents=True, exist_ok=True)
+    resolved_strip = (
+        which_linux_tool("llvm-strip-18")
+        or which_linux_tool("llvm-strip")
+        or "llvm-strip-18"
+    )
+    strip_wrapper = go_bin_dir / "strip"
+    strip_wrapper.write_text(
+        "\n".join(
+            [
+                "#!/usr/bin/env bash",
+                "set -euo pipefail",
+                f"DEFAULT_STRIP={shlex.quote(resolved_strip)}",
+                'STRIP_BIN="${MACOS_CROSS_LLVM_STRIP:-$DEFAULT_STRIP}"',
+                'if ! command -v "$STRIP_BIN" >/dev/null 2>&1; then',
+                '  STRIP_BIN="llvm-strip-18"',
+                "fi",
+                'exec "$STRIP_BIN" "$@"',
+                "",
+            ]
+        ),
+        encoding="utf-8",
+        newline="\n",
+    )
+    ensure_executable([strip_wrapper])
+    return go_bin_dir
+
+
 def _render_go_wrapper(
     *,
     goarch: str,
@@ -253,6 +284,7 @@ def _render_go_wrapper(
     sdk_path: Path,
     deployment_target: str,
     swift_macosx_dir: Path | None,
+    go_bin_dir: Path,
 ) -> str:
     q = shlex.quote
     cgo_cflags = (
@@ -274,6 +306,8 @@ def _render_go_wrapper(
         "#!/usr/bin/env bash",
         "set -euo pipefail",
         *_WSL_PATH_SANITIZE_LINES,
+        f"GO_HELPER_BIN={q(str(go_bin_dir))}",
+        'export PATH="${GO_HELPER_BIN}:${PATH:-}"',
         "export GOOS=darwin",
         f"export GOARCH={goarch}",
         "export CGO_ENABLED=1",
@@ -427,6 +461,8 @@ def export_toolchain_env(
     )
     wrappers["macos-ld64"] = ld64_path
 
+    go_bin_dir = _create_go_helper_bin(work_dir)
+
     go_arm64_path = bin_dir / "macos-go-arm64"
     go_arm64_path.write_text(
         _render_go_wrapper(
@@ -436,6 +472,7 @@ def export_toolchain_env(
             sdk_path=staged.sdk_path,
             deployment_target=deployment_target,
             swift_macosx_dir=staged.swift_macosx_dir,
+            go_bin_dir=go_bin_dir,
         ),
         encoding="utf-8",
         newline="\n",
@@ -451,6 +488,7 @@ def export_toolchain_env(
             sdk_path=staged.sdk_path,
             deployment_target=deployment_target,
             swift_macosx_dir=staged.swift_macosx_dir,
+            go_bin_dir=go_bin_dir,
         ),
         encoding="utf-8",
         newline="\n",

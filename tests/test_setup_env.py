@@ -124,16 +124,24 @@ def test_export_toolchain_env_wrappers_cmake_cargo_go(
     assert "System/Library/Frameworks" in arm64_clang_text
     assert str(staged.swift_macosx_dir) in arm64_clang_text
     assert str(staged.clang_rt_path) in arm64_clang_text
+    assert 'TAIL_ARGS+=("-x" "none" "$CLANG_RT")' in arm64_clang_text
+
+    go_bin_dir = work_dir / "go-bin"
+    go_strip = go_bin_dir / "strip"
+    assert go_strip.is_file()
+    assert "llvm-strip-18" in go_strip.read_text(encoding="utf-8")
 
     go_arm64_text = exported.wrappers["macos-go-arm64"].read_text(encoding="utf-8")
     assert "GOOS=darwin" in go_arm64_text
     assert "GOARCH=arm64" in go_arm64_text
     assert "CGO_ENABLED=1" in go_arm64_text
+    assert str(go_bin_dir) in go_arm64_text
 
     go_x64_text = exported.wrappers["macos-go-x64"].read_text(encoding="utf-8")
     assert "GOOS=darwin" in go_x64_text
     assert "GOARCH=amd64" in go_x64_text
     assert "CGO_ENABLED=1" in go_x64_text
+    assert str(go_bin_dir) in go_x64_text
 
     cmake_arm64_text = exported.cmake_toolchain_arm64.read_text(encoding="utf-8")
     assert "set(CMAKE_SYSTEM_NAME Darwin)" in cmake_arm64_text
@@ -182,6 +190,7 @@ def test_export_toolchain_env_wrappers_cmake_cargo_go(
     assert str(exported.bin_dir) in path_lines
     assert str(rcodesign_bin.parent) in path_lines
     assert str(dmg_bin.parent) in path_lines
+    assert str(go_bin_dir) not in path_lines
 
 
 def test_rcodesign_pinned_hashes_and_verification(

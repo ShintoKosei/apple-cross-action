@@ -716,7 +716,7 @@ def create_dmg(
     volume_name: str,
     work_dir: Path,
 ) -> Path:
-    """Create a compressed UDIF UDZO .dmg via genisoimage + libdmg-hfsplus `dmg build`."""
+    """Create a compressed UDIF UDZO .dmg via genisoimage + libdmg-hfsplus `dmg <in.iso> <out.dmg>`."""
     genisoimage = _find_tool(("genisoimage", "mkisofs"))
     dmg_tool = _find_tool(("dmg",), env_var="DMG_PATH")
 
@@ -746,7 +746,7 @@ def create_dmg(
         )
 
         log_info(f"Compressing UDIF UDZO DMG: {output_dmg.name}")
-        run_cmd([dmg_tool, "build", str(raw_iso), str(output_dmg)])
+        run_cmd([dmg_tool, str(raw_iso), str(output_dmg)])
     finally:
         shutil.rmtree(stage_dir, ignore_errors=True)
         raw_iso.unlink(missing_ok=True)
