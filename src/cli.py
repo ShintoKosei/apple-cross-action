@@ -80,13 +80,17 @@ def run_setup() -> dict[str, str]:
     )
 
     work_dir = get_work_dir(explicit_work_dir)
-    install_apt_packages()
+    mirror_profile = get_input("mirror-profile", "auto").strip().lower()
+    if mirror_profile == "cn":
+        os.environ["APPLE_CROSS_MIRROR_PROFILE"] = "cn"
+        os.environ["MACOS_CROSS_MIRROR_PROFILE"] = "cn"
 
     tool_cache_dir = (
         Path(os.path.abspath(sdk_cache_dir.strip())) / "tools"
         if sdk_cache_dir.strip()
         else None
     )
+    install_apt_packages(tool_cache_dir=tool_cache_dir)
 
     staged = stage_sdk(
         work_dir,
@@ -308,6 +312,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if mode == "package-ipa":
         mod = importlib.import_module("src.package_ios")
+        mod.run()
+        return 0
+    if mode == "package-miniapp":
+        mod = importlib.import_module("src.package_miniapp")
         mod.run()
         return 0
     if mode == "verify":

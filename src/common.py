@@ -292,7 +292,14 @@ def resolve_local_cache_dir(
     base_home = Path(home_dir) if home_dir is not None else Path.home()
     default_cache = base_home / ".cache" / "macos-cross"
 
-    req_str = str(requested_dir).strip() if requested_dir is not None else ""
+    req_str = (
+        str(requested_dir).strip()
+        if requested_dir is not None and str(requested_dir).strip()
+        else (
+            os.environ.get("APPLE_CROSS_CACHE_DIR", "").strip()
+            or os.environ.get("MACOS_CROSS_CACHE_DIR", "").strip()
+        )
+    )
     if req_str:
         expanded_req = os.path.expanduser(req_str)
         if is_drvfs_or_9p_path(expanded_req, mounts_text=mounts_text):
@@ -625,6 +632,35 @@ def enforce_apple_sdk_license(accept_value: str, local_sdk_path: str = "") -> No
     raise SystemExit(1)
 
 
+class _SafeAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Strip Authorization header on cross-origin HTTP redirects."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is None:
+            return None
+        old_host = (urllib.parse.urlsplit(req.full_url).hostname or "").lower()
+        new_host = (urllib.parse.urlsplit(newurl).hostname or "").lower()
+        if old_host and new_host and old_host != new_host:
+            new_req.remove_header("Authorization")
+            new_req.remove_header("authorization")
+            # Also remove from unredirected_hdrs if present
+            new_req.unredirected_hdrs.pop("Authorization", None)
+            new_req.unredirected_hdrs.pop("authorization", None)
+        return new_req
+
+
+_ORIG_URLOPEN = urllib.request.urlopen
+
+
+def _open_url(req: urllib.request.Request, *, timeout: float):
+    # Preserve monkeypatch compatibility in unit tests that replace urllib.request.urlopen.
+    if urllib.request.urlopen is not _ORIG_URLOPEN:
+        return urllib.request.urlopen(req, timeout=timeout)
+    opener = urllib.request.build_opener(_SafeAuthRedirectHandler())
+    return opener.open(req, timeout=timeout)
+
+
 def http_request_with_retry(
     url: str,
     *,
@@ -635,7 +671,7 @@ def http_request_with_retry(
     method: str = "GET",
     retry_statuses: Sequence[int] = DEFAULT_RETRY_STATUSES,
 ) -> http.client.HTTPResponse:
-    """Open an HTTP(S) URL with exponential backoff on transient errors."""
+    """Open an HTTP(S) URL with exponential backoff and cross-origin auth stripping."""
     req_headers: dict[str, str] = {"User-Agent": DEFAULT_USER_AGENT}
     if headers:
         req_headers.update(headers)
@@ -644,7 +680,7 @@ def http_request_with_retry(
     while True:
         req = urllib.request.Request(url, headers=req_headers, method=method)
         try:
-            return urllib.request.urlopen(req, timeout=timeout)
+            return _open_url(req, timeout=timeout)
         except urllib.error.HTTPError as err:
             should_retry = err.code in retry_statuses and attempt < max_retries
             if not should_retry:
@@ -705,33 +741,51 @@ def download_file(
     max_retries: int = 5,
     base_delay: float = 1.0,
 ) -> Path:
-    """Stream-download a URL to dest with retry and optional SHA-256 verification."""
+    """Stream-download a URL to dest with HTTP Range resume, retry, and optional SHA-256 verification."""
     dest_path = Path(dest)
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     part_path = dest_path.with_name(f"{dest_path.name}.part.{uuid.uuid4().hex[:8]}")
 
     attempt = 0
     while True:
+        existing_bytes = part_path.stat().st_size if part_path.is_file() else 0
+        req_headers: dict[str, str] = dict(headers) if headers else {}
+        if existing_bytes > 0:
+            req_headers["Accept-Encoding"] = "identity"
+            req_headers["Range"] = f"bytes={existing_bytes}-"
         try:
             with http_request_with_retry(
                 url,
-                headers=headers,
+                headers=req_headers or None,
                 timeout=timeout,
                 max_retries=max_retries,
                 base_delay=base_delay,
             ) as resp:
-                with open(part_path, "wb") as out:
+                status = getattr(resp, "status", None)
+                if status is None and hasattr(resp, "getcode"):
+                    status = resp.getcode()
+                if existing_bytes > 0 and status == 206:
+                    mode = "ab"
+                else:
+                    mode = "wb"
+                with open(part_path, mode) as out:
                     shutil.copyfileobj(resp, out, length=1024 * 1024)
             break
-        except (OSError, http.client.HTTPException) as err:
-            if part_path.exists():
-                part_path.unlink(missing_ok=True)
+        except urllib.error.HTTPError as err:
+            if err.code == 416 and existing_bytes > 0:
+                err.close()
+                break
+            part_path.unlink(missing_ok=True)
+            raise
+        except (OSError, http.client.HTTPException, urllib.error.URLError) as err:
             if attempt >= max_retries:
+                part_path.unlink(missing_ok=True)
                 raise
             delay = base_delay * (2**attempt)
+            kept = part_path.stat().st_size if part_path.is_file() else 0
             log_warn(
-                f"Stream error ({err}) downloading {redact_url(url)}; retrying in {delay:.1f}s "
-                f"(attempt {attempt + 1}/{max_retries})"
+                f"Stream error ({err}) downloading {redact_url(url)}; "
+                f"resuming from {kept} byte(s) in {delay:.1f}s (attempt {attempt + 1}/{max_retries})"
             )
             time.sleep(delay)
             attempt += 1

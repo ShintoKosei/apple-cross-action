@@ -30,6 +30,10 @@ inputs:
     description: "Optional path to staged iPhoneSimulator.sdk (defaults to $IPHONESIMULATOR_SDKROOT)."
     required: false
     default: ""
+  mirror-profile:
+    description: "Maven Central mirror profile: 'auto' (default) or 'cn' (prioritize Google GCS and Aliyun Maven mirrors)."
+    required: false
+    default: "auto"
 
 outputs:
   init-script:

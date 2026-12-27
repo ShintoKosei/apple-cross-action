@@ -3,7 +3,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd -P)"
-SOURCE_BIN="${REPO_ROOT}/bin/macos-cross"
+PRIMARY_BIN="${REPO_ROOT}/bin/apple-cross"
+LEGACY_BIN="${REPO_ROOT}/bin/macos-cross"
 BIN_DIR="${XDG_BIN_HOME:-${HOME}/.local/bin}"
 UNINSTALL=0
 
@@ -11,8 +12,8 @@ usage() {
   cat <<'EOF'
 Usage: scripts/install.sh [--bin-dir DIR] [--uninstall]
 
-Symlinks bin/macos-cross into ~/.local/bin (or DIR) for direct CLI usage on
-Linux and WSL2, and prints PATH instructions if DIR is not already on PATH.
+Symlinks bin/apple-cross and bin/macos-cross into ~/.local/bin (or DIR) for
+direct CLI usage on Linux and WSL2, and prints PATH instructions if needed.
 EOF
 }
 
@@ -46,34 +47,39 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
-TARGET_LINK="${BIN_DIR}/macos-cross"
+PRIMARY_LINK="${BIN_DIR}/apple-cross"
+LEGACY_LINK="${BIN_DIR}/macos-cross"
 
 if [ "${UNINSTALL}" -eq 1 ]; then
-  if [ -L "${TARGET_LINK}" ] || [ -f "${TARGET_LINK}" ]; then
-    rm -f "${TARGET_LINK}"
-    echo "[macos-cross] Removed ${TARGET_LINK}"
-  else
-    echo "[macos-cross] Nothing to remove at ${TARGET_LINK}"
-  fi
+  for _link in "${PRIMARY_LINK}" "${LEGACY_LINK}"; do
+    if [ -L "${_link}" ] || [ -f "${_link}" ]; then
+      rm -f "${_link}"
+      echo "[apple-cross] Removed ${_link}"
+    else
+      echo "[apple-cross] Nothing to remove at ${_link}"
+    fi
+  done
   exit 0
 fi
 
-if [ ! -f "${SOURCE_BIN}" ]; then
-  echo "[macos-cross] ERROR: Missing launcher at ${SOURCE_BIN}" >&2
+if [ ! -f "${PRIMARY_BIN}" ] || [ ! -f "${LEGACY_BIN}" ]; then
+  echo "[apple-cross] ERROR: Missing launcher(s) under ${REPO_ROOT}/bin" >&2
   exit 1
 fi
 
-chmod +x "${SOURCE_BIN}"
+chmod +x "${PRIMARY_BIN}" "${LEGACY_BIN}"
 mkdir -p "${BIN_DIR}"
-ln -sfn "${SOURCE_BIN}" "${TARGET_LINK}"
-echo "[macos-cross] Linked ${TARGET_LINK} -> ${SOURCE_BIN}"
+ln -sfn "${PRIMARY_BIN}" "${PRIMARY_LINK}"
+ln -sfn "${LEGACY_BIN}" "${LEGACY_LINK}"
+echo "[apple-cross] Linked ${PRIMARY_LINK} -> ${PRIMARY_BIN}"
+echo "[apple-cross] Linked ${LEGACY_LINK} -> ${LEGACY_BIN} (compatibility alias)"
 
 case ":${PATH:-}:" in
   *":${BIN_DIR}:"*)
-    echo "[macos-cross] '${BIN_DIR}' is already on PATH. Run 'macos-cross --help' to get started."
+    echo "[apple-cross] '${BIN_DIR}' is already on PATH. Run 'apple-cross --help' to get started."
     ;;
   *)
-    echo "[macos-cross] Add '${BIN_DIR}' to your PATH by adding this line to ~/.bashrc or ~/.zshrc:"
+    echo "[apple-cross] Add '${BIN_DIR}' to your PATH by adding this line to ~/.bashrc or ~/.zshrc:"
     echo "  export PATH=\"${BIN_DIR}:\$PATH\""
     ;;
 esac

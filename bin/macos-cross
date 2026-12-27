@@ -1,7 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+SOURCE="${BASH_SOURCE[0]}"
+while [ -L "$SOURCE" ]; do
+  DIR="$(cd -- "$(dirname -- "$SOURCE")" && pwd -P)"
+  SOURCE="$(readlink "$SOURCE")"
+  [[ "$SOURCE" != /* ]] && SOURCE="${DIR}/${SOURCE}"
+done
+SCRIPT_DIR="$(cd -- "$(dirname -- "$SOURCE")" && pwd -P)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd -P)"
 
 if [ -n "${PYTHONPATH:-}" ]; then
@@ -29,7 +35,7 @@ if [ -n "${WSL_DISTRO_NAME:-}${WSL_INTEROP:-}" ] || [ -e /proc/sys/fs/binfmt_mis
   fi
 fi
 
-PYTHON_BIN="${MACOS_CROSS_PYTHON:-}"
+PYTHON_BIN="${APPLE_CROSS_PYTHON:-${MACOS_CROSS_PYTHON:-}}"
 if [ -z "$PYTHON_BIN" ]; then
   if command -v python3 >/dev/null 2>&1 && python3 --version >/dev/null 2>&1; then
     PYTHON_BIN="python3"

@@ -1,6 +1,36 @@
 # Changelog
 
-All notable changes to `macos-cross-action` are documented in this file.
+All notable changes to `apple-cross-action` (formerly `macos-cross-action`) are documented in this file.
+
+## [v1.2.5] - 2026-12-27
+
+### English
+
+Renames the repository in-place to **`ShintoKosei/apple-cross-action`** (preserving permanent Git/Web `301` redirects and dual `apple-cross` + `macos-cross` CLIs) and adds **zero-Xcode Mini-Program & Hybrid WebView packaging (`actions/package-miniapp`)**, **`.xcframework` & fat static `.a` resolution**, **Cryptex `WebKit`/`WebKitLegacy` SDK synthesis fixes (`schema=3`)**, **iOS 27 `UISceneDelegate` lifecycle support**, **HTTP `Range` resumable downloads**, **CN mirror profiles**, and **`<3s` warm-cache reuse**.
+
+#### Added
+- **In-Place Rebrand & Dual CLI (`bin/apple-cross*` + `bin/macos-cross*`)**: Updated root/sub-action branding (`action.yml` `description` `<= 125` chars), added symlink-safe `bin/apple-cross` (plus `.ps1`/`.cmd`), kept `bin/macos-cross*` working identically, and added `APPLE_CROSS_CACHE_DIR` / `APPLE_CROSS_PYTHON` fallbacks.
+- **Warm-Cache `<3s` Engine (`src/setup_kotlin_native.py`, `src/setup_tools.py`)**: Persists Kotlin overlay & init script under `konan_dir/kotlin-overlay` so GitHub Actions warm caches reuse Kotlin/Native in 0s; caches downloaded Ubuntu `.deb` archives under `tools/apt-debs/` for offline `dpkg -i` install.
+- **Cryptex 27 Framework Symlink & `WebKitLegacy` Bridge (`src/synthesize_ios_sdk.py`)**: Bumped synthesis marker to `schema=3`, strips `/System/Cryptexes/OS/...` prefixes, materializes cross-tree Cryptex symlinks (`WebKit.framework`, `JavaScriptCore.framework`, etc.), and bridges nested `WebKitLegacy.framework` / `WebCore.framework` into `PrivateFrameworks/`.
+- **`.xcframework` Slice Resolver & Fat Static `.a` Auto-Thinning (`src/xcframework_resolver.py`, `src/ld64_wrapper.py`, `src/export_env.py`, `src/package_ios.py`)**: Pure-Python binary classification (`static` vs `dylib`), `0xcafebabe` fat archive slicing without `lipo`, `-xcframework` compiler/linker support, dynamic framework embedding (`Headers/` stripped, inner `.bundle` kept), and static framework `.bundle` extraction to `.app` root.
+- **iOS 27 `UISceneDelegate` Support (`actions/package-ipa`, `src/package_ios.py`)**: Added optional `scene-delegate-class` input to emit `UIApplicationSceneManifest` cleanly for iOS 27+ BaseBoard launch compatibility.
+- **Turnkey Mini-Program & Hybrid WebView Packager (`actions/package-miniapp`, `src/package_miniapp.py`, `apple-cross miniapp`)**: Clean-Room `webview` (dual iOS `.ipa`/`.tipa` + optional macOS `.dmg` with `window.AppleCross` JSBridge), `finclip` (`FinApplet.xcframework`), and `uniapp` (DCloud offline `App-iOS-SDK` with Objective-C runtime `PDRCore` dispatch) — all shipping `AppleCrossSceneDelegate` by default.
+- **HTTP `Range` Resume, Cross-Origin Redirect Auth Stripping, CN Mirror Profile & AltStore/SideStore Feed (`src/common.py`, `src/setup_kotlin_native.py`, `src/brew_deps.py`, `src/dist_generators.py`)**: Added `mirror-profile: "auto" | "cn"` (Google GCS / Aliyun Maven + TUNA/USTC Homebrew bottles) and `generate_altstore_source()`.
+- **CI Smoke Lane 9 (`smoke-miniapp`)**: Verifies 0 broken framework symlinks, `WebKitLegacy.tbd`, `MiniDynKit.xcframework` + fat `0xcafebabe` static `MiniStaticPlugin.framework` `-ObjC` linking, hybrid WebView `.ipa`/`.tipa` + macOS `.dmg`, `UIApplicationSceneManifest`, and `altstore-source.json`.
+
+### 简体中文
+
+原位更名为 **`ShintoKosei/apple-cross-action`**（保留原仓库永久 `301` 重定向与双 CLI `apple-cross` / `macos-cross`），并新增**零 Xcode 小程序与 Hybrid WebView 一键打包（`actions/package-miniapp`）**、**`.xcframework` 与胖静态 `.a` 自动切片**、**Cryptex `WebKit`/`WebKitLegacy` 合成修复（`schema=3`）**、**iOS 27 `UISceneDelegate` 生命周期支持**、**HTTP `Range` 断点续传**、**国内镜像配置（`mirror-profile: "cn"`）**与 **`<3s` 热缓存复用**。
+
+#### 新增与优化
+- **双 CLI 与品牌升级**：更新根/子 Action 元信息，新增纯 LF 软链安全入口 `bin/apple-cross`（及 `.ps1`/`.cmd`），完整保留 `bin/macos-cross*` 别名。
+- **`<3s` 热缓存引擎**：GHA 下将 Kotlin overlay 与 init script 持久化至 `konan_dir/kotlin-overlay`；`apt-debs/` 离线缓存 Ubuntu `.deb` 包免 `apt-get update`。
+- **Cryptex 27 软链与 `WebKitLegacy` 桥接**：合成 schema 升至 `schema=3`，彻底消除 `WebKit.framework` / `JavaScriptCore.framework` 悬空软链并桥接 `WebKitLegacy.framework` 至 `PrivateFrameworks/`。
+- **`.xcframework` 与胖静态 `.a` 自动瘦身**：纯 Python 识别 `static` vs `dylib`、无 `lipo` 切片 `0xcafebabe` 胖包、动态库自动剥离 `Headers/`、静态 `.framework` 自动将内嵌 `.bundle` 提取至 `.app` 根目录。
+- **iOS 27 `UISceneDelegate` 生命周期**：`actions/package-ipa` 新增 `scene-delegate-class` 输入自动写入 `UIApplicationSceneManifest`；`actions/package-miniapp` 三大引擎默认自带 `AppleCrossSceneDelegate`。
+- **三大零 Xcode 小程序/WebView 引擎（`actions/package-miniapp`）**：支持 `webview`（直出 iOS `.ipa`/`.tipa` + 可选 macOS `.dmg`）、`finclip`（用户自备 `FinApplet.xcframework`）与 `uniapp`（用户自备 DCloud `App-iOS-SDK`，运行时派发 `PDRCore`）。
+- **断点续传、国内镜像与 SideStore/AltStore 源**：`download_file` 支持 `Range: bytes=...` `206` 续传与跨域重定向剥离 `Authorization`；新增 `mirror-profile: "cn"` 与 `generate_altstore_source()`。
+- **CI Smoke Lane 9 (`smoke-miniapp`)**：全链路验证零断链、动态 `.xcframework` + 胖静态 `.framework` `-ObjC` 链接、`webview` 双端 `.ipa`/`.tipa`/`.dmg` 与 `altstore-source.json`。
 
 ## [v1.2.0] - 2026-12-27
 

@@ -570,6 +570,129 @@ def _strip_legacy_version_min_flags(tokens: Sequence[str]) -> list[str]:
     return cleaned
 
 
+def _load_xcfw_resolver():
+    """Import xcframework_resolver cleanly whether invoked as package or standalone script."""
+    try:
+        from src import xcframework_resolver as mod
+        return mod
+    except ImportError:
+        sibling_dir = str(Path(__file__).resolve().parent)
+        if sibling_dir not in sys.path:
+            sys.path.insert(0, sibling_dir)
+        import xcframework_resolver as mod  # type: ignore[no-redef]
+        return mod
+
+
+def _detect_target_arch(tokens: Sequence[str]) -> str:
+    for idx, tok in enumerate(tokens):
+        if tok == "-arch" and idx + 1 < len(tokens):
+            arch = tokens[idx + 1].strip().lower()
+            if arch in ("arm64", "arm64e", "x86_64"):
+                return "arm64" if arch.startswith("arm64") else "x86_64"
+    return "arm64"
+
+
+def _maybe_thin_static_archive(
+    path: Path,
+    target_arch: str,
+    ctx: LinkerContext,
+) -> Path | None:
+    """If path is a fat universal static archive, extract a thin slice into ctx.temp_files."""
+    if not path.is_file():
+        return None
+    mod = _load_xcfw_resolver()
+    if not mod.is_fat_apple_binary(path):
+        return None
+    if mod.classify_apple_binary(path) != "static":
+        return None
+    fd, tmp_name = tempfile.mkstemp(prefix=f"ld64-thin-{target_arch}-", suffix=".a")
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    mod.extract_thin_archive_slice(path, target_arch, tmp_path)
+    ctx.temp_files.append(tmp_path)
+    return tmp_path
+
+
+def _resolve_xcframework_linker_args(
+    xcfw_path: Path,
+    ctx: LinkerContext,
+    target_arch: str,
+) -> list[str]:
+    mod = _load_xcfw_resolver()
+    is_sim = ctx.platform == "ios-simulator"
+    plat = "ios" if ctx.platform in ("ios", "ios-simulator") else "macos"
+    sl = mod.resolve_xcframework_slice(
+        xcfw_path,
+        platform=plat,
+        arch=target_arch,
+        simulator=is_sim,
+    )
+    if sl.binary_kind == "static":
+        thinned = _maybe_thin_static_archive(sl.binary_path, target_arch, ctx)
+        return [str(thinned if thinned is not None else sl.binary_path)]
+    if sl.library_path.suffix.lower() == ".framework":
+        return [f"-F{sl.slice_dir}", "-framework", sl.library_path.stem]
+    return [str(sl.library_path)]
+
+
+def _expand_xcframeworks_and_thin_fat_archives(
+    tokens: Sequence[str],
+    ctx: LinkerContext,
+) -> list[str]:
+    target_arch = _detect_target_arch(tokens)
+    framework_dirs: list[Path] = []
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok == "-F" and idx + 1 < len(tokens):
+            framework_dirs.append(Path(tokens[idx + 1]))
+            idx += 2
+            continue
+        if tok.startswith("-F") and len(tok) > 2:
+            framework_dirs.append(Path(tok[2:]))
+        idx += 1
+
+    out: list[str] = []
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok == "-xcframework" and idx + 1 < len(tokens):
+            xcfw = Path(tokens[idx + 1])
+            if xcfw.is_dir():
+                out.extend(_resolve_xcframework_linker_args(xcfw, ctx, target_arch))
+            else:
+                out.extend([tok, tokens[idx + 1]])
+            idx += 2
+            continue
+        if tok.endswith(".xcframework") and not tok.startswith("-") and Path(tok).is_dir():
+            out.extend(_resolve_xcframework_linker_args(Path(tok), ctx, target_arch))
+            idx += 1
+            continue
+        if tok == "-framework" and idx + 1 < len(tokens):
+            fw_name = tokens[idx + 1]
+            replaced = False
+            for fdir in framework_dirs:
+                cand_bin = fdir / f"{fw_name}.framework" / fw_name
+                if cand_bin.is_file():
+                    thinned = _maybe_thin_static_archive(cand_bin, target_arch, ctx)
+                    if thinned is not None:
+                        out.append(str(thinned))
+                        replaced = True
+                    break
+            if not replaced:
+                out.extend([tok, fw_name])
+            idx += 2
+            continue
+        if tok.endswith(".a") and not tok.startswith("-") and Path(tok).is_file():
+            thinned = _maybe_thin_static_archive(Path(tok), target_arch, ctx)
+            out.append(str(thinned if thinned is not None else tok))
+            idx += 1
+            continue
+        out.append(tok)
+        idx += 1
+    return out
+
+
 def build_linker_args(
     argv: Sequence[str],
     env: Mapping[str, str] | None = None,
@@ -581,6 +704,8 @@ def build_linker_args(
     # Relocatable object pre-linking (`ld -r`) and version/help probes must not receive library flags.
     if "-r" in rewritten or _is_probe_invocation(rewritten):
         return rewritten, ctx
+
+    rewritten = _expand_xcframeworks_and_thin_fat_archives(rewritten, ctx)
 
     inspected = _collect_all_tokens_for_inspection(rewritten)
     sdk = ctx.sdk_for_platform()

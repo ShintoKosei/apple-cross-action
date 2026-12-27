@@ -1,0 +1,224 @@
+name: "Package Mini-Program & Hybrid WebView to iOS .ipa / macOS .dmg"
+author: "ShintoKosei"
+description: "Turn H5/WebView, FinClip WeChat Mini-Programs, or uni-app offline SDKs into signed iOS .ipa/.tipa & macOS .dmg on Linux."
+
+inputs:
+  engine:
+    description: "Packaging engine: 'webview' (default), 'finclip', or 'uniapp'."
+    required: false
+    default: "webview"
+  app-name:
+    description: "Application bundle name (produces <app-name>.app)."
+    required: true
+  bundle-id:
+    description: "Reverse-DNS CFBundleIdentifier (e.g. com.example.miniapp)."
+    required: true
+  display-name:
+    description: "Optional CFBundleDisplayName (defaults to app-name)."
+    required: false
+    default: ""
+  version:
+    description: "CFBundleVersion build number."
+    required: false
+    default: "1"
+  short-version:
+    description: "CFBundleShortVersionString marketing version."
+    required: false
+    default: "1.0.0"
+  min-ios-version:
+    description: "MinimumOSVersion in Info.plist."
+    required: false
+    default: "16.0"
+  min-macos-version:
+    description: "LSMinimumSystemVersion when build-macos-dmg is 'true'."
+    required: false
+    default: "13.0"
+  www-dir:
+    description: "Frontend static dist/ directory (for 'webview' or HBuilderX 'uniapp' export)."
+    required: false
+    default: ""
+  respect-safe-area:
+    description: "Respect iOS safe area insets in 'webview' engine (default 'false' for edge-to-edge)."
+    required: false
+    default: "false"
+  build-macos-dmg:
+    description: "Also compile and package a signed native macOS WKWebView .dmg when engine is 'webview'."
+    required: false
+    default: "false"
+  # --- FinClip engine inputs ---
+  sdk-path:
+    description: "Path to user-provided FinApplet.xcframework directory or zip archive."
+    required: false
+    default: ""
+  sdk-url:
+    description: "Optional HTTPS URL to user-provided FinApplet.xcframework zip archive."
+    required: false
+    default: ""
+  sdk-sha256:
+    description: "Optional expected SHA-256 hex digest for sdk-url."
+    required: false
+    default: ""
+  ext-sdk-path:
+    description: "Optional path to FinAppletExt.xcframework directory or zip."
+    required: false
+    default: ""
+  ext-sdk-url:
+    description: "Optional HTTPS URL to FinAppletExt.xcframework zip."
+    required: false
+    default: ""
+  miniapp-dir:
+    description: "Optional offline WeChat Mini-Program directory for FinClip."
+    required: false
+    default: ""
+  miniapp-zip:
+    description: "Optional offline WeChat Mini-Program zip archive for FinClip."
+    required: false
+    default: ""
+  applet-id:
+    description: "FinClip applet ID (online or offline package ID)."
+    required: false
+    default: ""
+  finclip-sdk-key:
+    description: "FinClip SDK Key (masked and never committed)."
+    required: false
+    default: ""
+  finclip-sdk-secret:
+    description: "FinClip SDK Secret (masked and never committed)."
+    required: false
+    default: ""
+  finclip-api-server:
+    description: "FinClip API server URL (default https://api.finclip.com)."
+    required: false
+    default: "https://api.finclip.com"
+  crypt-type:
+    description: "FinClip encryption type: 'SM' (default) or 'MD5'."
+    required: false
+    default: "SM"
+  # --- uni-app engine inputs ---
+  uni-sdk-dir:
+    description: "Path to user-provided DCloud App-iOS-SDK directory containing Libs/ and Bundles/."
+    required: false
+    default: ""
+  uni-appid:
+    description: "Optional uni-app __UNI__ AppID (auto-detected from www/manifest.json when omitted)."
+    required: false
+    default: ""
+  dcloud-appkey:
+    description: "DCloud AppKey injected into Info.plist (dcloud_appkey)."
+    required: false
+    default: ""
+  dcloud-uniplugins:
+    description: "Optional JSON string for Info.plist dcloud_uniplugins."
+    required: false
+    default: ""
+  # --- Packaging & signing ---
+  icon-path:
+    description: "Optional .png or .icns icon (>=120x120)."
+    required: false
+    default: ""
+  info-plist-path:
+    description: "Optional custom Info.plist."
+    required: false
+    default: ""
+  privacy-manifest-path:
+    description: "Optional custom PrivacyInfo.xcprivacy."
+    required: false
+    default: ""
+  strip-symbols:
+    description: "Strip local symbols via llvm-strip -x before signing."
+    required: false
+    default: "true"
+  codesign-identity:
+    description: "Signing mode: 'adhoc' (default) or certificate signing with p12."
+    required: false
+    default: "adhoc"
+  p12-file:
+    description: "Optional path to .p12 signing certificate."
+    required: false
+    default: ""
+  p12-base64:
+    description: "Optional base64-encoded .p12 certificate."
+    required: false
+    default: ""
+  p12-password:
+    description: "Optional .p12 password."
+    required: false
+    default: ""
+  mobileprovision-file:
+    description: "Optional .mobileprovision file."
+    required: false
+    default: ""
+  mobileprovision-base64:
+    description: "Optional base64-encoded .mobileprovision."
+    required: false
+    default: ""
+  entitlements-path:
+    description: "Optional XML entitlements plist."
+    required: false
+    default: ""
+  package-format:
+    description: "Output format: 'ipa' (default), 'tipa', or 'both'."
+    required: false
+    default: "ipa"
+  create-tipa:
+    description: "Set to 'true' to also emit a .tipa package (alias for package-format: both)."
+    required: false
+    default: "false"
+  output-dir:
+    description: "Output directory for packaged artifacts."
+    required: false
+    default: "dist-miniapp"
+  ipa-out:
+    description: "Optional exact destination path for the .ipa file."
+    required: false
+    default: ""
+  check-linkage:
+    description: "Run deep verify_artifacts audit after packing."
+    required: false
+    default: "true"
+  # --- AltStore / SideStore feed ---
+  altstore-source-out:
+    description: "Optional output path for AltStore / SideStore JSON source feed."
+    required: false
+    default: ""
+  download-url:
+    description: "Download URL for AltStore / SideStore source JSON."
+    required: false
+    default: ""
+  icon-url:
+    description: "Optional icon URL for AltStore / SideStore source JSON."
+    required: false
+    default: ""
+  tint-color:
+    description: "Optional hex tint color for AltStore / SideStore feed."
+    required: false
+    default: "#0366d6"
+  developer-name:
+    description: "Optional developer name for AltStore / SideStore feed."
+    required: false
+    default: ""
+  app-subtitle:
+    description: "Optional subtitle for AltStore / SideStore feed."
+    required: false
+    default: ""
+  localized-description:
+    description: "Optional localized description for AltStore / SideStore feed."
+    required: false
+    default: ""
+
+outputs:
+  app-path:
+    description: "Path to the signed iOS <App>.app bundle."
+  ipa-path:
+    description: "Path to the packaged .ipa archive."
+  tipa-path:
+    description: "Path to the packaged .tipa archive."
+  dmg-arm64-path:
+    description: "Path to the signed macOS arm64 .dmg (when build-macos-dmg is 'true')."
+  altstore-source-path:
+    description: "Path to the generated AltStore / SideStore source JSON."
+
+runs:
+  using: "node24"
+  main: "../../dist/package-miniapp-main.mjs"
+  post: "../../dist/post.mjs"

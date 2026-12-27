@@ -129,6 +129,86 @@ def test_detected_clang_major() -> None:
     assert _detected_clang_major(None) == 0
 
 
+def test_cryptex_symlinks_and_webkitlegacy_bridge(tmp_path: Path) -> None:
+    import os
+    from src import synthesize_ios_sdk as synth
+
+    mac_sdk = tmp_path / "MacOSX27.3.sdk"
+    mac_sdk.mkdir(parents=True, exist_ok=True)
+    (mac_sdk / "SDKSettings.json").write_text('{"Version":"27.3"}', encoding="utf-8")
+    cryptex_wk = (
+        mac_sdk
+        / "System"
+        / "Cryptexes"
+        / "OS"
+        / "System"
+        / "iOSSupport"
+        / "System"
+        / "Library"
+        / "Frameworks"
+        / "WebKit.framework"
+    )
+    (cryptex_wk / "Versions" / "A" / "Frameworks" / "WebKitLegacy.framework" / "Versions" / "A").mkdir(
+        parents=True
+    )
+    (cryptex_wk / "Versions" / "A" / "WebKit.tbd").write_text(
+        "---\ntargets: [ arm64-maccatalyst ]\n"
+        "install-name: '/System/Cryptexes/OS/System/iOSSupport/System/Library/Frameworks/WebKit.framework/Versions/A/WebKit'\n...\n",
+        encoding="utf-8",
+    )
+    legacy_tbd = (
+        cryptex_wk
+        / "Versions"
+        / "A"
+        / "Frameworks"
+        / "WebKitLegacy.framework"
+        / "Versions"
+        / "A"
+        / "WebKitLegacy.tbd"
+    )
+    legacy_tbd.write_text(
+        "---\ntargets: [ arm64-maccatalyst ]\n"
+        "install-name: '/System/Cryptexes/OS/System/Library/Frameworks/WebKit.framework/Versions/A/Frameworks/WebKitLegacy.framework/Versions/A/WebKitLegacy'\n...\n",
+        encoding="utf-8",
+    )
+    (cryptex_wk / "WebKit.tbd").write_text(
+        "---\ntargets: [ arm64-maccatalyst ]\n"
+        "install-name: '/System/Cryptexes/OS/System/Library/Frameworks/WebKit.framework/Versions/A/WebKit'\n...\n",
+        encoding="utf-8",
+    )
+    # Create cross-tree symlink under System/iOSSupport/System/Library/Frameworks/WebKit.framework
+    sup_fw = mac_sdk / "System" / "iOSSupport" / "System" / "Library" / "Frameworks"
+    sup_fw.mkdir(parents=True)
+    wk_link = sup_fw / "WebKit.framework"
+    try:
+        os.symlink(
+            os.path.relpath(cryptex_wk, sup_fw),
+            wk_link,
+        )
+    except OSError:
+        # Windows without symlink privilege: copy directly to test nested bridge & TBD rewrite
+        import shutil
+        shutil.copytree(cryptex_wk, wk_link)
+
+    out_sdk = synth.synthesize_ios_sdk(
+        mac_sdk, tmp_path / "iPhoneOS.sdk", platform="iphoneos", ios_deployment_target="16.0"
+    )
+    wk_tbd = (out_sdk / "System/Library/Frameworks/WebKit.framework/WebKit.tbd").read_text(
+        encoding="utf-8"
+    )
+    assert "/System/Library/Frameworks/WebKit.framework/WebKit" in wk_tbd
+    assert "arm64-ios" in wk_tbd
+    assert "Cryptexes" not in wk_tbd
+
+    legacy_out = out_sdk / "System/Library/PrivateFrameworks/WebKitLegacy.framework/WebKitLegacy.tbd"
+    assert legacy_out.is_file()
+    legacy_text = legacy_out.read_text(encoding="utf-8")
+    assert "/System/Library/PrivateFrameworks/WebKitLegacy.framework/WebKitLegacy" in legacy_text
+    assert "arm64-ios" in legacy_text
+    marker_text = (out_sdk / synth._SYNTH_MARKER).read_text(encoding="utf-8")
+    assert "schema=3" in marker_text
+
+
 def test_prepare_clang_resource_dir_float_h_shim(tmp_path: Path, monkeypatch) -> None:
     fake_res = tmp_path / "sys-res"
     (fake_res / "include").mkdir(parents=True)

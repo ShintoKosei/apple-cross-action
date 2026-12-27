@@ -308,6 +308,77 @@ def generate_homebrew_formula(
     return rendered
 
 
+def generate_altstore_source(
+    *,
+    ipa_path: str | Path,
+    app_name: str,
+    bundle_id: str,
+    version: str,
+    download_url: str,
+    output_path: str | Path,
+    source_name: str = "",
+    source_identifier: str = "",
+    subtitle: str = "",
+    developer_name: str = "",
+    version_description: str = "",
+    localized_description: str = "",
+    icon_url: str = "",
+    tint_color: str = "#0366d6",
+    min_os_version: str = "16.0",
+) -> Path:
+    """Emit an AltStore / SideStore / LiveContainer compatible source JSON feed."""
+    import datetime
+    import json
+
+    ipa = Path(ipa_path)
+    if not ipa.is_file():
+        raise FileNotFoundError(f"IPA artifact not found for AltStore feed: {ipa}")
+    size_bytes = int(ipa.stat().st_size)
+    sha256_hex = _sha256_file(ipa)
+    now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    app_entry: dict[str, object] = {
+        "name": app_name,
+        "bundleIdentifier": bundle_id,
+        "developerName": developer_name.strip() or app_name,
+        "subtitle": subtitle.strip() or f"{app_name} iOS release",
+        "localizedDescription": localized_description.strip() or f"Built cleanly via apple-cross-action.",
+        "tintColor": tint_color.strip() or "#0366d6",
+        "version": version,
+        "versionDate": now_iso,
+        "versionDescription": version_description.strip() or f"Release {version}",
+        "downloadURL": download_url,
+        "size": size_bytes,
+        "sha256": sha256_hex,
+        "minOSVersion": min_os_version,
+        "versions": [
+            {
+                "version": version,
+                "date": now_iso,
+                "localizedDescription": version_description.strip() or f"Release {version}",
+                "downloadURL": download_url,
+                "size": size_bytes,
+                "sha256": sha256_hex,
+                "minOSVersion": min_os_version,
+            }
+        ],
+    }
+    if icon_url.strip():
+        app_entry["iconURL"] = icon_url.strip()
+
+    source_payload: dict[str, object] = {
+        "name": source_name.strip() or f"{app_name} Source",
+        "identifier": source_identifier.strip() or f"{bundle_id}.source",
+        "subtitle": subtitle.strip() or f"Automated iOS releases for {app_name}",
+        "apps": [app_entry],
+    }
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(source_payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
+    log_info(f"Generated AltStore/SideStore source JSON: {out}")
+    return out
+
+
 def _looks_like_macho(path: Path) -> bool:
     try:
         with open(path, "rb") as fh:

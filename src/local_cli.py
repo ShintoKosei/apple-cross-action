@@ -328,7 +328,7 @@ def cmd_setup(args: argparse.Namespace) -> int:
         tools_dir.mkdir(parents=True, exist_ok=True)
         env_dir.mkdir(parents=True, exist_ok=True)
 
-        install_apt_packages()
+        install_apt_packages(tool_cache_dir=tools_dir)
         staged = stage_sdk(
             sdk_dir,
             local_sdk_path=args.local_sdk_path,
@@ -965,6 +965,8 @@ def cmd_package_ipa(args: argparse.Namespace) -> int:
         privacy_manifest_path=args.privacy_manifest_path,
         resources_dir=args.resources_dir,
         frameworks_dir=args.frameworks_dir,
+        bundles_dir=args.bundles_dir,
+        scene_delegate_class=args.scene_delegate_class,
         strip_symbols=not args.no_strip_symbols,
         extract_dsym=bool(args.extract_dsym),
         codesign_identity=args.codesign_identity,
@@ -978,6 +980,67 @@ def cmd_package_ipa(args: argparse.Namespace) -> int:
         output_dir=args.output_dir,
         ipa_out=args.ipa_out,
         check_linkage=bool(args.check_linkage),
+        altstore_source_out=args.altstore_source_out,
+        download_url=args.download_url,
+    )
+    print(json.dumps(res, indent=2, sort_keys=True))
+    return 0
+
+
+def cmd_miniapp(args: argparse.Namespace) -> int:
+    """Package H5/WebView, FinClip, or uni-app offline projects into .ipa/.tipa & optional .dmg."""
+    mod = importlib.import_module("src.package_miniapp")
+    res = mod.package_miniapp(
+        engine=args.engine,
+        app_name=args.app_name,
+        bundle_id=args.bundle_id,
+        display_name=args.display_name,
+        version=args.version,
+        short_version=args.short_version,
+        min_ios_version=args.min_ios_version,
+        min_macos_version=args.min_macos_version,
+        www_dir=args.www_dir,
+        respect_safe_area=bool(args.respect_safe_area),
+        build_macos_dmg=bool(args.build_macos_dmg),
+        sdk_path=args.sdk_path,
+        sdk_url=args.sdk_url,
+        sdk_sha256=args.sdk_sha256,
+        ext_sdk_path=args.ext_sdk_path,
+        ext_sdk_url=args.ext_sdk_url,
+        miniapp_dir=args.miniapp_dir,
+        miniapp_zip=args.miniapp_zip,
+        applet_id=args.applet_id,
+        finclip_sdk_key=args.finclip_sdk_key,
+        finclip_sdk_secret=args.finclip_sdk_secret,
+        finclip_api_server=args.finclip_api_server,
+        crypt_type=args.crypt_type,
+        uni_sdk_dir=args.uni_sdk_dir,
+        uni_appid=args.uni_appid,
+        dcloud_appkey=args.dcloud_appkey,
+        dcloud_uniplugins=args.dcloud_uniplugins,
+        icon_path=args.icon_path,
+        info_plist_path=args.info_plist_path,
+        privacy_manifest_path=args.privacy_manifest_path,
+        strip_symbols=not args.no_strip_symbols,
+        codesign_identity=args.codesign_identity,
+        p12_file=args.p12_file,
+        p12_base64=args.p12_base64,
+        p12_password=args.p12_password,
+        mobileprovision_file=args.mobileprovision_file,
+        mobileprovision_base64=args.mobileprovision_base64,
+        entitlements_path=args.entitlements_path,
+        package_format=args.package_format,
+        create_tipa=bool(args.create_tipa),
+        output_dir=args.output_dir,
+        ipa_out=args.ipa_out,
+        check_linkage=bool(args.check_linkage),
+        altstore_source_out=args.altstore_source_out,
+        download_url=args.download_url,
+        icon_url=args.icon_url,
+        tint_color=args.tint_color,
+        developer_name=args.developer_name,
+        app_subtitle=args.app_subtitle,
+        localized_description=args.localized_description,
     )
     print(json.dumps(res, indent=2, sort_keys=True))
     return 0
@@ -1230,6 +1293,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ipa.add_argument("--privacy-manifest-path", default="")
     p_ipa.add_argument("--resources-dir", default="")
     p_ipa.add_argument("--frameworks-dir", default="")
+    p_ipa.add_argument("--bundles-dir", default="")
+    p_ipa.add_argument("--scene-delegate-class", default="")
     p_ipa.add_argument("--no-strip-symbols", action="store_true")
     p_ipa.add_argument("--extract-dsym", action="store_true")
     p_ipa.add_argument("--codesign-identity", default="adhoc")
@@ -1242,12 +1307,71 @@ def build_parser() -> argparse.ArgumentParser:
     p_ipa.add_argument("--package-format", default="ipa", choices=("ipa", "tipa", "both"))
     p_ipa.add_argument("--output-dir", default="dist-ios")
     p_ipa.add_argument("--ipa-out", default="")
+    p_ipa.add_argument("--altstore-source-out", default="")
+    p_ipa.add_argument("--download-url", default="")
     p_ipa.add_argument(
         "--check-linkage",
         action=argparse.BooleanOptionalAction,
         default=True,
     )
     p_ipa.set_defaults(handler=cmd_package_ipa)
+
+    # --- miniapp ---
+    p_mini = sub.add_parser(
+        "miniapp",
+        help="Package H5/WebView, FinClip, or uni-app offline projects into iOS .ipa/.tipa & optional macOS .dmg.",
+    )
+    p_mini.add_argument("--engine", default="webview", choices=("webview", "finclip", "uniapp"))
+    p_mini.add_argument("--app-name", required=True)
+    p_mini.add_argument("--bundle-id", required=True)
+    p_mini.add_argument("--display-name", default="")
+    p_mini.add_argument("--version", default="1")
+    p_mini.add_argument("--short-version", default="1.0.0")
+    p_mini.add_argument("--min-ios-version", default="16.0")
+    p_mini.add_argument("--min-macos-version", default="13.0")
+    p_mini.add_argument("--www-dir", default="")
+    p_mini.add_argument("--respect-safe-area", action="store_true")
+    p_mini.add_argument("--build-macos-dmg", action="store_true")
+    p_mini.add_argument("--sdk-path", default="")
+    p_mini.add_argument("--sdk-url", default="")
+    p_mini.add_argument("--sdk-sha256", default="")
+    p_mini.add_argument("--ext-sdk-path", default="")
+    p_mini.add_argument("--ext-sdk-url", default="")
+    p_mini.add_argument("--miniapp-dir", default="")
+    p_mini.add_argument("--miniapp-zip", default="")
+    p_mini.add_argument("--applet-id", default="")
+    p_mini.add_argument("--finclip-sdk-key", default="")
+    p_mini.add_argument("--finclip-sdk-secret", default="")
+    p_mini.add_argument("--finclip-api-server", default="https://api.finclip.com")
+    p_mini.add_argument("--crypt-type", default="SM")
+    p_mini.add_argument("--uni-sdk-dir", default="")
+    p_mini.add_argument("--uni-appid", default="")
+    p_mini.add_argument("--dcloud-appkey", default="")
+    p_mini.add_argument("--dcloud-uniplugins", default="")
+    p_mini.add_argument("--icon-path", default="")
+    p_mini.add_argument("--info-plist-path", default="")
+    p_mini.add_argument("--privacy-manifest-path", default="")
+    p_mini.add_argument("--no-strip-symbols", action="store_true")
+    p_mini.add_argument("--codesign-identity", default="adhoc")
+    p_mini.add_argument("--p12-file", default="")
+    p_mini.add_argument("--p12-base64", default="")
+    p_mini.add_argument("--p12-password", default="")
+    p_mini.add_argument("--mobileprovision-file", default="")
+    p_mini.add_argument("--mobileprovision-base64", default="")
+    p_mini.add_argument("--entitlements-path", default="")
+    p_mini.add_argument("--package-format", default="ipa", choices=("ipa", "tipa", "both"))
+    p_mini.add_argument("--create-tipa", action="store_true")
+    p_mini.add_argument("--output-dir", default="dist-miniapp")
+    p_mini.add_argument("--ipa-out", default="")
+    p_mini.add_argument("--altstore-source-out", default="")
+    p_mini.add_argument("--download-url", default="")
+    p_mini.add_argument("--icon-url", default="")
+    p_mini.add_argument("--tint-color", default="#0366d6")
+    p_mini.add_argument("--developer-name", default="")
+    p_mini.add_argument("--app-subtitle", default="")
+    p_mini.add_argument("--localized-description", default="")
+    p_mini.add_argument("--check-linkage", action=argparse.BooleanOptionalAction, default=True)
+    p_mini.set_defaults(handler=cmd_miniapp)
 
     # --- verify ---
     p_verify = sub.add_parser(

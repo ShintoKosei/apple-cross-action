@@ -97,7 +97,10 @@ function Update-UserPath {
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $binDir = Join-Path $repoRoot "bin"
-$bridgeScript = Join-Path $binDir "macos-cross.ps1"
+$bridgeScript = Join-Path $binDir "apple-cross.ps1"
+if (-not (Test-Path -LiteralPath $bridgeScript)) {
+    $bridgeScript = Join-Path $binDir "macos-cross.ps1"
+}
 
 if (-not (Test-Path -LiteralPath $bridgeScript)) {
     Write-Error "[install.ps1] Could not locate $bridgeScript"
@@ -106,16 +109,16 @@ if (-not (Test-Path -LiteralPath $bridgeScript)) {
 
 if ($Uninstall) {
     Update-UserPath -BinDir $binDir -Remove | Out-Null
-    Write-Host "[macos-cross] Removed '$binDir' from Windows User PATH."
+    Write-Host "[apple-cross] Removed '$binDir' from Windows User PATH."
     exit 0
 }
 
 $added = Update-UserPath -BinDir $binDir
 if ($added) {
-    Write-Host "[macos-cross] Added '$binDir' to Windows User PATH (zero-UAC)."
+    Write-Host "[apple-cross] Added '$binDir' to Windows User PATH (zero-UAC)."
 }
 else {
-    Write-Host "[macos-cross] '$binDir' is already present in Windows User PATH."
+    Write-Host "[apple-cross] '$binDir' is already present in Windows User PATH."
 }
 
 Write-Host "[macos-cross] Available commands in PowerShell and CMD: macos-cross setup | env | build | package | remote-test"

@@ -23,6 +23,12 @@ from src.fetch_apple_clt import sanitize_tbd_content
 _SYNTH_MARKER = ".macos-cross-ios-synth-v1"
 
 _FRAMEWORK_VERSIONS_RE = re.compile(r"(\.framework)/Versions/[^/\"',\s\]\}]+/")
+_CRYPTEX_IOSSUPPORT_SYS_RE = re.compile(r"/System/Cryptexes/OS/System/iOSSupport/System/Library/")
+_CRYPTEX_IOSSUPPORT_USR_RE = re.compile(r"/System/Cryptexes/OS/System/iOSSupport/usr/lib/")
+_CRYPTEX_IOSSUPPORT_ANY_RE = re.compile(r"/System/Cryptexes/OS/System/iOSSupport/")
+_CRYPTEX_SYS_RE = re.compile(r"/System/Cryptexes/OS/System/Library/")
+_CRYPTEX_USR_RE = re.compile(r"/System/Cryptexes/OS/usr/lib/")
+_CRYPTEX_ANY_RE = re.compile(r"/System/Cryptexes/OS/")
 _IOS_SUPPORT_SYS_RE = re.compile(r"/System/iOSSupport/System/Library/")
 _IOS_SUPPORT_USR_RE = re.compile(r"/System/iOSSupport/usr/lib/")
 _IOS_SUPPORT_ANY_RE = re.compile(r"/System/iOSSupport/")
@@ -139,6 +145,12 @@ def _expand_target_tokens(tokens: list[str]) -> list[str]:
 
 
 def _strip_iossupport_and_flatten_versions(text: str) -> str:
+    text = _CRYPTEX_IOSSUPPORT_SYS_RE.sub("/System/Library/", text)
+    text = _CRYPTEX_IOSSUPPORT_USR_RE.sub("/usr/lib/", text)
+    text = _CRYPTEX_IOSSUPPORT_ANY_RE.sub("/", text)
+    text = _CRYPTEX_SYS_RE.sub("/System/Library/", text)
+    text = _CRYPTEX_USR_RE.sub("/usr/lib/", text)
+    text = _CRYPTEX_ANY_RE.sub("/", text)
     text = _IOS_SUPPORT_SYS_RE.sub("/System/Library/", text)
     text = _IOS_SUPPORT_USR_RE.sub("/usr/lib/", text)
     text = _IOS_SUPPORT_ANY_RE.sub("/", text)
@@ -311,6 +323,20 @@ def _link_or_copy(src: Path, dst: Path, *, prefer_overwrite: bool = False) -> No
         shutil.copy2(src, dst)
 
 
+def _is_cross_tree_symlink(src_link: Path, link_target: str, src_root: Path) -> bool:
+    """Return True if a symlink points across Cryptex/iOSSupport trees or outside src_root."""
+    if os.path.isabs(link_target):
+        return True
+    if "Cryptexes" in link_target or "iOSSupport" in link_target:
+        return True
+    try:
+        resolved = (src_link.parent / link_target).resolve()
+        resolved.relative_to(src_root.resolve())
+        return False
+    except (OSError, ValueError):
+        return True
+
+
 def _mirror_tree_for_ios(
     src_root: Path,
     dst_root: Path,
@@ -327,7 +353,8 @@ def _mirror_tree_for_ios(
         target_dir = dst_root if str(rel_dir) == "." else (dst_root / rel_dir)
         target_dir.mkdir(parents=True, exist_ok=True)
 
-        # Preserve symlinked subdirectories (e.g. Framework/Headers -> Versions/Current/Headers).
+        # Preserve intra-framework symlinked subdirs (Headers -> Versions/Current/Headers),
+        # but materialize cross-tree Cryptex/iOSSupport symlinks so nothing dangles.
         real_subdirs: list[str] = []
         for dname in dirnames:
             src_sub = cur / dname
@@ -338,6 +365,16 @@ def _mirror_tree_for_ios(
                         continue
                     _remove_path(dst_sub)
                 link_target = os.readlink(src_sub)
+                if _is_cross_tree_symlink(src_sub, link_target, src_root):
+                    try:
+                        resolved_dir = src_sub.resolve()
+                    except OSError:
+                        resolved_dir = None
+                    if resolved_dir is not None and resolved_dir.is_dir():
+                        _mirror_tree_for_ios(
+                            resolved_dir, dst_sub, prefer_overwrite=prefer_overwrite
+                        )
+                        continue
                 try:
                     os.symlink(link_target, dst_sub)
                 except OSError:
@@ -356,6 +393,22 @@ def _mirror_tree_for_ios(
                         continue
                     _remove_path(dst_file)
                 link_target = os.readlink(src_file)
+                if _is_cross_tree_symlink(src_file, link_target, src_root):
+                    try:
+                        resolved_file = src_file.resolve()
+                    except OSError:
+                        resolved_file = None
+                    if resolved_file is not None and resolved_file.is_file():
+                        if fname.endswith(".tbd"):
+                            try:
+                                original = resolved_file.read_text(encoding="utf-8", errors="surrogateescape")
+                                rewritten = rewrite_tbd_for_ios(original)
+                                dst_file.write_text(rewritten, encoding="utf-8", errors="surrogateescape")
+                                continue
+                            except OSError:
+                                pass
+                        _link_or_copy(resolved_file, dst_file, prefer_overwrite=prefer_overwrite)
+                        continue
                 try:
                     os.symlink(link_target, dst_file)
                 except OSError:
@@ -377,6 +430,73 @@ def _mirror_tree_for_ios(
                     continue
             else:
                 _link_or_copy(src_file, dst_file, prefer_overwrite=prefer_overwrite)
+
+
+def _normalize_private_framework_tbd(fw_dir: Path) -> None:
+    """Ensure top-level <Name>.tbd install-name points to /System/Library/PrivateFrameworks/..."""
+    fw_name = fw_dir.stem
+    tbd_path = fw_dir / f"{fw_name}.tbd"
+    if not tbd_path.is_file() and not tbd_path.is_symlink():
+        # Check Versions/Current/<Name>.tbd
+        for cand in sorted(fw_dir.glob(f"Versions/*/{fw_name}.tbd")):
+            if cand.is_file():
+                text = cand.read_text(encoding="utf-8", errors="surrogateescape")
+                rewritten = rewrite_tbd_for_ios(text)
+                rewritten = re.sub(
+                    r"/System/Library/Frameworks/[^/]+\.framework/Frameworks/"
+                    + re.escape(fw_name)
+                    + r"\.framework/"
+                    + re.escape(fw_name),
+                    f"/System/Library/PrivateFrameworks/{fw_name}.framework/{fw_name}",
+                    rewritten,
+                )
+                tbd_path.write_text(rewritten, encoding="utf-8", errors="surrogateescape")
+                break
+        return
+    try:
+        resolved = tbd_path.resolve() if tbd_path.is_symlink() else tbd_path
+        if not resolved.is_file():
+            return
+        text = resolved.read_text(encoding="utf-8", errors="surrogateescape")
+        rewritten = rewrite_tbd_for_ios(text)
+        rewritten = re.sub(
+            r"/System/Library/Frameworks/[^/]+\.framework/Frameworks/"
+            + re.escape(fw_name)
+            + r"\.framework/"
+            + re.escape(fw_name),
+            f"/System/Library/PrivateFrameworks/{fw_name}.framework/{fw_name}",
+            rewritten,
+        )
+        if tbd_path.is_symlink():
+            tbd_path.unlink()
+        tbd_path.write_text(rewritten, encoding="utf-8", errors="surrogateescape")
+    except OSError:
+        return
+
+
+def _bridge_cryptex_nested_frameworks(src_sdk: Path, sdk_dir: Path) -> None:
+    """Bridge nested Cryptex subframeworks (e.g. WebKitLegacy, WebCore) into PrivateFrameworks."""
+    priv_dst = sdk_dir / "System" / "Library" / "PrivateFrameworks"
+    search_bases = (
+        src_sdk / "System" / "Cryptexes" / "OS" / "System" / "iOSSupport" / "System" / "Library" / "Frameworks",
+        src_sdk / "System" / "Cryptexes" / "OS" / "System" / "Library" / "Frameworks",
+        src_sdk / "System" / "Library" / "Frameworks",
+    )
+    for base in search_bases:
+        if not base.is_dir():
+            continue
+        for fw in sorted(base.glob("*.framework")):
+            nested_candidates = list(fw.glob("Versions/*/Frameworks/*.framework")) + list(
+                fw.glob("Frameworks/*.framework")
+            )
+            for nested in sorted(nested_candidates):
+                if not nested.is_dir():
+                    continue
+                dst_fw = priv_dst / nested.name
+                if dst_fw.exists() or dst_fw.is_symlink():
+                    continue
+                _mirror_tree_for_ios(nested.resolve(), dst_fw, prefer_overwrite=False)
+                _normalize_private_framework_tbd(dst_fw)
 
 
 def _link_subframeworks(sdk_dir: Path) -> None:
@@ -479,7 +599,7 @@ def synthesize_ios_sdk(
     ios_ver = _derive_ios_version(macos_ver)
     marker = sdk_dir / _SYNTH_MARKER
     expected_marker = (
-        f"schema=2\nplatform={plat}\nsource={macos_ver}\nios={ios_ver}\ndeploy={ios_deployment_target}\n"
+        f"schema=3\nplatform={plat}\nsource={macos_ver}\nios={ios_ver}\ndeploy={ios_deployment_target}\n"
     )
 
     if not force and marker.is_file() and (sdk_dir / "SDKSettings.json").is_file():
@@ -522,6 +642,9 @@ def synthesize_ios_sdk(
     # 3. Overlay System/iOSSupport with prefer_overwrite=True
     for rel in rel_subtrees:
         _mirror_tree_for_ios(ios_support / rel, sdk_dir / rel, prefer_overwrite=True)
+
+    # 3b. Bridge Cryptex nested frameworks (WebKitLegacy, WebCore) into PrivateFrameworks
+    _bridge_cryptex_nested_frameworks(src_sdk, sdk_dir)
 
     # 4. Complete SubFrameworks -> Frameworks symlinks (e.g. UIUtilities.framework)
     _link_subframeworks(sdk_dir)

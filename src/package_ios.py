@@ -103,6 +103,8 @@ def build_ios_info_plist(
     min_ios_version: str = "16.0",
     executable_name: str = "",
     has_icon: bool = False,
+    scene_delegate_class: str = "",
+    extra_keys: dict[str, object] | None = None,
 ) -> bytes:
     exe = executable_name.strip() or app_name
     disp = display_name.strip() or app_name
@@ -128,6 +130,18 @@ def build_ios_info_plist(
             "UIInterfaceOrientationLandscapeRight",
         ],
     }
+    if scene_delegate_class.strip():
+        payload["UIApplicationSceneManifest"] = {
+            "UIApplicationSupportsMultipleScenes": False,
+            "UISceneConfigurations": {
+                "UIWindowSceneSessionRoleApplication": [
+                    {
+                        "UISceneConfigurationName": "Default Configuration",
+                        "UISceneDelegateClassName": scene_delegate_class.strip(),
+                    }
+                ]
+            },
+        }
     if has_icon:
         payload["CFBundleIconFile"] = "AppIcon.png"
         payload["CFBundleIconFiles"] = ["AppIcon.png"]
@@ -137,6 +151,8 @@ def build_ios_info_plist(
                 "UIPrerenderedIcon": False,
             }
         }
+    if extra_keys:
+        payload.update(extra_keys)
     return plistlib.dumps(payload, fmt=plistlib.FMT_XML, sort_keys=True)
 
 
@@ -183,10 +199,117 @@ def _ensure_framework_info_plist(
     plist_path.write_bytes(plistlib.dumps(payload, fmt=plistlib.FMT_XML, sort_keys=True))
 
 
+def _split_multi_paths(raw: str) -> list[str]:
+    items: list[str] = []
+    for line in raw.replace(",", "\n").splitlines():
+        tok = line.strip()
+        if tok:
+            items.append(tok)
+    return items
+
+
+def _strip_embedded_framework_dev_files(fw_dir: Path) -> None:
+    """Remove Headers, PrivateHeaders, Modules, and .tbd files from embedded .framework bundles."""
+    for dev_dir in ("Headers", "PrivateHeaders", "Modules"):
+        target = fw_dir / dev_dir
+        if target.is_dir() or target.is_symlink():
+            if target.is_symlink():
+                target.unlink()
+            else:
+                shutil.rmtree(target)
+    for tbd in list(fw_dir.glob("*.tbd")):
+        tbd.unlink(missing_ok=True)
+
+
+def _extract_inner_bundles(src_dir: Path, app_bundle: Path) -> None:
+    for entry in sorted(src_dir.iterdir()):
+        if entry.is_dir() and entry.name.endswith(".bundle"):
+            dst = app_bundle / entry.name
+            if dst.exists():
+                shutil.rmtree(dst)
+            shutil.copytree(entry, dst, symlinks=True)
+
+
+def _embed_single_framework_path(
+    entry: Path,
+    dst_frameworks: Path,
+    app_bundle: Path,
+    *,
+    parent_bundle_id: str,
+    version: str,
+    short_version: str,
+    min_ios_version: str,
+) -> None:
+    from src.xcframework_resolver import (
+        classify_apple_binary,
+        extract_thin_archive_slice,
+        is_fat_apple_binary,
+        resolve_xcframework_slice,
+    )
+
+    if entry.is_dir() and entry.name.endswith(".xcframework"):
+        sl = resolve_xcframework_slice(entry, platform="ios", arch="arm64", simulator=False)
+        if sl.library_path.suffix.lower() == ".framework":
+            _embed_single_framework_path(
+                sl.library_path,
+                dst_frameworks,
+                app_bundle,
+                parent_bundle_id=parent_bundle_id,
+                version=version,
+                short_version=short_version,
+                min_ios_version=min_ios_version,
+            )
+        return
+
+    if entry.is_dir() and entry.name.endswith(".framework"):
+        bin_path = entry / entry.stem
+        kind = classify_apple_binary(bin_path) if bin_path.is_file() else "unknown"
+        if kind == "static":
+            # Static archives inside Frameworks/ break iOS installd; extract inner .bundle resources only.
+            log_info(f"Skipping static framework {entry.name} from Frameworks/; extracting inner .bundle resources.")
+            _extract_inner_bundles(entry, app_bundle)
+            return
+        dst_frameworks.mkdir(parents=True, exist_ok=True)
+        dst_fw = dst_frameworks / entry.name
+        shutil.copytree(entry, dst_fw, symlinks=True, dirs_exist_ok=True)
+        dst_bin = dst_fw / dst_fw.stem
+        if dst_bin.is_file() and is_fat_apple_binary(dst_bin) and kind == "dylib":
+            tmp_thin = dst_bin.with_name(f"{dst_bin.name}.thin.tmp")
+            extract_thin_archive_slice(dst_bin, "arm64", tmp_thin)
+            os.replace(tmp_thin, dst_bin)
+            ensure_executable([dst_bin])
+        _strip_embedded_framework_dev_files(dst_fw)
+        _ensure_framework_info_plist(
+            dst_fw,
+            parent_bundle_id=parent_bundle_id,
+            version=version,
+            short_version=short_version,
+            min_ios_version=min_ios_version,
+        )
+        return
+
+    if entry.is_file() and entry.name.endswith(".dylib"):
+        dst_frameworks.mkdir(parents=True, exist_ok=True)
+        dst_dylib = dst_frameworks / entry.name
+        if is_fat_apple_binary(entry) and classify_apple_binary(entry) == "dylib":
+            extract_thin_archive_slice(entry, "arm64", dst_dylib)
+            ensure_executable([dst_dylib])
+        else:
+            shutil.copy2(entry, dst_dylib)
+        return
+
+    if entry.is_dir() and entry.name.endswith(".bundle"):
+        dst = app_bundle / entry.name
+        if dst.exists():
+            shutil.rmtree(dst)
+        shutil.copytree(entry, dst, symlinks=True)
+
+
 def _copy_frameworks_into_app(
     frameworks_dir: str,
     dst_frameworks: Path,
     *,
+    app_bundle: Path | None = None,
     parent_bundle_id: str = "",
     version: str = "1",
     short_version: str = "1.0.0",
@@ -194,25 +317,59 @@ def _copy_frameworks_into_app(
 ) -> None:
     if not frameworks_dir.strip():
         return
-    src = Path(frameworks_dir)
-    if not src.exists():
-        raise FileNotFoundError(f"frameworks-dir not found: {src}")
-    dst_frameworks.mkdir(parents=True, exist_ok=True)
-    if src.is_dir() and src.name.endswith(".framework"):
-        shutil.copytree(src, dst_frameworks / src.name, symlinks=True, dirs_exist_ok=True)
-    elif src.is_file():
-        shutil.copy2(src, dst_frameworks / src.name)
-    else:
-        _copy_tree_contents(src, dst_frameworks)
-    for child in sorted(dst_frameworks.iterdir()):
-        if child.is_dir() and child.name.endswith(".framework"):
-            _ensure_framework_info_plist(
-                child,
+    eff_app = app_bundle if app_bundle is not None else dst_frameworks.parent
+    for raw_item in _split_multi_paths(frameworks_dir):
+        src = Path(raw_item)
+        if not src.exists():
+            raise FileNotFoundError(f"frameworks-dir entry not found: {src}")
+        if src.is_dir() and src.name.endswith((".framework", ".xcframework", ".bundle")):
+            _embed_single_framework_path(
+                src,
+                dst_frameworks,
+                eff_app,
                 parent_bundle_id=parent_bundle_id,
                 version=version,
                 short_version=short_version,
                 min_ios_version=min_ios_version,
             )
+        elif src.is_file():
+            _embed_single_framework_path(
+                src,
+                dst_frameworks,
+                eff_app,
+                parent_bundle_id=parent_bundle_id,
+                version=version,
+                short_version=short_version,
+                min_ios_version=min_ios_version,
+            )
+        else:
+            for child in sorted(src.iterdir()):
+                if child.name.endswith((".framework", ".xcframework", ".dylib", ".bundle")):
+                    _embed_single_framework_path(
+                        child,
+                        dst_frameworks,
+                        eff_app,
+                        parent_bundle_id=parent_bundle_id,
+                        version=version,
+                        short_version=short_version,
+                        min_ios_version=min_ios_version,
+                    )
+
+
+def _copy_bundles_into_app(bundles_dir: str, app_bundle: Path) -> None:
+    if not bundles_dir.strip():
+        return
+    for raw_item in _split_multi_paths(bundles_dir):
+        src = Path(raw_item)
+        if not src.exists():
+            raise FileNotFoundError(f"bundles-dir entry not found: {src}")
+        if src.is_dir() and src.name.endswith(".bundle"):
+            dst = app_bundle / src.name
+            if dst.exists():
+                shutil.rmtree(dst)
+            shutil.copytree(src, dst, symlinks=True)
+        elif src.is_dir():
+            _extract_inner_bundles(src, app_bundle)
 
 
 def _write_secure_temp_file(directory: Path, name: str, data: bytes) -> Path:
@@ -249,6 +406,9 @@ def assemble_ios_app_bundle(
     privacy_manifest_path: str = "",
     resources_dir: str = "",
     frameworks_dir: str = "",
+    bundles_dir: str = "",
+    scene_delegate_class: str = "",
+    extra_info_plist_keys: dict[str, object] | None = None,
     mobileprovision_file: str = "",
     mobileprovision_base64: str = "",
 ) -> Path:
@@ -289,11 +449,15 @@ def assemble_ios_app_bundle(
         _copy_frameworks_into_app(
             frameworks_dir,
             app_bundle / "Frameworks",
+            app_bundle=app_bundle,
             parent_bundle_id=bundle_id,
             version=version,
             short_version=short_version,
             min_ios_version=min_ios_version,
         )
+
+    if bundles_dir.strip():
+        _copy_bundles_into_app(bundles_dir, app_bundle)
 
     if info_plist_path.strip():
         src_plist = Path(info_plist_path)
@@ -311,6 +475,8 @@ def assemble_ios_app_bundle(
                 min_ios_version=min_ios_version,
                 executable_name=app_name,
                 has_icon=has_icon,
+                scene_delegate_class=scene_delegate_class,
+                extra_keys=extra_info_plist_keys,
             )
         )
 
@@ -511,6 +677,9 @@ def package_ios(
     privacy_manifest_path: str = "",
     resources_dir: str = "",
     frameworks_dir: str = "",
+    bundles_dir: str = "",
+    scene_delegate_class: str = "",
+    extra_info_plist_keys: dict[str, object] | None = None,
     strip_symbols: bool = True,
     extract_dsym: bool = False,
     codesign_identity: str = "adhoc",
@@ -524,6 +693,13 @@ def package_ios(
     output_dir: str = "dist-ios",
     ipa_out: str = "",
     check_linkage: bool = True,
+    altstore_source_out: str = "",
+    download_url: str = "",
+    icon_url: str = "",
+    tint_color: str = "#0366d6",
+    developer_name: str = "",
+    app_subtitle: str = "",
+    localized_description: str = "",
     work_dir: Path | None = None,
 ) -> dict[str, object]:
     """Assemble, strip, sign, pack, and verify iOS `.ipa` and/or `.tipa` artifacts."""
@@ -551,6 +727,9 @@ def package_ios(
         privacy_manifest_path=privacy_manifest_path,
         resources_dir=resources_dir,
         frameworks_dir=frameworks_dir,
+        bundles_dir=bundles_dir,
+        scene_delegate_class=scene_delegate_class,
+        extra_info_plist_keys=extra_info_plist_keys,
         mobileprovision_file=mobileprovision_file,
         mobileprovision_base64=mobileprovision_base64,
     )
@@ -613,11 +792,32 @@ def package_ios(
                 entitlements_path=entitlements_path or None,
             )
 
+    altstore_source_path = ""
+    if altstore_source_out.strip() and ipa_path:
+        from src.dist_generators import generate_altstore_source
+
+        src_out = generate_altstore_source(
+            ipa_path=ipa_path,
+            app_name=display_name.strip() or app_name,
+            bundle_id=bundle_id,
+            version=short_version.strip() or version,
+            download_url=download_url.strip() or f"https://example.com/{Path(ipa_path).name}",
+            output_path=os.path.abspath(altstore_source_out.strip()),
+            developer_name=developer_name,
+            subtitle=app_subtitle,
+            localized_description=localized_description,
+            icon_url=icon_url,
+            tint_color=tint_color,
+            min_os_version=min_ios_version,
+        )
+        altstore_source_path = str(src_out)
+
     return {
         "app-path": str(app_bundle),
         "ipa-path": ipa_path,
         "tipa-path": tipa_path,
         "dsym-paths": ",".join(dsym_paths),
+        "altstore-source-path": altstore_source_path,
     }
 
 
@@ -641,6 +841,8 @@ def run() -> dict[str, object]:
         privacy_manifest_path=get_input("privacy-manifest-path", ""),
         resources_dir=get_input("resources-dir", ""),
         frameworks_dir=get_input("frameworks-dir", ""),
+        bundles_dir=get_input("bundles-dir", ""),
+        scene_delegate_class=get_input("scene-delegate-class", ""),
         strip_symbols=get_bool_input("strip-symbols", True),
         extract_dsym=get_bool_input("extract-dsym", False),
         codesign_identity=get_input("codesign-identity", "adhoc"),
@@ -654,6 +856,13 @@ def run() -> dict[str, object]:
         output_dir=get_input("output-dir", "dist-ios"),
         ipa_out=get_input("ipa-out", ""),
         check_linkage=get_bool_input("check-linkage", True),
+        altstore_source_out=get_input("altstore-source-out", ""),
+        download_url=get_input("download-url", ""),
+        icon_url=get_input("icon-url", ""),
+        tint_color=get_input("tint-color", "#0366d6"),
+        developer_name=get_input("developer-name", ""),
+        app_subtitle=get_input("app-subtitle", ""),
+        localized_description=get_input("localized-description", ""),
     )
     for key, val in result.items():
         set_github_output(key, str(val))

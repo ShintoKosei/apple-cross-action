@@ -405,7 +405,7 @@ def test_root_action_yml_marketplace_metadata() -> None:
     import yaml
 
     root_data = yaml.safe_load((REPO_ROOT / "action.yml").read_text(encoding="utf-8"))
-    assert root_data["name"] == "macOS Cross-Compile & DMG Packager (Linux)"
+    assert root_data["name"] == "Apple Cross-Compile & DMG/IPA Packager (Linux)"
     assert root_data["author"] == "ShintoKosei"
     assert len(root_data["description"]) <= 125
     assert root_data["branding"] == {"icon": "package", "color": "blue"}

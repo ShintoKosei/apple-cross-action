@@ -28,6 +28,40 @@ HOMEBREW_FORMULA_API = "https://formulae.brew.sh/api/formula/{formula}.json"
 GHCR_TOKEN_URL = (
     "https://ghcr.io/token?service=ghcr.io&scope=repository:homebrew/core/{formula}:pull"
 )
+CN_HOMEBREW_BOTTLE_MIRRORS: tuple[str, ...] = (
+    "https://mirrors.tuna.tsinghua.edu.cn/homebrew-bottles",
+    "https://mirrors.ustc.edu.cn/homebrew-bottles",
+)
+
+
+def _bottle_candidate_urls(
+    blob_url: str,
+    formula: str,
+    tag: str,
+    *,
+    mirror_profile: str = "auto",
+) -> list[tuple[str, bool]]:
+    """Return (url, needs_ghcr_token) candidates ordered by mirror_profile."""
+    profile = (
+        mirror_profile.strip().lower()
+        if mirror_profile and mirror_profile.strip().lower() != "auto"
+        else (
+            os.environ.get("APPLE_CROSS_MIRROR_PROFILE", "").strip().lower()
+            or os.environ.get("MACOS_CROSS_MIRROR_PROFILE", "").strip().lower()
+            or "auto"
+        )
+    )
+    cn_candidates: list[tuple[str, bool]] = []
+    if "/blobs/sha256:" in blob_url:
+        digest = blob_url.split("/blobs/sha256:", 1)[1].split("?", 1)[0]
+        for base in CN_HOMEBREW_BOTTLE_MIRRORS:
+            cn_candidates.append(
+                (f"{base}/core/{formula}/blobs/sha256:{digest}", False)
+            )
+    ghcr_entry = (blob_url, "ghcr.io" in blob_url)
+    if profile == "cn" and cn_candidates:
+        return [*cn_candidates, ghcr_entry]
+    return [ghcr_entry, *cn_candidates]
 
 BOTTLE_TAGS_BY_ARCH: dict[str, tuple[str, ...]] = {
     "arm64": (
@@ -422,19 +456,29 @@ def stage_brew_deps(
             for formula in all_formulas:
                 meta = meta_by_name[formula]
                 tag, blob_url, expected_sha = select_bottle_spec(meta, arch)
-                headers: dict[str, str] = {}
-                if "ghcr.io" in blob_url:
-                    token = fetch_ghcr_anonymous_token(formula)
-                    headers["Authorization"] = f"Bearer {token}"
-
                 tar_path = dl_root / f"{formula}-{tag}.bottle.tar.gz"
-                log_info(f"Downloading Homebrew bottle {formula} ({tag}, {arch})...")
-                download_file(
-                    blob_url,
-                    tar_path,
-                    expected_sha256=expected_sha,
-                    headers=headers,
-                )
+                candidates = _bottle_candidate_urls(blob_url, formula, tag)
+                last_err: Exception | None = None
+                for cand_url, needs_token in candidates:
+                    headers: dict[str, str] = {}
+                    try:
+                        if needs_token:
+                            token = fetch_ghcr_anonymous_token(formula)
+                            headers["Authorization"] = f"Bearer {token}"
+                        log_info(f"Downloading Homebrew bottle {formula} ({tag}, {arch}) from {cand_url}...")
+                        download_file(
+                            cand_url,
+                            tar_path,
+                            expected_sha256=expected_sha,
+                            headers=headers,
+                        )
+                        last_err = None
+                        break
+                    except Exception as exc:
+                        last_err = exc
+                        tar_path.unlink(missing_ok=True)
+                if last_err is not None:
+                    raise last_err
                 try:
                     _extract_bottle_tarball(tar_path, cellar_dir)
                 finally:

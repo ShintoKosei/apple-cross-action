@@ -237,7 +237,7 @@ def test_package_and_root_action_manifests_declare_check_linkage_and_preserve_br
     assert pkg_manifest["inputs"]["check-linkage"]["default"] == "true"
 
     # Root Marketplace metadata MUST remain intact and within the 125-char description cap.
-    assert root_manifest["name"] == "macOS Cross-Compile & DMG Packager (Linux)"
+    assert root_manifest["name"] == "Apple Cross-Compile & DMG/IPA Packager (Linux)"
     assert root_manifest["author"] == "ShintoKosei"
     assert root_manifest["branding"] == {"icon": "package", "color": "blue"}
     assert len(root_manifest["description"]) <= 125

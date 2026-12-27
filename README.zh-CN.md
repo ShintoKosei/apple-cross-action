@@ -1,6 +1,8 @@
-# macos-cross-action
+# apple-cross-action
 
-[![CI](https://github.com/ShintoKosei/macos-cross-action/actions/workflows/ci.yml/badge.svg)](https://github.com/ShintoKosei/macos-cross-action/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/ShintoKosei/macos-cross-action?display_name=tag)](https://github.com/ShintoKosei/macos-cross-action/releases) [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE) [![Platform](https://img.shields.io/badge/platform-ubuntu--24.04%20%7C%20WSL2%20%7C%20PowerShell-brightgreen.svg)](#最小快速上手) [![Targets](https://img.shields.io/badge/targets-macOS%20(.dmg%2F.pkg)%20%7C%20iOS%20(.ipa%2F.tipa)-blueviolet.svg)](#最小快速上手)
+> 原名 **`ShintoKosei/macos-cross-action`**（保留永久 Git/Web `301` 重定向，同时兼容 `apple-cross` 与 `macos-cross` 双 CLI）。
+
+[![CI](https://github.com/ShintoKosei/apple-cross-action/actions/workflows/ci.yml/badge.svg)](https://github.com/ShintoKosei/apple-cross-action/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/ShintoKosei/apple-cross-action?display_name=tag)](https://github.com/ShintoKosei/apple-cross-action/releases) [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE) [![Platform](https://img.shields.io/badge/platform-ubuntu--24.04%20%7C%20WSL2%20%7C%20PowerShell-brightgreen.svg)](#最小快速上手) [![Targets](https://img.shields.io/badge/targets-macOS%20(.dmg%2F.pkg)%20%7C%20iOS%20(.ipa%2F.tipa)-blueviolet.svg)](#最小快速上手)
 
 [English](README.md) | **简体中文**
 
@@ -8,8 +10,8 @@
 
 | 场景需求 | 推荐仓库 | 许可证 |
 | --- | --- | --- |
-| 零密钥 **macOS** 交叉编译与打包（`.app`、`.dmg`、Flat `.pkg`、`.xcframework`、`.dSYM`、Homebrew Cask、苹果公证） | [**`ShintoKosei/macos-cross-action`**](https://github.com/ShintoKosei/macos-cross-action)（本仓） | `Apache-2.0` |
-| 零 Xcode / 零密钥 **iOS** 交叉编译与 `.ipa` / `.tipa` 签名直出（KMP/Compose、Rust/`nsh`、Go CGO、C/C++/ObjC、Zig） | [**`ShintoKosei/macos-cross-action`**](https://github.com/ShintoKosei/macos-cross-action)（本仓） | `Apache-2.0` |
+| 零密钥 **macOS** 交叉编译与打包（`.app`、`.dmg`、Flat `.pkg`、`.xcframework`、`.dSYM`、Homebrew Cask、苹果公证） | [**`ShintoKosei/apple-cross-action`**](https://github.com/ShintoKosei/apple-cross-action)（本仓） | `Apache-2.0` |
+| 零 Xcode / 零密钥 **iOS** 交叉编译与 `.ipa` / `.tipa` 签名直出（KMP/Compose、Rust/`nsh`、Go CGO、C/C++/ObjC、Zig） | [**`ShintoKosei/apple-cross-action`**](https://github.com/ShintoKosei/apple-cross-action)（本仓） | `Apache-2.0` |
 | 零密钥无头真 **iOS 27.2.1 / macOS** 启动截屏验收与五端 E2E（`actions/boot-and-test@v1`、`actions/test-binary@v1`） | [**`ShintoKosei/xcode-linux-arm-action`**](https://github.com/ShintoKosei/xcode-linux-arm-action) | `GPL-3.0-only` |
 | 纯 SwiftUI / Storyboard / CocoaPods `.xcodeproj` / `.xcworkspace` / Flutter / Unity / RN 的无头 `xcodebuild` | [**`ShintoKosei/xcode-linux-arm-action`**](https://github.com/ShintoKosei/xcode-linux-arm-action) | `GPL-3.0-only` |
 
@@ -25,10 +27,10 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with: { targets: aarch64-apple-darwin }
-      - uses: ShintoKosei/macos-cross-action/actions/setup@v1
+      - uses: ShintoKosei/apple-cross-action/actions/setup@v1
         with: { accept-apple-sdk-license: "true" }
       - run: cargo build --release --target aarch64-apple-darwin
-      - uses: ShintoKosei/macos-cross-action/actions/package@v1
+      - uses: ShintoKosei/apple-cross-action/actions/package@v1
         with:
           app-name: MyApp
           bundle-id: com.example.myapp
@@ -43,14 +45,15 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
-      - uses: ShintoKosei/macos-cross-action/actions/setup@v1
+      - uses: ShintoKosei/apple-cross-action/actions/setup@v1
         with: { accept-apple-sdk-license: "true", enable-ios: "true" }
       - run: ios-arm64-clang++ -std=c++20 -fobjc-arc main.mm -framework UIKit -framework Metal -o build/MyApp
-      - uses: ShintoKosei/macos-cross-action/actions/package-ipa@v1
+      - uses: ShintoKosei/apple-cross-action/actions/package-ipa@v1
         with:
           app-name: MyApp
           bundle-id: com.example.myapp
           arm64-binary: build/MyApp
+          scene-delegate-class: AppSceneDelegate   # iOS 27+ UIScene 生命周期必填
           package-format: both   # 同时产出已签名 .ipa + .tipa 并自动运行 actions/verify
       # 可选：零密钥接入二仓起无头真 iOS 27.2.1 启动截屏验收（ubuntu-24.04-arm）：
       # - uses: ShintoKosei/xcode-linux-arm-action/actions/boot-and-test@v1
@@ -76,13 +79,13 @@ jobs:
 
 | 入口 | 用途 |
 | --- | --- |
-| `ShintoKosei/macos-cross-action@v1` | 一体化入口：`setup` -> 可选 `build-command` -> 可选 `package` |
-| `ShintoKosei/macos-cross-action/actions/setup@v1` | 提取 Apple CLT SDK（默认 `latest-universal`、`sdk-v2/` 命名空间缓存）、可选零 Xcode `enable-ios: "true"`（合成 `iPhoneOS.sdk` / `iPhoneSimulator.sdk`）、LLVM `21 -> 18`、`rcodesign 0.29.0`、`dmg`、`codesign` 垫片、`nsh`、`brew-deps`（原生支持 `ubuntu-24.04` 与 `ubuntu-24.04-arm`） |
-| `ShintoKosei/macos-cross-action/actions/setup-kotlin-native@v1` | 解锁 Linux `x86_64` Kotlin/Native 链接（不改 `MINGW_X64` 避免 `P2pKit#614` 元数据缺失） |
-| `ShintoKosei/macos-cross-action/actions/package@v1` | 产出 `.app`、`.dmg`、Flat `.pkg`、`.xcframework`、`.dSYM`、Homebrew Cask/Formula、热更新包，默认执行 `check-linkage` 与 Entitlements 校验 |
-| `ShintoKosei/macos-cross-action/actions/package-ipa@v1` | 零 Xcode iOS `.app` -> `.ipa` / `.tipa` 组装、`.icns`->`AppIcon.png`、`PrivacyInfo.xcprivacy`、自底向上 `rcodesign` 签名与 POSIX ZIP 权限封装 |
-| `ShintoKosei/macos-cross-action/actions/verify@v1` | 免 SDK 零依赖二进制审计（`__LINKEDIT`、`CS_SuperBlob`、`@rpath` 闭包、Entitlements、`.ipa`/`.tipa`/`.dmg`/`.pkg`/`.xcframework`，支持 `ubuntu-24.04` 与 `ubuntu-24.04-arm`） |
-| `ShintoKosei/macos-cross-action/.github/workflows/reusable-macos.yml@v1` | 开箱即用 `workflow_call` 复用流水线（含制品上传） |
+| `ShintoKosei/apple-cross-action@v1` | 一体化入口：`setup` -> 可选 `build-command` -> 可选 `package` |
+| `ShintoKosei/apple-cross-action/actions/setup@v1` | 提取 Apple CLT SDK（默认 `latest-universal`、`sdk-v2/` 命名空间缓存）、可选零 Xcode `enable-ios: "true"`（合成 `iPhoneOS.sdk` / `iPhoneSimulator.sdk`）、LLVM `21 -> 18`、`rcodesign 0.29.0`、`dmg`、`codesign` 垫片、`nsh`、`brew-deps`（原生支持 `ubuntu-24.04` 与 `ubuntu-24.04-arm`） |
+| `ShintoKosei/apple-cross-action/actions/setup-kotlin-native@v1` | 解锁 Linux `x86_64` Kotlin/Native 链接（不改 `MINGW_X64` 避免 `P2pKit#614` 元数据缺失） |
+| `ShintoKosei/apple-cross-action/actions/package@v1` | 产出 `.app`、`.dmg`、Flat `.pkg`、`.xcframework`、`.dSYM`、Homebrew Cask/Formula、热更新包，默认执行 `check-linkage` 与 Entitlements 校验 |
+| `ShintoKosei/apple-cross-action/actions/package-ipa@v1` | 零 Xcode iOS `.app` -> `.ipa` / `.tipa` 组装、`.icns`->`AppIcon.png`、`PrivacyInfo.xcprivacy`、自底向上 `rcodesign` 签名与 POSIX ZIP 权限封装 |
+| `ShintoKosei/apple-cross-action/actions/verify@v1` | 免 SDK 零依赖二进制审计（`__LINKEDIT`、`CS_SuperBlob`、`@rpath` 闭包、Entitlements、`.ipa`/`.tipa`/`.dmg`/`.pkg`/`.xcframework`，支持 `ubuntu-24.04` 与 `ubuntu-24.04-arm`） |
+| `ShintoKosei/apple-cross-action/.github/workflows/reusable-macos.yml@v1` | 开箱即用 `workflow_call` 复用流水线（含制品上传） |
 
 </details>
 
@@ -91,7 +94,7 @@ jobs:
 设置 `enable-ios: "true"` 即可从 Apple 公开免登录 CLT 的 `MacOSX.sdk`（`System/iOSSupport`）与官方 `libclang_rt.ios.a` / `libclang_rt.iossim.a` 现场约 6 秒合成 `iPhoneOS.sdk` 与 `iPhoneSimulator.sdk`——**零 Xcode、零 R2 私有桶、零密钥、零 macOS Runner**。可搭配 `ShintoKosei/xcode-linux-arm-action/actions/boot-and-test@v1` 起零密钥无头 iOS 27.2.1 截屏验收：
 
 ```yaml
-- uses: ShintoKosei/macos-cross-action/actions/setup@v1
+- uses: ShintoKosei/apple-cross-action/actions/setup@v1
   with: { accept-apple-sdk-license: "true", enable-ios: "true" }
 - run: |
     # C/C++/ObjC/ObjC++: ios-arm64-clang++ -std=c++20 -fobjc-arc ...（或 -DCMAKE_TOOLCHAIN_FILE="$CMAKE_TOOLCHAIN_IOS_ARM64"）
@@ -99,7 +102,7 @@ jobs:
     # Rust:              cargo build --release --target aarch64-apple-ios
     # Zig:               zig build $ZIG_IOS_SDK_ARGS -Dtarget=aarch64-ios
     ios-arm64-clang++ -std=c++20 -fobjc-arc main.mm -framework UIKit -framework Metal -o build/MyApp
-- uses: ShintoKosei/macos-cross-action/actions/package-ipa@v1
+- uses: ShintoKosei/apple-cross-action/actions/package-ipa@v1
   with:
     app-name: MyApp
     bundle-id: com.example.myapp
@@ -107,6 +110,44 @@ jobs:
     icon-path: assets/AppIcon.icns
     package-format: both   # 同时生成 .ipa + .tipa 并自动运行 actions/verify 深度校验
 ```
+
+</details>
+
+<details><summary><b>小程序与 Hybrid WebView 一键直出（`actions/package-miniapp@v1`：H5 / FinClip / uni-app）</b></summary>
+
+将前端 `dist/`（Taro H5 / uni-app H5 / Vite / Vue / React）、微信小程序（用户自备 `FinClip` `FinApplet.xcframework`）或 DCloud `uni-app` 离线 `App-iOS-SDK` 在零 Xcode Linux 上一键打包为已签名 **iOS `.ipa` / `.tipa`**、可选 **macOS `.dmg`** 及 **AltStore / SideStore 订阅源 JSON**（默认自带 `AppleCrossSceneDelegate`，原生兼容 iOS 16–27.2.1+）：
+
+```yaml
+# 1. 零 ObjC 纯前端 H5/WebView -> 双端 iOS .ipa/.tipa + macOS .dmg + SideStore/AltStore 源 JSON
+- uses: ShintoKosei/apple-cross-action/actions/package-miniapp@v1
+  with:
+    engine: webview
+    app-name: MyWebApp
+    bundle-id: com.example.mywebapp
+    www-dir: dist
+    create-tipa: "true"
+    build-macos-dmg: "true"
+    altstore-source-out: dist-miniapp/altstore-source.json
+    download-url: https://github.com/org/repo/releases/download/v1.0.0/MyWebApp-arm64.ipa
+```
+
+```yaml
+# 2. FinClip（自备 FinApplet.xcframework）或 uni-app 离线 App-iOS-SDK -> 零排队直出 .ipa
+- uses: ShintoKosei/apple-cross-action/actions/package-miniapp@v1
+  with:
+    engine: uniapp                   # 或：finclip（配合 sdk-path / finclip-sdk-key / applet-id）
+    app-name: MyUniApp
+    bundle-id: com.example.myuniapp
+    uni-sdk-dir: /tmp/App-iOS-SDK
+    www-dir: unpackage/resources/__UNI__DEMO/www
+    dcloud-appkey: ${{ secrets.DCLOUD_APPKEY }}
+```
+
+| 特性 | 说明 |
+| --- | --- |
+| **国内 SDK 兼容（`.xcframework` / 胖 `.a`）** | 支持 `ios-arm64-clang -ObjC -xcframework Foo.xcframework`；自动切片 `0xcafebabe` 胖静态库（`libWeChatSDK.a`、`AlipaySDK`），动态库自动剥离 `Headers/`，静态 `.framework` 内嵌 `.bundle` 自动提取至 `.app` 根目录 |
+| **国内镜像配置（`mirror-profile: "cn"`）** | 自动优先 Google GCS / 阿里云 Maven Central 与清华 TUNA / 中科大 USTC Homebrew Bottle 镜像 |
+| **HTTP `Range` 断点续传** | 支持 `206` 断点续传与跨域重定向自动剥离 `Authorization` 头 |
 
 </details>
 
@@ -118,7 +159,7 @@ jobs:
 - uses: actions/checkout@v7
 - uses: dtolnay/rust-toolchain@stable
   with: { targets: "aarch64-apple-darwin,x86_64-apple-darwin" }
-- uses: ShintoKosei/macos-cross-action/actions/setup@v1
+- uses: ShintoKosei/apple-cross-action/actions/setup@v1
   with:
     accept-apple-sdk-license: "true"
     install-nsh: "true" # 可选：安装官方 nsh CLI 并完整保留同级 runtime/
@@ -126,7 +167,7 @@ jobs:
     cargo build --release --target aarch64-apple-darwin
     cargo build --release --target x86_64-apple-darwin
     # 纯 TSX NSH 应用：nsh build --release && nsh package --target macos --sign -
-- uses: ShintoKosei/macos-cross-action/actions/package@v1
+- uses: ShintoKosei/apple-cross-action/actions/package@v1
   with:
     app-name: MyRustApp
     bundle-id: com.example.myrustapp
@@ -148,16 +189,16 @@ jobs:
   with: { distribution: temurin, java-version: "21" }
 - uses: gradle/actions/setup-gradle@v6
   with: { gradle-version: "9.9.4" }
-- uses: ShintoKosei/macos-cross-action/actions/setup@v1
+- uses: ShintoKosei/apple-cross-action/actions/setup@v1
   with: { accept-apple-sdk-license: "true" }
-- uses: ShintoKosei/macos-cross-action/actions/setup-kotlin-native@v1
+- uses: ShintoKosei/apple-cross-action/actions/setup-kotlin-native@v1
   with:
     kotlin-version: "2.5.0"
     compose-version: "1.13.0"
     targets: "macos_arm64"
 # v1.0.1+ 中直接单独传 `--init-script "$KMP_MACOS_INIT_GRADLE"`（无需额外 -P）同样完全支持。
 - run: ./gradlew $KMP_MACOS_GRADLE_ARGS --no-daemon :linkReleaseExecutableMacosArm64
-- uses: ShintoKosei/macos-cross-action/actions/package@v1
+- uses: ShintoKosei/apple-cross-action/actions/package@v1
   with:
     app-name: MyComposeApp
     bundle-id: com.example.composeapp
@@ -167,15 +208,15 @@ jobs:
 **零 Xcode KMP `iosArm64` `.framework` + 轻量 Objective-C `main.m` 宿主壳 -> `.ipa`：**
 
 ```yaml
-- uses: ShintoKosei/macos-cross-action/actions/setup@v1
+- uses: ShintoKosei/apple-cross-action/actions/setup@v1
   with: { accept-apple-sdk-license: "true", enable-ios: "true" }
-- uses: ShintoKosei/macos-cross-action/actions/setup-kotlin-native@v1
+- uses: ShintoKosei/apple-cross-action/actions/setup-kotlin-native@v1
   with: { kotlin-version: "2.5.0", compose-version: "1.13.0", targets: "ios_arm64" }
 - run: |
     ./gradlew $KMP_MACOS_GRADLE_ARGS --no-daemon :shared:linkReleaseFrameworkIosArm64
     ios-arm64-clang -fobjc-arc iosApp/main.m -F shared/build/bin/iosArm64/releaseFramework \
       -framework Shared -framework UIKit -Wl,-rpath,@executable_path/Frameworks -o build/MyKmpIosApp
-- uses: ShintoKosei/macos-cross-action/actions/package-ipa@v1
+- uses: ShintoKosei/apple-cross-action/actions/package-ipa@v1
   with:
     app-name: MyKmpIosApp
     bundle-id: com.example.kmpios
@@ -194,10 +235,10 @@ jobs:
 - uses: actions/checkout@v7
 - uses: actions/setup-java@v6
   with: { distribution: temurin, java-version: "25" }
-- uses: ShintoKosei/macos-cross-action/actions/setup@v1
+- uses: ShintoKosei/apple-cross-action/actions/setup@v1
   with: { accept-apple-sdk-license: "true" }
 - run: ./gradlew shadowJar
-- uses: ShintoKosei/macos-cross-action/actions/package@v1
+- uses: ShintoKosei/apple-cross-action/actions/package@v1
   with:
     app-name: MyJvmApp
     bundle-id: com.example.jvmapp
@@ -217,12 +258,12 @@ jobs:
 - uses: actions/checkout@v7
 - uses: actions/setup-go@v7
   with: { go-version: "1.26.x", cache: false }
-- uses: ShintoKosei/macos-cross-action/actions/setup@v1
+- uses: ShintoKosei/apple-cross-action/actions/setup@v1
   with: { accept-apple-sdk-license: "true" }
 - run: |
     macos-go-arm64 build -o dist/app-arm64 .
     macos-go-x64 build -o dist/app-x64 .
-- uses: ShintoKosei/macos-cross-action/actions/package@v1
+- uses: ShintoKosei/apple-cross-action/actions/package@v1
   with:
     app-name: MyGoApp
     bundle-id: com.example.goapp
@@ -238,7 +279,7 @@ jobs:
 
 ```yaml
 - uses: actions/checkout@v7
-- uses: ShintoKosei/macos-cross-action/actions/setup@v1
+- uses: ShintoKosei/apple-cross-action/actions/setup@v1
   with:
     accept-apple-sdk-license: "true"
     brew-deps: "sdl3,zstd,freetype"
@@ -249,7 +290,7 @@ jobs:
     # 或 Meson：
     meson setup build-meson --cross-file "$MESON_CROSS_MACOS_ARM64" --buildtype=release
     meson compile -C build-meson
-- uses: ShintoKosei/macos-cross-action/actions/package@v1
+- uses: ShintoKosei/apple-cross-action/actions/package@v1
   with:
     app-name: NativeApp
     bundle-id: com.example.nativeapp
@@ -262,7 +303,7 @@ jobs:
 
 ```yaml
 - uses: actions/checkout@v7
-- uses: ShintoKosei/macos-cross-action/actions/setup@v1
+- uses: ShintoKosei/apple-cross-action/actions/setup@v1
   with:
     accept-apple-sdk-license: "true"
     install-swift: "true" # 仅使用 SwiftPM 时开启
@@ -271,7 +312,7 @@ jobs:
     zig build -Dtarget=aarch64-macos.<ver> -Doptimize=ReleaseFast -- $ZIG_MACOS_SDK_ARGS
     # 或 SwiftPM：
     swift build -c release --swift-sdk "$SWIFT_SDK_ARM64"
-- uses: ShintoKosei/macos-cross-action/actions/package@v1
+- uses: ShintoKosei/apple-cross-action/actions/package@v1
   with:
     app-name: MyNativeApp
     bundle-id: com.example.mynativeapp
@@ -285,7 +326,7 @@ jobs:
 音视频/OBS 插件使用 `bundle-type: "plugin"`（支持 `MH_BUNDLE` / `MH_DYLIB`）；Unity（`StandaloneOSX`）、Godot 4、LÖVE 导出的 `.app` 直接传入 `app-bundle:`，自动补齐 `0755` 可执行权限并自底向上递归签完所有嵌套 `MonoBleedingEdge`/`.dylib`/`.bundle`，杜绝 Apple Silicon AMFI 报错「应用已损坏」。
 
 ```yaml
-- uses: ShintoKosei/macos-cross-action/actions/package@v1
+- uses: ShintoKosei/apple-cross-action/actions/package@v1
   with:
     app-name: MySynth
     bundle-id: com.example.mysynth.vst3
@@ -299,7 +340,7 @@ jobs:
 
 ```yaml
 # Unity / Godot 4 / LÖVE 预导出 .app 直接深签并打包 .dmg：
-- uses: ShintoKosei/macos-cross-action/actions/package@v1
+- uses: ShintoKosei/apple-cross-action/actions/package@v1
   with:
     app-name: MyGame
     bundle-id: com.example.mygame
@@ -314,7 +355,7 @@ jobs:
 ```yaml
 # .NET / Avalonia UI（osx-arm64）：
 - run: dotnet publish -c Release -r osx-arm64 --self-contained -o out/osx-arm64
-- uses: ShintoKosei/macos-cross-action/actions/package@v1
+- uses: ShintoKosei/apple-cross-action/actions/package@v1
   with:
     app-name: MyAvaloniaApp
     bundle-id: com.example.avalonia
@@ -329,7 +370,7 @@ jobs:
     # 或 Deno：    deno compile --target aarch64-apple-darwin -o dist/my-cli main.ts
     # 或 PyO3：    PYO3_NO_PYTHON=1 maturin build --release --target aarch64-apple-darwin
     # 或 napi-rs： npx napi build --platform --release --target aarch64-apple-darwin
-- uses: ShintoKosei/macos-cross-action/actions/package@v1
+- uses: ShintoKosei/apple-cross-action/actions/package@v1
   with:
     app-name: MyElectronOrJsApp
     bundle-id: com.example.jsapp
@@ -341,7 +382,7 @@ jobs:
 <details><summary><b>Flat .pkg 安装包、.xcframework SDK、.dSYM 符号表、Homebrew Cask、热更新包与公证</b></summary>
 
 ```yaml
-- uses: ShintoKosei/macos-cross-action/actions/package@v1
+- uses: ShintoKosei/apple-cross-action/actions/package@v1
   with:
     app-name: MyApp
     bundle-id: com.example.myapp
@@ -370,7 +411,7 @@ SDK、`brew-deps`、`KONAN_DATA_DIR` 与构建缓存全部固定在 WSL2 原生 
 
 ```powershell
 # Windows 10/11 PowerShell（免管理员权限）：
-irm https://raw.githubusercontent.com/ShintoKosei/macos-cross-action/main/scripts/install.ps1 | iex
+irm https://raw.githubusercontent.com/ShintoKosei/apple-cross-action/main/scripts/install.ps1 | iex
 macos-cross setup --accept-apple-sdk-license --kotlin-native
 macos-cross build -- cargo build --release --target aarch64-apple-darwin
 macos-cross package --app-name MyApp --bundle-id com.example.myapp `

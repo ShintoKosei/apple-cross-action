@@ -234,7 +234,7 @@ def test_local_cli_setup_0s_cached_reuse_and_clean_env_eval(
 
     calls = {"apt": 0, "stage": 0, "rcodesign": 0, "dmg": 0}
 
-    def fake_apt() -> None:
+    def fake_apt(*args: object, **kwargs: object) -> None:
         calls["apt"] += 1
 
     def fake_stage(work_dir: Path, **kwargs: object) -> SDKStageResult:

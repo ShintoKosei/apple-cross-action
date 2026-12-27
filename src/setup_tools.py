@@ -131,7 +131,53 @@ def _detected_clang_major(clang_path: str | None) -> int:
     return 0
 
 
-def install_apt_packages() -> None:
+def _try_offline_apt_deb_cache(
+    tool_cache_dir: Path,
+    *,
+    prefix: list[str],
+    env: dict[str, str],
+    min_llvm_major: int = 19,
+) -> bool:
+    """Install cached Ubuntu .deb packages offline via dpkg -i when available."""
+    apt_root = tool_cache_dir / "apt-debs"
+    if not apt_root.is_dir():
+        return False
+    resolved_arch = get_host_arch()
+    pattern = f"{resolved_arch}-ubuntu2404-llvm*"
+    candidates = sorted(
+        (d for d in apt_root.glob(pattern) if d.is_dir() and (d / ".complete").is_file()),
+        reverse=True,
+    )
+    for deb_dir in candidates:
+        m = re.search(r"llvm(\d+)$", deb_dir.name)
+        cached_major = int(m.group(1)) if m else 0
+        if cached_major and cached_major < min_llvm_major:
+            continue
+        debs = sorted(deb_dir.glob("*.deb"))
+        if not debs:
+            continue
+        log_info(f"Installing {len(debs)} cached APT .deb package(s) offline from {deb_dir}...")
+        res = run_cmd(
+            [*prefix, "dpkg", "-i", *(str(p) for p in debs)],
+            env=env,
+            check=False,
+            capture_output=True,
+        )
+        if res.returncode == 0:
+            return True
+        log_warn(f"Offline dpkg -i returned {res.returncode}; repairing dependencies via apt-get -f...")
+        run_cmd([*prefix, "apt-get", "update", "-qq"], env=env, check=False)
+        fix = run_cmd(
+            [*prefix, "apt-get", "install", "-f", "-y", "--no-install-recommends"],
+            env=env,
+            check=False,
+        )
+        if fix.returncode == 0:
+            return True
+    return False
+
+
+def install_apt_packages(tool_cache_dir: Path | None = None) -> None:
     """Install highest available LLVM (21->18), CMake, zlib1g-dev, genisoimage, pkg-config, and cpio."""
     if os.name == "nt" or which_linux_tool("apt-get") is None:
         log_warn("apt-get not available on this host; skipping APT package installation.")
@@ -174,14 +220,23 @@ def install_apt_packages() -> None:
 
     env = dict(os.environ)
     env["DEBIAN_FRONTEND"] = "noninteractive"
+
+    if tool_cache_dir is not None and _try_offline_apt_deb_cache(
+        Path(tool_cache_dir), prefix=prefix, env=env, min_llvm_major=19 if (need_llvm or want_llvm_upgrade) else 0
+    ):
+        return
+
     run_cmd([*prefix, "apt-get", "update", "-qq"], env=env)
 
+    target_llvm_major = clang_major
     if need_llvm:
         llvm_ver = _select_apt_llvm_version(env)
+        target_llvm_major = int(llvm_ver)
         needed = [f"clang-{llvm_ver}", f"lld-{llvm_ver}", f"llvm-{llvm_ver}", *needed]
     elif want_llvm_upgrade:
         llvm_ver = _select_apt_llvm_version(env)
         if int(llvm_ver) > clang_major:
+            target_llvm_major = int(llvm_ver)
             log_info(
                 f"Upgrading host LLVM from clang-{clang_major} to clang-{llvm_ver} for Apple CLT libc++ compatibility."
             )
@@ -194,10 +249,27 @@ def install_apt_packages() -> None:
         return
 
     log_info(f"Installing APT packages: {', '.join(needed)}")
+    apt_opts: list[str] = []
+    deb_dir: Path | None = None
+    if tool_cache_dir is not None:
+        resolved_arch = get_host_arch()
+        deb_dir = Path(tool_cache_dir) / "apt-debs" / f"{resolved_arch}-ubuntu2404-llvm{target_llvm_major or 0}"
+        (deb_dir / "partial").mkdir(parents=True, exist_ok=True)
+        apt_opts = [
+            "-o",
+            "APT::Keep-Downloaded-Packages=true",
+            "-o",
+            f"Dir::Cache::archives={deb_dir}",
+        ]
     run_cmd(
-        [*prefix, "apt-get", "install", "-y", "--no-install-recommends", *needed],
+        [*prefix, "apt-get", "install", "-y", "--no-install-recommends", *apt_opts, *needed],
         env=env,
     )
+    if deb_dir is not None:
+        shutil.rmtree(deb_dir / "partial", ignore_errors=True)
+        (deb_dir / "lock").unlink(missing_ok=True)
+        if any(deb_dir.glob("*.deb")):
+            (deb_dir / ".complete").write_text("ok\n", encoding="utf-8", newline="\n")
 
 
 def install_rcodesign(

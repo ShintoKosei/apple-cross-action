@@ -1,4 +1,4 @@
-name: "macOS Cross-Compile & DMG Packager (Linux)"
+name: "Apple Cross-Compile & DMG/IPA Packager (Linux)"
 description: "Cross-compile, sign & package macOS .app/.dmg/.pkg & zero-Xcode iOS .ipa on Linux/WSL2 without macOS runners."
 author: "ShintoKosei"
 
@@ -44,6 +44,10 @@ inputs:
     description: "IPHONEOS_DEPLOYMENT_TARGET version when enable-ios is 'true' (e.g. '16.0')."
     required: false
     default: "16.0"
+  mirror-profile:
+    description: "Download mirror profile: 'auto' (default) or 'cn' (prioritize Google GCS, Aliyun Maven, and TUNA/USTC Homebrew mirrors)."
+    required: false
+    default: "auto"
   brew-deps:
     description: "Optional comma-separated Homebrew Core formulas to stage as prebuilt macOS arm64/x86_64 sysroots (e.g. 'sdl3,libusb,zstd')."
     required: false

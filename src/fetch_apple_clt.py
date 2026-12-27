@@ -21,6 +21,7 @@ import re
 import shutil
 import struct
 import tarfile
+import tempfile
 import xml.etree.ElementTree as ET
 import zlib
 from pathlib import Path
@@ -595,8 +596,10 @@ def resolve_clt_candidates(
 ) -> list[CLTProduct]:
     """Download Apple's Software Update catalog and return candidate CLT products newest-first."""
     log_info(f"Fetching Apple Software Update catalog: {redact_url(catalog_url)}")
-    with http_request_with_retry(catalog_url, timeout=60.0) as resp:
-        catalog_bytes = resp.read()
+    with tempfile.TemporaryDirectory(prefix="apple-cross-cat-") as tmp:
+        cat_file = Path(tmp) / "index.sucatalog"
+        download_file(catalog_url, cat_file, timeout=60.0)
+        catalog_bytes = cat_file.read_bytes()
     return list_clt_candidates(
         catalog_bytes,
         sdk_major_version=sdk_major_version,

@@ -931,6 +931,7 @@ jobs:
           arm64-binary: "build-ios/SmokeApp"
           frameworks-dir: "build-ios/SmokeKit.framework"
           icon-path: "build-ios/icons/AppIcon.icns"
+          scene-delegate-class: "SmokeSceneDelegate"
           codesign-identity: "adhoc"
           package-format: "both"
           output-dir: "dist-ios"
@@ -966,6 +967,219 @@ jobs:
               ("ios-smoke-ipa", Path(os.environ["IPA_PATH"])),
               ("ios-smoke-tipa", Path(os.environ["TIPA_PATH"])),
           ]:
+              b = p.stat().st_size
+              print(f"ARTIFACT_SIZE: {label} {b} bytes ({b / (1024 * 1024):.2f} MiB)")
+          PY
+
+  smoke-miniapp:
+    name: Smoke Lane 9 - Mini-Program, XCFramework & Hybrid WebView IPA/DMG
+    runs-on: ubuntu-24.04
+    needs: [unit-tests, stage-sdk]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Restore cached Apple SDK and toolchain
+        uses: actions/cache/restore@v6
+        with:
+          path: /tmp/macos-cross-sdk-cache
+          key: macos-sdk-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/fetch_apple_clt.py', 'src/setup_tools.py') }}
+          fail-on-cache-miss: true
+
+      - name: Setup macOS + synthesized iOS SDK (schema=3 Cryptex fix)
+        uses: ./actions/setup
+        with:
+          accept-apple-sdk-license: "true"
+          sdk-cache-dir: "/tmp/macos-cross-sdk-cache"
+          enable-ios: "true"
+
+      - name: Verify zero broken framework symlinks and WebKit/WebKitLegacy bridge
+        run: |
+          set -euo pipefail
+          test -f "$IPHONEOS_SDKROOT/System/Library/Frameworks/WebKit.framework/WebKit.tbd"
+          test -f "$IPHONEOS_SDKROOT/System/Library/Frameworks/JavaScriptCore.framework/JavaScriptCore.tbd"
+          test -f "$IPHONEOS_SDKROOT/System/Library/PrivateFrameworks/WebKitLegacy.framework/WebKitLegacy.tbd"
+          BROKEN="$(find "$IPHONEOS_SDKROOT/System/Library/Frameworks" -xtype l | head -n 20 || true)"
+          if [ -n "$BROKEN" ]; then
+            echo "::error::Broken framework symlinks detected:"
+            echo "$BROKEN"
+            exit 1
+          fi
+          echo "Verified 0 broken symlinks under $IPHONEOS_SDKROOT/System/Library/Frameworks"
+
+      - name: Build MiniDynKit.xcframework + fat static MiniStaticPlugin.framework and link with -ObjC
+        run: |
+          set -euo pipefail
+          mkdir -p build-mini/dyn-arm64/MiniDynKit.framework/MiniDynKit.bundle \
+                   build-mini/dyn-sim/MiniDynKit.framework/MiniDynKit.bundle \
+                   build-mini/static-arm64 build-mini/static-x64 \
+                   build-mini/MiniStaticPlugin.framework/MiniStaticPlugin.bundle \
+                   build-mini/icons
+
+          cat > build-mini/dyn.m <<'OBJC'
+          #import <Foundation/Foundation.h>
+          NSString *MiniDynGreeting(void) { return @"dyn-ok"; }
+          OBJC
+          echo '{"ok":true}' > build-mini/dyn-arm64/MiniDynKit.framework/MiniDynKit.bundle/meta.json
+          echo '{"ok":true}' > build-mini/dyn-sim/MiniDynKit.framework/MiniDynKit.bundle/meta.json
+
+          ios-arm64-clang -fobjc-arc -dynamiclib -install_name @rpath/MiniDynKit.framework/MiniDynKit \
+            build-mini/dyn.m -framework Foundation -o build-mini/dyn-arm64/MiniDynKit.framework/MiniDynKit
+          ios-sim-arm64-clang -fobjc-arc -dynamiclib -install_name @rpath/MiniDynKit.framework/MiniDynKit \
+            build-mini/dyn.m -framework Foundation -o build-mini/dyn-sim/MiniDynKit.framework/MiniDynKit
+
+          python3 - <<'PY'
+          import plistlib
+          from pathlib import Path
+          import shutil
+          root = Path("build-mini/MiniDynKit.xcframework")
+          if root.exists():
+              shutil.rmtree(root)
+          shutil.copytree("build-mini/dyn-arm64/MiniDynKit.framework", root / "ios-arm64" / "MiniDynKit.framework")
+          shutil.copytree("build-mini/dyn-sim/MiniDynKit.framework", root / "ios-arm64_x86_64-simulator" / "MiniDynKit.framework")
+          plist = {
+              "CFBundlePackageType": "XFWK",
+              "XCFrameworkFormatVersion": "1.0",
+              "AvailableLibraries": [
+                  {"LibraryIdentifier": "ios-arm64", "LibraryPath": "MiniDynKit.framework", "SupportedArchitectures": ["arm64"], "SupportedPlatform": "ios"},
+                  {"LibraryIdentifier": "ios-arm64_x86_64-simulator", "LibraryPath": "MiniDynKit.framework", "SupportedArchitectures": ["arm64", "x86_64"], "SupportedPlatform": "ios", "SupportedPlatformVariant": "simulator"},
+              ],
+          }
+          (root / "Info.plist").write_bytes(plistlib.dumps(plist))
+          PY
+
+          cat > build-mini/static.m <<'OBJC'
+          #import <Foundation/Foundation.h>
+          @interface NSString (MiniStaticExt)
+          - (NSString *)ms_tag;
+          @end
+          @implementation NSString (MiniStaticExt)
+          - (NSString *)ms_tag { return [self stringByAppendingString:@"-cat"]; }
+          @end
+          OBJC
+          ios-arm64-clang -fobjc-arc -c build-mini/static.m -o build-mini/static-arm64/static.o
+          ios-arm64-clang -target x86_64-apple-ios16.0-simulator -fobjc-arc -c build-mini/static.m -o build-mini/static-x64/static.o
+          AR_BIN="$(command -v llvm-ar-20 || command -v llvm-ar-19 || command -v llvm-ar-18 || command -v llvm-ar)"
+          LIPO_BIN="$(command -v llvm-lipo-20 || command -v llvm-lipo-19 || command -v llvm-lipo-18 || command -v llvm-lipo)"
+          "$AR_BIN" rcs build-mini/static-arm64/libStatic.a build-mini/static-arm64/static.o
+          "$AR_BIN" rcs build-mini/static-x64/libStatic.a build-mini/static-x64/static.o
+          "$LIPO_BIN" -create build-mini/static-arm64/libStatic.a build-mini/static-x64/libStatic.a \
+            -output build-mini/MiniStaticPlugin.framework/MiniStaticPlugin
+          echo '{"static":true}' > build-mini/MiniStaticPlugin.framework/MiniStaticPlugin.bundle/info.json
+
+          cat > build-mini/host.m <<'OBJC'
+          #import <Foundation/Foundation.h>
+          #import <JavaScriptCore/JavaScriptCore.h>
+          #import <UIKit/UIKit.h>
+          #import <WebKit/WebKit.h>
+          extern NSString *MiniDynGreeting(void);
+          @interface NSString (MiniStaticExt)
+          - (NSString *)ms_tag;
+          @end
+          int main(int argc, char *argv[]) {
+              @autoreleasepool {
+                  (void)MiniDynGreeting();
+                  (void)[@"hi" ms_tag];
+                  (void)[WKWebView class];
+                  (void)[JSContext class];
+                  return 0;
+              }
+          }
+          OBJC
+          ios-arm64-clang -fobjc-arc -ObjC build-mini/host.m \
+            -xcframework build-mini/MiniDynKit.xcframework \
+            -F build-mini -framework MiniStaticPlugin \
+            -framework WebKit -framework JavaScriptCore -framework UIKit -framework Foundation \
+            -Wl,-rpath,@executable_path/Frameworks \
+            -o build-mini/MiniSdkHost
+
+          python3 - <<'PY'
+          import pathlib, struct, zlib
+          def make_png(w: int, h: int) -> bytes:
+              def chunk(t: bytes, d: bytes) -> bytes:
+                  return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
+              ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+              raw = b"".join(b"\x00" + (b"\x10\x70\xc0" * w) for _ in range(h))
+              return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+          png_bytes = make_png(256, 256)
+          entry = b"ic08" + struct.pack(">I", 8 + len(png_bytes)) + png_bytes
+          pathlib.Path("build-mini/icons/AppIcon.icns").write_bytes(b"icns" + struct.pack(">I", 8 + len(entry)) + entry)
+          PY
+
+      - name: Package MiniSdkHost via actions/package-ipa (dynamic xcfw + static fw)
+        id: sdk_ipa
+        uses: ./actions/package-ipa
+        with:
+          app-name: "MiniSdkHost"
+          bundle-id: "org.example.minisdkhost"
+          arm64-binary: "build-mini/MiniSdkHost"
+          frameworks-dir: "build-mini/MiniDynKit.xcframework,build-mini/MiniStaticPlugin.framework"
+          icon-path: "build-mini/icons/AppIcon.icns"
+          scene-delegate-class: "MiniSceneDelegate"
+          package-format: "ipa"
+          output-dir: "dist-mini-sdk"
+          check-linkage: "true"
+
+      - name: Assert dynamic vs static framework layout in MiniSdkHost.ipa
+        env:
+          IPA_PATH: ${{ steps.sdk_ipa.outputs.ipa-path }}
+        run: |
+          python3 - <<'PY'
+          import os, plistlib, zipfile
+          ipa = os.environ["IPA_PATH"]
+          with zipfile.ZipFile(ipa, "r") as zf:
+              names = set(zf.namelist())
+              assert "Payload/MiniSdkHost.app/Frameworks/MiniDynKit.framework/MiniDynKit" in names
+              assert "Payload/MiniSdkHost.app/Frameworks/MiniDynKit.framework/MiniDynKit.bundle/meta.json" in names
+              assert not any("MiniDynKit.framework/Headers" in n for n in names)
+              assert not any("Frameworks/MiniStaticPlugin.framework" in n for n in names)
+              assert "Payload/MiniSdkHost.app/MiniStaticPlugin.bundle/info.json" in names
+              info = plistlib.loads(zf.read("Payload/MiniSdkHost.app/Info.plist"))
+              assert info["UIApplicationSceneManifest"]["UISceneConfigurations"]["UIWindowSceneSessionRoleApplication"][0]["UISceneDelegateClassName"] == "MiniSceneDelegate"
+          print("Verified dynamic xcframework, static .framework bundle extraction, and UISceneDelegate in MiniSdkHost.ipa")
+          PY
+
+      - name: Build Hybrid WebView dual iOS .ipa/.tipa + macOS .dmg + AltStore JSON
+        id: webview
+        uses: ./actions/package-miniapp
+        with:
+          engine: "webview"
+          app-name: "MiniWebDemo"
+          bundle-id: "org.example.miniweb"
+          short-version: "1.2.5"
+          www-dir: "tests/fixtures/miniapp-www"
+          icon-path: "build-mini/icons/AppIcon.icns"
+          create-tipa: "true"
+          build-macos-dmg: "true"
+          altstore-source-out: "dist-mini-web/altstore-source.json"
+          download-url: "https://example.com/MiniWebDemo-arm64.ipa"
+          output-dir: "dist-mini-web"
+          check-linkage: "true"
+
+      - name: Verify Hybrid WebView .ipa, .tipa, macOS .dmg, and AltStore JSON
+        env:
+          IPA_PATH: ${{ steps.webview.outputs.ipa-path }}
+          TIPA_PATH: ${{ steps.webview.outputs.tipa-path }}
+          DMG_PATH: ${{ steps.webview.outputs.dmg-arm64-path }}
+          FEED_PATH: ${{ steps.webview.outputs.altstore-source-path }}
+        run: |
+          python3 - <<'PY'
+          import json, os, plistlib, zipfile
+          from pathlib import Path
+          ipa = Path(os.environ["IPA_PATH"])
+          tipa = Path(os.environ["TIPA_PATH"])
+          dmg = Path(os.environ["DMG_PATH"])
+          feed_path = Path(os.environ["FEED_PATH"])
+          assert ipa.is_file() and tipa.is_file() and dmg.is_file() and feed_path.is_file()
+          with zipfile.ZipFile(ipa, "r") as zf:
+              info = plistlib.loads(zf.read("Payload/MiniWebDemo.app/Info.plist"))
+              scenes = info["UIApplicationSceneManifest"]["UISceneConfigurations"]["UIWindowSceneSessionRoleApplication"]
+              assert scenes[0]["UISceneDelegateClassName"] == "AppleCrossSceneDelegate"
+              assert "Payload/MiniWebDemo.app/www/index.html" in zf.namelist()
+          feed = json.loads(feed_path.read_text(encoding="utf-8"))
+          assert feed["apps"][0]["bundleIdentifier"] == "org.example.miniweb"
+          assert feed["apps"][0]["size"] == ipa.stat().st_size
+          for label, p in [("miniapp-webview-ipa", ipa), ("miniapp-webview-tipa", tipa), ("miniapp-webview-macos-dmg", dmg)]:
               b = p.stat().st_size
               print(f"ARTIFACT_SIZE: {label} {b} bytes ({b / (1024 * 1024):.2f} MiB)")
           PY

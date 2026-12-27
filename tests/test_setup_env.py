@@ -502,7 +502,7 @@ def test_run_setup_sdk_cache_dir_enforces_license_and_reuses_tools(
     # 2. With accept-apple-sdk-license='true', reuses SDK + runtime + rcodesign + dmg in 0s
     #    and does NOT register sdk-cache-dir for post.mjs scrubbing (only work_dir is scrubbed)
     monkeypatch.setenv("INPUT_ACCEPT-APPLE-SDK-LICENSE", "true")
-    monkeypatch.setattr("src.cli.install_apt_packages", lambda: None)
+    monkeypatch.setattr("src.cli.install_apt_packages", lambda *a, **kw: None)
 
     outputs = run_setup()
     assert Path(outputs["sdk-path"]) == macos_sdk.resolve()

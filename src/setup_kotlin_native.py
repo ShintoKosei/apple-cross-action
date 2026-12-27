@@ -63,6 +63,7 @@ UPSTREAM_PATCH_FILES: tuple[str, ...] = ("HostManager.kt", "Apple.kt", "ClangArg
 
 MAVEN_CENTRAL_BASE = "https://repo1.maven.org/maven2"
 GOOGLE_MAVEN_CENTRAL_MIRROR = "https://maven-central.storage-download.googleapis.com/maven2"
+ALIYUN_MAVEN_CENTRAL_MIRROR = "https://maven.aliyun.com/repository/central"
 MAVEN_CENTRAL_MIRRORS: tuple[str, ...] = (
     "https://repo1.maven.org/maven2",
     GOOGLE_MAVEN_CENTRAL_MIRROR,
@@ -73,6 +74,12 @@ CI_MAVEN_CENTRAL_MIRRORS: tuple[str, ...] = (
     "https://repo1.maven.org/maven2",
     "https://repo.maven.apache.org/maven2",
 )
+CN_MAVEN_CENTRAL_MIRRORS: tuple[str, ...] = (
+    GOOGLE_MAVEN_CENTRAL_MIRROR,
+    ALIYUN_MAVEN_CENTRAL_MIRROR,
+    "https://repo1.maven.org/maven2",
+    "https://repo.maven.apache.org/maven2",
+)
 KOTLIN_RELEASE_BASE = "https://github.com/JetBrains/kotlin/releases/download"
 
 _PREFERRED_MAVEN_MIRROR: str | None = None
@@ -80,9 +87,22 @@ _PREFERRED_MAVEN_MIRROR: str | None = None
 
 def get_maven_central_mirrors(
     environ: Mapping[str, str] | None = None,
+    *,
+    mirror_profile: str = "auto",
 ) -> tuple[str, ...]:
-    """Return ordered Maven Central mirrors, prioritizing Google's GCS mirror in CI."""
+    """Return ordered Maven Central mirrors, honoring mirror_profile ('auto' | 'cn') and CI."""
     env = os.environ if environ is None else environ
+    profile = (
+        mirror_profile.strip().lower()
+        if mirror_profile and mirror_profile.strip().lower() != "auto"
+        else (
+            env.get("APPLE_CROSS_MIRROR_PROFILE", "").strip().lower()
+            or env.get("MACOS_CROSS_MIRROR_PROFILE", "").strip().lower()
+            or "auto"
+        )
+    )
+    if profile == "cn":
+        return CN_MAVEN_CENTRAL_MIRRORS
     in_ci = (
         env.get("CI", "").strip().lower() == "true"
         or env.get("GITHUB_ACTIONS", "").strip().lower() == "true"
@@ -1601,6 +1621,7 @@ def setup_kotlin_native(
     cache_dir: str | Path | None = None,
     overlay_repo_dir: str | Path | None = None,
     init_script_path: str | Path | None = None,
+    mirror_profile: str = "auto",
     force: bool = False,
     strict_drvfs: bool = False,
 ) -> dict[str, str]:
@@ -1662,6 +1683,10 @@ def setup_kotlin_native(
         append_github_env("IPHONESIMULATOR_SDKROOT", resolved_ios_sim_sdk)
 
     in_gha = is_github_actions()
+    eff_mirror_profile = mirror_profile.strip().lower() if mirror_profile else "auto"
+    if eff_mirror_profile == "cn":
+        os.environ["APPLE_CROSS_MIRROR_PROFILE"] = "cn"
+        os.environ["MACOS_CROSS_MIRROR_PROFILE"] = "cn"
     target_sdk_map = {
         "macos_arm64": resolved_sdk,
         "macos_x64": resolved_sdk,
@@ -1680,14 +1705,19 @@ def setup_kotlin_native(
         overlay_repo = (
             Path(overlay_repo_dir).resolve()
             if overlay_repo_dir is not None and str(overlay_repo_dir).strip()
-            else (work_dir / "maven-overlay")
+            else (konan_dir / "kotlin-overlay" / kotlin_version).resolve()
         )
         init_script = (
             Path(init_script_path).resolve()
             if init_script_path is not None and str(init_script_path).strip()
-            else (work_dir / "kmp-macos-init.gradle")
+            else (konan_dir / "kotlin-overlay" / f"kmp-apple-init-{kotlin_version}.gradle").resolve()
         )
-        register_scrub_path(overlay_repo)
+        try:
+            in_konan = overlay_repo.is_relative_to(konan_dir)
+        except ValueError:
+            in_konan = False
+        if not in_konan:
+            register_scrub_path(overlay_repo)
     else:
         local_cache = resolve_local_cache_dir(cache_dir, strict_drvfs=strict_drvfs).resolve()
         if konan_data_dir is not None and str(konan_data_dir).strip():
@@ -1724,7 +1754,7 @@ def setup_kotlin_native(
     try:
         cached = (
             None
-            if (in_gha or force)
+            if force
             else can_reuse_cached_kotlin_native(
                 overlay_repo, konan_dir, kotlin_version, normalized_targets, init_script
             )
@@ -1875,6 +1905,7 @@ def run() -> None:
             ios_simulator_sdk_path=get_input("ios-simulator-sdk-path", ""),
             cache_dir=get_input("cache-dir", "") or local_cache_env or None,
             overlay_repo_dir=overlay_dir_env or None,
+            mirror_profile=get_input("mirror-profile", "auto"),
             force=get_bool_input("force", False),
             strict_drvfs=get_bool_input("strict-cache-dir", False),
         )
