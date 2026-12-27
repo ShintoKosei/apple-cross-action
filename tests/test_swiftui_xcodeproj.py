@@ -327,7 +327,9 @@ def test_compile_mixed_and_swift_uses_wmo_and_cached_modcache(
     )
     cmd = captured["cmd"]
     assert "-whole-module-optimization" in cmd
+    assert "-Xfrontend" in cmd
     assert "-Rmodule-interface-rebuild" in cmd
+    assert "-disable-interface-lock" in cmd
     j_idx = cmd.index("-j")
     assert cmd[j_idx + 1] == "1"
     mc_idx = cmd.index("-module-cache-path")

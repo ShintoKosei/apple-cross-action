@@ -835,7 +835,10 @@ def _compile_mixed_and_swift(
         "-whole-module-optimization",
         "-j",
         "1",
+        "-Xfrontend",
         "-Rmodule-interface-rebuild",
+        "-Xfrontend",
+        "-disable-interface-lock",
         "-O",
     ]
     if swift_ver_raw.startswith("6"):
@@ -907,14 +910,16 @@ def _compile_mixed_and_swift(
     reader = threading.Thread(target=_drain, daemon=True)
     reader.start()
     try:
-        rc = proc.wait(timeout=480)
+        rc = proc.wait(timeout=360)
     except subprocess.TimeoutExpired:
         proc.kill()
         reader.join(timeout=5)
-        cached_entries = sorted(p.name for p in mod_cache.glob("*"))[:20] if mod_cache.is_dir() else []
+        lock_files = sorted(p.name for p in mod_cache.glob("*.lock*")) if mod_cache.is_dir() else []
+        built_mods = sorted(p.name for p in mod_cache.glob("*.swiftmodule")) if mod_cache.is_dir() else []
         raise XcodeprojBuildError(
-            f"Swift compilation timed out after 480s for {module_name} ({platform}). "
-            f"Cached entries: {cached_entries}\n{''.join(output_lines[-40:])}"
+            f"Swift compilation timed out after 360s for {module_name} ({platform}). "
+            f"Built modules ({len(built_mods)}): {built_mods}. "
+            f"Lock files ({len(lock_files)}): {lock_files}\n{''.join(output_lines[-40:])}"
         )
     reader.join(timeout=5)
     if rc != 0:
