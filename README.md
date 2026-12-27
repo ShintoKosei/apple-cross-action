@@ -1,20 +1,21 @@
 # macos-cross-action
 
-[![CI](https://github.com/ShintoKosei/macos-cross-action/actions/workflows/ci.yml/badge.svg)](https://github.com/ShintoKosei/macos-cross-action/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/ShintoKosei/macos-cross-action?display_name=tag)](https://github.com/ShintoKosei/macos-cross-action/releases) [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE) [![Platform](https://img.shields.io/badge/platform-ubuntu--24.04%20%7C%20WSL2%20%7C%20PowerShell-brightgreen.svg)](#quickstart)
+[![CI](https://github.com/ShintoKosei/macos-cross-action/actions/workflows/ci.yml/badge.svg)](https://github.com/ShintoKosei/macos-cross-action/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/ShintoKosei/macos-cross-action?display_name=tag)](https://github.com/ShintoKosei/macos-cross-action/releases) [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE) [![Platform](https://img.shields.io/badge/platform-ubuntu--24.04%20%7C%20WSL2%20%7C%20PowerShell-brightgreen.svg)](#quickstart) [![Targets](https://img.shields.io/badge/targets-macOS%20(.dmg%2F.pkg)%20%7C%20iOS%20(.ipa%2F.tipa)-blueviolet.svg)](#quickstart)
 
 **English** | [简体中文](README.zh-CN.md)
 
-Cross-compile, strip, sign, notarize, and package native **macOS** bundles (`.app`, `.dmg`, Flat `.pkg`, `.xcframework`, `.dSYM`) directly on free `ubuntu-24.04` / `ubuntu-24.04-arm` runners or locally from Windows PowerShell / WSL2 and Linux — with **zero macOS hardware**, **zero redistributed Apple binaries**, and **zero npm dependencies** (`node24` with guaranteed `post:` SDK/secret scrubbing). In production, [`ShintoKosei/Opuix`](https://github.com/ShintoKosei/Opuix) migrated to `macos-cross-action` on `ubuntu-24.04`, shrinking its signed native macOS `.dmg` from **`67.41 MiB`** to **`10.89 MiB`** at zero macOS CI cost. Pair with [`ShintoKosei/xcode-linux-arm-action`](https://github.com/ShintoKosei/xcode-linux-arm-action) whenever you also need headless `xcodebuild`, iOS `.ipa` signing, or real Apple OS runtime tests.
+Cross-compile, strip, sign, notarize, and package **both native macOS** (`.app`, `.dmg`, Flat `.pkg`, `.xcframework`, `.dSYM`) **and native iOS** (`.ipa`, `.tipa` — synthesized on the fly in ~6s from Apple's public login-free CLT `iPhoneOS.sdk` + official `libclang_rt.ios.a`, with **zero Xcode**, **zero private R2 bucket**, and **zero secrets**) directly on free `ubuntu-24.04` / `ubuntu-24.04-arm` runners or locally from Windows PowerShell / WSL2 and Linux — with **zero macOS hardware**, **zero redistributed Apple binaries**, and **zero npm dependencies** (`node24` with guaranteed `post:` SDK/secret scrubbing). In production, [`ShintoKosei/Opuix`](https://github.com/ShintoKosei/Opuix) migrated to `macos-cross-action` on `ubuntu-24.04`, shrinking its signed native macOS `.dmg` from **`67.41 MiB`** to **`10.89 MiB`** at zero macOS CI cost. Pair with [`ShintoKosei/xcode-linux-arm-action`](https://github.com/ShintoKosei/xcode-linux-arm-action) for **equally zero-secret headless real iOS 27.2.1 / macOS boot &amp; screenshot verification** (`actions/boot-and-test@v1`, `actions/test-binary@v1`), plus headless `xcodebuild` for pure SwiftUI / Storyboard / CocoaPods `.xcodeproj` projects.
 
 | Need | Recommended Repository | License |
 | --- | --- | --- |
-| Fast macOS cross-compile (Rust, KMP/CMP, Go, C/C++/CMake/Meson, Zig, Swift, .NET, Electron, Bun/Deno) | [**`ShintoKosei/macos-cross-action`**](https://github.com/ShintoKosei/macos-cross-action) (this repo) | `Apache-2.0` |
-| macOS `.app` / `.dmg` / Flat `.pkg` / `.xcframework` / `.dSYM` / Homebrew Cask / Notary API | [**`ShintoKosei/macos-cross-action`**](https://github.com/ShintoKosei/macos-cross-action) (this repo) | `Apache-2.0` |
-| **Pre-link KMP `iosArm64` `.framework` &amp; zero-Xcode iOS `.ipa` / `.tipa` (KMP, Rust, Go CGO, C++/ObjC, Zig)** | [**`ShintoKosei/macos-cross-action`**](https://github.com/ShintoKosei/macos-cross-action) (this repo) | `Apache-2.0` |
-| Headless `xcodebuild` (`.xcodeproj`/`.xcworkspace`/CocoaPods/SwiftUI/Flutter/Unity/RN) -> `.ipa` & TestFlight | [**`ShintoKosei/xcode-linux-arm-action`**](https://github.com/ShintoKosei/xcode-linux-arm-action) | `GPL-3.0-only` |
-| Real Apple OS headless unit tests & multi-OS (iOS/iPadOS/watchOS/tvOS/macOS) screenshot/audio E2E | [**`ShintoKosei/xcode-linux-arm-action`**](https://github.com/ShintoKosei/xcode-linux-arm-action) | `GPL-3.0-only` |
+| Zero-secret **macOS** cross-compile &amp; packaging (`.app`, `.dmg`, Flat `.pkg`, `.xcframework`, `.dSYM`, Homebrew Cask, Notary API) | [**`ShintoKosei/macos-cross-action`**](https://github.com/ShintoKosei/macos-cross-action) (this repo) | `Apache-2.0` |
+| Zero-Xcode / zero-secret **iOS** cross-compile &amp; `.ipa` / `.tipa` signing (KMP/Compose, Rust/`nsh`, Go CGO, C/C++/ObjC, Zig) | [**`ShintoKosei/macos-cross-action`**](https://github.com/ShintoKosei/macos-cross-action) (this repo) | `Apache-2.0` |
+| Zero-secret headless real **iOS 27.2.1 / macOS** boot &amp; screenshot/audio verification (`actions/boot-and-test@v1`, `actions/test-binary@v1`) | [**`ShintoKosei/xcode-linux-arm-action`**](https://github.com/ShintoKosei/xcode-linux-arm-action) | `GPL-3.0-only` |
+| Headless `xcodebuild` for pure SwiftUI / Storyboard / CocoaPods `.xcodeproj` / `.xcworkspace` / Flutter / Unity / RN | [**`ShintoKosei/xcode-linux-arm-action`**](https://github.com/ShintoKosei/xcode-linux-arm-action) | `GPL-3.0-only` |
 
 ### Quickstart
+
+**1. macOS `.dmg` (Rust -> `ubuntu-24.04`)**
 
 ```yaml
 jobs:
@@ -34,19 +35,43 @@ jobs:
           arm64-binary: target/aarch64-apple-darwin/release/my-app
 ```
 
+**2. Zero-Xcode / Zero-Secret iOS `.ipa` (`ubuntu-24.04` -> optional headless iOS 27.2.1 E2E)**
+
+```yaml
+jobs:
+  build-ios:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ShintoKosei/macos-cross-action/actions/setup@v1
+        with: { accept-apple-sdk-license: "true", enable-ios: "true" }
+      - run: ios-arm64-clang++ -std=c++20 -fobjc-arc main.mm -framework UIKit -framework Metal -o build/MyApp
+      - uses: ShintoKosei/macos-cross-action/actions/package-ipa@v1
+        with:
+          app-name: MyApp
+          bundle-id: com.example.myapp
+          arm64-binary: build/MyApp
+          package-format: both   # emits signed .ipa + .tipa and runs actions/verify
+      # Optional zero-secret headless real iOS 27.2.1 boot & screenshot check (ubuntu-24.04-arm):
+      # - uses: ShintoKosei/xcode-linux-arm-action/actions/boot-and-test@v1
+      #   with:
+      #     app-path: dist-ios/MyApp.app
+      #     screenshot-path: artifacts/ios-launch.png
+```
+
 ---
 
 <details><summary><b>Ecosystem Support Matrix &amp; Action Entrypoints</b></summary>
 
 | Ecosystem | Targets | Toolchain / Env Provided | Outputs |
 | --- | --- | --- | --- |
-| **Rust** (`Cargo`, `Tauri v2`, `NSH`, `GPUI`, `Dioxus`, `Slint`, `PyO3`, `napi-rs`) | `arm64`, `x86_64` | `CARGO_TARGET_*_LINKER`, `CC_*`, `BINDGEN_EXTRA_CLANG_ARGS_*`, `codesign` shim | `.app`, `.dmg`, `.pkg`, `.dSYM` |
-| **Kotlin/Native &amp; Compose Multiplatform** (`Kotlin 2.5.0` / `CMP 1.13.0` / `Gradle 9.9.4`) | `macosArm64`, legacy `macosX64` (`<= 2.4.21`), `iosArm64` | `actions/setup-kotlin-native` (Linux-only overlay + `ld64_wrapper`) | `< 22 MiB` zero-JVM `.dmg`, `.framework` |
+| **Rust** (`Cargo`, `Tauri v2`, `NSH`, `GPUI`, `Dioxus`, `Slint`, `PyO3`, `napi-rs`) | `arm64`, `x86_64`, `aarch64-apple-ios` | `CARGO_TARGET_*_LINKER`, `ios-arm64-clang`, `CC_*`, `BINDGEN_EXTRA_CLANG_ARGS_*`, `codesign` shim | `.app`, `.dmg`, `.pkg`, `.dSYM`, `.ipa`, `.tipa` |
+| **Kotlin/Native &amp; Compose Multiplatform** (`Kotlin 2.5.0` / `CMP 1.13.0` / `Gradle 9.9.4`) | `macosArm64`, legacy `macosX64` (`<= 2.4.21`), `iosArm64` | `actions/setup-kotlin-native` (Linux-only overlay + `ld64_wrapper`) + `ios-arm64-clang` | `< 22 MiB` zero-JVM `.dmg`, `.framework`, `.ipa`, `.tipa` |
 | **JVM Desktop (`jlink`)** (`JDK 21` / `25`) | `arm64`, `x86_64` | Minimized Temurin macOS JDK + native Mach-O `JLI_Launch` launcher | Self-contained `.app` + `.dmg` |
-| **Go** (`Go 1.26+`, `CGO_ENABLED=1`, `Wails`, `Fyne`) | `arm64`, `x86_64` | `macos-go-arm64` / `macos-go-x64` (auto `-ldflags=-w` `__LINKEDIT` hygiene) | Split thin or Universal `.dmg` |
-| **C / C++ / Objective-C** (`CMake 3.28`, `Meson`, `brew-deps`) | `arm64`, `x86_64` | LLVM `21 -> 18` wrappers, `$CMAKE_TOOLCHAIN_*`, `$MESON_CROSS_*`, GHCR bottles | `.app`, `.dmg`, `.pkg`, `.xcframework` |
-| **Zig &amp; SwiftPM** | `arm64`, `x86_64` | `$ZIG_MACOS_SDK_ARGS`, `install-swift: "true"` (`$SWIFT_SDK_*`) | `.app`, `.dmg`, `.xcframework` |
-| **Game Engines &amp; Audio/Video Plugins** (`Unity`, `Godot 4`, `LÖVE`, `VST3`, `CLAP`, `AU`, `OBS`) | `arm64`, `x86_64` | `bundle-type: "plugin"` (`MH_BUNDLE`/`MH_DYLIB`) + recursive `0755` &amp; bottom-up signing | `.vst3`/`.plugin`/`.app` + `.pkg`/`.dmg` |
+| **Go** (`Go 1.26+`, `CGO_ENABLED=1`, `GOOS=ios`, `Wails`, `Fyne`) | `arm64`, `x86_64`, `ios/arm64` | `macos-go-arm64` / `macos-go-x64` / `ios-go-arm64` (auto `-ldflags=-w` `__LINKEDIT` hygiene) | Split thin or Universal `.dmg`, `.ipa`, `.tipa` |
+| **C / C++ / Objective-C** (`CMake 3.28`, `Meson`, `brew-deps`) | `arm64`, `x86_64`, `iosArm64` | LLVM `21 -> 18` wrappers (`ios-arm64-clang++`), `$CMAKE_TOOLCHAIN_IOS_ARM64`, `$MESON_CROSS_IOS_ARM64`, GHCR bottles | `.app`, `.dmg`, `.pkg`, `.xcframework`, `.ipa`, `.tipa` |
+| **Zig &amp; SwiftPM** | `arm64`, `x86_64`, `aarch64-ios` | `$ZIG_MACOS_SDK_ARGS`, `$ZIG_IOS_SDK_ARGS`, `install-swift: "true"` (`$SWIFT_SDK_*`) | `.app`, `.dmg`, `.xcframework`, `.ipa`, `.tipa` |
+| **Game Engines &amp; Audio/Video Plugins** (`Unity`, `Godot 4`, `LÖVE`, `SDL2`, `VST3`, `CLAP`, `AU`, `OBS`) | `arm64`, `x86_64`, `iosArm64` (`Godot 4` / `SDL2`) | `bundle-type: "plugin"` (`MH_BUNDLE`/`MH_DYLIB`), `ios-arm64-clang++`, recursive `0755` &amp; bottom-up signing | `.vst3`/`.plugin`/`.app` + `.pkg`/`.dmg`, `.ipa`, `.tipa` |
 | **.NET 8/9/10 &amp; Avalonia, Electron, Bun / Deno** | `arm64`, `x86_64` | Pre-built `.app` (`app-bundle:`) or single-file Mach-O re-signing via `rcodesign` | Signed `.app` + `.dmg` + `.app.tar.gz` |
 
 | Entrypoint | Purpose |
@@ -58,6 +83,30 @@ jobs:
 | `ShintoKosei/macos-cross-action/actions/package-ipa@v1` | Zero-Xcode iOS `.app` -> `.ipa` / `.tipa` assembler, `.icns`->`AppIcon.png`, `PrivacyInfo.xcprivacy`, bottom-up `rcodesign` signer, POSIX ZIP modes |
 | `ShintoKosei/macos-cross-action/actions/verify@v1` | Zero-SDK Mach-O/`__LINKEDIT`/`CS_SuperBlob`/`@rpath` closure/Entitlements/`.ipa`/`.tipa`/`.dmg`/`.pkg`/`.xcframework` verifier (`ubuntu-24.04` &amp; `ubuntu-24.04-arm`) |
 | `ShintoKosei/macos-cross-action/.github/workflows/reusable-macos.yml@v1` | Turnkey `workflow_call` pipeline with artifact upload |
+
+</details>
+
+<details><summary><b>Zero-Xcode iOS Cross-Compile &amp; .ipa / .tipa Packaging (KMP, Rust/NSH, Go CGO, C++, Zig)</b></summary>
+
+Setting `enable-ios: "true"` synthesizes `iPhoneOS.sdk` and `iPhoneSimulator.sdk` in ~6s from Apple's public login-free CLT `MacOSX.sdk` (`System/iOSSupport`) plus official `libclang_rt.ios.a` / `libclang_rt.iossim.a` — **zero Xcode, zero private R2 bucket, zero secrets, zero macOS runner**. Pair with `ShintoKosei/xcode-linux-arm-action/actions/boot-and-test@v1` for zero-secret headless iOS 27.2.1 boot &amp; screenshot E2E checks:
+
+```yaml
+- uses: ShintoKosei/macos-cross-action/actions/setup@v1
+  with: { accept-apple-sdk-license: "true", enable-ios: "true" }
+- run: |
+    # C/C++/ObjC/ObjC++: ios-arm64-clang++ -std=c++20 -fobjc-arc ... (or -DCMAKE_TOOLCHAIN_FILE="$CMAKE_TOOLCHAIN_IOS_ARM64")
+    # Go 1.26+ CGO:      ios-go-arm64 build -o build/MyApp ./...
+    # Rust:              cargo build --release --target aarch64-apple-ios
+    # Zig:               zig build $ZIG_IOS_SDK_ARGS -Dtarget=aarch64-ios
+    ios-arm64-clang++ -std=c++20 -fobjc-arc main.mm -framework UIKit -framework Metal -o build/MyApp
+- uses: ShintoKosei/macos-cross-action/actions/package-ipa@v1
+  with:
+    app-name: MyApp
+    bundle-id: com.example.myapp
+    arm64-binary: build/MyApp
+    icon-path: assets/AppIcon.icns
+    package-format: both   # emits .ipa + .tipa and runs deep actions/verify automatically
+```
 
 </details>
 
@@ -113,6 +162,26 @@ Requires `ubuntu-24.04` (`x86_64`). JetBrains removed `macosX64` in Kotlin `2.5.
     app-name: MyComposeApp
     bundle-id: com.example.composeapp
     arm64-binary: build/bin/macosArm64/releaseExecutable/MyComposeApp.kexe
+```
+
+**Zero-Xcode KMP `iosArm64` `.framework` + lightweight ObjC `main.m` shell -> `.ipa`:**
+
+```yaml
+- uses: ShintoKosei/macos-cross-action/actions/setup@v1
+  with: { accept-apple-sdk-license: "true", enable-ios: "true" }
+- uses: ShintoKosei/macos-cross-action/actions/setup-kotlin-native@v1
+  with: { kotlin-version: "2.5.0", compose-version: "1.13.0", targets: "ios_arm64" }
+- run: |
+    ./gradlew $KMP_MACOS_GRADLE_ARGS --no-daemon :shared:linkReleaseFrameworkIosArm64
+    ios-arm64-clang -fobjc-arc iosApp/main.m -F shared/build/bin/iosArm64/releaseFramework \
+      -framework Shared -framework UIKit -Wl,-rpath,@executable_path/Frameworks -o build/MyKmpIosApp
+- uses: ShintoKosei/macos-cross-action/actions/package-ipa@v1
+  with:
+    app-name: MyKmpIosApp
+    bundle-id: com.example.kmpios
+    arm64-binary: build/MyKmpIosApp
+    frameworks-dir: shared/build/bin/iosArm64/releaseFramework/Shared.framework
+    package-format: both
 ```
 
 </details>
@@ -334,30 +403,6 @@ Split thin `arm64` / `x64` `.dmg` releases are default (~50% smaller downloads &
 | `actions/package` | `app-name`, `bundle-id`, `version` (`"1.0.0"`), `min-macos-version` (`"13.0"`), `bundle-type` (`"app"`\|`"plugin"`\|`"framework"`), `bundle-extension`, `arm64-binary`, `x64-binary`, `universal` (`"false"`), `app-bundle`, `jvm-jars-dir`, `main-class`, `jdk-version` (`"21"`), `icon-path`, `strip-symbols` (`"true"`), `extract-dsym` (`"false"`), `check-linkage` (`"true"`), `build-dmg` (`"true"`), `dmg-out`, `build-pkg` (`"false"`), `pkg-install-location`, `pkg-scripts-dir`, `installer-p12-*`, `build-xcframework` (`"false"`), `xcframework-*`, `generate-homebrew` (`"false"`), `homebrew-*`, `build-updater-archive` (`"false"`), `codesign-identity` (`"adhoc"`), `p12-base64`, `p12-password`, `entitlements-path`, `notarize` (`"false"`), `app-store-connect-*` | `app-path`, `app-paths`, `dmg-paths`, `dmg-arm64-path`, `dmg-x64-path`, `dmg-universal-path`, `dsym-paths`, `pkg-paths`, `xcframework-path`, `xcframework-checksum`, `homebrew-path`, `updater-archive-paths` |
 | `actions/package-ipa` | `app-name`, `bundle-id`, `display-name`, `version` (`"1"`), `short-version` (`"1.0.0"`), `min-ios-version` (`"16.0"`), `arm64-binary`, `app-bundle`, `icon-path` (`.png`\|`.icns`), `info-plist-path`, `privacy-manifest-path`, `resources-dir`, `frameworks-dir`, `strip-symbols` (`"true"`), `extract-dsym` (`"false"`), `codesign-identity` (`"adhoc"`), `p12-*`, `mobileprovision-*`, `entitlements-path`, `package-format` (`"ipa"`\|`"tipa"`\|`"both"`), `output-dir` (`"dist-ios"`), `ipa-out`, `check-linkage` (`"true"`) | `app-path`, `ipa-path`, `tipa-path`, `dsym-paths` |
 | `actions/verify` | `path` (required: Mach-O, `.app`/plugin, `.ipa`/`.tipa`, `.dmg`, `.pkg`, `.xcframework`/`.zip`), `arches` (`""`), `require-signed` (`"true"`), `check-linkage` (`"true"`), `check-nested` (`"true"`), `entitlements-path` (`""`) | Zero-SDK structural audit (`__LINKEDIT`, `CS_SuperBlob`/`CodeDirectory`, `0xFADE7171` Entitlements, `@rpath` closure, `.ipa`/`.tipa` metadata, UDIF `koly` v4, XAR/BOM `.pkg`, `.xcframework`); also available locally via `macos-cross verify <path>` |
-
-</details>
-
-<details><summary><b>Zero-Xcode iOS Cross-Compile &amp; .ipa / .tipa Packaging (KMP, Rust/NSH, Go CGO, C++, Zig)</b></summary>
-
-Setting `enable-ios: "true"` synthesizes `iPhoneOS.sdk` and `iPhoneSimulator.sdk` from Apple's public CLT `MacOSX.sdk` (`System/iOSSupport`) plus official `libclang_rt.ios.a` / `libclang_rt.iossim.a` — **zero Xcode, zero private R2 bucket, zero macOS runner**. Pair with `ShintoKosei/xcode-linux-arm-action/actions/boot-and-test@v1` for headless iOS 27.2.1 screenshot E2E checks:
-
-```yaml
-- uses: ShintoKosei/macos-cross-action/actions/setup@v1
-  with: { accept-apple-sdk-license: "true", enable-ios: "true" }
-- run: |
-    # C/C++/ObjC/ObjC++: ios-arm64-clang++ -std=c++20 -fobjc-arc ... (or -DCMAKE_TOOLCHAIN_FILE="$CMAKE_TOOLCHAIN_IOS_ARM64")
-    # Go 1.26+ CGO:      ios-go-arm64 build -o build/MyApp ./...
-    # Rust:              cargo build --release --target aarch64-apple-ios
-    # Zig:               zig build $ZIG_IOS_SDK_ARGS -Dtarget=aarch64-ios
-    ios-arm64-clang++ -std=c++20 -fobjc-arc main.mm -framework UIKit -framework Metal -o build/MyApp
-- uses: ShintoKosei/macos-cross-action/actions/package-ipa@v1
-  with:
-    app-name: MyApp
-    bundle-id: com.example.myapp
-    arm64-binary: build/MyApp
-    icon-path: assets/AppIcon.icns
-    package-format: both   # emits .ipa + .tipa and runs deep actions/verify automatically
-```
 
 </details>
 
