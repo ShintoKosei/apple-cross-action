@@ -95,7 +95,10 @@ def test_rewrite_swiftinterface_macabi_and_macos_targets() -> None:
     coreaudio_iface = (
         "// swift-module-flags: -target arm64-apple-ios27.3 -O\n"
         "@available(macOS 15.0, *)\n"
-        "open class AudioHardwareObject : @unchecked Swift::Sendable {\n}\n"
+        "open class AudioHardwareObject : @unchecked Swift::Sendable {\n"
+        "  @available(macOS 27.0, *)\n"
+        "  open func latestProp() {}\n"
+        "}\n"
         "@_inheritsConvenienceInitializers @available(macOS 15.0, *)\n"
         "open class AudioHardwareClock : AudioHardwareObject {\n}\n"
     )
@@ -104,20 +107,76 @@ def test_rewrite_swiftinterface_macabi_and_macos_targets() -> None:
         out_arch="arm64",
         ios_version="27.3",
         simulator=False,
-        from_macos_fallback=True,
     )
-    assert "@available(macOS 15.0, iOS 13.0, *)\nopen class AudioHardwareObject" in out_ca
-    assert "@_inheritsConvenienceInitializers @available(macOS 15.0, iOS 13.0, *)\nopen class AudioHardwareClock" in out_ca
+    assert "@available(macOS 15.0, iOS 18.0, *)\nopen class AudioHardwareObject" in out_ca
+    assert "@available(macOS 27.0, iOS 27.0, *)\n  open func latestProp() {}" in out_ca
+    assert "@_inheritsConvenienceInitializers @available(macOS 15.0, iOS 18.0, *)\nopen class AudioHardwareClock" in out_ca
 
-    # macabi interfaces must keep macOS-only @available untouched (e.g. SwiftUI NSControl)
-    out_macabi_avail = synth.rewrite_swiftinterface_for_ios(
-        coreaudio_iface,
-        out_arch="arm64",
-        ios_version="27.3",
-        simulator=False,
-        from_macos_fallback=False,
+    # (b) Attribute group containing @usableFromInline + @available(iOS, unavailable) and outer unavailable scope
+    unavail_iface = (
+        "// swift-module-flags: -target arm64e-apple-ios27.3-macabi -O\n"
+        "@available(macCatalyst 16.2, *)\n"
+        "@usableFromInline\n"
+        "@available(iOS, unavailable)\n"
+        "internal struct TraitKey {}\n"
+        "@available(iOS, unavailable)\n"
+        "public struct StepperStyle {\n"
+        "  @available(macOS 14.0, *)\n"
+        "  public func makeBody() {}\n"
+        "}\n"
     )
-    assert "@available(macOS 15.0, *)\nopen class AudioHardwareObject" in out_macabi_avail
+    out_unavail = synth.rewrite_swiftinterface_for_ios(
+        unavail_iface, out_arch="arm64", ios_version="27.3", simulator=False
+    )
+    assert "@available(macCatalyst 16.2, *)" in out_unavail
+    assert "@available(macOS 14.0, *)" in out_unavail
+    assert "iOS 16.2" not in out_unavail and "iOS 17.0" not in out_unavail
+
+    # (c) Quoted message strings containing '#available(macOS 14.5, *)' must stay untouched
+    msg_iface = (
+        "// swift-module-flags: -target arm64e-apple-ios27.3-macabi -O\n"
+        '@available(iOS 15.0, deprecated: 16.0, message: "Please specify \'#available(macOS 14.5, *)\'")\n'
+        "public func oldApi() {}\n"
+    )
+    out_msg = synth.rewrite_swiftinterface_for_ios(
+        msg_iface, out_arch="arm64", ios_version="27.3", simulator=False
+    )
+    assert "message: \"Please specify '#available(macOS 14.5, *)'\"" in out_msg
+
+    # (d) Enclosing iOS 17.0 scope clamps inner macOS 13.0/14.0 members, and single-line {} does not leak
+    scoped_iface = (
+        "// swift-module-flags: -target arm64e-apple-ios27.3-macabi -O\n"
+        "@available(iOS 17.0, macOS 13.0, *)\n"
+        "public struct DialogSeverity {\n"
+        "  extension Foo {}\n"
+        "  @available(macOS 13.0, *)\n"
+        "  public var low: Int { 0 }\n"
+        "  @available(macOS 14.0, *)\n"
+        "  public var high: Int { 1 }\n"
+        "}\n"
+    )
+    out_scoped = synth.rewrite_swiftinterface_for_ios(
+        scoped_iface, out_arch="arm64", ios_version="27.3", simulator=False
+    )
+    assert "@available(macOS 13.0, iOS 17.0, *)" in out_scoped
+    assert "@available(macOS 14.0, iOS 17.0, *)" in out_scoped
+
+    # (e) SwiftUIMacros property-wrapper macro overloads are stripped in BOTH iOS and macOS
+    macro_iface = (
+        "// swift-module-flags: -target arm64e-apple-ios27.3-macabi -O\n"
+        "@propertyWrapper public struct State<Value> {}\n"
+        "@attached(accessor, names: named(init), named(get), named(set))\n"
+        '@attached(peer, names: prefixed(`_`))\n'
+        'public macro State() = #externalMacro(module: "SwiftUIMacros", type: "StateMacro")\n'
+    )
+    out_macro_ios = synth.rewrite_swiftinterface_for_ios(
+        macro_iface, out_arch="arm64", ios_version="27.3", simulator=False
+    )
+    out_macro_mac = synth.rewrite_swiftinterface_for_macos(macro_iface, out_arch="arm64")
+    for out_m in (out_macro_ios, out_macro_mac):
+        assert "SwiftUIMacros" not in out_m
+        assert "@attached(" not in out_m
+        assert "@propertyWrapper public struct State<Value> {}" in out_m
 
     # macabi NSControl.ControlSize declarations (and preceding @available lines) must be dropped for pure iOS
     swiftui_nscontrol = (
@@ -202,7 +261,7 @@ def test_synthesize_ios_swiftinterfaces_and_shims_schema4(tmp_path: Path) -> Non
     ca_iface = (ios_sdk / "usr/lib/swift/CoreAudio.swiftmodule/arm64-apple-ios.swiftinterface").read_text(encoding="utf-8")
     assert "-target arm64-apple-ios18.2" in ca_iface
     assert "ios9.0" not in ca_iface
-    assert "schema=16" in (ios_sdk / synth._SYNTH_MARKER).read_text(encoding="utf-8")
+    assert "schema=17" in (ios_sdk / synth._SYNTH_MARKER).read_text(encoding="utf-8")
 
 
 def test_sanitize_macos_sdk_for_swift(tmp_path: Path) -> None:
@@ -251,7 +310,7 @@ def test_sanitize_macos_sdk_for_swift(tmp_path: Path) -> None:
     assert (ios_sup / "arm64e-apple-ios-macabi.swiftinterface").read_text(encoding="utf-8") == sup_orig
     assert not (mac_sdk / "usr/lib/swift/DataDetection.swiftmodule").exists()
     assert not (mac_sdk / "System/Library/PrivateFrameworks/CoreGraphics.framework/Modules/CoreGraphics.swiftmodule").exists()
-    assert "schema=3" in (mac_sdk / synth._MACOS_SWIFT_SANITIZE_MARKER).read_text(encoding="utf-8")
+    assert "schema=4" in (mac_sdk / synth._MACOS_SWIFT_SANITIZE_MARKER).read_text(encoding="utf-8")
     # Second call is idempotent no-op
     assert synth.sanitize_macos_sdk_for_swift(mac_sdk, min_macos_version="13.0") == 0
 

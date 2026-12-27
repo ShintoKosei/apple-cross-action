@@ -82,9 +82,19 @@ _SWIFT_NONESCAPABLE_RE = re.compile(
     r"(-enable-experimental-feature\s+)NonEscapableTypes\b"
 )
 _SWIFT_STANDALONE_O_RE = re.compile(r"(^|\s)-O(?=\s|$)")
-_SWIFT_MACOS_ONLY_AVAIL_RE = re.compile(
-    r"@available\(macOS ([0-9]+(?:\.[0-9]+)*),\s*\*\)"
+_SWIFTUI_WRAPPER_MACRO_RE = re.compile(
+    r'\bpublic\s+macro\s+(?:State|Binding|Environment|StateObject|ObservedObject|'
+    r'EnvironmentObject|FocusState|AppStorage|SceneStorage|Namespace|ScaledMetric|'
+    r'GestureState)\s*\([^)]*\)\s*=\s*#externalMacro\(\s*module:\s*"SwiftUIMacros"'
 )
+_AVAIL_ATTR_RE = re.compile(r'@available\(((?:[^()"]+|"(?:\\.|[^"\\])*")*)\)')
+_AVAIL_KEYWORD_RE = re.compile(
+    r"\b(?:deprecated|obsoleted|introduced|renamed|unavailable|message|noasync|anyAppleOS)\b"
+)
+_QUOTED_STR_RE = re.compile(r'"(?:\\.|[^"\\])*"')
+_MACOS_VER_TOKEN_RE = re.compile(r"\bmacOS\s+([0-9]+(?:\.[0-9]+)*)\b")
+_MACCATALYST_VER_TOKEN_RE = re.compile(r"\bmacCatalyst\s+([0-9]+(?:\.[0-9]+)*)\b")
+_IOS_VER_TOKEN_RE = re.compile(r"\biOS\s+([0-9]+(?:\.[0-9]+)*)\b")
 _MACOS_SWIFT_SANITIZE_MARKER = ".apple-cross-macos-swift-v1"
 
 
@@ -628,11 +638,232 @@ def _write_ios_sdk_settings(
     )
 
 
-def _ver_tuple(ver_str: str) -> tuple[int, ...]:
+def _ver_tuple(ver_str: str) -> tuple[int, int, int]:
     parts = [int(p) for p in ver_str.split(".") if p.isdigit()]
     while len(parts) < 3:
         parts.append(0)
-    return tuple(parts[:3])
+    return (parts[0], parts[1], parts[2])
+
+
+def _format_ver_tuple(ver: tuple[int, int, int]) -> str:
+    return f"{ver[0]}.{ver[1]}.{ver[2]}" if ver[2] > 0 else f"{ver[0]}.{ver[1]}"
+
+
+def _strip_quoted_strings(text: str) -> str:
+    return _QUOTED_STR_RE.sub("", text)
+
+
+def _map_macos_to_ios_tuple(mac_ver_str: str) -> tuple[int, int, int]:
+    maj, min_, _patch = _ver_tuple(mac_ver_str)
+    if maj == 11:
+        return (14, 0, 0)
+    if maj == 12:
+        return (15, 0, 0)
+    if maj == 13:
+        return (16, 0, 0)
+    if maj == 14:
+        return (17, 0, 0)
+    if maj == 15:
+        return (18, 0, 0)
+    if maj >= 26:
+        return (maj, min_, 0)
+    return (13, 0, 0)
+
+
+def _split_leading_attrs(line: str) -> tuple[str, str]:
+    n = len(line)
+    i = 0
+    while i < n and line[i] in " \t":
+        i += 1
+    if i >= n or line[i] != "@":
+        return ("", line)
+    while i < n:
+        if line[i] == "@":
+            i += 1
+            if i >= n or not (line[i].isalpha() or line[i] == "_"):
+                return ("", line)
+            while i < n and (line[i].isalnum() or line[i] == "_"):
+                i += 1
+            if i < n and line[i] == "(":
+                depth = 1
+                i += 1
+                in_str = False
+                while i < n and depth > 0:
+                    ch = line[i]
+                    if in_str:
+                        if ch == "\\" and i + 1 < n:
+                            i += 2
+                            continue
+                        if ch == '"':
+                            in_str = False
+                    else:
+                        if ch == '"':
+                            in_str = True
+                        elif ch == "(":
+                            depth += 1
+                        elif ch == ")":
+                            depth -= 1
+                    i += 1
+            while i < n and line[i] in " \t":
+                i += 1
+            continue
+        break
+    return (line[:i], line[i:])
+
+
+def _is_pure_attr_line(line: str) -> bool:
+    attr_prefix, rest = _split_leading_attrs(line)
+    rest_s = rest.lstrip()
+    return bool(attr_prefix.strip()) and (not rest_s or rest_s.startswith("//"))
+
+
+def _scan_braces_outside_strings(line: str) -> list[str]:
+    braces: list[str] = []
+    i = 0
+    n = len(line)
+    in_str = False
+    in_block_comment = False
+    while i < n:
+        ch = line[i]
+        if in_block_comment:
+            if ch == "*" and i + 1 < n and line[i + 1] == "/":
+                in_block_comment = False
+                i += 2
+                continue
+            i += 1
+            continue
+        if in_str:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and line[i + 1] == "/":
+            break
+        if ch == "/" and i + 1 < n and line[i + 1] == "*":
+            in_block_comment = True
+            i += 2
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch in ("{", "}"):
+            braces.append(ch)
+        i += 1
+    return braces
+
+
+def _normalize_ios_availability(lines: list[str]) -> list[str]:
+    scope_stack: list[tuple[bool, tuple[int, int, int] | None]] = []
+    pending_attrs: list[str] = []
+    result: list[str] = []
+
+    def _rewrite_attr_text(
+        text: str,
+        eff_base_min: tuple[int, int, int] | None,
+    ) -> tuple[str, tuple[int, int, int] | None]:
+        best_min = eff_base_min
+
+        def _repl(match: re.Match[str]) -> str:
+            nonlocal best_min
+            inner = match.group(1)
+            stripped = _strip_quoted_strings(inner)
+            if "*" not in stripped.split(",") and not re.search(r",\s*\*\s*$", stripped):
+                return match.group(0)
+            if _AVAIL_KEYWORD_RE.search(stripped):
+                return match.group(0)
+            if re.search(r"\biOS\b", stripped):
+                return match.group(0)
+            m_cat = _MACCATALYST_VER_TOKEN_RE.search(stripped)
+            m_mac = _MACOS_VER_TOKEN_RE.search(stripped)
+            if m_cat:
+                mapped = _ver_tuple(m_cat.group(1))
+                token_re = _MACCATALYST_VER_TOKEN_RE
+            elif m_mac:
+                mapped = _map_macos_to_ios_tuple(m_mac.group(1))
+                token_re = _MACOS_VER_TOKEN_RE
+            else:
+                return match.group(0)
+            candidates = [mapped, (13, 0, 0)]
+            if eff_base_min is not None:
+                candidates.append(eff_base_min)
+            eff_tuple = max(candidates)
+            if best_min is None or eff_tuple > best_min:
+                best_min = eff_tuple
+            # Insert right after token in raw inner (outside quotes)
+            ios_clause = f", iOS {_format_ver_tuple(eff_tuple)}"
+            new_inner = token_re.sub(lambda tm: f"{tm.group(0)}{ios_clause}", inner, count=1)
+            return f"@available({new_inner})"
+
+        return _AVAIL_ATTR_RE.sub(_repl, text), best_min
+
+    for line in lines:
+        stripped_line = line.strip()
+        if not stripped_line or stripped_line.startswith("//") or stripped_line.startswith(("#if", "#else", "#elseif", "#endif")):
+            if pending_attrs:
+                result.extend(pending_attrs)
+                pending_attrs.clear()
+            result.append(line)
+            continue
+
+        attr_prefix, rest = _split_leading_attrs(line)
+        rest_stripped = rest.lstrip()
+        if attr_prefix.strip() and (not rest_stripped or rest_stripped.startswith("//")):
+            pending_attrs.append(line)
+            continue
+
+        # Inspect combined attribute group (pending_attrs + inline attr_prefix)
+        group_texts = [*pending_attrs]
+        if attr_prefix.strip():
+            group_texts.append(attr_prefix)
+        group_ios_unavail = False
+        group_explicit_ios: tuple[int, int, int] | None = None
+        for gt in group_texts:
+            for am in _AVAIL_ATTR_RE.finditer(gt):
+                s_inner = _strip_quoted_strings(am.group(1))
+                if re.match(r"^\s*iOS\s*,.*\bunavailable\b", s_inner):
+                    group_ios_unavail = True
+                elif (
+                    ("*" in s_inner.split(",") or re.search(r",\s*\*\s*$", s_inner))
+                    and not _AVAIL_KEYWORD_RE.search(s_inner)
+                ):
+                    mi = _IOS_VER_TOKEN_RE.search(s_inner)
+                    if mi:
+                        vt = _ver_tuple(mi.group(1))
+                        if group_explicit_ios is None or vt > group_explicit_ios:
+                            group_explicit_ios = vt
+
+        enc_unavail = any(u for u, _ in scope_stack)
+        enc_min_ios = max((m for _, m in scope_stack if m is not None), default=None)
+        eff_unavail = enc_unavail or group_ios_unavail
+        eff_base_candidates = [v for v in (enc_min_ios, group_explicit_ios) if v is not None]
+        eff_base_min = max(eff_base_candidates) if eff_base_candidates else None
+        decl_min_ios = eff_base_min
+
+        if not eff_unavail and group_texts:
+            new_pending: list[str] = []
+            for pl in pending_attrs:
+                rw_pl, decl_min_ios = _rewrite_attr_text(pl, decl_min_ios)
+                new_pending.append(rw_pl)
+            pending_attrs = new_pending
+            if attr_prefix.strip():
+                attr_prefix, decl_min_ios = _rewrite_attr_text(attr_prefix, decl_min_ios)
+
+        if pending_attrs:
+            result.extend(pending_attrs)
+            pending_attrs.clear()
+        result.append(attr_prefix + rest)
+
+        for br in _scan_braces_outside_strings(line):
+            if br == "{":
+                scope_stack.append((eff_unavail, decl_min_ios))
+            elif br == "}" and scope_stack:
+                scope_stack.pop()
+
+    if pending_attrs:
+        result.extend(pending_attrs)
+    return result
 
 
 def rewrite_swiftinterface_for_ios(
@@ -642,7 +873,6 @@ def rewrite_swiftinterface_for_ios(
     ios_version: str,
     simulator: bool = False,
     min_ios_version: str = "13.0",
-    from_macos_fallback: bool = False,
 ) -> str:
     """Rewrite a MacCatalyst/macOS .swiftinterface header for iOS or iOS Simulator."""
     env_suffix = "-simulator" if simulator else ""
@@ -666,14 +896,18 @@ def rewrite_swiftinterface_for_ios(
                 skip_nscontrol_ext = False
             continue
         if re.match(r"^\s*extension\s+NSControl\.ControlSize\b", line):
-            while out_lines and out_lines[-1].lstrip().startswith("@"):
+            while out_lines and _is_pure_attr_line(out_lines[-1]):
                 out_lines.pop()
             nscontrol_brace_depth = line.count("{") - line.count("}")
             if nscontrol_brace_depth > 0:
                 skip_nscontrol_ext = True
             continue
         if "NSControl.ControlSize" in line and re.match(r"^\s*public\s+init\s*\(", line):
-            while out_lines and out_lines[-1].lstrip().startswith("@"):
+            while out_lines and _is_pure_attr_line(out_lines[-1]):
+                out_lines.pop()
+            continue
+        if _SWIFTUI_WRAPPER_MACRO_RE.search(line):
+            while out_lines and _is_pure_attr_line(out_lines[-1]):
                 out_lines.pop()
             continue
         m = _SWIFT_FLAGS_LINE_RE.match(line)
@@ -688,12 +922,8 @@ def rewrite_swiftinterface_for_ios(
             flags = _strip_iossupport_and_flatten_versions(flags)
             out_lines.append(f"{prefix}{flags}")
         else:
-            if from_macos_fallback:
-                line = _SWIFT_MACOS_ONLY_AVAIL_RE.sub(
-                    r"@available(macOS \1, iOS 13.0, *)",
-                    line,
-                )
             out_lines.append(line)
+    out_lines = _normalize_ios_availability(out_lines)
     trailing_nl = "\n" if content.endswith("\n") else ""
     return "\n".join(out_lines) + trailing_nl
 
@@ -713,6 +943,10 @@ def rewrite_swiftinterface_for_macos(
         return f"{prefix}{out_arch}-apple-macos{eff_ver}"
 
     for line in content.splitlines():
+        if _SWIFTUI_WRAPPER_MACRO_RE.search(line):
+            while out_lines and _is_pure_attr_line(out_lines[-1]):
+                out_lines.pop()
+            continue
         m = _SWIFT_FLAGS_LINE_RE.match(line)
         if m:
             prefix, flags = m.group(1), m.group(2)
@@ -865,10 +1099,6 @@ def synthesize_ios_swiftinterfaces(
                             out_arch=out_arch,
                             ios_version=ios_version,
                             simulator=is_sim,
-                            from_macos_fallback=(
-                                src.name.endswith("-macos.swiftinterface")
-                                or resolved_mod.stem == "CoreAudio"
-                            ),
                         )
                         dst = resolved_mod / out_name
                         if dst.exists() or dst.is_symlink():
@@ -905,7 +1135,7 @@ def sanitize_macos_sdk_for_swift(
     if not sdk_root.is_dir():
         return 0
     marker = sdk_root / _MACOS_SWIFT_SANITIZE_MARKER
-    expected = f"schema=3\nmin_macos={min_macos_version}\n"
+    expected = f"schema=4\nmin_macos={min_macos_version}\n"
     if not force and marker.is_file():
         try:
             if marker.read_text(encoding="utf-8") == expected:
@@ -1149,7 +1379,7 @@ def synthesize_ios_sdk(
     ios_ver = _derive_ios_version(macos_ver)
     marker = sdk_dir / _SYNTH_MARKER
     expected_marker = (
-        f"schema=16\nplatform={plat}\nsource={macos_ver}\nios={ios_ver}\ndeploy={ios_deployment_target}\n"
+        f"schema=17\nplatform={plat}\nsource={macos_ver}\nios={ios_ver}\ndeploy={ios_deployment_target}\n"
     )
 
     if not force and marker.is_file() and (sdk_dir / "SDKSettings.json").is_file():
