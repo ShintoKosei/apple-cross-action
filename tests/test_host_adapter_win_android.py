@@ -231,16 +231,47 @@ def test_non_admin_windows_zero_symlink_sdk_extraction_and_ios_synthesis(
             size=15,
             data=b"libSystem.B.tbd",
         ),
+        CpioEntry(
+            name="System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/AE.framework/Versions/A/Headers/AE.h",
+            mode=0o100644,
+            size=16,
+            data=b"// AE.h header\n",
+        ),
+        CpioEntry(
+            name="System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/AE.framework/Versions/Current",
+            mode=0o120777,
+            size=1,
+            data=b"A",
+        ),
+        CpioEntry(
+            name="System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/AE.framework/Headers",
+            mode=0o120777,
+            size=24,
+            data=b"Versions/Current/Headers",
+        ),
+        CpioEntry(
+            name="System/Library/Frameworks/CoreServices.framework/Versions/Current",
+            mode=0o120777,
+            size=1,
+            data=b"A",
+        ),
+        CpioEntry(
+            name="System/Library/Frameworks/CoreServices.framework/Frameworks",
+            mode=0o120777,
+            size=27,
+            data=b"Versions/Current/Frameworks",
+        ),
     ]
     for ent in entries:
         _safe_write_entry(sdk_root, ent.name, ent, deferred_symlinks=deferred)
 
     mat_count = deferred.materialize_all(sdk_root)
-    assert mat_count == 4
+    assert mat_count == 8
 
     # Every header and .tbd must exist as a real file/dir with ZERO symlinks in the tree
     assert (sdk_root / "System/Library/Frameworks/Foundation.framework/Headers/Foundation.h").is_file()
     assert (sdk_root / "System/Library/Frameworks/Foundation.framework/Foundation.tbd").is_file()
+    assert (sdk_root / "System/Library/Frameworks/CoreServices.framework/Frameworks/AE.framework/Headers/AE.h").is_file()
     assert (sdk_root / "usr/lib/libSystem.tbd").is_file()
     for p in sdk_root.rglob("*"):
         assert not p.is_symlink(), f"Unexpected symlink in non-admin flattened SDK: {p}"

@@ -455,23 +455,33 @@ class DeferredSymlinkQueue:
     def add(self, link_path: Path, raw_target: str) -> None:
         self._items.append((link_path, raw_target))
 
-    def materialize_all(self, root_dir: Path, *, max_passes: int = 8) -> int:
-        """Resolve multi-hop intra-tree symlinks (`Headers -> Versions/Current/Headers`, `Current -> A`)."""
+    def materialize_all(self, root_dir: Path, *, max_passes: int = 12) -> int:
+        """Resolve multi-hop intra-tree symlinks bottom-up (`AE.framework` before `CoreServices.framework`)."""
         if not self._items:
             return 0
 
         root_resolved = root_dir.resolve()
-        # Sort shallower targets first so directory aliases like `Versions/Current -> A` materialize first.
+        # Sort deepest paths first so nested subframework symlinks materialize before parent copies.
         pending = sorted(
             self._items,
-            key=lambda pair: (len(pair[0].parts), pair[0].as_posix()),
+            key=lambda pair: (-len(pair[0].parts), pair[0].as_posix()),
         )
         materialized = 0
         lookup_map: dict[Path, str] = {p.resolve() if p.parent.exists() else p: t for p, t in pending}
 
-        for _pass_idx in range(max_passes):
+        for pass_idx in range(max_passes):
             if not pending:
                 break
+            pending_ancestors: set[Path] = set()
+            for pend_link, _pend_target in pending:
+                anc = pend_link.parent
+                while anc != anc.parent:
+                    if anc in pending_ancestors:
+                        break
+                    pending_ancestors.add(anc)
+                    if anc == root_resolved:
+                        break
+                    anc = anc.parent
             next_pending: list[tuple[Path, str]] = []
             progressed = 0
 
@@ -520,6 +530,13 @@ class DeferredSymlinkQueue:
                     continue
 
                 if resolved_src.exists():
+                    if (
+                        pass_idx < max_passes - 1
+                        and resolved_src.is_dir()
+                        and resolved_src in pending_ancestors
+                    ):
+                        next_pending.append((link_path, raw_target))
+                        continue
                     if _copy_materialized_path(resolved_src, link_path):
                         materialized += 1
                         progressed += 1
