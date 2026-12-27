@@ -123,6 +123,7 @@ def test_install_swift_toolchain_bridges_ios_resources_and_wrappers(
             ("usr/bin/swift", b"#!/bin/sh\necho swift\n", 0o755),
             ("usr/bin/swiftc", b"#!/bin/sh\necho swiftc\n", 0o755),
             ("usr/lib/swift/shims/SwiftStddef.h", b"// shims\n", 0o644),
+            ("usr/lib/swift/shims/module.modulemap", b'module SwiftShims {\n  header "SwiftStddef.h"\n}\n', 0o644),
             ("usr/lib/clang/17/include/stddef.h", b"// c\n", 0o644),
         ):
             info = tarfile.TarInfo(f"swift-6.4.4-RELEASE-ubuntu24.04/{rel}")
@@ -179,6 +180,10 @@ def test_install_swift_toolchain_bridges_ios_resources_and_wrappers(
     assert (work_dir / "swift-darwin-tools/ld").is_file()
     assert (bin_dir / "ios-arm64-swiftc").is_file()
     assert (bin_dir / "macos-arm64-swiftc").is_file()
+    ios_wrapper = (bin_dir / "ios-arm64-swiftc").read_text(encoding="utf-8")
+    assert "-resource-dir" in ios_wrapper
+    assert "-isystem" in ios_wrapper
+    assert "shims" in ios_wrapper
     assert result["ios_arm64"] == "arm64-apple-ios"
     assert Path(result["ios_bundle_path"]).is_dir()
 

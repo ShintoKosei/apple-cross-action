@@ -548,6 +548,45 @@ def _create_swift_darwin_tools_dir(work_dir: Path) -> Path:
     return tools_dir
 
 
+def _has_swiftshims_modulemap(shims_dir: Path) -> Path | None:
+    if not shims_dir.is_dir():
+        return None
+    for name in ("module.modulemap", "module.map"):
+        cand = shims_dir / name
+        if cand.is_file():
+            try:
+                if "SwiftShims" in cand.read_text(encoding="utf-8", errors="ignore"):
+                    return cand
+            except OSError:
+                continue
+    return None
+
+
+def _locate_swift_shims_dir(install_dir: Path, *sdk_paths: Path | None) -> Path | None:
+    candidates: list[Path] = [
+        install_dir / "usr" / "lib" / "swift" / "shims",
+        install_dir / "usr" / "lib" / "swift_static" / "shims",
+    ]
+    for sdk in sdk_paths:
+        if sdk is not None:
+            candidates.append(sdk / "usr" / "lib" / "swift" / "shims")
+
+    for cand in candidates:
+        if _has_swiftshims_modulemap(cand) is not None:
+            return cand
+
+    lib_root = install_dir / "usr" / "lib"
+    if lib_root.is_dir():
+        for name in ("module.modulemap", "module.map"):
+            for mm in sorted(lib_root.rglob(name)):
+                try:
+                    if "module SwiftShims" in mm.read_text(encoding="utf-8", errors="ignore"):
+                        return mm.parent
+                except OSError:
+                    continue
+    return None
+
+
 def _bridge_swift_darwin_resources(
     *,
     install_dir: Path,
@@ -558,15 +597,42 @@ def _bridge_swift_darwin_resources(
     clang_rt_path: Path | None = None,
     clang_rt_ios_path: Path | None = None,
     clang_rt_iossim_path: Path | None = None,
-) -> None:
+) -> Path | None:
     """Bridge SwiftShims, Darwin compiler-rt archives, and empty compat archives for Swift 6.x."""
-    swift_shims = install_dir / "usr" / "lib" / "swift" / "shims"
-    if swift_shims.is_dir():
+    shims_dir = _locate_swift_shims_dir(install_dir, sdk_path, ios_sdk_path, ios_sim_sdk_path)
+    if shims_dir is not None:
+        log_info(f"Resolved canonical SwiftShims directory: {shims_dir}")
+        inst_shims = install_dir / "usr" / "lib" / "swift" / "shims"
+        if inst_shims.resolve() != shims_dir.resolve():
+            if _has_swiftshims_modulemap(inst_shims) is None:
+                if inst_shims.is_symlink() or inst_shims.is_file():
+                    inst_shims.unlink()
+                elif inst_shims.is_dir():
+                    shutil.rmtree(inst_shims)
+                _symlink_or_copy_dir(shims_dir, inst_shims)
+
         for target_sdk in (sdk_path, ios_sdk_path, ios_sim_sdk_path):
             if target_sdk is not None and target_sdk.is_dir():
                 dst_shims = target_sdk / "usr" / "lib" / "swift" / "shims"
-                if not dst_shims.exists() and not dst_shims.is_symlink():
-                    _symlink_or_copy_dir(swift_shims, dst_shims)
+                if dst_shims.exists() and dst_shims.resolve() == shims_dir.resolve():
+                    continue
+                if _has_swiftshims_modulemap(dst_shims) is None or (
+                    dst_shims.is_dir() and not dst_shims.is_symlink()
+                ):
+                    if dst_shims.is_symlink() or dst_shims.is_file():
+                        dst_shims.unlink()
+                    elif dst_shims.is_dir():
+                        shutil.rmtree(dst_shims)
+                    _symlink_or_copy_dir(shims_dir, dst_shims)
+    else:
+        inst_swift = install_dir / "usr" / "lib" / "swift"
+        inst_list = sorted(p.name for p in inst_swift.iterdir())[:20] if inst_swift.is_dir() else []
+        ios_swift = ios_sdk_path / "usr" / "lib" / "swift" if ios_sdk_path else None
+        ios_list = sorted(p.name for p in ios_swift.iterdir())[:20] if (ios_swift and ios_swift.is_dir()) else []
+        log_warn(
+            f"Could not locate SwiftShims modulemap. "
+            f"toolchain={inst_list}, ios_sdk={ios_list}"
+        )
 
     # Link libclang_rt.*.a into every clang/<ver>/lib/darwin/ and usr/lib/swift/clang/lib/darwin/
     darwin_rt_dirs: list[Path] = []
@@ -604,6 +670,8 @@ def _bridge_swift_darwin_resources(
                 if not archive_path.exists() and not archive_path.is_symlink():
                     archive_path.write_bytes(b"!<arch>\n")
 
+    return shims_dir
+
 
 def _render_swiftc_wrapper(
     *,
@@ -613,6 +681,8 @@ def _render_swiftc_wrapper(
     tools_dir: Path,
     extra_include_dirs: tuple[Path, ...] = (),
     extra_lib_dirs: tuple[Path, ...] = (),
+    resource_dir: Path | None = None,
+    shims_dir: Path | None = None,
 ) -> str:
     import shlex
 
@@ -625,6 +695,10 @@ def _render_swiftc_wrapper(
         "-tools-directory",
         str(tools_dir),
     ]
+    if resource_dir is not None and resource_dir.is_dir():
+        base_flags.extend(["-resource-dir", str(resource_dir)])
+    if shims_dir is not None and _has_swiftshims_modulemap(shims_dir) is not None:
+        base_flags.extend(["-I", str(shims_dir), "-Xcc", "-isystem", "-Xcc", str(shims_dir)])
     for inc_dir in extra_include_dirs:
         base_flags.extend(["-I", str(inc_dir)])
     for lib_dir in extra_lib_dirs:
@@ -666,6 +740,8 @@ def _create_swiftc_wrappers(
     ios_sdk_path: Path | None = None,
     ios_sim_sdk_path: Path | None = None,
     ios_deployment_target: str = "17.0",
+    resource_dir: Path | None = None,
+    shims_dir: Path | None = None,
 ) -> dict[str, Path]:
     bin_dir.mkdir(parents=True, exist_ok=True)
     mac_inc = (swift_macosx_dir,) if (swift_macosx_dir and swift_macosx_dir.is_dir()) else ()
@@ -707,6 +783,8 @@ def _create_swiftc_wrappers(
                 tools_dir=tools_dir,
                 extra_include_dirs=inc_dirs,
                 extra_lib_dirs=lib_dirs,
+                resource_dir=resource_dir,
+                shims_dir=shims_dir,
             ),
             encoding="utf-8",
             newline="\n",
@@ -731,6 +809,7 @@ def generate_swift_sdk_bundle(
     clang_rt_ios_path: Path | None = None,
     clang_rt_iossim_path: Path | None = None,
     darwin_tools_dir: Path | None = None,
+    shims_dir: Path | None = None,
 ) -> dict[str, str]:
     """Generate SwiftPM cross-compilation Swift SDK artifact bundles for macOS (and optional iOS)."""
     bundle_dir = work_dir / "swift-sdks" / "macos-cross.artifactbundle"
@@ -842,6 +921,8 @@ def generate_swift_sdk_bundle(
             ]
             if darwin_tools_dir is not None:
                 swift_flags.extend(["-tools-directory", str(darwin_tools_dir)])
+            if shims_dir is not None and _has_swiftshims_modulemap(shims_dir) is not None:
+                swift_flags.extend(["-I", str(shims_dir), "-Xcc", "-isystem", "-Xcc", str(shims_dir)])
             return {
                 "schemaVersion": "1.0",
                 "swiftCompiler": {"extraCLIOptions": swift_flags},
@@ -974,7 +1055,7 @@ def install_swift_toolchain(
         finally:
             archive_path.unlink(missing_ok=True)
 
-    _bridge_swift_darwin_resources(
+    shims_dir = _bridge_swift_darwin_resources(
         install_dir=install_dir,
         sdk_path=sdk_path,
         ios_sdk_path=ios_sdk_path,
@@ -986,6 +1067,7 @@ def install_swift_toolchain(
     )
     darwin_tools_dir = _create_swift_darwin_tools_dir(work_dir)
     swiftc_exe = swift_bin_dir / "swiftc"
+    swift_resource_dir = install_dir / "usr" / "lib" / "swift"
     _create_swiftc_wrappers(
         bin_dir=bin_dir,
         swiftc_exe=swiftc_exe,
@@ -996,6 +1078,8 @@ def install_swift_toolchain(
         ios_sdk_path=ios_sdk_path,
         ios_sim_sdk_path=ios_sim_sdk_path,
         ios_deployment_target=ios_deployment_target,
+        resource_dir=swift_resource_dir,
+        shims_dir=shims_dir,
     )
 
     append_github_path(swift_bin_dir)
@@ -1013,6 +1097,7 @@ def install_swift_toolchain(
         clang_rt_ios_path=clang_rt_ios_path,
         clang_rt_iossim_path=clang_rt_iossim_path,
         darwin_tools_dir=darwin_tools_dir,
+        shims_dir=shims_dir,
     )
     bundle_info["swift_bin_dir"] = str(swift_bin_dir)
     bundle_info["swift_version"] = resolved_ver
