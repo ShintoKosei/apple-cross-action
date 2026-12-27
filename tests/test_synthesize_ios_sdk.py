@@ -114,9 +114,19 @@ def test_synthesize_ios_sdks_overlays_subframeworks_and_opengles(tmp_path: Path)
     assert ios_settings["DefaultProperties"]["PLATFORM_NAME"] == "iphoneos"
     assert ios_settings["DefaultProperties"]["IPHONEOS_DEPLOYMENT_TARGET"] == "16.0"
     assert ios_settings["Version"] == "18.2"
+    assert ios_settings["MaximumDeploymentTarget"] == "18.2"
 
     sim_settings = json.loads((sim_sdk / "SDKSettings.json").read_text(encoding="utf-8"))
     assert sim_settings["DefaultProperties"]["PLATFORM_NAME"] == "iphonesimulator"
+    assert sim_settings["MaximumDeploymentTarget"] == "18.2"
+
+
+def test_detected_clang_major() -> None:
+    from src.setup_tools import _detected_clang_major
+
+    assert _detected_clang_major("/usr/bin/clang-18") == 18
+    assert _detected_clang_major("/usr/bin/clang++-20") == 20
+    assert _detected_clang_major(None) == 0
 
 
 def test_prepare_clang_resource_dir_float_h_shim(tmp_path: Path, monkeypatch) -> None:

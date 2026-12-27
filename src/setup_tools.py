@@ -116,6 +116,21 @@ def _select_apt_llvm_version(env: dict[str, str]) -> str:
     return "18"
 
 
+def _detected_clang_major(clang_path: str | None) -> int:
+    """Return the major version of a detected clang binary, or 0 if unavailable."""
+    if not clang_path:
+        return 0
+    m = re.search(r"clang(?:\+\+)?-(\d+)$", Path(clang_path).name)
+    if m:
+        return int(m.group(1))
+    res = run_cmd([clang_path, "--version"], check=False, capture_output=True)
+    if res.returncode == 0:
+        vm = re.search(r"clang version (\d+)\.", res.stdout)
+        if vm:
+            return int(vm.group(1))
+    return 0
+
+
 def install_apt_packages() -> None:
     """Install highest available LLVM (21->18), CMake, zlib1g-dev, genisoimage, pkg-config, and cpio."""
     if os.name == "nt" or which_linux_tool("apt-get") is None:
@@ -123,11 +138,14 @@ def install_apt_packages() -> None:
         return
 
     needed: list[str] = []
+    clang_path = find_llvm_tool("clang")
+    clang_major = _detected_clang_major(clang_path)
     need_llvm = (
-        find_llvm_tool("clang") is None
+        clang_path is None
         or find_llvm_tool("ld64.lld") is None
         or find_llvm_tool("llvm-lipo") is None
     )
+    want_llvm_upgrade = not need_llvm and clang_major > 0 and clang_major < 19
 
     binary_checks = {
         "cmake": "cmake",
@@ -144,7 +162,7 @@ def install_apt_packages() -> None:
         elif which_linux_tool(bin_name) is None:
             needed.append(pkg)
 
-    if not need_llvm and not needed:
+    if not need_llvm and not want_llvm_upgrade and not needed:
         log_info(
             "All required APT packages (LLVM 21-18, CMake, zlib1g-dev, genisoimage, pkg-config, cpio) already installed."
         )
@@ -161,6 +179,19 @@ def install_apt_packages() -> None:
     if need_llvm:
         llvm_ver = _select_apt_llvm_version(env)
         needed = [f"clang-{llvm_ver}", f"lld-{llvm_ver}", f"llvm-{llvm_ver}", *needed]
+    elif want_llvm_upgrade:
+        llvm_ver = _select_apt_llvm_version(env)
+        if int(llvm_ver) > clang_major:
+            log_info(
+                f"Upgrading host LLVM from clang-{clang_major} to clang-{llvm_ver} for Apple CLT libc++ compatibility."
+            )
+            needed = [f"clang-{llvm_ver}", f"lld-{llvm_ver}", f"llvm-{llvm_ver}", *needed]
+
+    if not needed:
+        log_info(
+            f"All required APT packages already installed (clang-{clang_major}; no newer LLVM found in APT)."
+        )
+        return
 
     log_info(f"Installing APT packages: {', '.join(needed)}")
     run_cmd(

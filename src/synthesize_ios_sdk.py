@@ -433,18 +433,18 @@ def _write_ios_sdk_settings(
         "DefaultDeploymentTarget": ios_deployment_target,
         "LLVMTargetTripleVendor": "apple",
         "LLVMTargetTripleSys": "ios",
+        "LLVMTargetTripleEnvironment": "simulator" if is_sim else "",
         "MinimumDeploymentTarget": "12.0",
         "MaximumDeploymentTarget": ios_version,
         "ValidDeploymentTargets": [ios_deployment_target, ios_version],
     }
-    if is_sim:
-        target_cfg["LLVMTargetTripleEnvironment"] = "simulator"
 
     settings = {
         "CanonicalName": f"{plat_name}{ios_version}",
         "DisplayName": f"{'Simulator - ' if is_sim else ''}iOS {ios_version}",
         "IsBaseSDK": "YES",
         "MinimalDisplayName": ios_version,
+        "MaximumDeploymentTarget": ios_version,
         "Version": ios_version,
         "DefaultProperties": {
             "PLATFORM_NAME": plat_name,
@@ -478,7 +478,9 @@ def synthesize_ios_sdk(
     macos_ver = _read_macos_sdk_version(src_sdk)
     ios_ver = _derive_ios_version(macos_ver)
     marker = sdk_dir / _SYNTH_MARKER
-    expected_marker = f"platform={plat}\nsource={macos_ver}\nios={ios_ver}\ndeploy={ios_deployment_target}\n"
+    expected_marker = (
+        f"schema=2\nplatform={plat}\nsource={macos_ver}\nios={ios_ver}\ndeploy={ios_deployment_target}\n"
+    )
 
     if not force and marker.is_file() and (sdk_dir / "SDKSettings.json").is_file():
         try:
