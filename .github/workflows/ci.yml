@@ -1187,7 +1187,10 @@ jobs:
   smoke-swiftui-xcodeproj:
     name: Smoke Lane 10 - Zero-Secret Pure SwiftUI .xcodeproj -> iOS IPA & macOS DMG
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     needs: [unit-tests, stage-sdk]
+    env:
+      APPLE_CROSS_SWIFT_MODULE_CACHE: /tmp/macos-cross-sdk-cache/swift-module-cache
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -1204,6 +1207,12 @@ jobs:
         with:
           path: /tmp/macos-cross-sdk-cache/tools/swift
           key: swift-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/setup_tools.py') }}
+
+      - name: Cache Swift module interface cache
+        uses: actions/cache@v6
+        with:
+          path: /tmp/macos-cross-sdk-cache/swift-module-cache
+          key: swift-modcache-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/synthesize_ios_sdk.py', 'src/setup_tools.py') }}
 
       - name: Setup macOS + synthesized iOS SDK + Swift 6.x toolchain (zero Xcode, zero secrets)
         uses: ./actions/setup

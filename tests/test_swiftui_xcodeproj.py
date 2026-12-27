@@ -291,3 +291,44 @@ def test_pbxproj_parser_info_plist_and_proprietary_signpost(tmp_path: Path) -> N
         xcb._check_proprietary_assets([tmp_path / "Model.xcdatamodeld"])
     kept = xcb._check_proprietary_assets([tmp_path / "Main.storyboard", tmp_path / "ok.png"], allow_skip=True)
     assert [p.name for p in kept] == ["ok.png"]
+
+
+def test_compile_mixed_and_swift_uses_wmo_and_cached_modcache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    src = tmp_path / "App.swift"
+    src.write_text("import SwiftUI\n", encoding="utf-8")
+    mod_cache_root = tmp_path / "modcache"
+    monkeypatch.setenv("APPLE_CROSS_SWIFT_MODULE_CACHE", str(mod_cache_root))
+    monkeypatch.setattr(xcb, "which_linux_tool", lambda name: f"/usr/bin/{name}")
+
+    captured: dict[str, list[str]] = {}
+
+    class FakeProc:
+        def __init__(self, cmd: list[str], **_kwargs: object) -> None:
+            captured["cmd"] = cmd
+            self.stdout = io.StringIO("rebuilding module Swift\n")
+
+        def wait(self, timeout: int | None = None) -> int:
+            return 0
+
+    monkeypatch.setattr(xcb.subprocess, "Popen", FakeProc)
+    out_bin = tmp_path / "out" / "App"
+    xcb._compile_mixed_and_swift(
+        sources=[src],
+        frameworks=[],
+        module_name="App",
+        output_bin=out_bin,
+        platform="ios",
+        deployment_target="17.0",
+        settings={},
+        project_root=tmp_path,
+        work_dir=tmp_path / "work",
+    )
+    cmd = captured["cmd"]
+    assert "-whole-module-optimization" in cmd
+    assert "-Rmodule-interface-rebuild" in cmd
+    j_idx = cmd.index("-j")
+    assert cmd[j_idx + 1] == "1"
+    mc_idx = cmd.index("-module-cache-path")
+    assert cmd[mc_idx + 1] == str(mod_cache_root / "ios")

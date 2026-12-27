@@ -761,7 +761,8 @@ def _compile_mixed_and_swift(
 
     obj_dir = work_dir / f"objs-{module_name}-{platform}"
     obj_dir.mkdir(parents=True, exist_ok=True)
-    mod_cache = work_dir / "swift-module-cache"
+    env_mod_cache = os.environ.get("APPLE_CROSS_SWIFT_MODULE_CACHE", "").strip()
+    mod_cache = (Path(env_mod_cache) / platform) if env_mod_cache else (work_dir / f"swift-module-cache-{platform}")
     mod_cache.mkdir(parents=True, exist_ok=True)
 
     swift_files = [p for p in sources if p.suffix.lower() in _SWIFT_EXTS and p.is_file()]
@@ -831,6 +832,10 @@ def _compile_mixed_and_swift(
         re.sub(r"[^A-Za-z0-9_]", "_", module_name),
         "-module-cache-path",
         str(mod_cache),
+        "-whole-module-optimization",
+        "-j",
+        "1",
+        "-Rmodule-interface-rebuild",
         "-O",
     ]
     if swift_ver_raw.startswith("6"):
@@ -879,14 +884,43 @@ def _compile_mixed_and_swift(
     output_bin.parent.mkdir(parents=True, exist_ok=True)
     cmd.extend(["-o", str(output_bin)])
 
-    log_info(f"Compiling {module_name} ({platform}, {len(swift_files)} Swift + {len(obj_files)} C/ObjC)...")
-    res = subprocess.run(cmd, check=False, capture_output=True, text=True)
-    if res.returncode != 0:
+    log_info(
+        f"Compiling {module_name} ({platform}, {len(swift_files)} Swift + {len(obj_files)} C/ObjC, "
+        f"module-cache={mod_cache})..."
+    )
+    output_lines: list[str] = []
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    import threading
+
+    def _drain() -> None:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            output_lines.append(line)
+            print(line, end="", flush=True)
+
+    reader = threading.Thread(target=_drain, daemon=True)
+    reader.start()
+    try:
+        rc = proc.wait(timeout=480)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        reader.join(timeout=5)
+        cached_entries = sorted(p.name for p in mod_cache.glob("*"))[:20] if mod_cache.is_dir() else []
         raise XcodeprojBuildError(
-            f"Swift compilation failed for {module_name} ({platform}):\n{res.stderr}\n{res.stdout}"
+            f"Swift compilation timed out after 480s for {module_name} ({platform}). "
+            f"Cached entries: {cached_entries}\n{''.join(output_lines[-40:])}"
         )
-    if res.stderr.strip():
-        log_info(res.stderr.strip())
+    reader.join(timeout=5)
+    if rc != 0:
+        raise XcodeprojBuildError(
+            f"Swift compilation failed for {module_name} ({platform}):\n{''.join(output_lines)}"
+        )
     if not emit_static_lib and output_bin.is_file():
         ensure_executable([output_bin])
     return output_bin
