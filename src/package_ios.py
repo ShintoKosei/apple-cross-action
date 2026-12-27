@@ -153,7 +153,45 @@ def build_privacy_manifest() -> bytes:
     )
 
 
-def _copy_frameworks_into_app(frameworks_dir: str, dst_frameworks: Path) -> None:
+def _ensure_framework_info_plist(
+    fw_dir: Path,
+    *,
+    parent_bundle_id: str,
+    version: str,
+    short_version: str,
+    min_ios_version: str,
+) -> None:
+    """Emit a minimal iOS framework Info.plist when a bare .framework directory lacks one."""
+    plist_path = fw_dir / "Info.plist"
+    if plist_path.is_file():
+        return
+    fw_name = fw_dir.stem
+    safe_suffix = "".join(ch if ch.isalnum() or ch == "-" else "-" for ch in fw_name)
+    fw_id = f"{parent_bundle_id}.framework.{safe_suffix}" if parent_bundle_id else f"org.example.{safe_suffix}"
+    payload: dict[str, Any] = {
+        "CFBundleDevelopmentRegion": "en",
+        "CFBundleExecutable": fw_name,
+        "CFBundleIdentifier": fw_id,
+        "CFBundleInfoDictionaryVersion": "6.0",
+        "CFBundleName": fw_name,
+        "CFBundlePackageType": "FMWK",
+        "CFBundleShortVersionString": short_version,
+        "CFBundleSupportedPlatforms": ["iPhoneOS"],
+        "CFBundleVersion": version,
+        "MinimumOSVersion": min_ios_version,
+    }
+    plist_path.write_bytes(plistlib.dumps(payload, fmt=plistlib.FMT_XML, sort_keys=True))
+
+
+def _copy_frameworks_into_app(
+    frameworks_dir: str,
+    dst_frameworks: Path,
+    *,
+    parent_bundle_id: str = "",
+    version: str = "1",
+    short_version: str = "1.0.0",
+    min_ios_version: str = "16.0",
+) -> None:
     if not frameworks_dir.strip():
         return
     src = Path(frameworks_dir)
@@ -166,6 +204,15 @@ def _copy_frameworks_into_app(frameworks_dir: str, dst_frameworks: Path) -> None
         shutil.copy2(src, dst_frameworks / src.name)
     else:
         _copy_tree_contents(src, dst_frameworks)
+    for child in sorted(dst_frameworks.iterdir()):
+        if child.is_dir() and child.name.endswith(".framework"):
+            _ensure_framework_info_plist(
+                child,
+                parent_bundle_id=parent_bundle_id,
+                version=version,
+                short_version=short_version,
+                min_ios_version=min_ios_version,
+            )
 
 
 def _write_secure_temp_file(directory: Path, name: str, data: bytes) -> Path:
@@ -239,7 +286,14 @@ def assemble_ios_app_bundle(
         _copy_tree_contents(src_res, app_bundle)
 
     if frameworks_dir.strip():
-        _copy_frameworks_into_app(frameworks_dir, app_bundle / "Frameworks")
+        _copy_frameworks_into_app(
+            frameworks_dir,
+            app_bundle / "Frameworks",
+            parent_bundle_id=bundle_id,
+            version=version,
+            short_version=short_version,
+            min_ios_version=min_ios_version,
+        )
 
     if info_plist_path.strip():
         src_plist = Path(info_plist_path)
