@@ -94,10 +94,11 @@ def test_rewrite_swiftinterface_macabi_and_macos_targets() -> None:
 
     coreaudio_iface = (
         "// swift-module-flags: -target arm64-apple-ios27.3 -O\n"
+        "@available(macOS 15.0, *)\n"
         "open class AudioHardwareObject : @unchecked Swift::Sendable {\n}\n"
     )
     out_ca = synth.rewrite_swiftinterface_for_ios(coreaudio_iface, out_arch="arm64", ios_version="27.3", simulator=False)
-    assert "@available(iOS 13.0, *)\nopen class AudioHardwareObject" in out_ca
+    assert "@available(macOS 15.0, *)\n@available(iOS 13.0, *)\nopen class AudioHardwareObject" in out_ca
 
 
 def test_synthesize_ios_swiftinterfaces_and_shims_schema4(tmp_path: Path) -> None:
@@ -158,7 +159,7 @@ def test_synthesize_ios_swiftinterfaces_and_shims_schema4(tmp_path: Path) -> Non
     ca_iface = (ios_sdk / "usr/lib/swift/CoreAudio.swiftmodule/arm64-apple-ios.swiftinterface").read_text(encoding="utf-8")
     assert "-target arm64-apple-ios18.2" in ca_iface
     assert "ios9.0" not in ca_iface
-    assert "schema=11" in (ios_sdk / synth._SYNTH_MARKER).read_text(encoding="utf-8")
+    assert "schema=12" in (ios_sdk / synth._SYNTH_MARKER).read_text(encoding="utf-8")
 
 
 def test_sanitize_macos_sdk_for_swift(tmp_path: Path) -> None:

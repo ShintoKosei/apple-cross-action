@@ -668,7 +668,7 @@ def rewrite_swiftinterface_for_ios(
         else:
             if line.lstrip().startswith("open class AudioHardwareObject"):
                 prev_non_empty = next((ln.strip() for ln in reversed(out_lines) if ln.strip()), "")
-                if not prev_non_empty.startswith("@available("):
+                if not (prev_non_empty.startswith("@available(") and "iOS" in prev_non_empty):
                     indent = line[: len(line) - len(line.lstrip())]
                     out_lines.append(f"{indent}@available(iOS 13.0, *)")
             out_lines.append(line)
@@ -1123,7 +1123,7 @@ def synthesize_ios_sdk(
     ios_ver = _derive_ios_version(macos_ver)
     marker = sdk_dir / _SYNTH_MARKER
     expected_marker = (
-        f"schema=11\nplatform={plat}\nsource={macos_ver}\nios={ios_ver}\ndeploy={ios_deployment_target}\n"
+        f"schema=12\nplatform={plat}\nsource={macos_ver}\nios={ios_ver}\ndeploy={ios_deployment_target}\n"
     )
 
     if not force and marker.is_file() and (sdk_dir / "SDKSettings.json").is_file():
