@@ -912,10 +912,11 @@ jobs:
               ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
               raw = b"".join(b"\x00" + (b"\x20\x60\xd0" * w) for _ in range(h))
               return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
-          from src.icns_gen import generate_icns
-          png = pathlib.Path("build-ios/icons/src.png")
-          png.write_bytes(make_png(256, 256))
-          generate_icns(png, pathlib.Path("build-ios/icons/AppIcon.icns"))
+          png_bytes = make_png(256, 256)
+          # Pure-stdlib ICNS container wrapping a 256x256 PNG (ic08) so no Pillow dep is needed.
+          entry = b"ic08" + struct.pack(">I", 8 + len(png_bytes)) + png_bytes
+          icns_bytes = b"icns" + struct.pack(">I", 8 + len(entry)) + entry
+          pathlib.Path("build-ios/icons/AppIcon.icns").write_bytes(icns_bytes)
           PY
 
       - name: Package ad-hoc signed .ipa and .tipa via actions/package-ipa
