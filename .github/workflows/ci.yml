@@ -1304,3 +1304,142 @@ jobs:
               b = p.stat().st_size
               print(f"ARTIFACT_SIZE: {label} {b} bytes ({b / (1024 * 1024):.2f} MiB)")
           PY
+  smoke-windows-native:
+    name: Smoke Lane 11 - Pure Native Windows PE32+ Shims, Zero-Symlink SDK & UDZO DMG/IPA
+    runs-on: windows-latest
+    timeout-minutes: 25
+    needs: [unit-tests]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Python 3.13 on Windows
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Setup Node.js 24 on Windows
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+
+      - name: Install Python test dependencies
+        shell: pwsh
+        run: python -m pip install --upgrade pytest Pillow pyyaml
+
+      - name: Ensure native Win64 LLVM toolchain (clang.exe + lld.exe + llvm-objcopy.exe)
+        shell: pwsh
+        run: |
+          $llvmBin = "C:\Program Files\LLVM\bin"
+          if (-not (Test-Path -LiteralPath "$llvmBin\clang.exe") -or (-not (Test-Path -LiteralPath "$llvmBin\lld.exe") -and -not (Test-Path -LiteralPath "$llvmBin\ld64.lld.exe"))) {
+            Write-Host "Installing Win64 LLVM via Chocolatey..."
+            choco install llvm --no-progress -y
+          }
+          if (-not (Test-Path -LiteralPath "$llvmBin\clang.exe")) {
+            throw "Win64 clang.exe missing under $llvmBin"
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $llvmBin -Encoding utf8
+          & "$llvmBin\clang.exe" --version
+
+      - name: Run UDIF DMG, HostAdapter, and PE32+ unit suite natively on Windows NTFS
+        shell: pwsh
+        run: |
+          pytest -v tests/test_udif_dmg_writer.py tests/test_host_adapter_win_android.py
+          $docJson = .\bin\apple-cross.ps1 --native doctor --json | Out-String
+          Write-Host $docJson
+          $doc = $docJson | ConvertFrom-Json
+          if ($doc.host_kind -ne "windows") {
+            throw "Expected host_kind=windows, got $($doc.host_kind)"
+          }
+
+      - name: Cache zero-symlink Apple SDK + rcodesign.exe on Windows
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/win-apple-cross-cache
+          key: win-sdk-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/fetch_apple_clt.py', 'src/setup_tools.py', 'src/host_adapter.py') }}
+
+      - name: Setup flattened zero-symlink macOS + synthesized iOS SDK & Win64 PE32+ shims
+        uses: ./actions/setup
+        with:
+          accept-apple-sdk-license: "true"
+          sdk-major-version: "latest"
+          sdk-cache-dir: "${{ runner.temp }}/win-apple-cross-cache"
+          enable-ios: "true"
+
+      - name: Compile real macOS & iOS arm64 Mach-O binaries via Win64 PE32+ .exe shims + @response.rsp
+        shell: pwsh
+        env:
+          APPLE_CROSS_RSP_THRESHOLD: "120"
+        run: |
+          New-Item -ItemType Directory -Force -Path build-win | Out-Null
+          $macSrc = @'
+          #import <Foundation/Foundation.h>
+          int main(int argc, const char *argv[]) {
+              @autoreleasepool {
+                  NSString *s = [NSString stringWithFormat:@"WinNativeMac-%d", argc];
+                  return [s length] > 0 ? 0 : 1;
+              }
+          }
+          '@
+          Set-Content -Path build-win/mac_main.m -Value $macSrc -Encoding utf8
+
+          $iosSrc = @'
+          #import <Foundation/Foundation.h>
+          #import <UIKit/UIKit.h>
+          int main(int argc, char *argv[]) {
+              @autoreleasepool {
+                  return UIApplicationMain(argc, argv, nil, nil);
+              }
+          }
+          '@
+          Set-Content -Path build-win/ios_main.m -Value $iosSrc -Encoding utf8
+
+          $macClang = (Get-Command macos-arm64-clang.exe).Source
+          $iosClang = (Get-Command ios-arm64-clang.exe).Source
+          Write-Host "Resolved PE32+ shims: $macClang | $iosClang"
+
+          & $macClang -fobjc-arc build-win/mac_main.m -framework Foundation -o build-win/WinNativeMac
+          if ($LASTEXITCODE -ne 0) { throw "macos-arm64-clang.exe failed ($LASTEXITCODE)" }
+
+          & $iosClang -fobjc-arc build-win/ios_main.m -framework Foundation -framework UIKit -o build-win/WinNativeIos
+          if ($LASTEXITCODE -ne 0) { throw "ios-arm64-clang.exe failed ($LASTEXITCODE)" }
+
+      - name: Package ad-hoc signed macOS UDZO .dmg on Windows (zero genisoimage, zero CMake)
+        id: win_dmg
+        uses: ./actions/package
+        with:
+          app-name: "WinNativeMac"
+          bundle-id: "org.example.winnativemac"
+          version: "1.4.0"
+          arm64-binary: "build-win/WinNativeMac"
+          codesign-identity: "adhoc"
+          output-dir: "dist-win-mac"
+
+      - name: Package ad-hoc signed iOS .ipa on Windows
+        id: win_ipa
+        uses: ./actions/package-ipa
+        with:
+          app-name: "WinNativeIos"
+          bundle-id: "org.example.winnativeios"
+          version: "1"
+          short-version: "1.4.0"
+          arm64-binary: "build-win/WinNativeIos"
+          codesign-identity: "adhoc"
+          package-format: "ipa"
+          output-dir: "dist-win-ios"
+          check-linkage: "true"
+
+      - name: Deep verify Windows-built macOS UDZO .dmg via actions/verify
+        uses: ./actions/verify
+        with:
+          path: ${{ steps.win_dmg.outputs.dmg-arm64-path }}
+          arches: "arm64"
+          require-signed: "true"
+
+      - name: Deep verify Windows-built iOS .ipa via actions/verify
+        uses: ./actions/verify
+        with:
+          path: ${{ steps.win_ipa.outputs.ipa-path }}
+          arches: "arm64"
+          require-signed: "true"
+          check-linkage: "true"

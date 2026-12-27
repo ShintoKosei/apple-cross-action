@@ -409,14 +409,103 @@ function Build-WslBridgeScript {
     return ($lines -join "`n") + "`n"
 }
 
+function Find-NativeWindowsPython {
+    if (-not [string]::IsNullOrWhiteSpace($env:APPLE_CROSS_PYTHON)) {
+        if (Test-Path -LiteralPath $env:APPLE_CROSS_PYTHON) {
+            return ,@($env:APPLE_CROSS_PYTHON)
+        }
+    }
+    foreach ($candName in @("python.exe", "python3.exe")) {
+        $cmds = @(Get-Command $candName -All -ErrorAction SilentlyContinue)
+        foreach ($cmd in $cmds) {
+            $src = $cmd.Source
+            if ([string]::IsNullOrWhiteSpace($src)) {
+                continue
+            }
+            $verOut = & $src --version 2>&1
+            if ($LASTEXITCODE -eq 0 -and (($verOut -join " ") -match "Python\s+3\.")) {
+                return ,@($src)
+            }
+        }
+    }
+    $pyLauncher = Get-Command py.exe -ErrorAction SilentlyContinue
+    if ($null -ne $pyLauncher) {
+        $verOut = & $pyLauncher.Source -3 --version 2>&1
+        if ($LASTEXITCODE -eq 0 -and (($verOut -join " ") -match "Python\s+3\.")) {
+            return ,@($pyLauncher.Source, "-3")
+        }
+    }
+    return $null
+}
+
+function Invoke-NativeWindowsCross {
+    param(
+        [AllowEmptyCollection()]
+        [string[]]$NativeArgs = @()
+    )
+    $repoRootWin = Split-Path -Parent $PSScriptRoot
+    $pySpec = Find-NativeWindowsPython
+    if ($null -eq $pySpec) {
+        Write-Error "[apple-cross.ps1] Native Windows mode requires Python 3.11+ (`winget install Python.Python.3.12`)."
+        return 1
+    }
+    $filtered = New-Object System.Collections.Generic.List[string]
+    foreach ($item in $NativeArgs) {
+        if ($item -ne "--native") {
+            $filtered.Add($item)
+        }
+    }
+    $prevPyPath = $env:PYTHONPATH
+    if ([string]::IsNullOrWhiteSpace($prevPyPath)) {
+        $env:PYTHONPATH = $repoRootWin
+    }
+    else {
+        $env:PYTHONPATH = "$repoRootWin;$prevPyPath"
+    }
+    try {
+        $pyExe = $pySpec[0]
+        $pyExtra = @()
+        if ($pySpec.Count -gt 1) {
+            $pyExtra = $pySpec[1..($pySpec.Count - 1)]
+        }
+        & $pyExe @pyExtra -m src.local_cli @($filtered.ToArray())
+        return $LASTEXITCODE
+    }
+    finally {
+        $env:PYTHONPATH = $prevPyPath
+    }
+}
+
 function Invoke-MacosCrossBridge {
     param(
         [AllowEmptyCollection()]
         [string[]]$RawArgs = @()
     )
 
+    $wantNative = $false
+    if ($env:APPLE_CROSS_NATIVE -eq "1" -or $env:APPLE_CROSS_NATIVE -eq "true") {
+        $wantNative = $true
+    }
+    foreach ($a in $RawArgs) {
+        if ($a -eq "--") {
+            break
+        }
+        if ($a -eq "--native") {
+            $wantNative = $true
+            break
+        }
+    }
+    if ($wantNative) {
+        return (Invoke-NativeWindowsCross -NativeArgs $RawArgs)
+    }
+
     $wslCmd = Get-Command wsl.exe -ErrorAction SilentlyContinue
     if ($null -eq $wslCmd) {
+        $fallbackPy = Find-NativeWindowsPython
+        if ($null -ne $fallbackPy) {
+            Write-Warning "[apple-cross.ps1] wsl.exe not found; running in pure Native Windows mode (--native)."
+            return (Invoke-NativeWindowsCross -NativeArgs $RawArgs)
+        }
         Write-Error (
             "[macos-cross.ps1] wsl.exe was not found on PATH. " +
             "Install WSL2 with Ubuntu 24.04 via 'wsl --install -d Ubuntu-24.04' and retry."

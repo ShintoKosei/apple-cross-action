@@ -1032,9 +1032,27 @@ def iter_cpio_odc(
         yield CpioEntry(name=clean_name, mode=mode, size=filesize, data=data)
 
 
+_NTFS_FORBIDDEN_CHARS = frozenset('<>:"|?*')
+
+
+def _has_ntfs_forbidden_segment(rel_path: str) -> bool:
+    for seg in rel_path.split("/"):
+        if not seg:
+            continue
+        if any(ch in _NTFS_FORBIDDEN_CHARS for ch in seg) or seg.endswith((" ", ".")):
+            return True
+    return False
+
+
 def _safe_write_entry(
-    dest_root: Path, rel_path: str, entry: CpioEntry
+    dest_root: Path,
+    rel_path: str,
+    entry: CpioEntry,
+    *,
+    deferred_symlinks: object | None = None,
 ) -> Path:
+    if os.name == "nt" and _has_ntfs_forbidden_segment(rel_path):
+        return dest_root / "_skipped_ntfs_entry"
     dest_root_resolved = dest_root.resolve()
     target = (dest_root_resolved / rel_path)
     # Check parent containment without following final symlink
@@ -1054,8 +1072,19 @@ def _safe_write_entry(
             target.unlink()
 
     if entry.is_symlink:
+        from src.host_adapter import DeferredSymlinkQueue, is_flat_sdk_requested
+
         link_target = entry.data.decode("utf-8", errors="surrogateescape")
-        os.symlink(link_target, target)
+        if is_flat_sdk_requested() and isinstance(deferred_symlinks, DeferredSymlinkQueue):
+            deferred_symlinks.add(target, link_target)
+            return target
+        try:
+            os.symlink(link_target, target)
+        except (OSError, NotImplementedError):
+            if isinstance(deferred_symlinks, DeferredSymlinkQueue):
+                deferred_symlinks.add(target, link_target)
+            else:
+                raise
         return target
 
     if entry.is_regular:
@@ -1153,6 +1182,9 @@ def extract_sdk_pkg(pkg_path: str | Path, dest_sdk_dir: str | Path) -> tuple[Pat
         rel, _ = _sdk_entry_relpath(name, mode)
         return rel is not None
 
+    from src.host_adapter import DeferredSymlinkQueue
+
+    deferred_links = DeferredSymlinkQueue()
     with open(pkg_path, "rb") as fp:
         for payload_stream, _payload_size in iter_xar_payloads(fp):
             chunks = iter_pbzx_chunks(payload_stream)
@@ -1164,8 +1196,14 @@ def extract_sdk_pkg(pkg_path: str | Path, dest_sdk_dir: str | Path) -> tuple[Pat
                     detected_sdk_dir_names.append(sdk_dir_name)
                 if rel == ".":
                     continue
-                _safe_write_entry(dest_dir, rel, entry)
+                _safe_write_entry(dest_dir, rel, entry, deferred_symlinks=deferred_links)
                 extracted_count += 1
+
+    if len(deferred_links) > 0:
+        mat = deferred_links.materialize_all(dest_dir)
+        log_info(
+            f"Materialized {mat}/{len(deferred_links)} SDK symlink(s) into flattened zero-admin copies under {dest_dir}"
+        )
 
     if extracted_count == 0:
         raise ValueError(
@@ -1193,6 +1231,9 @@ def extract_executables_pkg(
     cxx_include_dir: Path | None = None
     clang_include_dir: Path | None = None
 
+    from src.host_adapter import DeferredSymlinkQueue
+
+    deferred_links = DeferredSymlinkQueue()
     with open(pkg_path, "rb") as fp:
         for payload_stream, _payload_size in iter_xar_payloads(fp):
             chunks = iter_pbzx_chunks(payload_stream)
@@ -1216,7 +1257,7 @@ def extract_executables_pkg(
                 ):
                     continue
 
-                written = _safe_write_entry(dest_dir, rel, entry)
+                written = _safe_write_entry(dest_dir, rel, entry, deferred_symlinks=deferred_links)
                 if rel.endswith("/lib/darwin/libclang_rt.osx.a"):
                     clang_rt_path = written
                 elif rel.endswith("/lib/darwin/libclang_rt.ios.a"):
@@ -1233,6 +1274,9 @@ def extract_executables_pkg(
                         clang_include_dir = (
                             dest_dir / "usr" / "lib" / "clang" / m.group(1) / "include"
                         )
+
+    if len(deferred_links) > 0:
+        deferred_links.materialize_all(dest_dir)
 
     if cxx_include_dir and (cxx_include_dir / "v1").is_dir():
         cxx_include_dir = cxx_include_dir / "v1"
@@ -1413,10 +1457,32 @@ def _safe_extract_tar(archive_path: Path, dest_dir: Path) -> None:
         run_cmd([tar_exe, "--zstd", "-xf", str(archive_path), "-C", str(dest_dir)])
         return
 
+    from src.common import tar_extractall_compat
+    from src.host_adapter import DeferredSymlinkQueue, can_create_symlinks
+
+    allow_links = can_create_symlinks(dest_dir)
     with tarfile.open(archive_path, mode="r:*") as tf:
-        for member in tf.getmembers():
+        members = tf.getmembers()
+        for member in members:
             sanitize_archive_path(member.name)
-        tf.extractall(path=dest_dir, filter="tar")
+            if member.islnk() and member.linkname:
+                sanitize_archive_path(member.linkname)
+        if allow_links:
+            try:
+                tar_extractall_compat(tf, dest_dir)
+                return
+            except OSError:
+                pass
+        non_sym = [m for m in members if not m.issym()]
+        sym_members = [m for m in members if m.issym()]
+        tar_extractall_compat(tf, dest_dir, members=non_sym)
+        if sym_members:
+            deferred = DeferredSymlinkQueue()
+            for sm in sym_members:
+                clean_rel = sanitize_archive_path(sm.name)
+                if clean_rel and sm.linkname:
+                    deferred.add(dest_dir / clean_rel, sm.linkname)
+            deferred.materialize_all(dest_dir)
 
 
 def _is_unknown_tapi_target(token: str) -> bool:

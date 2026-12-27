@@ -389,7 +389,9 @@ def _extract_bottle_tarball(tar_path: Path, cellar_dir: Path) -> None:
             sanitize_archive_path(member.name)
             if member.islnk() and member.linkname:
                 sanitize_archive_path(member.linkname)
-        tf.extractall(path=cellar_dir, filter="tar")
+        from src.common import tar_extractall_compat
+
+        tar_extractall_compat(tf, cellar_dir)
 
 
 def stage_brew_deps(

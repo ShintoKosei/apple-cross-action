@@ -634,13 +634,14 @@ def test_updater_archive_preserves_symlinks_modes_and_signature_bytes(tmp_path: 
         # Extract using Python 3.12-3.14 clean filter="tar"
         extract_dir = tmp_path / "extracted"
         extract_dir.mkdir()
+        tar_kw = {"filter": "tar"} if hasattr(tarfile, "tar_filter") else {}
         try:
-            tf.extractall(extract_dir, filter="tar")
+            tf.extractall(extract_dir, **tar_kw)
         except OSError:
             # Windows without Developer Mode may forbid creating symlinks during extractall;
             # verify extraction of all non-symlink members in that environment.
             non_links = [m for m in tf.getmembers() if not m.issym()]
-            tf.extractall(extract_dir, members=non_links, filter="tar")
+            tf.extractall(extract_dir, members=non_links, **tar_kw)
 
     extracted_exe = extract_dir / "UpdaterDemo.app" / "Contents" / "MacOS" / "DemoApp"
     assert extracted_exe.read_bytes() == orig_exe

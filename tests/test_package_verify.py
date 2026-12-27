@@ -393,7 +393,7 @@ def test_drvfs_dmg_out_stages_intermediate_work_on_native_ext4(tmp_path: Path, m
         recorded["sign_work_dir"] = work_dir
         return [app_bundle]
 
-    def _fake_create_dmg(app_bundle: Path, output_dmg: Path, *, volume_name: str, work_dir: Path):
+    def _fake_create_dmg(app_bundle: Path, output_dmg: Path, *, volume_name: str, work_dir: Path, backend: str = ""):
         recorded["dmg_app"] = app_bundle
         recorded["dmg_work_dir"] = work_dir
         recorded["staged_dmg"] = output_dmg
@@ -460,7 +460,7 @@ def test_create_dmg_invokes_libdmg_two_arg_cli(tmp_path: Path, monkeypatch):
         # Avoid Windows symlink privilege requirement in unit test.
         monkeypatch.setattr(os, "symlink", lambda src, dst: Path(dst).write_text(str(src), encoding="utf-8"))
 
-    res = pkg.create_dmg(app, out_dmg, volume_name="Sample", work_dir=work)
+    res = pkg.create_dmg(app, out_dmg, volume_name="Sample", work_dir=work, backend="legacy")
     assert res == out_dmg
     assert out_dmg.is_file()
 
@@ -471,6 +471,32 @@ def test_create_dmg_invokes_libdmg_two_arg_cli(tmp_path: Path, monkeypatch):
     assert "build" not in dmg_cmds[0]
     assert dmg_cmds[0][1].endswith(".raw.iso")
     assert Path(dmg_cmds[0][2]) == out_dmg
+
+
+def test_create_dmg_default_pure_python_udzo_zero_external_tools(tmp_path: Path, monkeypatch):
+    app = tmp_path / "ZeroToolApp.app"
+    (app / "Contents" / "MacOS").mkdir(parents=True)
+    (app / "Contents" / "Info.plist").write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<plist version="1.0"><dict>'
+        "<key>CFBundleExecutable</key><string>ZeroToolApp</string>"
+        "<key>CFBundleIdentifier</key><string>com.example.zerotool</string>"
+        "</dict></plist>\n",
+        encoding="utf-8",
+    )
+    exe = app / "Contents" / "MacOS" / "ZeroToolApp"
+    exe.write_bytes(_build_synthetic_macho64(cputype=va.CPU_TYPE_ARM64))
+    os.chmod(exe, 0o644)
+
+    def _forbid_external_tools(*_a, **_kw):
+        raise AssertionError("Pure-Python UDZO create_dmg must not look up genisoimage or C dmg")
+
+    monkeypatch.setattr(pkg, "_find_tool", _forbid_external_tools)
+    out_dmg = tmp_path / "ZeroToolApp.dmg"
+    built = pkg.create_dmg(app, out_dmg, volume_name="ZeroToolApp", work_dir=tmp_path)
+    assert built == out_dmg and built.is_file()
+    verified = va.verify_dmg(built, deep_payload=True)
+    assert verified.version == 4
 
 
 def _build_macho_with_segments(segment_names: list[str]) -> bytes:
@@ -507,6 +533,7 @@ def test_strip_macho_uses_debug_strip_when_dwarf_follows_linkedit(tmp_path: Path
     assert pkg.has_segment_after_linkedit(go_dwarf_bin) is True
 
     invoked: list[list[str]] = []
+    monkeypatch.setattr(pkg._common, "find_llvm_tool", lambda stem, **kw: "/usr/bin/llvm-strip-18")
     monkeypatch.setattr(pkg, "_find_tool", lambda cands, env_var="": "/usr/bin/llvm-strip-18")
     monkeypatch.setattr(pkg, "run_cmd", lambda args, **kw: invoked.append(list(args)))
 

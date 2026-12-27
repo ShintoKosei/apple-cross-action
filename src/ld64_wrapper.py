@@ -329,14 +329,16 @@ def rewrite_path_token(token: str, ctx: LinkerContext) -> str:
         sdk = ctx.sdk_for_platform(plat)
         if not sdk:
             return match.group(0)
-        return f"{sdk.rstrip('/')}{rest}"
+        sdk_clean = sdk.rstrip("/\\")
+        return f"{sdk_clean}{rest}"
 
     def _replace_clt_sdk(match: re.Match[str]) -> str:
         rest = match.group(1) or ""
         sdk = ctx.sdk_for_platform("macos")
         if not sdk:
             return match.group(0)
-        return f"{sdk.rstrip('/')}{rest}"
+        sdk_clean = sdk.rstrip("/\\")
+        return f"{sdk_clean}{rest}"
 
     def _replace_swift(match: re.Match[str]) -> str:
         plat = match.group(1)
@@ -344,7 +346,8 @@ def rewrite_path_token(token: str, ctx: LinkerContext) -> str:
         swift_dir = ctx.swift_dir_for_platform(plat)
         if not swift_dir:
             return match.group(0)
-        return f"{swift_dir.rstrip('/')}{rest}"
+        swift_clean = swift_dir.rstrip("/\\")
+        return f"{swift_clean}{rest}"
 
     def _replace_clang_rt(match: re.Match[str]) -> str:
         lib_name = match.group(1)
@@ -710,7 +713,8 @@ def build_linker_args(
     inspected = _collect_all_tokens_for_inspection(rewritten)
     sdk = ctx.sdk_for_platform()
     if sdk:
-        sdk_usr_lib = f"{sdk.rstrip('/')}/usr/lib"
+        sdk_clean = sdk.rstrip("/\\")
+        sdk_usr_lib = f"{sdk_clean}/usr/lib"
         lib_flag = f"-L{sdk_usr_lib}"
         if lib_flag not in inspected:
             rewritten.append(lib_flag)
@@ -721,14 +725,15 @@ def build_linker_args(
             if sdk_swift_flag not in inspected:
                 rewritten.append(sdk_swift_flag)
 
-        sdk_frameworks = f"{sdk.rstrip('/')}/System/Library/Frameworks"
+        sdk_frameworks = f"{sdk_clean}/System/Library/Frameworks"
         fw_flag = f"-F{sdk_frameworks}"
         if fw_flag not in inspected:
             rewritten.append(fw_flag)
 
     swift_dir = ctx.swift_dir_for_platform()
     if swift_dir:
-        swift_flag = f"-L{swift_dir.rstrip('/')}"
+        swift_clean = swift_dir.rstrip("/\\")
+        swift_flag = f"-L{swift_clean}"
         if swift_flag not in inspected:
             rewritten.append(swift_flag)
 
@@ -799,10 +804,26 @@ def find_ld64_lld(
         except OSError:
             return Path(path_str).parent == swift_dir
 
+    self_script = Path(__file__).resolve()
+
+    def _is_wrapper_shim(path_str: str) -> bool:
+        p = Path(path_str)
+        try:
+            if p.resolve() == self_script:
+                return True
+        except OSError:
+            pass
+        parent = p.parent
+        if parent.name in ("ios-ld-bin", "swift-darwin-tools"):
+            return True
+        if (parent / ".ld64.lld-driver.py").is_file() or (parent / ".ld-driver.py").is_file():
+            return True
+        return False
+
     def _probe(candidate: str) -> str | None:
         nonlocal fallback_swift_lld
         found = which_linux_tool(candidate, environ=environ)
-        if not found:
+        if not found or _is_wrapper_shim(found):
             return None
         if _is_in_swift_dir(found):
             if fallback_swift_lld is None:
@@ -816,7 +837,7 @@ def find_ld64_lld(
         if hit:
             return hit
 
-    # 2. Check standard Linux LLVM system directories descending 21 -> 18.
+    # 2. Check standard Linux LLVM system directories (and Windows tool dirs) descending 21 -> 18.
     if include_system_dirs:
         for ver in preferred_versions:
             for candidate in (
@@ -826,6 +847,17 @@ def find_ld64_lld(
                 hit = _probe(candidate)
                 if hit:
                     return hit
+        if os.name == "nt":
+            try:
+                from src.host_adapter import discover_windows_tools
+            except ImportError:
+                sibling_dir = str(Path(__file__).resolve().parent)
+                if sibling_dir not in sys.path:
+                    sys.path.insert(0, sibling_dir)
+                from host_adapter import discover_windows_tools  # type: ignore[no-redef]
+            win_ld = discover_windows_tools(environ).get("ld64.lld", "")
+            if win_ld and not _is_wrapper_shim(win_ld):
+                return win_ld
 
     # 3. Unversioned ld64.lld fallback on WSL-sanitized PATH.
     hit_unversioned = _probe("ld64.lld")
@@ -841,15 +873,78 @@ def find_ld64_lld(
     )
 
 
+def find_ld64_lld_command(
+    env: Mapping[str, str] | None = None,
+    *,
+    preferred_versions: Sequence[str] = _LLVM_PREFERRED_VERSIONS,
+    include_system_dirs: bool = True,
+) -> list[str]:
+    """Locate Darwin Mach-O LLD command (`[ld64.lld]` or multi-call `[lld(.exe), '-flavor', 'darwin']`)."""
+    environ = os.environ if env is None else env
+    try:
+        return [
+            find_ld64_lld(
+                environ,
+                preferred_versions=preferred_versions,
+                include_system_dirs=include_system_dirs,
+            )
+        ]
+    except FileNotFoundError:
+        pass
+
+    # Multi-call `lld -flavor darwin` fallback (standard on Win64 LLVM NSIS installers).
+    for ver in preferred_versions:
+        hit_lld = which_linux_tool(f"lld-{ver}", environ=environ)
+        if hit_lld:
+            return [hit_lld, "-flavor", "darwin"]
+
+    if include_system_dirs and os.name == "nt":
+        try:
+            from src.host_adapter import discover_windows_tools
+        except ImportError:
+            sibling_dir = str(Path(__file__).resolve().parent)
+            if sibling_dir not in sys.path:
+                sys.path.insert(0, sibling_dir)
+            from host_adapter import discover_windows_tools  # type: ignore[no-redef]
+        win_lld = discover_windows_tools(environ).get("lld", "")
+        if win_lld:
+            return [win_lld, "-flavor", "darwin"]
+
+    hit_plain_lld = which_linux_tool("lld", environ=environ)
+    if hit_plain_lld:
+        return [hit_plain_lld, "-flavor", "darwin"]
+
+    raise FileNotFoundError(
+        "Unable to locate ld64.lld or multi-call lld (-flavor darwin) in PATH. "
+        "Ensure LLVM lld (e.g. lld-21 / lld-18 or winget install LLVM.LLVM) is installed."
+    )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     raw_args = list(sys.argv[1:] if argv is None else argv)
     rewritten, ctx = build_linker_args(raw_args)
     try:
-        lld = find_ld64_lld()
+        lld_cmd = find_ld64_lld_command()
         child_env = dict(os.environ)
         if "PATH" in child_env:
             child_env["PATH"] = sanitize_wsl_path(child_env["PATH"], environ=child_env)
-        completed = subprocess.run([lld, *rewritten], env=child_env, check=False)
+        raw_thresh = child_env.get("APPLE_CROSS_RSP_THRESHOLD", "").strip()
+        threshold = int(raw_thresh) if raw_thresh.isdigit() else 7000
+        est_len = sum(len(tok) + 3 for tok in [*lld_cmd, *rewritten])
+        if rewritten and est_len > threshold:
+            fd, tmp_rsp = tempfile.mkstemp(prefix="ld64-cmd-", suffix=".rsp")
+            os.close(fd)
+            rsp_file = Path(tmp_rsp)
+            rsp_file.write_text(
+                "\n".join(_format_response_token(tok) for tok in rewritten) + "\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            ctx.temp_files.append(rsp_file)
+            final_cmd = [*lld_cmd, f"@{rsp_file}"]
+        else:
+            final_cmd = [*lld_cmd, *rewritten]
+        completed = subprocess.run(final_cmd, env=child_env, check=False)
         return completed.returncode
     finally:
         ctx.cleanup()

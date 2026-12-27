@@ -93,7 +93,12 @@ def _core_cache_is_valid(
     *,
     effective_deployment_target: str,
 ) -> bool:
+    from src.host_adapter import detect_host_environment
+
+    host = detect_host_environment()
     if state.get("arch") != get_host_arch():
+        return False
+    if state.get("host_kind", host.host_kind) != host.host_kind:
         return False
     if state.get("deployment_target") != effective_deployment_target:
         return False
@@ -451,8 +456,11 @@ def cmd_setup(args: argparse.Namespace) -> int:
             )
             env_vars["NSH_INSTALL_DIR"] = nsh_state["nsh_install_dir"]
 
+        from src.host_adapter import detect_host_environment
+
         state = {
             "schema_version": STATE_SCHEMA_VERSION,
+            "host_kind": detect_host_environment().host_kind,
             "arch": get_host_arch(),
             "cache_dir": str(cache_dir),
             "deployment_target": effective_deployment_target,
@@ -542,6 +550,7 @@ def render_env_exports(
     include_kotlin_native: bool = False,
     base_path: str | None = None,
     is_wsl: bool | None = None,
+    shell: str = "posix",
 ) -> list[str]:
     """Build strictly shell-eval-safe `export KEY='...'` lines from cached state."""
     exports: dict[str, str] = {}
@@ -624,6 +633,17 @@ def render_env_exports(
             "Run `macos-cross setup --accept-apple-sdk-license --kotlin-native` first."
         )
 
+    eff_shell = shell.strip().lower() or "posix"
+    if eff_shell == "auto":
+        if os.name == "nt":
+            eff_shell = "powershell" if os.environ.get("PSModulePath", "").strip() else "cmd"
+        else:
+            eff_shell = "posix"
+
+    if eff_shell in ("powershell", "pwsh"):
+        return [f"$env:{k} = '{v.replace(chr(39), chr(39) * 2)}'" for k, v in exports.items()]
+    if eff_shell == "cmd":
+        return [f'set "{k}={v}"' for k, v in exports.items()]
     return [f"export {k}={shlex.quote(v)}" for k, v in exports.items()]
 
 
@@ -647,7 +667,11 @@ def cmd_env(args: argparse.Namespace) -> int:
         return 1
 
     try:
-        lines = render_env_exports(state, include_kotlin_native=args.kotlin_native)
+        lines = render_env_exports(
+            state,
+            include_kotlin_native=args.kotlin_native,
+            shell=getattr(args, "shell", "posix"),
+        )
     except ValueError as exc:
         log_error(str(exc))
         return 1
@@ -691,8 +715,12 @@ def build_local_build_env(
         if kn.get("apple_toolchain"):
             env["KONAN_APPLE_TOOLCHAIN"] = str(kn["apple_toolchain"])
 
+    from src.host_adapter import is_android_fuse_path
+
     ws_cache = compute_workspace_ext4_cache(cache_dir, workspace_dir)
-    on_drvfs = is_drvfs_or_9p_path(str(workspace_dir), mounts_text=mounts_text)
+    on_drvfs = is_drvfs_or_9p_path(str(workspace_dir), mounts_text=mounts_text) or is_android_fuse_path(
+        str(workspace_dir), mounts_text=mounts_text
+    )
     env["MACOS_CROSS_WORKSPACE_CACHE"] = str(ws_cache)
     env.setdefault("MACOS_CROSS_CMAKE_BUILD_DIR", str(ws_cache / "cmake-build"))
 
@@ -913,6 +941,7 @@ def cmd_package(args: argparse.Namespace) -> int:
             "p12-file": args.p12_file,
             "p12-base64": args.p12_base64,
             "p12-password": args.p12_password,
+            "windows-cert-thumbprint": getattr(args, "windows_cert_thumbprint", ""),
             "entitlements-path": args.entitlements_path,
             "notarize": "true" if args.notarize else "false",
             "app-store-connect-key-id": args.app_store_connect_key_id,
@@ -962,6 +991,7 @@ def cmd_package(args: argparse.Namespace) -> int:
 def cmd_package_ipa(args: argparse.Namespace) -> int:
     pkg_ios = importlib.import_module("src.package_ios")
     res = pkg_ios.package_ios(
+        windows_cert_thumbprint=getattr(args, "windows_cert_thumbprint", ""),
         app_name=args.app_name,
         bundle_id=args.bundle_id,
         display_name=args.display_name,
@@ -1059,6 +1089,7 @@ def cmd_miniapp(args: argparse.Namespace) -> int:
 def cmd_xcodebuild(args: argparse.Namespace) -> int:
     mod = importlib.import_module("src.xcodeproj_builder")
     res = mod.build_xcodeproj(
+        windows_cert_thumbprint=getattr(args, "windows_cert_thumbprint", ""),
         project_path=args.project_path,
         workspace_path=args.workspace_path,
         package_path=args.package_path,
@@ -1117,6 +1148,51 @@ def cmd_verify(args: argparse.Namespace) -> int:
 
     log_info(f"Verification passed ({summary['format']}): {summary['path']}")
     print(json.dumps(summary, indent=2, sort_keys=True))
+    return 0
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    """Inspect host capabilities (Linux, WSL2, Native Windows, Android Termux) and discovered tools."""
+    from src.host_adapter import collect_doctor_report
+
+    cache_dir: Path | None = None
+    try:
+        cache_dir = resolve_local_cache_dir(args.cache_dir, strict_drvfs=False)
+    except ValueError:
+        cache_dir = None
+
+    report = collect_doctor_report(cache_dir=cache_dir)
+    if args.json:
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return 0
+
+    log_info(
+        f"Host: {report['host_kind']} ({report['arch']}), Python {report['python_version']}, "
+        f"SDK layout: {report['sdk_layout_mode']}"
+    )
+    log_info(f"UDIF DMG engine: {report['udif_dmg_engine']}")
+    if report["tls_ca_bundle"]:
+        log_info(f"TLS CA bundle: {report['tls_ca_bundle']}")
+    tools = report.get("discovered_tools") or {}
+    for k in sorted(tools):
+        log_info(f"  tool[{k}] = {tools[k]}")
+    for note in report.get("recommendations") or []:
+        log_warn(note)
+    return 0
+
+
+def cmd_deploy_idroid(args: argparse.Namespace) -> int:
+    """Unpack an `.ipa`/`.tipa` and stage it into a local rooted Android `iDroid` container."""
+    from src.host_adapter import stage_ipa_for_local_idroid
+
+    result = stage_ipa_for_local_idroid(
+        args.ipa,
+        idroid_root=args.idroid_root,
+        bundle_id_override=args.bundle_id,
+        app_uuid=args.uuid,
+        dry_run=bool(args.dry_run),
+    )
+    print(json.dumps(result, indent=2, sort_keys=True))
     return 0
 
 
@@ -1199,6 +1275,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_env.add_argument("--cache-dir", default=None)
     p_env.add_argument("--strict-cache-dir", action="store_true")
+    p_env.add_argument(
+        "--shell",
+        default="posix",
+        choices=("auto", "posix", "powershell", "pwsh", "cmd"),
+        help="Target shell syntax for exported environment variables (default: posix).",
+    )
     p_env.add_argument(
         "--kotlin-native",
         action="store_true",
@@ -1291,6 +1373,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pkg.add_argument("--p12-file", default="")
     p_pkg.add_argument("--p12-base64", default="")
     p_pkg.add_argument("--p12-password", default="")
+    p_pkg.add_argument("--windows-cert-thumbprint", default="")
     p_pkg.add_argument("--entitlements-path", default="")
     p_pkg.add_argument("--notarize", action="store_true")
     p_pkg.add_argument("--app-store-connect-key-id", default="")
@@ -1348,6 +1431,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ipa.add_argument("--p12-file", default="")
     p_ipa.add_argument("--p12-base64", default="")
     p_ipa.add_argument("--p12-password", default="")
+    p_ipa.add_argument("--windows-cert-thumbprint", default="")
     p_ipa.add_argument("--mobileprovision-file", default="")
     p_ipa.add_argument("--mobileprovision-base64", default="")
     p_ipa.add_argument("--entitlements-path", default="")
@@ -1423,6 +1507,7 @@ def build_parser() -> argparse.ArgumentParser:
     # --- xcodebuild ---
     p_xc = sub.add_parser(
         "xcodebuild",
+        aliases=["build-xcodeproj"],
         help="Directly compile pure SwiftUI .xcodeproj / .xcworkspace / Package.swift to iOS .ipa/.tipa or macOS .dmg.",
     )
     p_xc.add_argument("--project-path", default="")
@@ -1443,6 +1528,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_xc.add_argument("--p12-file", default="")
     p_xc.add_argument("--p12-base64", default="")
     p_xc.add_argument("--p12-password", default="")
+    p_xc.add_argument("--windows-cert-thumbprint", default="")
     p_xc.add_argument("--mobileprovision-file", default="")
     p_xc.add_argument("--mobileprovision-base64", default="")
     p_xc.add_argument("--entitlements-path", default="")
@@ -1494,6 +1580,31 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional entitlements .plist file to verify against embedded CSSLOT_ENTITLEMENTS (0xFADE7171).",
     )
     p_verify.set_defaults(handler=cmd_verify)
+
+    # --- doctor ---
+    p_doc = sub.add_parser(
+        "doctor",
+        help="Inspect multi-host capabilities (Linux, WSL2, Pure Native Windows, Android Termux) and discovered tools.",
+    )
+    p_doc.add_argument("--cache-dir", default=None)
+    p_doc.add_argument("--json", action="store_true", help="Emit machine-readable JSON diagnostic report.")
+    p_doc.set_defaults(handler=cmd_doctor)
+
+    # --- deploy-idroid ---
+    p_idroid = sub.add_parser(
+        "deploy-idroid",
+        help="Stage a built .ipa/.tipa directly into a local rooted Android iDroid container.",
+    )
+    p_idroid.add_argument("--ipa", required=True, help="Path to built .ipa or .tipa archive.")
+    p_idroid.add_argument(
+        "--idroid-root",
+        default="/data/local/idroid",
+        help="Root directory of the local Android iDroid container (default: /data/local/idroid).",
+    )
+    p_idroid.add_argument("--bundle-id", default="", help="Optional bundle identifier override.")
+    p_idroid.add_argument("--uuid", default="", help="Optional deterministic MCMAppContainer UUID.")
+    p_idroid.add_argument("--dry-run", action="store_true", help="Inspect and validate IPA without writing container files.")
+    p_idroid.set_defaults(handler=cmd_deploy_idroid)
 
     return parser
 

@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import tarfile
+import zipfile
 from pathlib import Path
 
 from src.common import (
@@ -62,6 +63,16 @@ RCODESIGN_URLS: dict[str, str] = {
 RCODESIGN_SHA256: dict[str, str] = {
     "x86_64": "dbe85cedd8ee4217b64e9a0e4c2aef92ab8bcaaa41f20bde99781ff02e600002",
     "aarch64": "4af92c87ddf52f5f2d1258a3b4e56c7dcb8f1b2468df744976c5f139e031961f",
+}
+RCODESIGN_WINDOWS_URLS: dict[str, str] = {
+    "x86_64": (
+        "https://github.com/indygreg/apple-platform-rs/releases/download/"
+        "apple-codesign/0.29.0/"
+        "apple-codesign-0.29.0-x86_64-pc-windows-msvc.zip"
+    ),
+}
+RCODESIGN_WINDOWS_SHA256: dict[str, str] = {
+    "x86_64": "54bb500e2da7a8de02fcae0f331d1cac6e6d7173b4281042ff9c528ba3159aaa",
 }
 
 LIBDMG_REPO_URL = "https://github.com/fanquake/libdmg-hfsplus.git"
@@ -190,8 +201,44 @@ def _try_offline_apt_deb_cache(
 
 
 def install_apt_packages(tool_cache_dir: Path | None = None) -> None:
-    """Install highest available LLVM (21->18), CMake, zlib1g-dev, genisoimage, pkg-config, and cpio."""
-    if os.name == "nt" or which_linux_tool("apt-get") is None:
+    """Install highest available LLVM (21->18) and host build prerequisites across Linux, Termux, and Windows."""
+    from src.host_adapter import (
+        detect_host_environment,
+        discover_termux_tools,
+        discover_windows_tools,
+    )
+
+    host = detect_host_environment()
+    if host.is_windows:
+        win_tools = discover_windows_tools()
+        win_linker = win_tools.get("ld64.lld") or win_tools.get("lld")
+        if "clang" in win_tools and win_linker:
+            log_info(
+                f"Using native Windows LLVM toolchain: clang={win_tools['clang']}, linker={win_linker}"
+            )
+        else:
+            log_warn(
+                "Native Windows clang.exe / lld.exe not yet on PATH; install via "
+                "`winget install Swift.Toolchain` or `winget install LLVM.LLVM`."
+            )
+        return
+
+    if host.is_termux:
+        t_tools = discover_termux_tools()
+        if "clang" in t_tools and "ld64.lld" in t_tools:
+            log_info(
+                f"Using native Android Termux Bionic LLVM toolchain: clang={t_tools['clang']}, ld64.lld={t_tools['ld64.lld']}"
+            )
+            return
+        pkg_exe = t_tools.get("pkg") or shutil.which("pkg") or shutil.which("apt-get")
+        if pkg_exe:
+            log_info("Installing native Android Termux packages: clang, lld, llvm...")
+            run_cmd([pkg_exe, "install", "-y", "clang", "lld", "llvm"], check=False)
+        else:
+            log_warn("Termux `pkg` not found; run `pkg install clang lld llvm swift python`.")
+        return
+
+    if which_linux_tool("apt-get") is None:
         log_warn("apt-get not available on this host; skipping APT package installation.")
         return
 
@@ -290,9 +337,50 @@ def install_rcodesign(
     arch: str | None = None,
     tool_cache_dir: Path | None = None,
     work_dir: Path | None = None,
+    windows: bool | None = None,
 ) -> Path:
-    """Download and verify pinned apple-codesign (rcodesign) for x86_64 or aarch64."""
+    """Download and verify pinned apple-codesign (rcodesign) for Linux/Termux musl or Windows MSVC."""
+    from src.host_adapter import detect_host_environment
+
+    is_win = detect_host_environment().is_windows if windows is None else windows
     resolved_arch = arch or get_host_arch()
+    if is_win:
+        win_arch = "x86_64"
+        cache_root = _resolve_tool_cache(tool_cache_dir, work_dir)
+        bin_dir = cache_root / "rcodesign" / RCODESIGN_VERSION / f"windows-{win_arch}" / "bin"
+        rcodesign_exe = bin_dir / "rcodesign.exe"
+        if rcodesign_exe.is_file():
+            log_info(f"Using cached Windows rcodesign.exe: {rcodesign_exe}")
+            return rcodesign_exe
+
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        archive_dir = work_dir if work_dir is not None else bin_dir
+        archive_dir.mkdir(parents=True, exist_ok=True)
+        archive_path = archive_dir / f"apple-codesign-{RCODESIGN_VERSION}-windows-{win_arch}.zip"
+        url = RCODESIGN_WINDOWS_URLS[win_arch]
+        expected_sha = RCODESIGN_WINDOWS_SHA256[win_arch]
+
+        log_info(f"Downloading Windows rcodesign {RCODESIGN_VERSION} ({win_arch})...")
+        download_file(url, archive_path, expected_sha256=expected_sha)
+        verify_sha256(archive_path, expected_sha)
+
+        extracted = False
+        try:
+            with zipfile.ZipFile(archive_path, "r") as zf:
+                for info in zf.infolist():
+                    clean = sanitize_archive_path(info.filename.replace("\\", "/"))
+                    if not info.is_dir() and clean.rsplit("/", 1)[-1].lower() == "rcodesign.exe":
+                        with zf.open(info, "r") as src_fp, open(rcodesign_exe, "wb") as dst_fp:
+                            shutil.copyfileobj(src_fp, dst_fp)
+                        extracted = True
+                        break
+        finally:
+            archive_path.unlink(missing_ok=True)
+
+        if not extracted:
+            raise RuntimeError(f"rcodesign.exe not found inside downloaded archive from {url}")
+        log_info(f"Installed verified Windows rcodesign.exe to {rcodesign_exe}")
+        return rcodesign_exe
     if resolved_arch not in RCODESIGN_URLS:
         raise ValueError(
             f"Unsupported host architecture for rcodesign: {resolved_arch!r}. "
@@ -344,24 +432,86 @@ def install_rcodesign(
     return rcodesign_bin
 
 
+def _write_pure_python_dmg_shim(bin_dir: Path) -> Path:
+    """Install a zero-compile pure-Python `dmg` CLI wrapper backed by `src.udif_dmg_writer`."""
+    import shlex
+    from src.host_adapter import (
+        detect_host_environment,
+        posix_bash_shebang,
+        write_windows_native_wrapper_bundle,
+    )
+
+    host = detect_host_environment()
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    repo_root = Path(__file__).resolve().parent.parent
+    udif_py = repo_root / "src" / "udif_dmg_writer.py"
+    dmg_bin = bin_dir / "dmg"
+    dmg_bin.write_text(
+        "\n".join(
+            [
+                posix_bash_shebang(host),
+                "set -euo pipefail",
+                'PYTHON_BIN="${APPLE_CROSS_PYTHON:-${MACOS_CROSS_PYTHON:-}}"',
+                'if [ -z "$PYTHON_BIN" ]; then',
+                '  if command -v python3 >/dev/null 2>&1 && python3 --version >/dev/null 2>&1; then',
+                '    PYTHON_BIN="python3"',
+                "  else",
+                '    PYTHON_BIN="python"',
+                "  fi",
+                "fi",
+                f"export PYTHONPATH={shlex.quote(str(repo_root))}${{PYTHONPATH:+:$PYTHONPATH}}",
+                f'exec "$PYTHON_BIN" {shlex.quote(str(udif_py))} "$@"',
+                "",
+            ]
+        ),
+        encoding="utf-8",
+        newline="\n",
+    )
+    ensure_executable([dmg_bin])
+    emit_win = host.is_windows or (
+        os.environ.get("APPLE_CROSS_EMIT_WINDOWS_SHIMS", "").strip().lower() in ("1", "true", "yes")
+    )
+    if emit_win:
+        dmg_exe, _dmg_cmd, _dmg_py = write_windows_native_wrapper_bundle(
+            bin_dir=bin_dir,
+            stem="dmg",
+            driver_config={"mode": "dmg"},
+        )
+        if host.is_windows:
+            return dmg_exe
+    return dmg_bin
+
+
 def install_libdmg_hfsplus(
     *,
     arch: str | None = None,
     tool_cache_dir: Path | None = None,
     work_dir: Path | None = None,
+    use_legacy_c_build: bool = False,
 ) -> Path:
-    """Build and cache fanquake/libdmg-hfsplus `dmg` tool at the exact pinned commit SHA."""
+    """Install the pure-Python UDZO `dmg` CLI shim (or build legacy C `libdmg-hfsplus` when opted in)."""
     resolved_arch = arch or get_host_arch()
     cache_root = _resolve_tool_cache(tool_cache_dir, work_dir)
     bin_dir = (
         cache_root / "libdmg-hfsplus" / LIBDMG_COMMIT_SHA / resolved_arch / "bin"
     )
-    dmg_bin = bin_dir / "dmg"
+    from src.host_adapter import detect_host_environment
+
+    host = detect_host_environment()
+    dmg_bin = bin_dir / ("dmg.exe" if host.is_windows else "dmg")
 
     if dmg_bin.is_file():
-        log_info(f"Using cached libdmg-hfsplus dmg: {dmg_bin}")
+        log_info(f"Using cached dmg tool: {dmg_bin}")
         ensure_executable([dmg_bin])
         return dmg_bin
+
+    want_legacy = use_legacy_c_build or (
+        os.environ.get("APPLE_CROSS_LEGACY_LIBDMG", "").strip().lower() in ("1", "true", "yes")
+    )
+    if not want_legacy:
+        installed = _write_pure_python_dmg_shim(bin_dir)
+        log_info(f"Installed zero-compile pure-Python UDZO dmg tool at {installed}")
+        return installed
 
     build_base = (work_dir / "libdmg-build") if work_dir is not None else (bin_dir.parent / "build-tmp")
     src_dir = build_base / "src"
@@ -505,12 +655,31 @@ def _symlink_or_copy_dir(src: Path, dst: Path) -> None:
 def _create_swift_darwin_tools_dir(work_dir: Path) -> Path:
     """Create `<work_dir>/swift-darwin-tools/` containing ONLY `ld` and `ld64.lld` -> `ld64_wrapper.py`."""
     import shlex
+    from src.host_adapter import (
+        detect_host_environment,
+        posix_bash_shebang,
+        write_windows_native_wrapper_bundle,
+    )
 
+    host = detect_host_environment()
+    emit_win = host.is_windows or (
+        os.environ.get("APPLE_CROSS_EMIT_WINDOWS_SHIMS", "").strip().lower() in ("1", "true", "yes")
+    )
+    allowed_names = {
+        "ld",
+        "ld64.lld",
+        "ld.exe",
+        "ld.cmd",
+        ".ld-driver.py",
+        "ld64.lld.exe",
+        "ld64.lld.cmd",
+        ".ld64.lld-driver.py",
+    }
     tools_dir = work_dir / "swift-darwin-tools"
     tools_dir.mkdir(parents=True, exist_ok=True)
     # Remove any stray executables (e.g. clang/swift/swiftc) so -tools-directory stays strictly linker-only.
     for existing in list(tools_dir.iterdir()):
-        if existing.name not in ("ld", "ld64.lld"):
+        if existing.name not in allowed_names:
             if existing.is_dir() and not existing.is_symlink():
                 shutil.rmtree(existing)
             else:
@@ -519,7 +688,7 @@ def _create_swift_darwin_tools_dir(work_dir: Path) -> Path:
     wrapper_py = Path(__file__).resolve().parent / "ld64_wrapper.py"
     shim_text = "\n".join(
         [
-            "#!/usr/bin/env bash",
+            posix_bash_shebang(host),
             "set -euo pipefail",
             'PYTHON_BIN="${APPLE_CROSS_PYTHON:-${MACOS_CROSS_PYTHON:-}}"',
             'if [ -z "$PYTHON_BIN" ]; then',
@@ -539,6 +708,12 @@ def _create_swift_darwin_tools_dir(work_dir: Path) -> Path:
             shim.unlink()
         shim.write_text(shim_text, encoding="utf-8", newline="\n")
         ensure_executable([shim])
+        if emit_win:
+            write_windows_native_wrapper_bundle(
+                bin_dir=tools_dir,
+                stem=name,
+                driver_config={"mode": "ld64-wrapper"},
+            )
     return tools_dir
 
 
@@ -764,8 +939,16 @@ def _render_swiftc_wrapper(
     for lib_dir in extra_lib_dirs:
         base_flags.extend(["-L", str(lib_dir)])
 
+    from src.host_adapter import detect_host_environment, posix_bash_shebang
+
+    host = detect_host_environment()
+    ld_shim_leaf = "ld64.lld.exe" if host.is_windows else "ld64.lld"
+    base_flags = [
+        f"--ld-path={tools_dir / ld_shim_leaf}" if x.startswith("--ld-path=") else x
+        for x in base_flags
+    ]
     lines = [
-        "#!/usr/bin/env bash",
+        posix_bash_shebang(host),
         "set -euo pipefail",
         "HAS_TARGET=0",
         "HAS_SDK=0",
@@ -841,6 +1024,17 @@ def _create_swiftc_wrappers(
             )
         )
 
+    from src.host_adapter import (
+        detect_host_environment,
+        write_windows_native_wrapper_bundle,
+    )
+
+    host = detect_host_environment()
+    emit_win = host.is_windows or (
+        os.environ.get("APPLE_CROSS_EMIT_WINDOWS_SHIMS", "").strip().lower() in ("1", "true", "yes")
+    )
+    ld_leaf = "ld64.lld.exe" if host.is_windows else "ld64.lld"
+
     for label, triple, target_sdk, inc_dirs, lib_dirs in specs:
         wp = bin_dir / label
         wp.write_text(
@@ -857,9 +1051,45 @@ def _create_swiftc_wrappers(
             encoding="utf-8",
             newline="\n",
         )
+        ensure_executable([wp])
         created[label] = wp
 
-    ensure_executable(created.values())
+        if emit_win:
+            base_flags: list[str] = [
+                "-F",
+                str(target_sdk / "System" / "Library" / "Frameworks"),
+                "-L",
+                str(target_sdk / "usr" / "lib"),
+                "-tools-directory",
+                str(tools_dir),
+                "-Xclang-linker",
+                f"-B{tools_dir}",
+                "-Xclang-linker",
+                f"--ld-path={tools_dir / ld_leaf}",
+            ]
+            if resource_dir is not None and resource_dir.is_dir():
+                base_flags.extend(["-resource-dir", str(resource_dir)])
+            if shims_dir is not None and _has_swiftshims_modulemap(shims_dir) is not None:
+                base_flags.extend(["-I", str(shims_dir), "-Xcc", "-isystem", "-Xcc", str(shims_dir)])
+            for inc_d in inc_dirs:
+                base_flags.extend(["-I", str(inc_d)])
+            for lib_d in lib_dirs:
+                base_flags.extend(["-L", str(lib_d)])
+
+            exe_p, _cmd_p, _py_p = write_windows_native_wrapper_bundle(
+                bin_dir=bin_dir,
+                stem=label,
+                driver_config={
+                    "mode": "swiftc",
+                    "swiftc_exe": str(swiftc_exe),
+                    "default_target": triple,
+                    "sdk_path": str(target_sdk),
+                    "base_flags": base_flags,
+                },
+            )
+            if host.is_windows:
+                created[label] = exe_p
+
     return created
 
 
@@ -1119,38 +1349,62 @@ def install_swift_toolchain(
             requested = "6.0.3"
             log_info(f"Using default Swift toolchain version {requested}")
 
-    resolved_ver, url = resolve_swift_download_url(requested, resolved_arch)
-    cache_root = _resolve_tool_cache(tool_cache_dir, work_dir)
-    install_dir = cache_root / "swift" / resolved_ver / resolved_arch
-    swift_bin_dir = install_dir / "usr" / "bin"
+    from src.common import tar_extract_member_compat
+    from src.host_adapter import (
+        detect_host_environment,
+        discover_host_swift_toolchain,
+        stage_host_swift_overlay,
+    )
 
-    if not (swift_bin_dir / "swift").is_file():
-        archive_path = work_dir / f"swift-{resolved_ver}-{resolved_arch}.tar.gz"
-        if is_github_actions():
-            register_scrub_path(archive_path)
-        log_info(f"Downloading Swift {resolved_ver} toolchain from {url}")
-        try:
-            download_file(url, archive_path)
-            install_dir.mkdir(parents=True, exist_ok=True)
-            with tarfile.open(archive_path, mode="r:gz") as tf:
-                members = tf.getmembers()
-                for member in members:
-                    sanitize_archive_path(member.name)
-                    if member.islnk() and member.linkname:
-                        sanitize_archive_path(member.linkname)
-                # Strip leading top-level swift-... directory from names and hardlinks
-                for member in members:
-                    parts = member.name.split("/", 1)
-                    if len(parts) < 2 or not parts[1]:
-                        continue
-                    member.name = parts[1]
-                    if member.islnk() and member.linkname:
-                        link_parts = member.linkname.split("/", 1)
-                        if len(link_parts) == 2 and link_parts[1]:
-                            member.linkname = link_parts[1]
-                    tf.extract(member, path=install_dir, filter="tar")
-        finally:
-            archive_path.unlink(missing_ok=True)
+    host = detect_host_environment()
+    cache_root = _resolve_tool_cache(tool_cache_dir, work_dir)
+    host_swift = discover_host_swift_toolchain(host)
+
+    if host_swift is not None:
+        resolved_ver = requested if requested else "host"
+        install_dir = cache_root / "swift-host-overlay" / f"{host.host_kind}-{resolved_ver}" / resolved_arch
+        log_info(
+            f"Adopting native {host.host_kind} Swift toolchain from {host_swift[0]} "
+            f"(overlay={install_dir}; skipping incompatible Ubuntu glibc tarball)"
+        )
+        stage_host_swift_overlay(
+            host_swift_bin_dir=host_swift[0],
+            host_swift_lib_dir=host_swift[1],
+            overlay_dir=install_dir,
+        )
+        swift_bin_dir = install_dir / "usr" / "bin"
+    else:
+        resolved_ver, url = resolve_swift_download_url(requested, resolved_arch)
+        install_dir = cache_root / "swift" / resolved_ver / resolved_arch
+        swift_bin_dir = install_dir / "usr" / "bin"
+
+        if not (swift_bin_dir / "swift").is_file():
+            archive_path = work_dir / f"swift-{resolved_ver}-{resolved_arch}.tar.gz"
+            if is_github_actions():
+                register_scrub_path(archive_path)
+            log_info(f"Downloading Swift {resolved_ver} toolchain from {url}")
+            try:
+                download_file(url, archive_path)
+                install_dir.mkdir(parents=True, exist_ok=True)
+                with tarfile.open(archive_path, mode="r:gz") as tf:
+                    members = tf.getmembers()
+                    for member in members:
+                        sanitize_archive_path(member.name)
+                        if member.islnk() and member.linkname:
+                            sanitize_archive_path(member.linkname)
+                    # Strip leading top-level swift-... directory from names and hardlinks
+                    for member in members:
+                        parts = member.name.split("/", 1)
+                        if len(parts) < 2 or not parts[1]:
+                            continue
+                        member.name = parts[1]
+                        if member.islnk() and member.linkname:
+                            link_parts = member.linkname.split("/", 1)
+                            if len(link_parts) == 2 and link_parts[1]:
+                                member.linkname = link_parts[1]
+                        tar_extract_member_compat(tf, member, install_dir)
+            finally:
+                archive_path.unlink(missing_ok=True)
 
     from src.synthesize_ios_sdk import sanitize_macos_sdk_for_swift
 
@@ -1168,7 +1422,8 @@ def install_swift_toolchain(
     )
     darwin_tools_dir = _create_swift_darwin_tools_dir(work_dir)
     # Use abspath (NOT resolve) so argv[0] remains `swiftc` rather than symlink target `swift-driver`.
-    swiftc_exe = Path(os.path.abspath(str(swift_bin_dir / "swiftc")))
+    swiftc_leaf = "swiftc.exe" if (swift_bin_dir / "swiftc.exe").is_file() else "swiftc"
+    swiftc_exe = Path(os.path.abspath(str(swift_bin_dir / swiftc_leaf)))
     swift_resource_dir = _create_swift_darwin_resource_dir(
         work_dir,
         install_dir,

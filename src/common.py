@@ -10,7 +10,9 @@ import platform
 import posixpath
 import re
 import shutil
+import ssl
 import subprocess
+import tarfile
 import sys
 import tempfile
 import time
@@ -300,8 +302,28 @@ def resolve_local_cache_dir(
             or os.environ.get("MACOS_CROSS_CACHE_DIR", "").strip()
         )
     )
+    from src.host_adapter import is_android_fuse_path
+
     if req_str:
         expanded_req = os.path.expanduser(req_str)
+        if is_android_fuse_path(expanded_req, mounts_text=mounts_text):
+            reason = (
+                f"Cache directory {req_str!r} is on Android FUSE/sdcardfs shared storage. "
+                "Android shared storage lacks `chmod +x` execution permissions and POSIX symlinks."
+            )
+            if strict_drvfs:
+                raise ValueError(
+                    f"{reason} Re-run with `--cache-dir ~/.cache/macos-cross` on Termux app-private storage."
+                )
+            log_warn(
+                f"{reason} Falling back to native app-private cache directory: {default_cache}"
+            )
+            if is_android_fuse_path(default_cache, mounts_text=mounts_text):
+                raise ValueError(
+                    f"Fallback cache directory {default_cache} is also on Android FUSE/sdcardfs. "
+                    "Pass `--cache-dir` inside Termux `$HOME/.cache/macos-cross`."
+                )
+            return default_cache
         if is_drvfs_or_9p_path(expanded_req, mounts_text=mounts_text):
             reason = (
                 f"Cache directory {req_str!r} is on a Windows DrvFS/9p mount. "
@@ -323,6 +345,11 @@ def resolve_local_cache_dir(
             return default_cache
         return Path(expanded_req)
 
+    if is_android_fuse_path(default_cache, mounts_text=mounts_text):
+        raise ValueError(
+            f"Default cache directory {default_cache} is on Android FUSE/sdcardfs shared storage. "
+            "Pass `--cache-dir` inside Termux app-private storage (e.g. /data/data/com.termux/files/home/.cache/macos-cross)."
+        )
     if is_drvfs_or_9p_path(default_cache, mounts_text=mounts_text):
         raise ValueError(
             f"Default cache directory {default_cache} is on a DrvFS/9p mount. "
@@ -444,6 +471,19 @@ def find_llvm_tool(
             p = Path(d)
             if p not in search_dirs:
                 search_dirs.append(p)
+    if include_system_dirs:
+        termux_prefix = os.environ.get("PREFIX", "").strip()
+        if termux_prefix and "com.termux" in termux_prefix.replace("\\", "/"):
+            tp_bin = Path(termux_prefix) / "bin"
+            if tp_bin.is_dir() and tp_bin not in search_dirs:
+                search_dirs.append(tp_bin)
+        if os.name == "nt":
+            from src.host_adapter import _iter_windows_search_dirs
+
+            for wd in _iter_windows_search_dirs():
+                if wd not in search_dirs:
+                    search_dirs.append(wd)
+
     for entry in path_entries:
         if not entry:
             continue
@@ -471,13 +511,16 @@ def find_llvm_tool(
             return None
         return cand_str
 
+    suffixes = (".exe", "") if os.name == "nt" else ("",)
+
     # 1. Descending versioned probe: 21 -> 20 -> 19 -> 18
     for ver in preferred_versions:
-        versioned_name = f"{stem}-{ver}"
-        for d in search_dirs:
-            hit = _check_candidate(d / versioned_name)
-            if hit:
-                return hit
+        for suf in suffixes:
+            versioned_name = f"{stem}-{ver}{suf}"
+            for d in search_dirs:
+                hit = _check_candidate(d / versioned_name)
+                if hit:
+                    return hit
         if include_system_dirs and os.name != "nt":
             llvm_dir_cand = Path(f"/usr/lib/llvm-{ver}/bin") / stem
             hit = _check_candidate(llvm_dir_cand)
@@ -485,10 +528,11 @@ def find_llvm_tool(
                 return hit
 
     # 2. Unversioned fallback (preferring non-Swift directories first)
-    for d in search_dirs:
-        hit = _check_candidate(d / stem)
-        if hit:
-            return hit
+    for suf in suffixes:
+        for d in search_dirs:
+            hit = _check_candidate(d / f"{stem}{suf}")
+            if hit:
+                return hit
 
     return swift_fallback
 
@@ -657,8 +701,42 @@ def _open_url(req: urllib.request.Request, *, timeout: float):
     # Preserve monkeypatch compatibility in unit tests that replace urllib.request.urlopen.
     if urllib.request.urlopen is not _ORIG_URLOPEN:
         return urllib.request.urlopen(req, timeout=timeout)
-    opener = urllib.request.build_opener(_SafeAuthRedirectHandler())
+    from src.host_adapter import configure_host_tls
+
+    ca_file = configure_host_tls()
+    handlers: list[urllib.request.BaseHandler] = [_SafeAuthRedirectHandler()]
+    if ca_file and Path(ca_file).is_file():
+        ssl_ctx = ssl.create_default_context(cafile=ca_file)
+        handlers.append(urllib.request.HTTPSHandler(context=ssl_ctx))
+    opener = urllib.request.build_opener(*handlers)
     return opener.open(req, timeout=timeout)
+
+
+def tar_extractall_compat(
+    tf: tarfile.TarFile,
+    path: str | Path,
+    *,
+    members: Sequence[tarfile.TarInfo] | None = None,
+) -> None:
+    """Extract validated tar members using `filter='tar'` on Python 3.11.4+/3.12+ with 3.11.0 fallback."""
+    kwargs: dict[str, object] = {"path": path}
+    if members is not None:
+        kwargs["members"] = list(members)
+    if hasattr(tarfile, "tar_filter"):
+        kwargs["filter"] = "tar"
+    tf.extractall(**kwargs)  # type: ignore[arg-type]
+
+
+def tar_extract_member_compat(
+    tf: tarfile.TarFile,
+    member: tarfile.TarInfo,
+    path: str | Path,
+) -> None:
+    """Extract a single validated tar member using `filter='tar'` when supported."""
+    if hasattr(tarfile, "tar_filter"):
+        tf.extract(member, path=path, filter="tar")
+    else:
+        tf.extract(member, path=path)
 
 
 def http_request_with_retry(

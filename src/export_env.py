@@ -17,6 +17,7 @@ from src.common import (
     which_linux_tool,
 )
 from src.fetch_apple_clt import SDKStageResult
+from src.host_adapter import posix_bash_shebang
 
 _WSL_PATH_SANITIZE_LINES: tuple[str, ...] = (
     'if [ -n "${WSL_DISTRO_NAME:-}${WSL_INTEROP:-}" ] || [ -e /proc/sys/fs/binfmt_misc/WSLInterop ]; then',
@@ -131,23 +132,17 @@ def _prepare_clang_resource_dir(
         inc_dir.unlink()
     inc_dir.mkdir(parents=True, exist_ok=True)
 
+    from src.host_adapter import safe_symlink_or_copy
+
     for entry in sorted(sys_inc.iterdir()):
         if entry.name == "float.h":
             sys_float_link = inc_dir / "_clang_sys_float.h"
-            if sys_float_link.is_symlink() or sys_float_link.exists():
-                sys_float_link.unlink()
-            try:
-                os.symlink(entry, sys_float_link)
-            except OSError:
-                continue
+            safe_symlink_or_copy(entry, sys_float_link, target_is_directory=False)
             continue
         link_dst = inc_dir / entry.name
         if link_dst.is_symlink() or link_dst.exists():
             continue
-        try:
-            os.symlink(entry, link_dst)
-        except OSError:
-            continue
+        safe_symlink_or_copy(entry, link_dst, target_is_directory=entry.is_dir())
 
     float_shim = inc_dir / "float.h"
     float_shim.write_text(
@@ -178,9 +173,7 @@ def _prepare_clang_resource_dir(
         if lib_path is None or not lib_path.is_file():
             continue
         rt_link = darwin_lib_dir / lib_name
-        if rt_link.is_symlink() or rt_link.exists():
-            rt_link.unlink()
-        os.symlink(lib_path, rt_link)
+        safe_symlink_or_copy(lib_path, rt_link, target_is_directory=False)
     return local_res
 
 
@@ -202,7 +195,7 @@ def _render_clang_wrapper(
     q = shlex.quote
 
     lines = [
-        "#!/usr/bin/env bash",
+        posix_bash_shebang(),
         "set -euo pipefail",
         *_WSL_PATH_SANITIZE_LINES,
         *_LLVM_PROBE_FUNC_LINES,
@@ -348,7 +341,7 @@ def _render_ld64_wrapper(
 ) -> str:
     q = shlex.quote
     lines = [
-        "#!/usr/bin/env bash",
+        posix_bash_shebang(),
         "set -euo pipefail",
         *_WSL_PATH_SANITIZE_LINES,
         *_LLVM_PROBE_FUNC_LINES,
@@ -414,7 +407,7 @@ def _create_go_helper_bin(work_dir: Path) -> Path:
     strip_wrapper.write_text(
         "\n".join(
             [
-                "#!/usr/bin/env bash",
+                posix_bash_shebang(),
                 "set -euo pipefail",
                 *_LLVM_PROBE_FUNC_LINES,
                 f"DEFAULT_STRIP={shlex.quote(resolved_strip)}",
@@ -463,7 +456,7 @@ def _render_go_wrapper(
     cgo_ldflags = " ".join(cgo_ldflags_parts)
 
     lines = [
-        "#!/usr/bin/env bash",
+        posix_bash_shebang(),
         "set -euo pipefail",
         *_WSL_PATH_SANITIZE_LINES,
         f"GO_HELPER_BIN={q(str(go_bin_dir))}",
@@ -580,6 +573,24 @@ def _render_cmake_darwin_rules() -> str:
     )
 
 
+def _resolve_llvm_or_staged(stem: str, bin_dir: Path | None = None) -> str:
+    found = find_llvm_tool(stem)
+    if found:
+        return found
+    if bin_dir is not None:
+        cand = bin_dir / (f"{stem}.exe" if os.name == "nt" else stem)
+        if cand.is_file():
+            return str(cand)
+    if os.name == "nt":
+        from src.host_adapter import discover_windows_tools
+
+        wt = discover_windows_tools()
+        if stem in wt:
+            return wt[stem]
+        return f"{stem}.exe"
+    return f"{stem}-18"
+
+
 def _render_cmake_toolchain(
     *,
     arch: str,
@@ -589,13 +600,12 @@ def _render_cmake_toolchain(
     deployment_target: str,
     brew_sysroot_dir: Path | None = None,
     rules_override_path: Path | None = None,
+    bin_dir: Path | None = None,
 ) -> str:
-    llvm_ar = find_llvm_tool("llvm-ar") or "llvm-ar-18"
-    llvm_ranlib = find_llvm_tool("llvm-ranlib") or "llvm-ranlib-18"
-    llvm_strip = find_llvm_tool("llvm-strip") or "llvm-strip-18"
-    llvm_install_name_tool = (
-        find_llvm_tool("llvm-install-name-tool") or "llvm-install-name-tool-18"
-    )
+    llvm_ar = _resolve_llvm_or_staged("llvm-ar", bin_dir)
+    llvm_ranlib = _resolve_llvm_or_staged("llvm-ranlib", bin_dir)
+    llvm_strip = _resolve_llvm_or_staged("llvm-strip", bin_dir)
+    llvm_install_name_tool = _resolve_llvm_or_staged("llvm-install-name-tool", bin_dir)
     triple = f"{arch}-apple-darwin"
     darwin_ver = _darwin_kernel_version(deployment_target)
 
@@ -675,9 +685,10 @@ def _render_meson_cross_file(
     cxx_wrapper: Path,
     sdk_path: Path,
     brew_sysroot_dir: Path | None = None,
+    bin_dir: Path | None = None,
 ) -> str:
-    llvm_ar = find_llvm_tool("llvm-ar") or "llvm-ar-18"
-    llvm_strip = find_llvm_tool("llvm-strip") or "llvm-strip-18"
+    llvm_ar = _resolve_llvm_or_staged("llvm-ar", bin_dir)
+    llvm_strip = _resolve_llvm_or_staged("llvm-strip", bin_dir)
     pkgconfig = which_linux_tool("pkg-config") or "pkg-config"
     cpu_family = "aarch64" if arch == "arm64" else "x86_64"
     cpu = "arm64" if arch == "arm64" else "x86_64"
@@ -736,7 +747,7 @@ def _render_codesign_shim_wrapper() -> str:
     repo_root = Path(__file__).resolve().parent.parent
     q = shlex.quote
     lines = [
-        "#!/usr/bin/env bash",
+        posix_bash_shebang(),
         "set -euo pipefail",
         *_WSL_PATH_SANITIZE_LINES,
         f"REPO_ROOT={q(str(repo_root))}",
@@ -761,8 +772,9 @@ def _render_codesign_shim_wrapper() -> str:
 
 def _create_llvm_tool_symlinks(bin_dir: Path) -> None:
     """Ensure unversioned LLVM tool names (ld64.lld, llvm-lipo, etc.) exist in bin_dir."""
-    if os.name == "nt":
-        return
+    import shutil
+    from src.host_adapter import discover_windows_tools, safe_symlink_or_copy
+
     stems = (
         "ld64.lld",
         "llvm-ar",
@@ -772,13 +784,36 @@ def _create_llvm_tool_symlinks(bin_dir: Path) -> None:
         "llvm-install-name-tool",
         "dsymutil",
     )
+    if os.name == "nt":
+        win_tools = discover_windows_tools()
+        multicall_fallbacks = {
+            "ld64.lld": "lld",
+            "llvm-strip": "llvm-objcopy",
+            "llvm-install-name-tool": "llvm-objcopy",
+            "llvm-ranlib": "llvm-ar",
+        }
+        for stem in stems:
+            target = find_llvm_tool(stem) or win_tools.get(stem)
+            if not target and stem in multicall_fallbacks:
+                fb_stem = multicall_fallbacks[stem]
+                target = find_llvm_tool(fb_stem) or win_tools.get(fb_stem)
+            if not target:
+                continue
+            dst_exe = bin_dir / f"{stem}.exe"
+            if not dst_exe.exists():
+                try:
+                    shutil.copy2(target, dst_exe)
+                except OSError:
+                    pass
+        return
+
     for stem in stems:
         target = find_llvm_tool(stem)
         if not target:
             continue
         link_path = bin_dir / stem
         if not link_path.exists() and not link_path.is_symlink():
-            os.symlink(target, link_path)
+            safe_symlink_or_copy(Path(target), link_path, target_is_directory=False)
 
 
 def _create_ios_ld_bin_dir(work_dir: Path) -> Path:
@@ -790,7 +825,7 @@ def _create_ios_ld_bin_dir(work_dir: Path) -> Path:
     shim.write_text(
         "\n".join(
             [
-                "#!/usr/bin/env bash",
+                posix_bash_shebang(),
                 "set -euo pipefail",
                 *_WSL_PATH_SANITIZE_LINES,
                 'PYTHON_BIN="${MACOS_CROSS_PYTHON:-}"',
@@ -808,7 +843,18 @@ def _create_ios_ld_bin_dir(work_dir: Path) -> Path:
         encoding="utf-8",
         newline="\n",
     )
+    from src.host_adapter import detect_host_environment, write_windows_native_wrapper_bundle
+
     ensure_executable([shim])
+    host = detect_host_environment()
+    if host.is_windows or (
+        os.environ.get("APPLE_CROSS_EMIT_WINDOWS_SHIMS", "").strip().lower() in ("1", "true", "yes")
+    ):
+        write_windows_native_wrapper_bundle(
+            bin_dir=ios_ld_dir,
+            stem="ld64.lld",
+            driver_config={"mode": "ld64-wrapper"},
+        )
     return ios_ld_dir
 
 
@@ -831,7 +877,7 @@ def _render_ios_clang_wrapper(
     triple_suffix = "-simulator" if is_sim else ""
     q = shlex.quote
     lines = [
-        "#!/usr/bin/env bash",
+        posix_bash_shebang(),
         "set -euo pipefail",
         *_WSL_PATH_SANITIZE_LINES,
         *_LLVM_PROBE_FUNC_LINES,
@@ -940,7 +986,7 @@ def _render_ios_go_wrapper(
         f"-L{sdk_path / 'usr' / 'lib'}"
     )
     lines = [
-        "#!/usr/bin/env bash",
+        posix_bash_shebang(),
         "set -euo pipefail",
         *_WSL_PATH_SANITIZE_LINES,
         f"GO_HELPER_BIN={q(str(go_bin_dir))}",
@@ -980,11 +1026,12 @@ def _render_ios_cmake_toolchain(
     sdk_path: Path,
     ios_deployment_target: str,
     rules_override_path: Path,
+    bin_dir: Path | None = None,
 ) -> str:
-    llvm_ar = find_llvm_tool("llvm-ar") or "llvm-ar-18"
-    llvm_ranlib = find_llvm_tool("llvm-ranlib") or "llvm-ranlib-18"
-    llvm_strip = find_llvm_tool("llvm-strip") or "llvm-strip-18"
-    llvm_install_name_tool = find_llvm_tool("llvm-install-name-tool") or "llvm-install-name-tool-18"
+    llvm_ar = _resolve_llvm_or_staged("llvm-ar", bin_dir)
+    llvm_ranlib = _resolve_llvm_or_staged("llvm-ranlib", bin_dir)
+    llvm_strip = _resolve_llvm_or_staged("llvm-strip", bin_dir)
+    llvm_install_name_tool = _resolve_llvm_or_staged("llvm-install-name-tool", bin_dir)
     triple = f"arm64-apple-ios{ios_deployment_target}"
 
     def _p(val: str | Path) -> str:
@@ -1030,9 +1077,10 @@ def _render_ios_meson_cross_file(
     cc_wrapper: Path,
     cxx_wrapper: Path,
     sdk_path: Path,
+    bin_dir: Path | None = None,
 ) -> str:
-    llvm_ar = find_llvm_tool("llvm-ar") or "llvm-ar-18"
-    llvm_strip = find_llvm_tool("llvm-strip") or "llvm-strip-18"
+    llvm_ar = _resolve_llvm_or_staged("llvm-ar", bin_dir)
+    llvm_strip = _resolve_llvm_or_staged("llvm-strip", bin_dir)
     pkgconfig = which_linux_tool("pkg-config") or "pkg-config"
 
     def _s(val: str | Path) -> str:
@@ -1176,6 +1224,69 @@ def export_toolchain_env(
 
     ensure_executable(wrappers.values())
 
+    from src.host_adapter import (
+        detect_host_environment,
+        write_windows_native_wrapper_bundle,
+    )
+
+    host = detect_host_environment()
+    emit_win = host.is_windows or (
+        os.environ.get("APPLE_CROSS_EMIT_WINDOWS_SHIMS", "").strip().lower() in ("1", "true", "yes")
+    )
+    if emit_win:
+        for label, arch, is_cxx, brew_dir in (
+            ("macos-arm64-clang", "arm64", False, brew_sysroot_arm64),
+            ("macos-arm64-clang++", "arm64", True, brew_sysroot_arm64),
+            ("macos-x64-clang", "x86_64", False, brew_sysroot_x64),
+            ("macos-x64-clang++", "x86_64", True, brew_sysroot_x64),
+        ):
+            exe_p, _cmd_p, _py_p = write_windows_native_wrapper_bundle(
+                bin_dir=bin_dir,
+                stem=label,
+                driver_config={
+                    "mode": "macos-clang",
+                    "arch": arch,
+                    "is_cxx": is_cxx,
+                    "sdk_path": str(staged.sdk_path),
+                    "deployment_target": deployment_target,
+                    "swift_macosx_dir": str(staged.swift_macosx_dir) if staged.swift_macosx_dir else "",
+                    "clang_rt_path": str(staged.clang_rt_path) if staged.clang_rt_path else "",
+                    "cxx_include_dir": str(staged.cxx_include_dir) if (is_cxx and staged.cxx_include_dir) else "",
+                    "clang_include_dir": str(staged.clang_include_dir) if staged.clang_include_dir else "",
+                    "clang_resource_dir": str(clang_res_dir) if clang_res_dir else "",
+                    "brew_sysroot_dir": str(brew_dir) if brew_dir else "",
+                    "bin_dir": str(bin_dir),
+                },
+            )
+            if host.is_windows:
+                wrappers[label] = exe_p
+
+        ld_exe, _ld_cmd, _ld_py = write_windows_native_wrapper_bundle(
+            bin_dir=bin_dir,
+            stem="macos-ld64",
+            driver_config={
+                "mode": "macos-ld64",
+                "sdk_path": str(staged.sdk_path),
+                "swift_macosx_dir": str(staged.swift_macosx_dir) if staged.swift_macosx_dir else "",
+                "clang_rt_path": str(staged.clang_rt_path) if staged.clang_rt_path else "",
+                "brew_sysroot_arm64": str(brew_sysroot_arm64) if brew_sysroot_arm64 else "",
+                "brew_sysroot_x64": str(brew_sysroot_x64) if brew_sysroot_x64 else "",
+                "bin_dir": str(bin_dir),
+            },
+        )
+        if host.is_windows:
+            wrappers["macos-ld64"] = ld_exe
+
+        if install_codesign_shim:
+            cs_exe, _cs_cmd, _cs_py = write_windows_native_wrapper_bundle(
+                bin_dir=bin_dir,
+                stem="codesign",
+                driver_config={"mode": "codesign"},
+            )
+            if host.is_windows:
+                codesign_shim_path = cs_exe
+                wrappers["codesign"] = cs_exe
+
     cmake_darwin_rules = toolchains_dir / "macos-darwin-rules.cmake"
     cmake_darwin_rules.write_text(
         _render_cmake_darwin_rules(),
@@ -1193,6 +1304,7 @@ def export_toolchain_env(
             deployment_target=deployment_target,
             brew_sysroot_dir=brew_sysroot_arm64,
             rules_override_path=cmake_darwin_rules,
+            bin_dir=bin_dir,
         ),
         encoding="utf-8",
         newline="\n",
@@ -1208,6 +1320,7 @@ def export_toolchain_env(
             deployment_target=deployment_target,
             brew_sysroot_dir=brew_sysroot_x64,
             rules_override_path=cmake_darwin_rules,
+            bin_dir=bin_dir,
         ),
         encoding="utf-8",
         newline="\n",
@@ -1221,6 +1334,7 @@ def export_toolchain_env(
             cxx_wrapper=wrappers["macos-arm64-clang++"],
             sdk_path=staged.sdk_path,
             brew_sysroot_dir=brew_sysroot_arm64,
+            bin_dir=bin_dir,
         ),
         encoding="utf-8",
         newline="\n",
@@ -1234,6 +1348,7 @@ def export_toolchain_env(
             cxx_wrapper=wrappers["macos-x64-clang++"],
             sdk_path=staged.sdk_path,
             brew_sysroot_dir=brew_sysroot_x64,
+            bin_dir=bin_dir,
         ),
         encoding="utf-8",
         newline="\n",
@@ -1270,7 +1385,7 @@ def export_toolchain_env(
         f"-isysroot {staged.sdk_path} -iframework {frameworks_dir}"
     )
 
-    llvm_ar = find_llvm_tool("llvm-ar") or "llvm-ar-18"
+    llvm_ar = _resolve_llvm_or_staged("llvm-ar", bin_dir)
 
     zig_sdk_parts = [
         f"-isysroot {staged.sdk_path}",
@@ -1385,6 +1500,45 @@ def export_toolchain_env(
         )
         ios_wrappers["ios-go-arm64"] = ios_go_arm64
         ensure_executable(ios_wrappers.values())
+        if emit_win:
+            for label, is_cxx, is_sim, sdk_p, rt_p in (
+                ("ios-arm64-clang", False, False, staged.iphoneos_sdk_path, staged.clang_rt_ios_path),
+                ("ios-arm64-clang++", True, False, staged.iphoneos_sdk_path, staged.clang_rt_ios_path),
+                (
+                    "ios-sim-arm64-clang",
+                    False,
+                    True,
+                    staged.iphonesimulator_sdk_path or staged.iphoneos_sdk_path,
+                    staged.clang_rt_iossim_path,
+                ),
+                (
+                    "ios-sim-arm64-clang++",
+                    True,
+                    True,
+                    staged.iphonesimulator_sdk_path or staged.iphoneos_sdk_path,
+                    staged.clang_rt_iossim_path,
+                ),
+            ):
+                exe_p, _cmd_p, _py_p = write_windows_native_wrapper_bundle(
+                    bin_dir=bin_dir,
+                    stem=label,
+                    driver_config={
+                        "mode": "ios-clang",
+                        "arch": "arm64",
+                        "is_cxx": is_cxx,
+                        "is_sim": is_sim,
+                        "sdk_path": str(sdk_p),
+                        "deployment_target": ios_deployment_target,
+                        "clang_rt_path": str(rt_p) if rt_p else "",
+                        "cxx_include_dir": str(staged.cxx_include_dir) if (is_cxx and staged.cxx_include_dir) else "",
+                        "clang_include_dir": str(staged.clang_include_dir) if staged.clang_include_dir else "",
+                        "clang_resource_dir": str(clang_res_dir) if clang_res_dir else "",
+                        "ld_bin_dir": str(ios_ld_bin_dir),
+                        "bin_dir": str(bin_dir),
+                    },
+                )
+                if host.is_windows:
+                    ios_wrappers[label] = exe_p
         wrappers.update(ios_wrappers)
 
         cmake_ios_arm64 = toolchains_dir / "ios-arm64.cmake"
@@ -1395,6 +1549,7 @@ def export_toolchain_env(
                 sdk_path=staged.iphoneos_sdk_path,
                 ios_deployment_target=ios_deployment_target,
                 rules_override_path=cmake_darwin_rules,
+                bin_dir=bin_dir,
             ),
             encoding="utf-8",
             newline="\n",
@@ -1405,6 +1560,7 @@ def export_toolchain_env(
                 cc_wrapper=ios_wrappers["ios-arm64-clang"],
                 cxx_wrapper=ios_wrappers["ios-arm64-clang++"],
                 sdk_path=staged.iphoneos_sdk_path,
+                bin_dir=bin_dir,
             ),
             encoding="utf-8",
             newline="\n",
@@ -1485,6 +1641,12 @@ def export_toolchain_env(
             append_github_env(key, val)
 
         append_github_path(bin_dir)
+        if host.is_windows:
+            from src.host_adapter import discover_windows_tools
+
+            win_clang = discover_windows_tools().get("clang", "")
+            if win_clang:
+                append_github_path(Path(win_clang).parent)
         if rcodesign_path is not None:
             append_github_path(rcodesign_path.parent)
         if dmg_path is not None:

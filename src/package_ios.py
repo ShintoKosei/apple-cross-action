@@ -550,6 +550,7 @@ def sign_ios_app_bundle(
     p12_file: str = "",
     p12_base64: str = "",
     p12_password: str = "",
+    windows_cert_thumbprint: str = "",
     entitlements_path: str = "",
     work_dir: Path,
 ) -> list[Path]:
@@ -566,12 +567,18 @@ def sign_ios_app_bundle(
         os.chmod(secrets_dir, 0o700)
     register_scrub_path(secrets_dir)
 
-    is_adhoc = codesign_identity.strip().lower() == "adhoc" and not p12_file.strip() and not p12_base64.strip()
+    has_win_thumb = bool(windows_cert_thumbprint.strip())
+    is_adhoc = (
+        codesign_identity.strip().lower() == "adhoc"
+        and not p12_file.strip()
+        and not p12_base64.strip()
+        and not has_win_thumb
+    )
     p12_path: Path | None = None
     pw_path: Path | None = None
 
     try:
-        if not is_adhoc:
+        if not is_adhoc and not (has_win_thumb and not p12_file.strip() and not p12_base64.strip()):
             if p12_file.strip():
                 p12_path = Path(p12_file).resolve()
                 if not p12_path.is_file():
@@ -601,6 +608,15 @@ def sign_ios_app_bundle(
                 cmd.extend(["--p12-file", str(p12_path)])
                 if pw_path is not None:
                     cmd.extend(["--p12-password-file", str(pw_path)])
+            elif has_win_thumb:
+                cmd.extend(
+                    [
+                        "--windows-store-name",
+                        "My",
+                        "--windows-store-sha1-fingerprint",
+                        windows_cert_thumbprint.strip(),
+                    ]
+                )
             if ent_file is not None and target.resolve() == app_bundle.resolve():
                 cmd.extend(["--entitlements-xml-file", str(ent_file)])
             cmd.append(str(target))
@@ -689,6 +705,7 @@ def package_ios(
     p12_file: str = "",
     p12_base64: str = "",
     p12_password: str = "",
+    windows_cert_thumbprint: str = "",
     mobileprovision_file: str = "",
     mobileprovision_base64: str = "",
     entitlements_path: str = "",
@@ -756,6 +773,7 @@ def package_ios(
         p12_file=p12_file,
         p12_base64=p12_base64,
         p12_password=p12_password,
+        windows_cert_thumbprint=windows_cert_thumbprint,
         entitlements_path=entitlements_path,
         work_dir=wd,
     )
@@ -852,6 +870,7 @@ def run() -> dict[str, object]:
         p12_file=get_input("p12-file", ""),
         p12_base64=get_input("p12-base64", ""),
         p12_password=get_input("p12-password", ""),
+        windows_cert_thumbprint=get_input("windows-cert-thumbprint", ""),
         mobileprovision_file=get_input("mobileprovision-file", ""),
         mobileprovision_base64=get_input("mobileprovision-base64", ""),
         entitlements_path=get_input("entitlements-path", ""),

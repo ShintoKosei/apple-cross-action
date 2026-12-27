@@ -736,11 +736,19 @@ def _parse_swift_conditions(raw_conditions: str) -> list[str]:
 
 
 def _resolve_swift_module_cache(platform: str) -> Path:
-    """Resolve persistent native-ext4 ModuleCache (never /mnt/* DrvFS) and purge stale lockfiles."""
+    """Resolve persistent native ModuleCache (never WSL /mnt/* DrvFS or Android FUSE /sdcard) and purge stale locks."""
+    from src.host_adapter import is_android_fuse_path
+
     default_base = Path.home() / ".cache" / "apple-cross" / "swift-module-cache"
     raw = os.environ.get("APPLE_CROSS_SWIFT_MODULE_CACHE", "").strip()
     base = Path(raw) if raw else default_base
-    if base.as_posix().startswith("/mnt/"):
+    if is_android_fuse_path(base):
+        log_warn(
+            f"APPLE_CROSS_SWIFT_MODULE_CACHE={raw!r} is on Android FUSE/sdcardfs; "
+            f"redirecting to native app-private path {default_base}"
+        )
+        base = default_base
+    elif base.as_posix().startswith("/mnt/"):
         log_warn(
             f"APPLE_CROSS_SWIFT_MODULE_CACHE={raw!r} is on WSL DrvFS (/mnt/*); "
             f"redirecting to native ext4 path {default_base}"
@@ -771,10 +779,21 @@ def _compile_mixed_and_swift(
     emit_static_lib: bool = False,
     extra_link_inputs: list[Path] | None = None,
 ) -> Path:
+    def _which_cross_wrapper(stem: str) -> str | None:
+        hit = which_linux_tool(stem)
+        if hit:
+            return hit
+        if os.name == "nt":
+            for ext in (".exe", ".cmd"):
+                hit_win = shutil.which(f"{stem}{ext}")
+                if hit_win:
+                    return hit_win
+        return None
+
     is_ios = platform == "ios"
-    swiftc = which_linux_tool("ios-arm64-swiftc" if is_ios else "macos-arm64-swiftc")
-    clang_c = which_linux_tool("ios-arm64-clang" if is_ios else "macos-arm64-clang")
-    clang_cxx = which_linux_tool("ios-arm64-clang++" if is_ios else "macos-arm64-clang++")
+    swiftc = _which_cross_wrapper("ios-arm64-swiftc" if is_ios else "macos-arm64-swiftc")
+    clang_c = _which_cross_wrapper("ios-arm64-clang" if is_ios else "macos-arm64-clang")
+    clang_cxx = _which_cross_wrapper("ios-arm64-clang++" if is_ios else "macos-arm64-clang++")
     if not swiftc:
         raise XcodeprojBuildError(
             f"Missing {'ios-arm64-swiftc' if is_ios else 'macos-arm64-swiftc'} wrapper. "
@@ -921,8 +940,11 @@ def _compile_mixed_and_swift(
     )
     if target_sdk:
         child_env["SDKROOT"] = target_sdk
+    from src.host_adapter import maybe_spill_response_file
+
+    spilled_cmd, swift_rsp_path = maybe_spill_response_file(cmd, rsp_dir=work_dir, prefix="swiftc-")
     proc = subprocess.Popen(
-        cmd,
+        spilled_cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -958,6 +980,8 @@ def _compile_mixed_and_swift(
             f"Lock files ({len(lock_files)}): {lock_files}\n{''.join(output_lines[-40:])}"
         )
     reader.join(timeout=5)
+    if swift_rsp_path is not None:
+        swift_rsp_path.unlink(missing_ok=True)
     if rc != 0:
         err_lines: list[str] = []
         for ln in output_lines:
@@ -1108,6 +1132,7 @@ def build_xcodeproj(
     p12_file: str = "",
     p12_base64: str = "",
     p12_password: str = "",
+    windows_cert_thumbprint: str = "",
     mobileprovision_file: str = "",
     mobileprovision_base64: str = "",
     entitlements_path: str = "",
@@ -1359,6 +1384,7 @@ def build_xcodeproj(
             p12_file=p12_file,
             p12_base64=p12_base64,
             p12_password=p12_password,
+            windows_cert_thumbprint=windows_cert_thumbprint,
             mobileprovision_file=mobileprovision_file,
             mobileprovision_base64=mobileprovision_base64,
             entitlements_path=entitlements_path,
@@ -1400,6 +1426,7 @@ def build_xcodeproj(
             p12_file=p12_file,
             p12_base64=p12_base64,
             p12_password=p12_password,
+            windows_cert_thumbprint=windows_cert_thumbprint,
             entitlements_path=entitlements_path,
         ),
         output_dir=str(out_root),
@@ -1436,6 +1463,7 @@ def run() -> dict[str, str]:
         p12_file=get_input("p12-file", ""),
         p12_base64=get_input("p12-base64", ""),
         p12_password=get_input("p12-password", ""),
+        windows_cert_thumbprint=get_input("windows-cert-thumbprint", ""),
         mobileprovision_file=get_input("mobileprovision-file", ""),
         mobileprovision_base64=get_input("mobileprovision-base64", ""),
         entitlements_path=get_input("entitlements-path", ""),

@@ -1,5 +1,5 @@
 name: "Apple Cross-Compile & DMG/IPA Packager (Linux)"
-description: "Cross-compile, sign & package macOS .app/.dmg/.pkg & zero-Xcode iOS .ipa on Linux/WSL2 without macOS runners."
+description: "Apple Toolchain Alternative: build, sign & pack macOS .dmg/.pkg & zero-Xcode iOS .ipa on Linux, Windows & Android."
 author: "ShintoKosei"
 
 branding:
@@ -198,6 +198,10 @@ inputs:
     default: ""
   p12-password:
     description: "Password for the PKCS#12 certificate."
+  windows-cert-thumbprint:
+    description: "Optional SHA-1 certificate thumbprint in Windows CurrentUser\\My certificate store for native Windows rcodesign.exe signing."
+    required: false
+    default: ""
     required: false
     default: ""
   entitlements-path:

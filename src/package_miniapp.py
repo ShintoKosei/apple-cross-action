@@ -389,6 +389,15 @@ def render_finclip_main_m(
     crypt_type: str,
     has_offline_zip: bool,
 ) -> str:
+    offline_zip_stmt = (
+        'NSString *zipPath = [[NSBundle mainBundle] pathForResource:@"miniapp" ofType:@"zip"]; '
+        "if (zipPath) { FATAppletLocalRequest *req = [[FATAppletLocalRequest alloc] init]; "
+        "req.appletId = appId; req.zipPath = zipPath; "
+        "[[FATClient sharedClient] startLocalAppletWithRequest:req InParentViewController:rootVC "
+        "completion:nil closeCompletion:nil]; return; }"
+        if has_offline_zip
+        else ""
+    )
     return f"""// Auto-generated Clean-Room FinClip host (AppleCrossSceneDelegate, iOS 16-27+)
 #import <FinApplet/FinApplet.h>
 #import <Foundation/Foundation.h>
@@ -403,7 +412,7 @@ static void AppleCrossLaunchFinClip(UIViewController *rootVC) {{
     FATConfig *config = [FATConfig configWithStoreConfigs:@[storeConfig]];
     [[FATClient sharedClient] initWithConfig:config error:nil];
     NSString *appId = @"{_escape_objc_str(applet_id)}";
-    {"NSString *zipPath = [[NSBundle mainBundle] pathForResource:@\"miniapp\" ofType:@\"zip\"]; if (zipPath) { FATAppletLocalRequest *req = [[FATAppletLocalRequest alloc] init]; req.appletId = appId; req.zipPath = zipPath; [[FATClient sharedClient] startLocalAppletWithRequest:req InParentViewController:rootVC completion:nil closeCompletion:nil]; return; }" if has_offline_zip else ""}
+    {offline_zip_stmt}
     if (appId.length > 0) {{
         FATAppletRequest *req = [[FATAppletRequest alloc] init];
         req.appletId = appId;

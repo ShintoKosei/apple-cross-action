@@ -145,7 +145,7 @@ def test_export_toolchain_env_wrappers_cmake_cargo_go(
     go_bin_dir = work_dir / "go-bin"
     go_strip = go_bin_dir / "strip"
     assert go_strip.is_file()
-    assert "llvm-strip-18" in go_strip.read_text(encoding="utf-8")
+    assert "llvm-strip" in go_strip.read_text(encoding="utf-8")
 
     go_arm64_text = exported.wrappers["macos-go-arm64"].read_text(encoding="utf-8")
     assert "GOOS=darwin" in go_arm64_text
@@ -319,8 +319,17 @@ def test_libdmg_constants_and_cache_hit(
         return type("Res", (), {"stdout": "", "returncode": 0})()
 
     monkeypatch.setattr("src.setup_tools.run_cmd", fake_run_cmd)
+    py_shim = install_libdmg_hfsplus(
+        arch="x86_64", tool_cache_dir=tmp_path / "tool-cache-py", work_dir=tmp_path / "w-py"
+    )
+    assert py_shim.is_file()
+    assert "udif_dmg_writer.py" in py_shim.read_text(encoding="utf-8")
+
     built = install_libdmg_hfsplus(
-        arch="x86_64", tool_cache_dir=tmp_path / "tool-cache-fresh", work_dir=tmp_path / "w"
+        arch="x86_64",
+        tool_cache_dir=tmp_path / "tool-cache-fresh",
+        work_dir=tmp_path / "w",
+        use_legacy_c_build=True,
     )
     assert built.is_file()
     assert built.read_bytes() == b"\x7fELF-dmg"
@@ -534,7 +543,7 @@ def test_clang_wrapper_print_prog_name_maps_to_llvm_macho_tools(tmp_path: Path) 
     wrapper = exported.wrappers["macos-arm64-clang"]
     fake_bin = tmp_path / "fake-llvm-bin"
     fake_bin.mkdir()
-    for tool in ("llvm-strip-18", "dsymutil-18"):
+    for tool in ("llvm-strip-21", "dsymutil-21"):
         p = fake_bin / tool
         p.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8", newline="\n")
         if os.name != "nt":
@@ -554,7 +563,7 @@ def test_clang_wrapper_print_prog_name_maps_to_llvm_macho_tools(tmp_path: Path) 
         text=True,
         check=True,
     )
-    assert res_strip.stdout.strip().endswith("llvm-strip-18")
+    assert res_strip.stdout.strip().endswith("llvm-strip-21")
 
     res_dsym = subprocess.run(
         [bash_exe, str(wrapper), "--print-prog-name=dsymutil"],
@@ -563,7 +572,7 @@ def test_clang_wrapper_print_prog_name_maps_to_llvm_macho_tools(tmp_path: Path) 
         text=True,
         check=True,
     )
-    assert res_dsym.stdout.strip().endswith("dsymutil-18")
+    assert res_dsym.stdout.strip().endswith("dsymutil-21")
 
 
 def test_go_wrapper_injects_ldflags_w_preserving_user_flags(tmp_path: Path) -> None:

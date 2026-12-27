@@ -215,6 +215,7 @@ class SigningConfig:
     p12_file: str = ""
     p12_base64: str = ""
     p12_password: str = ""
+    windows_cert_thumbprint: str = ""
     entitlements_path: str = ""
     notarize: bool = False
     asc_key_id: str = ""
@@ -223,7 +224,12 @@ class SigningConfig:
 
     @property
     def is_adhoc(self) -> bool:
-        return self.identity.strip().lower() == "adhoc" and not self.p12_file and not self.p12_base64
+        return (
+            self.identity.strip().lower() == "adhoc"
+            and not self.p12_file
+            and not self.p12_base64
+            and not self.windows_cert_thumbprint.strip()
+        )
 
 
 def _find_tool(candidates: Sequence[str], env_var: str = "") -> str:
@@ -245,6 +251,10 @@ def _find_tool(candidates: Sequence[str], env_var: str = "") -> str:
         found = which_linux_tool(cand, is_wsl=wsl)
         if found:
             return found
+        if os.name == "nt" and not cand.lower().endswith(".exe"):
+            found_exe = shutil.which(f"{cand}.exe")
+            if found_exe:
+                return found_exe
     raise FileNotFoundError(
         f"Required tool not found. Tried: {', '.join(candidates)}"
     )
@@ -979,7 +989,7 @@ def _prepare_signing_credentials(
     """Stage temporary .p12 and password files with 0o600 perms and post.mjs scrub registration."""
     _mask_secret(cfg.p12_base64)
     _mask_secret(cfg.p12_password)
-    if cfg.is_adhoc:
+    if cfg.is_adhoc or (cfg.windows_cert_thumbprint.strip() and not cfg.p12_file.strip() and not cfg.p12_base64.strip()):
         return None, None
 
     p12_path: Path | None = None
@@ -1029,6 +1039,17 @@ def sign_app_bundle(
                 if pw_path is not None:
                     cmd.extend(["--p12-password-file", str(pw_path)])
                 cmd.extend(["--code-signature-flags", "runtime"])
+            elif cfg.windows_cert_thumbprint.strip():
+                cmd.extend(
+                    [
+                        "--windows-store-name",
+                        "My",
+                        "--windows-store-sha1-fingerprint",
+                        cfg.windows_cert_thumbprint.strip(),
+                        "--code-signature-flags",
+                        "runtime",
+                    ]
+                )
 
             is_entitleable = target.is_dir() and target.suffix.lower() in (".app", ".xpc", ".appex")
             if cfg.entitlements_path.strip() and is_entitleable:
@@ -1169,8 +1190,28 @@ def create_dmg(
     *,
     volume_name: str,
     work_dir: Path,
+    backend: str = "",
 ) -> Path:
-    """Create a compressed UDIF UDZO .dmg via genisoimage + libdmg-hfsplus `dmg <in.iso> <out.dmg>`."""
+    """Create a compressed UDIF UDZO .dmg via pure-Python `udif_dmg_writer` (default) or legacy `genisoimage`+`dmg`."""
+    eff_backend = (
+        backend.strip()
+        or os.environ.get("APPLE_CROSS_DMG_BACKEND", "").strip()
+        or "python"
+    ).lower()
+    if eff_backend not in ("legacy", "libdmg"):
+        from src.udif_dmg_writer import create_udzo_dmg
+
+        output_dmg.parent.mkdir(parents=True, exist_ok=True)
+        log_info(f"Building pure-Python UDIF UDZO DMG: {output_dmg.name}")
+        create_udzo_dmg(
+            app_bundle,
+            output_dmg,
+            volume_name=volume_name,
+            deterministic=False,
+        )
+        verify_dmg(output_dmg, deep_payload=True)
+        return output_dmg
+
     genisoimage = _find_tool(("genisoimage", "mkisofs"))
     dmg_tool = _find_tool(("dmg",), env_var="DMG_PATH")
 

@@ -1223,6 +1223,7 @@ def verify_dmg(
     path: str | Path,
     *,
     max_size_bytes: int | None = None,
+    deep_payload: bool = False,
 ) -> DmgVerificationResult:
     """Verify a compressed UDIF .dmg file's 512-byte koly v4 trailer at EOF."""
     file_path = Path(path)
@@ -1295,6 +1296,14 @@ def verify_dmg(
             raise VerificationError(
                 f"{file_path}: UDIF XML fork at offset {xml_offset} does not contain a plist header"
             )
+
+    if deep_payload:
+        from src.udif_dmg_writer import UdzoFormatError, verify_udzo_payload
+
+        try:
+            verify_udzo_payload(file_path)
+        except UdzoFormatError as exc:
+            raise VerificationError(str(exc)) from exc
 
     return DmgVerificationResult(
         path=file_path,

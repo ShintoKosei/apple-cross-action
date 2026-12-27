@@ -377,15 +377,30 @@ def _remove_path(target: Path) -> None:
         shutil.rmtree(target)
 
 
-def _link_or_copy(src: Path, dst: Path, *, prefer_overwrite: bool = False) -> None:
+def _link_or_copy(
+    src: Path,
+    dst: Path,
+    *,
+    prefer_overwrite: bool = False,
+    allow_symlinks: bool | None = None,
+) -> None:
     if dst.exists() or dst.is_symlink():
         if not prefer_overwrite:
             return
         _remove_path(dst)
     dst.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        os.symlink(src, dst)
-    except OSError:
+    from src.host_adapter import is_flat_sdk_requested
+
+    use_sym = (not is_flat_sdk_requested()) if allow_symlinks is None else allow_symlinks
+    if use_sym:
+        try:
+            os.symlink(src, dst)
+            return
+        except (OSError, NotImplementedError):
+            pass
+    if src.is_dir():
+        shutil.copytree(src, dst, symlinks=False, dirs_exist_ok=True)
+    elif src.is_file():
         shutil.copy2(src, dst)
 
 
@@ -441,11 +456,17 @@ def _mirror_tree_for_ios(
                             resolved_dir, dst_sub, prefer_overwrite=prefer_overwrite
                         )
                         continue
-                try:
-                    os.symlink(link_target, dst_sub)
-                except OSError:
-                    if src_sub.is_dir():
-                        shutil.copytree(src_sub, dst_sub, symlinks=False, dirs_exist_ok=True)
+                from src.host_adapter import is_flat_sdk_requested
+
+                if not is_flat_sdk_requested():
+                    try:
+                        os.symlink(link_target, dst_sub)
+                        continue
+                    except (OSError, NotImplementedError):
+                        pass
+                resolved_sub = (src_sub.parent / link_target).resolve()
+                if resolved_sub.is_dir():
+                    _mirror_tree_for_ios(resolved_sub, dst_sub, prefer_overwrite=prefer_overwrite)
             else:
                 real_subdirs.append(dname)
         dirnames[:] = real_subdirs
@@ -475,12 +496,28 @@ def _mirror_tree_for_ios(
                                 pass
                         _link_or_copy(resolved_file, dst_file, prefer_overwrite=prefer_overwrite)
                         continue
-                try:
-                    os.symlink(link_target, dst_file)
-                except OSError:
-                    resolved = (src_file.parent / link_target).resolve()
-                    if resolved.is_file():
-                        shutil.copy2(resolved, dst_file)
+                from src.host_adapter import is_flat_sdk_requested
+
+                if not is_flat_sdk_requested():
+                    try:
+                        os.symlink(link_target, dst_file)
+                        continue
+                    except (OSError, NotImplementedError):
+                        pass
+                resolved = (src_file.parent / link_target).resolve()
+                if resolved.is_file():
+                    if fname.endswith(".tbd"):
+                        try:
+                            orig_tbd = resolved.read_text(encoding="utf-8", errors="surrogateescape")
+                            dst_file.write_text(
+                                rewrite_tbd_for_ios(orig_tbd),
+                                encoding="utf-8",
+                                errors="surrogateescape",
+                            )
+                            continue
+                        except OSError:
+                            pass
+                    shutil.copy2(resolved, dst_file)
                 continue
 
             if fname.endswith(".tbd"):
@@ -578,12 +615,17 @@ def _link_subframeworks(sdk_dir: Path) -> None:
         dst = fw_dir / entry.name
         if dst.exists() or dst.is_symlink():
             continue
+        from src.host_adapter import is_flat_sdk_requested
+
         rel_target = Path("..") / "SubFrameworks" / entry.name
-        try:
-            os.symlink(rel_target, dst)
-        except OSError:
-            if entry.is_dir():
-                shutil.copytree(entry, dst, dirs_exist_ok=True)
+        if not is_flat_sdk_requested():
+            try:
+                os.symlink(rel_target, dst)
+                continue
+            except (OSError, NotImplementedError):
+                pass
+        if entry.is_dir():
+            shutil.copytree(entry, dst, symlinks=False, dirs_exist_ok=True)
 
 
 def _inject_opengles_stub(sdk_dir: Path) -> None:
@@ -1460,9 +1502,13 @@ def synthesize_ios_sdk(
     sdk_dir = Path(output_dir)
     macos_ver = _read_macos_sdk_version(src_sdk)
     ios_ver = _derive_ios_version(macos_ver)
+    from src.host_adapter import can_create_symlinks
+
+    symlinks_ok = can_create_symlinks(sdk_dir.parent if sdk_dir.parent.exists() else None)
+    flat_suffix = "" if symlinks_ok else "flat=1\n"
     marker = sdk_dir / _SYNTH_MARKER
     expected_marker = (
-        f"schema=18\nplatform={plat}\nsource={macos_ver}\nios={ios_ver}\ndeploy={ios_deployment_target}\n"
+        f"schema=18\nplatform={plat}\nsource={macos_ver}\nios={ios_ver}\ndeploy={ios_deployment_target}\n{flat_suffix}"
     )
 
     if not force and marker.is_file() and (sdk_dir / "SDKSettings.json").is_file():
@@ -1487,10 +1533,13 @@ def synthesize_ios_sdk(
         _mirror_tree_for_ios(sup_inc, dst_inc, prefer_overwrite=True)
     elif src_inc.is_dir():
         dst_inc.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            os.symlink(src_inc, dst_inc)
-        except OSError:
-            shutil.copytree(src_inc, dst_inc, dirs_exist_ok=True)
+        if symlinks_ok:
+            try:
+                os.symlink(src_inc, dst_inc)
+            except (OSError, NotImplementedError):
+                shutil.copytree(src_inc, dst_inc, symlinks=False, dirs_exist_ok=True)
+        else:
+            shutil.copytree(src_inc, dst_inc, symlinks=False, dirs_exist_ok=True)
 
     # 2. Mirror base MacOSX.sdk usr/lib & System/Library/{Frameworks,PrivateFrameworks,SubFrameworks}
     rel_subtrees = (
