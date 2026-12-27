@@ -519,6 +519,9 @@ def collect_ios_sign_targets(app_bundle: Path) -> list[Path]:
                 continue
             ext = dp.suffix.lower()
             if ext in (".framework", ".appex", ".bundle"):
+                # Pure resource .bundle dirs (no Info.plist) are sealed by enclosing framework/app.
+                if ext == ".bundle" and not (dp / "Info.plist").is_file():
+                    continue
                 rel = dp.relative_to(root)
                 prio = 1 if ext == ".framework" else 2
                 targets.append((-len(rel.parts), prio, rel.as_posix(), dp))
