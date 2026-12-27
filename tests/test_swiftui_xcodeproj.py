@@ -103,7 +103,7 @@ def test_synthesize_ios_swiftinterfaces_and_shims_schema4(tmp_path: Path) -> Non
     assert not (ios_sdk / "System/Library/Frameworks/AppKit.framework/Modules/AppKit.swiftmodule/arm64-apple-ios.swiftinterface").exists()
     assert (ios_sdk / "usr/lib/swift/Swift.swiftmodule/arm64-apple-ios.swiftinterface").is_file()
     assert (sim_sdk / "usr/lib/swift/Swift.swiftmodule/arm64-apple-ios-simulator.swiftinterface").is_file()
-    assert "schema=4" in (ios_sdk / synth._SYNTH_MARKER).read_text(encoding="utf-8")
+    assert "schema=5" in (ios_sdk / synth._SYNTH_MARKER).read_text(encoding="utf-8")
 
 
 def test_swift_default_patch_versions_include_63_and_64() -> None:
@@ -184,6 +184,12 @@ def test_install_swift_toolchain_bridges_ios_resources_and_wrappers(
     assert "-resource-dir" in ios_wrapper
     assert "-isystem" in ios_wrapper
     assert "shims" in ios_wrapper
+    assert f"-I {ios_sdk / 'usr/lib/swift'}" not in ios_wrapper
+    assert str(inst / "usr/bin/swiftc") in ios_wrapper
+    tools_entries = sorted(p.name for p in (work_dir / "swift-darwin-tools").iterdir())
+    assert tools_entries == ["ld", "ld64.lld"]
+    for tname in tools_entries:
+        assert "ld64_wrapper.py" in (work_dir / "swift-darwin-tools" / tname).read_text(encoding="utf-8")
     assert result["ios_arm64"] == "arm64-apple-ios"
     assert Path(result["ios_bundle_path"]).is_dir()
 
@@ -334,3 +340,37 @@ def test_compile_mixed_and_swift_uses_wmo_and_cached_modcache(
     assert cmd[j_idx + 1] == "1"
     mc_idx = cmd.index("-module-cache-path")
     assert cmd[mc_idx + 1] == str(mod_cache_root / "ios")
+
+
+def test_prune_duplicate_usr_swiftmodules_and_drvfs_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sdk = tmp_path / "iPhoneOS.sdk"
+    for name in ("DataDetection", "Contacts", "NearbyInteraction", "Vision"):
+        (sdk / f"System/Library/Frameworks/{name}.framework/Modules/{name}.swiftmodule").mkdir(parents=True)
+        (sdk / f"usr/lib/swift/{name}.swiftmodule").mkdir(parents=True)
+    (sdk / "usr/lib/swift/Swift.swiftmodule").mkdir(parents=True)
+
+    pruned = synth._prune_duplicate_usr_swiftmodules(sdk)
+    assert pruned == ["Contacts", "DataDetection", "NearbyInteraction", "Vision"]
+    for name in pruned:
+        assert not (sdk / f"usr/lib/swift/{name}.swiftmodule").exists()
+        assert (sdk / f"System/Library/Frameworks/{name}.framework/Modules/{name}.swiftmodule").is_dir()
+    assert (sdk / "usr/lib/swift/Swift.swiftmodule").is_dir()
+
+    # DrvFS /mnt/* path guard + stale .lock* cleanup
+    fake_home = tmp_path / "home"
+    monkeypatch.setattr(Path, "home", lambda: fake_home)
+    monkeypatch.setenv("APPLE_CROSS_SWIFT_MODULE_CACHE", "/mnt/c/temp/modcache")
+    resolved = xcb._resolve_swift_module_cache("ios")
+    assert resolved == fake_home / ".cache" / "apple-cross" / "swift-module-cache" / "ios"
+
+    stale = resolved / "DataDetection-ABC.swiftmodule.lock"
+    stale_sub = resolved / "Sub"
+    stale_sub.mkdir(parents=True)
+    stale_pid = stale_sub / "SwiftUI-XYZ.swiftmodule.lock-1234"
+    stale.write_text("", encoding="utf-8")
+    stale_pid.write_text("", encoding="utf-8")
+    xcb._resolve_swift_module_cache("ios")
+    assert not stale.exists()
+    assert not stale_pid.exists()

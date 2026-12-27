@@ -734,6 +734,28 @@ def _parse_swift_conditions(raw_conditions: str) -> list[str]:
     return flags
 
 
+def _resolve_swift_module_cache(platform: str) -> Path:
+    """Resolve persistent native-ext4 ModuleCache (never /mnt/* DrvFS) and purge stale lockfiles."""
+    default_base = Path.home() / ".cache" / "apple-cross" / "swift-module-cache"
+    raw = os.environ.get("APPLE_CROSS_SWIFT_MODULE_CACHE", "").strip()
+    base = Path(raw) if raw else default_base
+    if base.as_posix().startswith("/mnt/"):
+        log_warn(
+            f"APPLE_CROSS_SWIFT_MODULE_CACHE={raw!r} is on WSL DrvFS (/mnt/*); "
+            f"redirecting to native ext4 path {default_base}"
+        )
+        base = default_base
+    cache_dir = base / platform
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    for pattern in ("*.lock*", "*/*.lock*"):
+        for lock_file in cache_dir.glob(pattern):
+            try:
+                lock_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+    return cache_dir
+
+
 def _compile_mixed_and_swift(
     *,
     sources: list[Path],
@@ -761,9 +783,7 @@ def _compile_mixed_and_swift(
 
     obj_dir = work_dir / f"objs-{module_name}-{platform}"
     obj_dir.mkdir(parents=True, exist_ok=True)
-    env_mod_cache = os.environ.get("APPLE_CROSS_SWIFT_MODULE_CACHE", "").strip()
-    mod_cache = (Path(env_mod_cache) / platform) if env_mod_cache else (work_dir / f"swift-module-cache-{platform}")
-    mod_cache.mkdir(parents=True, exist_ok=True)
+    mod_cache = _resolve_swift_module_cache(platform)
 
     swift_files = [p for p in sources if p.suffix.lower() in _SWIFT_EXTS and p.is_file()]
     c_files = [p for p in sources if p.suffix.lower() in _C_EXTS and p.is_file()]
@@ -910,14 +930,14 @@ def _compile_mixed_and_swift(
     reader = threading.Thread(target=_drain, daemon=True)
     reader.start()
     try:
-        rc = proc.wait(timeout=360)
+        rc = proc.wait(timeout=300)
     except subprocess.TimeoutExpired:
         proc.kill()
         reader.join(timeout=5)
         lock_files = sorted(p.name for p in mod_cache.glob("*.lock*")) if mod_cache.is_dir() else []
         built_mods = sorted(p.name for p in mod_cache.glob("*.swiftmodule")) if mod_cache.is_dir() else []
         raise XcodeprojBuildError(
-            f"Swift compilation timed out after 360s for {module_name} ({platform}). "
+            f"Swift compilation timed out after 300s for {module_name} ({platform}). "
             f"Built modules ({len(built_mods)}): {built_mods}. "
             f"Lock files ({len(lock_files)}): {lock_files}\n{''.join(output_lines[-40:])}"
         )

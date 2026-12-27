@@ -503,48 +503,42 @@ def _symlink_or_copy_dir(src: Path, dst: Path) -> None:
 
 
 def _create_swift_darwin_tools_dir(work_dir: Path) -> Path:
-    """Create `<work_dir>/swift-darwin-tools/` with `ld -> ld64_wrapper.py` and real `ld64.lld`."""
+    """Create `<work_dir>/swift-darwin-tools/` containing ONLY `ld` and `ld64.lld` -> `ld64_wrapper.py`."""
     import shlex
 
     tools_dir = work_dir / "swift-darwin-tools"
     tools_dir.mkdir(parents=True, exist_ok=True)
-    wrapper_py = Path(__file__).resolve().parent / "ld64_wrapper.py"
-    ld_shim = tools_dir / "ld"
-    ld_shim.write_text(
-        "\n".join(
-            [
-                "#!/usr/bin/env bash",
-                "set -euo pipefail",
-                'PYTHON_BIN="${APPLE_CROSS_PYTHON:-${MACOS_CROSS_PYTHON:-}}"',
-                'if [ -z "$PYTHON_BIN" ]; then',
-                '  if command -v python3 >/dev/null 2>&1 && python3 --version >/dev/null 2>&1; then',
-                '    PYTHON_BIN="python3"',
-                "  else",
-                '    PYTHON_BIN="python"',
-                "  fi",
-                "fi",
-                f'exec "$PYTHON_BIN" {shlex.quote(str(wrapper_py))} "$@"',
-                "",
-            ]
-        ),
-        encoding="utf-8",
-        newline="\n",
-    )
-    ensure_executable([ld_shim])
+    # Remove any stray executables (e.g. clang/swift/swiftc) so -tools-directory stays strictly linker-only.
+    for existing in list(tools_dir.iterdir()):
+        if existing.name not in ("ld", "ld64.lld"):
+            if existing.is_dir() and not existing.is_symlink():
+                shutil.rmtree(existing)
+            else:
+                existing.unlink(missing_ok=True)
 
-    real_lld = find_llvm_tool("ld64.lld")
-    if real_lld:
-        lld_link = tools_dir / "ld64.lld"
-        try:
-            if Path(real_lld).resolve() != wrapper_py.resolve():
-                if lld_link.exists() or lld_link.is_symlink():
-                    lld_link.unlink()
-                try:
-                    os.symlink(real_lld, lld_link)
-                except OSError:
-                    shutil.copy2(real_lld, lld_link)
-        except OSError:
-            pass
+    wrapper_py = Path(__file__).resolve().parent / "ld64_wrapper.py"
+    shim_text = "\n".join(
+        [
+            "#!/usr/bin/env bash",
+            "set -euo pipefail",
+            'PYTHON_BIN="${APPLE_CROSS_PYTHON:-${MACOS_CROSS_PYTHON:-}}"',
+            'if [ -z "$PYTHON_BIN" ]; then',
+            '  if command -v python3 >/dev/null 2>&1 && python3 --version >/dev/null 2>&1; then',
+            '    PYTHON_BIN="python3"',
+            "  else",
+            '    PYTHON_BIN="python"',
+            "  fi",
+            "fi",
+            f'exec "$PYTHON_BIN" {shlex.quote(str(wrapper_py))} "$@"',
+            "",
+        ]
+    )
+    for name in ("ld", "ld64.lld"):
+        shim = tools_dir / name
+        if shim.is_symlink():
+            shim.unlink()
+        shim.write_text(shim_text, encoding="utf-8", newline="\n")
+        ensure_executable([shim])
     return tools_dir
 
 
@@ -744,31 +738,28 @@ def _create_swiftc_wrappers(
     shims_dir: Path | None = None,
 ) -> dict[str, Path]:
     bin_dir.mkdir(parents=True, exist_ok=True)
-    mac_inc = (swift_macosx_dir,) if (swift_macosx_dir and swift_macosx_dir.is_dir()) else ()
     mac_lib = (swift_macosx_dir,) if (swift_macosx_dir and swift_macosx_dir.is_dir()) else ()
 
     created: dict[str, Path] = {}
     specs: list[tuple[str, str, Path, tuple[Path, ...], tuple[Path, ...]]] = [
-        ("macos-arm64-swiftc", f"arm64-apple-macos{deployment_target}", sdk_path, mac_inc, mac_lib),
-        ("macos-x64-swiftc", f"x86_64-apple-macos{deployment_target}", sdk_path, mac_inc, mac_lib),
+        ("macos-arm64-swiftc", f"arm64-apple-macos{deployment_target}", sdk_path, (), mac_lib),
+        ("macos-x64-swiftc", f"x86_64-apple-macos{deployment_target}", sdk_path, (), mac_lib),
     ]
     if ios_sdk_path is not None:
         ios_swift = ios_sdk_path / "usr" / "lib" / "swift"
-        ios_inc = (ios_swift,) if ios_swift.is_dir() else ()
         ios_lib = (ios_swift,) if ios_swift.is_dir() else ()
         specs.append(
-            ("ios-arm64-swiftc", f"arm64-apple-ios{ios_deployment_target}", ios_sdk_path, ios_inc, ios_lib)
+            ("ios-arm64-swiftc", f"arm64-apple-ios{ios_deployment_target}", ios_sdk_path, (), ios_lib)
         )
         sim_sdk = ios_sim_sdk_path or ios_sdk_path
         sim_swift = sim_sdk / "usr" / "lib" / "swift"
-        sim_inc = (sim_swift,) if sim_swift.is_dir() else ()
         sim_lib = (sim_swift,) if sim_swift.is_dir() else ()
         specs.append(
             (
                 "ios-sim-arm64-swiftc",
                 f"arm64-apple-ios{ios_deployment_target}-simulator",
                 sim_sdk,
-                sim_inc,
+                (),
                 sim_lib,
             )
         )
@@ -914,8 +905,6 @@ def generate_swift_sdk_bundle(
                 str(target_sdk),
                 "-target",
                 triple,
-                "-I",
-                str(target_sdk / "usr" / "lib" / "swift"),
                 "-L",
                 str(target_sdk / "usr" / "lib" / "swift"),
             ]
@@ -1066,7 +1055,8 @@ def install_swift_toolchain(
         clang_rt_iossim_path=clang_rt_iossim_path,
     )
     darwin_tools_dir = _create_swift_darwin_tools_dir(work_dir)
-    swiftc_exe = swift_bin_dir / "swiftc"
+    # Use abspath (NOT resolve) so argv[0] remains `swiftc` rather than symlink target `swift-driver`.
+    swiftc_exe = Path(os.path.abspath(str(swift_bin_dir / "swiftc")))
     swift_resource_dir = install_dir / "usr" / "lib" / "swift"
     _create_swiftc_wrappers(
         bin_dir=bin_dir,

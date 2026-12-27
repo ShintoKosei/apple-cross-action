@@ -816,6 +816,44 @@ def _ensure_usr_lib_swift_tbds_rewritten(sdk_dir: Path) -> None:
             continue
 
 
+def _prune_duplicate_usr_swiftmodules(sdk_dir: Path) -> list[str]:
+    """Remove usr/lib/swift/<Name>.swiftmodule shadowed by Frameworks/SubFrameworks.
+
+    In MacOSX27.3.sdk, modules like DataDetection, Contacts, NearbyInteraction, and Vision
+    exist in BOTH Frameworks/<Name>.framework/Modules/<Name>.swiftmodule and
+    usr/lib/swift/<Name>.swiftmodule, causing re-entrant LockFileManager deadlocks in swiftc.
+    """
+    fw_stems: set[str] = set()
+    for base in (
+        sdk_dir / "System" / "Library" / "Frameworks",
+        sdk_dir / "System" / "Library" / "SubFrameworks",
+    ):
+        if not base.is_dir():
+            continue
+        for fw in base.glob("*.framework"):
+            stem = fw.stem
+            candidates = [
+                fw / "Modules" / f"{stem}.swiftmodule",
+                *fw.glob(f"Versions/*/Modules/{stem}.swiftmodule"),
+            ]
+            if any(c.exists() or c.is_symlink() for c in candidates):
+                fw_stems.add(stem)
+
+    usr_swift = sdk_dir / "usr" / "lib" / "swift"
+    pruned: list[str] = []
+    if usr_swift.is_dir() and fw_stems:
+        for entry in sorted(usr_swift.glob("*.swiftmodule")):
+            if entry.stem in fw_stems:
+                _remove_path(entry)
+                pruned.append(entry.stem)
+    if pruned:
+        log_info(
+            f"Pruned {len(pruned)} duplicate usr/lib/swift/*.swiftmodule overlay(s) "
+            f"shadowed by Frameworks: {', '.join(pruned)}"
+        )
+    return pruned
+
+
 def synthesize_ios_sdk(
     macos_sdk: Path,
     output_dir: Path,
@@ -839,7 +877,7 @@ def synthesize_ios_sdk(
     ios_ver = _derive_ios_version(macos_ver)
     marker = sdk_dir / _SYNTH_MARKER
     expected_marker = (
-        f"schema=4\nplatform={plat}\nsource={macos_ver}\nios={ios_ver}\ndeploy={ios_deployment_target}\n"
+        f"schema=5\nplatform={plat}\nsource={macos_ver}\nios={ios_ver}\ndeploy={ios_deployment_target}\n"
     )
 
     if not force and marker.is_file() and (sdk_dir / "SDKSettings.json").is_file():
@@ -895,6 +933,9 @@ def synthesize_ios_sdk(
 
     # 5. Inject Clean-Room OpenGLES.framework stub required by CoreImage/QuartzCore on iOS
     _inject_opengles_stub(sdk_dir)
+
+    # 5b. Prune duplicate usr/lib/swift/<Name>.swiftmodule shadowed by Frameworks/
+    _prune_duplicate_usr_swiftmodules(sdk_dir)
 
     # 6. Synthesize iOS / Simulator .swiftinterface files & normalize libswift*.tbd
     iface_count = synthesize_ios_swiftinterfaces(sdk_dir, platform=plat, ios_version=ios_ver)
