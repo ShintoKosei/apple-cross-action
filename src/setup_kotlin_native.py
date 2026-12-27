@@ -62,14 +62,32 @@ UPSTREAM_TARGET_REL_PATH = "native/utils/src/org/jetbrains/kotlin/konan/target"
 UPSTREAM_PATCH_FILES: tuple[str, ...] = ("HostManager.kt", "Apple.kt", "ClangArgs.kt")
 
 MAVEN_CENTRAL_BASE = "https://repo1.maven.org/maven2"
+GOOGLE_MAVEN_CENTRAL_MIRROR = "https://maven-central.storage-download.googleapis.com/maven2"
 MAVEN_CENTRAL_MIRRORS: tuple[str, ...] = (
     "https://repo1.maven.org/maven2",
-    "https://maven-central.storage-download.googleapis.com/maven2",
+    GOOGLE_MAVEN_CENTRAL_MIRROR,
+    "https://repo.maven.apache.org/maven2",
+)
+CI_MAVEN_CENTRAL_MIRRORS: tuple[str, ...] = (
+    GOOGLE_MAVEN_CENTRAL_MIRROR,
+    "https://repo1.maven.org/maven2",
     "https://repo.maven.apache.org/maven2",
 )
 KOTLIN_RELEASE_BASE = "https://github.com/JetBrains/kotlin/releases/download"
 
 _PREFERRED_MAVEN_MIRROR: str | None = None
+
+
+def get_maven_central_mirrors(
+    environ: Mapping[str, str] | None = None,
+) -> tuple[str, ...]:
+    """Return ordered Maven Central mirrors, prioritizing Google's GCS mirror in CI."""
+    env = os.environ if environ is None else environ
+    in_ci = (
+        env.get("CI", "").strip().lower() == "true"
+        or env.get("GITHUB_ACTIONS", "").strip().lower() == "true"
+    )
+    return CI_MAVEN_CENTRAL_MIRRORS if in_ci else MAVEN_CENTRAL_MIRRORS
 
 TARGET_ALIASES: dict[str, str] = {
     "macos_arm64": "macos_arm64",
@@ -812,7 +830,7 @@ def _download_maven_artifact(
         shutil.copy2(cached_local, dest)
         return dest
 
-    base_mirrors = list(MAVEN_CENTRAL_MIRRORS if mirrors is None else mirrors)
+    base_mirrors = list(get_maven_central_mirrors() if mirrors is None else mirrors)
     if mirrors is None and _PREFERRED_MAVEN_MIRROR in base_mirrors:
         base_mirrors.remove(_PREFERRED_MAVEN_MIRROR)
         base_mirrors.insert(0, _PREFERRED_MAVEN_MIRROR)
@@ -1435,6 +1453,19 @@ def generate_gradle_init_script(
         + before_settings_block
         + before_project_block
         + "def configureOverlayRepo = { repositories ->\n"
+        '    if (System.getenv("CI") == "true") {\n'
+        "        def hasGcsMirror = repositories.any { r ->\n"
+        '            r.metaClass.respondsTo(r, "getUrl") && r.url?.toString()?.contains("maven-central.storage-download.googleapis.com")\n'
+        "        }\n"
+        "        if (!hasGcsMirror) {\n"
+        "            def gcsMirror = repositories.maven {\n"
+        '                name = "GoogleMavenCentralMirror"\n'
+        '                url = java.net.URI.create("https://maven-central.storage-download.googleapis.com/maven2")\n'
+        "            }\n"
+        "            repositories.remove(gcsMirror)\n"
+        "            repositories.addFirst(gcsMirror)\n"
+        "        }\n"
+        "    }\n"
         "    def repo = repositories.maven {\n"
         '        name = "MacosCrossKotlinOverlay"\n'
         "        url = overlayRepoUri\n"

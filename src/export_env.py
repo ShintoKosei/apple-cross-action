@@ -483,6 +483,22 @@ def _render_go_wrapper(
     return "\n".join(lines)
 
 
+def _darwin_kernel_version(deployment_target: str) -> str:
+    """Map macOS deployment target (e.g. '13.0', '15.0', '26.0') to Darwin kernel version."""
+    parts = deployment_target.strip().split(".")
+    try:
+        major = int(parts[0])
+    except (ValueError, IndexError):
+        major = 13
+    if major >= 26:
+        darwin_major = major - 1
+    elif major >= 11:
+        darwin_major = major + 9
+    else:
+        darwin_major = 22
+    return f"{darwin_major}.0.0"
+
+
 def _render_cmake_toolchain(
     *,
     arch: str,
@@ -499,6 +515,7 @@ def _render_cmake_toolchain(
         find_llvm_tool("llvm-install-name-tool") or "llvm-install-name-tool-18"
     )
     triple = f"{arch}-apple-darwin"
+    darwin_ver = _darwin_kernel_version(deployment_target)
 
     def _cmake_path(val: str | Path) -> str:
         return str(val).replace("\\", "/")
@@ -515,10 +532,21 @@ def _render_cmake_toolchain(
         [
             f"# Auto-generated CMake toolchain file for macOS ({arch})",
             "set(CMAKE_SYSTEM_NAME Darwin)",
+            f"set(CMAKE_SYSTEM_VERSION {darwin_ver})",
             f"set(CMAKE_SYSTEM_PROCESSOR {arch})",
             f'set(CMAKE_OSX_ARCHITECTURES "{arch}" CACHE STRING "" FORCE)',
             f'set(CMAKE_OSX_DEPLOYMENT_TARGET "{deployment_target}" CACHE STRING "" FORCE)',
             f'set(CMAKE_OSX_SYSROOT "{_cmake_path(sdk_path)}" CACHE PATH "" FORCE)',
+            "",
+            "# Ensure @rpath works on Linux 6.x hosts and OBJC-only projects without enabling C",
+            'set(CMAKE_SHARED_LIBRARY_RUNTIME_C_FLAG "-Wl,-rpath,")',
+            'set(CMAKE_SHARED_LIBRARY_RUNTIME_C_FLAG_SEP "")',
+            'set(CMAKE_SHARED_LIBRARY_RUNTIME_CXX_FLAG "-Wl,-rpath,")',
+            'set(CMAKE_SHARED_LIBRARY_RUNTIME_CXX_FLAG_SEP "")',
+            'set(CMAKE_SHARED_LIBRARY_RUNTIME_OBJC_FLAG "-Wl,-rpath,")',
+            'set(CMAKE_SHARED_LIBRARY_RUNTIME_OBJC_FLAG_SEP "")',
+            'set(CMAKE_SHARED_LIBRARY_RUNTIME_OBJCXX_FLAG "-Wl,-rpath,")',
+            'set(CMAKE_SHARED_LIBRARY_RUNTIME_OBJCXX_FLAG_SEP "")',
             "",
             f'set(CMAKE_C_COMPILER "{_cmake_path(cc_wrapper)}")',
             f'set(CMAKE_CXX_COMPILER "{_cmake_path(cxx_wrapper)}")',

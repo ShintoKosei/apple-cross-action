@@ -658,6 +658,8 @@ def test_maven_artifact_download_falls_back_on_http_429_and_uses_gradle_cache(
 ):
     import urllib.error
 
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
     monkeypatch.setattr(skn, "_PREFERRED_MAVEN_MIRROR", None)
     empty_gradle_home = tmp_path / "empty-gradle"
     empty_gradle_home.mkdir()
@@ -805,3 +807,69 @@ def test_stage_apple_linux_toolchain_stages_clang_rt_includes_and_swift_libs(
     assert (tc / "lib" / "clang" / "17" / "lib" / "darwin" / "libclang_rt.osx.a").is_file()
     assert (tc / "lib" / "clang" / "17" / "include" / "stddef.h").is_file()
     assert (tc / "lib" / "swift" / "macosx" / "libswiftCore.tbd").is_file()
+
+
+def test_ci_google_maven_central_gcs_mirror_priority_and_init_script_ordering(
+    tmp_path: Path, monkeypatch
+):
+    import urllib.error
+
+    gcs = "https://maven-central.storage-download.googleapis.com/maven2"
+    repo1 = "https://repo1.maven.org/maven2"
+    apache = "https://repo.maven.apache.org/maven2"
+
+    # 1. Default non-CI order keeps repo1 first with GCS + Apache as failover.
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    assert skn.get_maven_central_mirrors() == (repo1, gcs, apache)
+
+    # 2. CI=true or GITHUB_ACTIONS=true puts Google GCS mirror strictly at index 0.
+    monkeypatch.setenv("CI", "true")
+    assert skn.get_maven_central_mirrors() == (gcs, repo1, apache)
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    assert skn.get_maven_central_mirrors() == (gcs, repo1, apache)
+
+    # 3. _download_maven_artifact hits Google GCS first in CI and fails over to repo1 on error.
+    monkeypatch.setattr(skn, "_PREFERRED_MAVEN_MIRROR", None)
+    empty_gradle_home = tmp_path / "empty-gradle"
+    empty_gradle_home.mkdir()
+    attempted: list[str] = []
+
+    def _fake_http(url, **kwargs):
+        attempted.append(url)
+        if url.startswith(gcs):
+            raise urllib.error.HTTPError(url, 503, "Service Unavailable", hdrs=None, fp=None)
+        if url.startswith(repo1):
+            return io.BytesIO(b"PK\x05\x06" + b"\x00" * 18)
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    monkeypatch.setattr(skn, "http_request_with_retry", _fake_http)
+    dl = skn._download_maven_artifact(
+        tmp_path / "dl",
+        "org.jetbrains.kotlin",
+        "kotlin-stdlib",
+        "2.5.0",
+        "jar",
+        gradle_user_home=empty_gradle_home,
+    )
+    assert dl.is_file()
+    assert attempted[0].startswith(gcs + "/")
+    assert attempted[1].startswith(repo1 + "/")
+
+    # 4. Generated kmp-macos-init.gradle adds Google GCS mirror when CI=true with duplicate guard,
+    #    and places MacosCrossKotlinOverlay strictly at index 0 AFTER adding the GCS mirror.
+    overlay_repo = tmp_path / "maven-overlay"
+    overlay_repo.mkdir()
+    init_script = tmp_path / "kmp-macos-init.gradle"
+    skn.generate_gradle_init_script(overlay_repo, "2.5.0", init_script)
+    text = init_script.read_text(encoding="utf-8")
+
+    assert 'System.getenv("CI") == "true"' in text
+    assert "maven-central.storage-download.googleapis.com" in text
+    assert "GoogleMavenCentralMirror" in text
+    gcs_add_idx = text.index("repositories.addFirst(gcsMirror)")
+    overlay_add_idx = text.index("repositories.addFirst(repo)")
+    assert gcs_add_idx < overlay_add_idx, (
+        "MacosCrossKotlinOverlay must be moved to index 0 AFTER GoogleMavenCentralMirror"
+    )

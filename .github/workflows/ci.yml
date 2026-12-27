@@ -449,6 +449,7 @@ jobs:
         uses: gradle/actions/setup-gradle@v6
         with:
           gradle-version: "9.9.4"
+          gradle-home-cache-cleanup: true
 
       - name: Restore cached Apple SDK and toolchain
         uses: actions/cache/restore@v6

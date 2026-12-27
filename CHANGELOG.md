@@ -18,6 +18,7 @@ All notable changes to `macos-cross-action` are documented in this file.
   - Added `inspect_archive_arches()` and made `sdk-major-version: "latest-universal"` the default selector, preferring the newest Apple CLT whose `libclang_rt.osx.a` contains both `arm64` and `x86_64` slices.
   - Isolated `sdk-cache-dir` under deterministic `sdk-v2/clt-<selector>` and `sdk-v2/url-<sha256[:16]>` namespaces to eliminate cross-selector cache collisions.
   - Exported `ZIG_MACOS_SDK_ARGS` across `$GITHUB_ENV` and `macos-cross env`.
+- **CI Maven Central GCS Mirror Priority (`src/setup_kotlin_native.py`)**: On CI (`CI=true` / `GITHUB_ACTIONS=true`), `actions/setup-kotlin-native` now prioritizes Google's official Maven Central GCS mirror (`maven-central.storage-download.googleapis.com/maven2`) in both the Python artifact fetcher and generated `kmp-macos-init.gradle` (strictly behind local `overlayRepoUri` at index `0`), preventing transient `repo1.maven.org` `503`/timeout failures.
 - **First-Class `ubuntu-24.04-arm` (`aarch64` Linux) Host Support & Smoke Lane 7**:
   - Audited `setup_tools.py`, `export_env.py`, `brew_deps.py`, `package_macos.py`, and `pkg_builder.py` for native `aarch64` Linux execution, added an explicit `ubuntu-24.04` x86_64 guard in `setup_kotlin_native.py`, and added live CI **Smoke Lane 7 (`smoke-arm64-linux-host`)** on `ubuntu-24.04-arm` building a Universal `arm64`+`x86_64` `@rpath` app (`tests/fixtures/arm64-rpath-app/`) with custom `entitlements.plist`, `.dmg`, Flat `.pkg`, and `actions/verify`.
 
@@ -34,6 +35,7 @@ All notable changes to `macos-cross-action` are documented in this file.
 - **通用运行库选择、命名空间 SDK 缓存与 Zig 导出（`src/fetch_apple_clt.py`、`src/export_env.py`）**：
   - 新增 `inspect_archive_arches()` 并将 `sdk-major-version` 默认设为 `"latest-universal"`，优先选取 `libclang_rt.osx.a` 同时包含 `arm64` 与 `x86_64` 切片的最新 Apple CLT。
   - 将 `sdk-cache-dir` 隔离至 `sdk-v2/clt-<selector>` 与 `sdk-v2/url-<sha256[:16]>` 命名空间，消除不同 SDK 选择器间的缓存冲突，并统一导出 `ZIG_MACOS_SDK_ARGS`。
+- **CI 场景 Google Maven Central GCS 镜像优先（`src/setup_kotlin_native.py`）**：在 CI 环境（`CI=true` / `GITHUB_ACTIONS=true`）下，`actions/setup-kotlin-native` 在 Python 制品下载器与生成的 `kmp-macos-init.gradle` 中均优先走 Google 官方 Maven Central GCS 镜像（`maven-central.storage-download.googleapis.com/maven2`，且严格排在索引 `0` 的本地 `overlayRepoUri` 之后），规避 `repo1.maven.org` 偶发 `503`/超时故障。
 - **一等 `ubuntu-24.04-arm`（`aarch64` Linux）宿主机支持与 Smoke Lane 7**：
   - 完成 `setup_tools.py`、`export_env.py`、`brew_deps.py`、`package_macos.py` 与 `pkg_builder.py` 的 ARM64 Linux 宿主机审计，在 `setup_kotlin_native.py` 中补充 `ubuntu-24.04` x86_64 友好前置提示，并在 CI 中新增运行于 `ubuntu-24.04-arm` 的 **Smoke Lane 7（`smoke-arm64-linux-host`）**，全链路实测 Universal `arm64`+`x86_64` `@rpath` 应用、自定义 `entitlements.plist`、`.dmg`、Flat `.pkg` 与 `actions/verify`。
 
