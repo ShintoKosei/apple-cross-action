@@ -1207,10 +1207,13 @@ def stage_apple_linux_toolchain(
     bin_dir = toolchain_dir / "bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
 
-    # Install standalone copy of ld64_wrapper.py + POSIX launcher shim at bin/ld.
+    # Install standalone copy of ld64_wrapper.py + sibling xcframework_resolver.py + bin/ld shim.
     wrapper_src = Path(__file__).resolve().parent / "ld64_wrapper.py"
     wrapper_dst = bin_dir / "ld64_wrapper.py"
     shutil.copy2(wrapper_src, wrapper_dst)
+    resolver_src = Path(__file__).resolve().parent / "xcframework_resolver.py"
+    if resolver_src.is_file():
+        shutil.copy2(resolver_src, bin_dir / "xcframework_resolver.py")
 
     ld_shim = bin_dir / "ld"
     ld_shim.write_text(
@@ -1762,6 +1765,13 @@ def setup_kotlin_native(
         if cached is not None:
             konan_dist_dir = Path(cached["konan_dist"])
             toolchain_dir = Path(cached["toolchain_dir"])
+            # Always refresh standalone linker wrapper scripts so cached konan dists pick up fixes.
+            tc_bin = toolchain_dir / "bin"
+            if tc_bin.is_dir():
+                for helper_name in ("ld64_wrapper.py", "xcframework_resolver.py"):
+                    src_helper = Path(__file__).resolve().parent / helper_name
+                    if src_helper.is_file():
+                        shutil.copy2(src_helper, tc_bin / helper_name)
             update_konan_properties(
                 konan_dist_dir / "konan" / "konan.properties",
                 toolchain_dir,
