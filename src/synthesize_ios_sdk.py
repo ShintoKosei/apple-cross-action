@@ -371,7 +371,12 @@ def _read_macos_sdk_version(macos_sdk: Path) -> str:
 
 
 def _remove_path(target: Path) -> None:
-    if target.is_symlink() or target.is_file():
+    if target.is_symlink():
+        try:
+            target.unlink()
+        except (PermissionError, IsADirectoryError, OSError):
+            os.rmdir(target)
+    elif target.is_file():
         target.unlink()
     elif target.is_dir():
         shutil.rmtree(target)
