@@ -388,21 +388,19 @@ def _split_response_tokens(raw_text: str) -> list[str]:
         tokens: list[str] = []
         for tok in shlex.split(raw_text, posix=False):
             if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ("'", '"'):
+                quote = tok[0]
                 tok = tok[1:-1]
+                if quote == '"':
+                    tok = tok.replace("\\\\", "\\").replace('\\"', '"')
             tokens.append(tok)
         return tokens
     return shlex.split(raw_text, posix=True)
 
 
 def _format_response_token(token: str) -> str:
-    """Quote a token safely for ld64.lld @responsefile parsing."""
+    """Quote a token safely for ld64.lld GNU-style @responsefile parsing (including Windows paths)."""
     if token == "":
         return '""'
-    if os.name == "nt":
-        if any(ch.isspace() or ch in "\"'" for ch in token):
-            escaped = token.replace('"', '\\"')
-            return f'"{escaped}"'
-        return token
     if any(ch.isspace() or ch in "\"'\\" for ch in token):
         escaped = token.replace("\\", "\\\\").replace('"', '\\"')
         return f'"{escaped}"'

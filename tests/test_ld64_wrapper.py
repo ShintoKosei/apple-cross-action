@@ -296,3 +296,10 @@ def test_ld64_strips_ios_version_min_and_injects_ios_clang_rt(tmp_path: Path):
         assert str(rt_sim) in sim_args
     finally:
         sim_ctx.cleanup()
+
+
+def test_format_response_token_escapes_windows_backslashes():
+    raw = r"-LD:\a\_temp\iPhoneOS.sdk\usr\lib"
+    formatted = ldw._format_response_token(raw)
+    assert formatted == '"-LD:\\\\a\\\\_temp\\\\iPhoneOS.sdk\\\\usr\\\\lib"'
+    assert ldw._split_response_tokens(formatted) == [raw]
