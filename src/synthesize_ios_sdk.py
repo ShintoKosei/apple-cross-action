@@ -82,6 +82,9 @@ _SWIFT_NONESCAPABLE_RE = re.compile(
     r"(-enable-experimental-feature\s+)NonEscapableTypes\b"
 )
 _SWIFT_STANDALONE_O_RE = re.compile(r"(^|\s)-O(?=\s|$)")
+_SWIFT_MACOS_ONLY_AVAIL_RE = re.compile(
+    r"@available\(macOS ([0-9]+(?:\.[0-9]+)*),\s*\*\)"
+)
 _MACOS_SWIFT_SANITIZE_MARKER = ".apple-cross-macos-swift-v1"
 
 
@@ -666,11 +669,10 @@ def rewrite_swiftinterface_for_ios(
             flags = _strip_iossupport_and_flatten_versions(flags)
             out_lines.append(f"{prefix}{flags}")
         else:
-            if line.lstrip().startswith("open class AudioHardwareObject"):
-                prev_non_empty = next((ln.strip() for ln in reversed(out_lines) if ln.strip()), "")
-                if not (prev_non_empty.startswith("@available(") and "iOS" in prev_non_empty):
-                    indent = line[: len(line) - len(line.lstrip())]
-                    out_lines.append(f"{indent}@available(iOS 13.0, *)")
+            line = _SWIFT_MACOS_ONLY_AVAIL_RE.sub(
+                r"@available(macOS \1, iOS 13.0, *)",
+                line,
+            )
             out_lines.append(line)
     trailing_nl = "\n" if content.endswith("\n") else ""
     return "\n".join(out_lines) + trailing_nl
@@ -1123,7 +1125,7 @@ def synthesize_ios_sdk(
     ios_ver = _derive_ios_version(macos_ver)
     marker = sdk_dir / _SYNTH_MARKER
     expected_marker = (
-        f"schema=12\nplatform={plat}\nsource={macos_ver}\nios={ios_ver}\ndeploy={ios_deployment_target}\n"
+        f"schema=13\nplatform={plat}\nsource={macos_ver}\nios={ios_ver}\ndeploy={ios_deployment_target}\n"
     )
 
     if not force and marker.is_file() and (sdk_dir / "SDKSettings.json").is_file():
