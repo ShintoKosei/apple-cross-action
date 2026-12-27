@@ -817,11 +817,12 @@ def _ensure_usr_lib_swift_tbds_rewritten(sdk_dir: Path) -> None:
 
 
 def _prune_duplicate_usr_swiftmodules(sdk_dir: Path) -> list[str]:
-    """Remove usr/lib/swift/<Name>.swiftmodule shadowed by Frameworks/SubFrameworks.
+    """Remove usr/lib/swift and PrivateFrameworks *.swiftmodule shadowed by Frameworks/SubFrameworks.
 
     In MacOSX27.3.sdk, modules like DataDetection, Contacts, NearbyInteraction, and Vision
     exist in BOTH Frameworks/<Name>.framework/Modules/<Name>.swiftmodule and
-    usr/lib/swift/<Name>.swiftmodule, causing re-entrant LockFileManager deadlocks in swiftc.
+    usr/lib/swift/<Name>.swiftmodule, and modules like CoreGraphics, CoreText, and ImageIO
+    are duplicated under System/Library/PrivateFrameworks/, causing LockFileManager deadlocks.
     """
     fw_stems: set[str] = set()
     for base in (
@@ -840,18 +841,34 @@ def _prune_duplicate_usr_swiftmodules(sdk_dir: Path) -> list[str]:
                 fw_stems.add(stem)
 
     usr_swift = sdk_dir / "usr" / "lib" / "swift"
-    pruned: list[str] = []
+    pruned_usr: list[str] = []
     if usr_swift.is_dir() and fw_stems:
         for entry in sorted(usr_swift.glob("*.swiftmodule")):
             if entry.stem in fw_stems:
                 _remove_path(entry)
-                pruned.append(entry.stem)
-    if pruned:
+                pruned_usr.append(entry.stem)
+
+    priv_dir = sdk_dir / "System" / "Library" / "PrivateFrameworks"
+    pruned_priv: set[str] = set()
+    if priv_dir.is_dir() and fw_stems:
+        priv_entries = sorted(priv_dir.rglob("*.swiftmodule"))
+        for entry in priv_entries:
+            if entry.stem in fw_stems and (entry.exists() or entry.is_symlink()):
+                _remove_path(entry)
+                pruned_priv.add(entry.stem)
+
+    if pruned_usr:
         log_info(
-            f"Pruned {len(pruned)} duplicate usr/lib/swift/*.swiftmodule overlay(s) "
-            f"shadowed by Frameworks: {', '.join(pruned)}"
+            f"Pruned {len(pruned_usr)} duplicate usr/lib/swift/*.swiftmodule overlay(s) "
+            f"shadowed by Frameworks: {', '.join(pruned_usr)}"
         )
-    return pruned
+    if pruned_priv:
+        sorted_priv = sorted(pruned_priv)
+        log_info(
+            f"Pruned {len(sorted_priv)} duplicate PrivateFrameworks/**/*.swiftmodule overlay(s) "
+            f"shadowed by Frameworks: {', '.join(sorted_priv)}"
+        )
+    return sorted(set(pruned_usr) | pruned_priv)
 
 
 def synthesize_ios_sdk(
@@ -877,7 +894,7 @@ def synthesize_ios_sdk(
     ios_ver = _derive_ios_version(macos_ver)
     marker = sdk_dir / _SYNTH_MARKER
     expected_marker = (
-        f"schema=5\nplatform={plat}\nsource={macos_ver}\nios={ios_ver}\ndeploy={ios_deployment_target}\n"
+        f"schema=6\nplatform={plat}\nsource={macos_ver}\nios={ios_ver}\ndeploy={ios_deployment_target}\n"
     )
 
     if not force and marker.is_file() and (sdk_dir / "SDKSettings.json").is_file():

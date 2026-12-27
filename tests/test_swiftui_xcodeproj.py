@@ -103,7 +103,7 @@ def test_synthesize_ios_swiftinterfaces_and_shims_schema4(tmp_path: Path) -> Non
     assert not (ios_sdk / "System/Library/Frameworks/AppKit.framework/Modules/AppKit.swiftmodule/arm64-apple-ios.swiftinterface").exists()
     assert (ios_sdk / "usr/lib/swift/Swift.swiftmodule/arm64-apple-ios.swiftinterface").is_file()
     assert (sim_sdk / "usr/lib/swift/Swift.swiftmodule/arm64-apple-ios-simulator.swiftinterface").is_file()
-    assert "schema=5" in (ios_sdk / synth._SYNTH_MARKER).read_text(encoding="utf-8")
+    assert "schema=6" in (ios_sdk / synth._SYNTH_MARKER).read_text(encoding="utf-8")
 
 
 def test_swift_default_patch_versions_include_63_and_64() -> None:
@@ -124,6 +124,12 @@ def test_install_swift_toolchain_bridges_ios_resources_and_wrappers(
             ("usr/bin/swiftc", b"#!/bin/sh\necho swiftc\n", 0o755),
             ("usr/lib/swift/shims/SwiftStddef.h", b"// shims\n", 0o644),
             ("usr/lib/swift/shims/module.modulemap", b'module SwiftShims {\n  header "SwiftStddef.h"\n}\n', 0o644),
+            ("usr/lib/swift/host/libSwiftInProcPluginServer.so", b"so\n", 0o644),
+            ("usr/lib/swift/bridging", b"// bridging\n", 0o644),
+            ("usr/lib/swift/os/object.h", b"// linux libdispatch\n", 0o644),
+            ("usr/lib/swift/dispatch/dispatch.h", b"// linux dispatch\n", 0o644),
+            ("usr/lib/swift/Block/Block.h", b"// linux Block\n", 0o644),
+            ("usr/lib/swift/linux/Swift.swiftmodule", b"linux\n", 0o644),
             ("usr/lib/clang/17/include/stddef.h", b"// c\n", 0o644),
         ):
             info = tarfile.TarInfo(f"swift-6.4.4-RELEASE-ubuntu24.04/{rel}")
@@ -180,12 +186,36 @@ def test_install_swift_toolchain_bridges_ios_resources_and_wrappers(
     assert (work_dir / "swift-darwin-tools/ld").is_file()
     assert (bin_dir / "ios-arm64-swiftc").is_file()
     assert (bin_dir / "macos-arm64-swiftc").is_file()
+    res_dir = work_dir / "swift-darwin-resource-dir"
+    assert res_dir.is_dir()
+    for required in ("shims", "clang", "host", "bridging", "iphoneos", "iphonesimulator"):
+        assert (res_dir / required).exists(), f"Missing {required} in swift-darwin-resource-dir"
+    for forbidden in ("os", "dispatch", "Block", "linux", "CoreFoundation"):
+        assert not (res_dir / forbidden).exists(), f"Forbidden Linux entry {forbidden} in swift-darwin-resource-dir"
+
     ios_wrapper = (bin_dir / "ios-arm64-swiftc").read_text(encoding="utf-8")
-    assert "-resource-dir" in ios_wrapper
+    mac_wrapper = (bin_dir / "macos-arm64-swiftc").read_text(encoding="utf-8")
+    assert f"-resource-dir {res_dir}" in ios_wrapper or str(res_dir) in ios_wrapper
+    assert "-resource-dir" in ios_wrapper and str(res_dir) in mac_wrapper
     assert "-isystem" in ios_wrapper
     assert "shims" in ios_wrapper
     assert f"-I {ios_sdk / 'usr/lib/swift'}" not in ios_wrapper
     assert str(inst / "usr/bin/swiftc") in ios_wrapper
+
+    ios_toolset = json.loads(
+        (work_dir / "swift-sdks/ios-cross.artifactbundle/ios-cross-sdk/toolset-ios-arm64.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    mac_toolset = json.loads(
+        (work_dir / "swift-sdks/macos-cross.artifactbundle/macos-cross-sdk/toolset-arm64.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert "-resource-dir" in ios_toolset["swiftCompiler"]["extraCLIOptions"]
+    assert str(res_dir) in ios_toolset["swiftCompiler"]["extraCLIOptions"]
+    assert "-resource-dir" in mac_toolset["swiftCompiler"]["extraCLIOptions"]
+    assert str(res_dir) in mac_toolset["swiftCompiler"]["extraCLIOptions"]
     tools_entries = sorted(p.name for p in (work_dir / "swift-darwin-tools").iterdir())
     assert tools_entries == ["ld", "ld64.lld"]
     for tname in tools_entries:
@@ -350,12 +380,22 @@ def test_prune_duplicate_usr_swiftmodules_and_drvfs_guard(
         (sdk / f"System/Library/Frameworks/{name}.framework/Modules/{name}.swiftmodule").mkdir(parents=True)
         (sdk / f"usr/lib/swift/{name}.swiftmodule").mkdir(parents=True)
     (sdk / "usr/lib/swift/Swift.swiftmodule").mkdir(parents=True)
+    (sdk / "System/Library/Frameworks/CoreGraphics.framework/Modules/CoreGraphics.swiftmodule").mkdir(parents=True)
+    (sdk / "System/Library/PrivateFrameworks/CoreGraphics.framework/Versions/A/Modules/CoreGraphics.swiftmodule").mkdir(parents=True)
+    (sdk / "System/Library/Frameworks/ImageIO.framework/Versions/A/Modules/ImageIO.swiftmodule").mkdir(parents=True)
+    (sdk / "System/Library/PrivateFrameworks/GraphicsAppSupport.framework/Versions/A/Frameworks/ImageIO.framework/Versions/A/Modules/ImageIO.swiftmodule").mkdir(parents=True)
+    (sdk / "System/Library/PrivateFrameworks/PrivateOnly.framework/Modules/PrivateOnly.swiftmodule").mkdir(parents=True)
 
     pruned = synth._prune_duplicate_usr_swiftmodules(sdk)
-    assert pruned == ["Contacts", "DataDetection", "NearbyInteraction", "Vision"]
-    for name in pruned:
+    assert pruned == ["Contacts", "CoreGraphics", "DataDetection", "ImageIO", "NearbyInteraction", "Vision"]
+    for name in ("Contacts", "DataDetection", "NearbyInteraction", "Vision"):
         assert not (sdk / f"usr/lib/swift/{name}.swiftmodule").exists()
         assert (sdk / f"System/Library/Frameworks/{name}.framework/Modules/{name}.swiftmodule").is_dir()
+    assert not (sdk / "System/Library/PrivateFrameworks/CoreGraphics.framework/Versions/A/Modules/CoreGraphics.swiftmodule").exists()
+    assert (sdk / "System/Library/Frameworks/CoreGraphics.framework/Modules/CoreGraphics.swiftmodule").is_dir()
+    assert not (sdk / "System/Library/PrivateFrameworks/GraphicsAppSupport.framework/Versions/A/Frameworks/ImageIO.framework/Versions/A/Modules/ImageIO.swiftmodule").exists()
+    assert (sdk / "System/Library/Frameworks/ImageIO.framework/Versions/A/Modules/ImageIO.swiftmodule").is_dir()
+    assert (sdk / "System/Library/PrivateFrameworks/PrivateOnly.framework/Modules/PrivateOnly.swiftmodule").is_dir()
     assert (sdk / "usr/lib/swift/Swift.swiftmodule").is_dir()
 
     # DrvFS /mnt/* path guard + stale .lock* cleanup
