@@ -1223,6 +1223,60 @@ jobs:
           ios-deployment-target: "17.0"
           install-swift: "true"
 
+      - name: Diagnose Foundation/SwiftUI swiftinterface resolution
+        run: |
+          set -u
+          python3 - <<'PY'
+          import collections, os
+          from pathlib import Path
+          sdk = Path(os.environ["IPHONEOS_SDKROOT"])
+          by_name = collections.defaultdict(list)
+          for p in sorted(sdk.rglob("*.swiftmodule")):
+              if p.is_dir():
+                  by_name[p.stem].append(str(p.relative_to(sdk)))
+          dups = {k: v for k, v in by_name.items() if len(v) > 1}
+          print(f"DUPLICATE_SWIFTMODULES ({len(dups)}):", dups)
+          for mod in ("Foundation", "FoundationEssentials", "DeveloperToolsSupport", "CoreGraphics", "SwiftUI", "UIKit"):
+              print(f"=== {mod} locations:", by_name.get(mod, []))
+              for rel in by_name.get(mod, []):
+                  iface = sdk / rel / "arm64-apple-ios.swiftinterface"
+                  if iface.is_file():
+                      lines = iface.read_text(encoding="utf-8", errors="replace").splitlines()
+                      print(f"--- {rel} ({len(lines)} lines) ---")
+                      for ln in lines[:25]:
+                          print("  ", ln)
+          PY
+          echo "=== Test import Foundation with live swift-frontend ==="
+          rm -rf /tmp/diag-mc && mkdir -p /tmp/diag-mc
+          printf 'import Foundation\nlet x = NSString(string: "hi")\n' > /tmp/diag_f.swift
+          (
+            ios-arm64-swiftc -v -module-cache-path /tmp/diag-mc -Xfrontend -Rmodule-interface-rebuild -c /tmp/diag_f.swift -o /tmp/diag_f.o
+          ) &
+          PID=$!
+          for i in $(seq 1 35); do
+            if ! kill -0 "$PID" 2>/dev/null; then
+              wait "$PID"
+              echo "FOUNDATION_EXIT=$?"
+              break
+            fi
+            if [ "$i" -eq 15 ] || [ "$i" -eq 30 ]; then
+              echo "=== t=${i}s ps ==="
+              ps -eo pid,ppid,pcpu,pmem,stat,wchan:24,comm | grep -E "PID|swift" || true
+              echo "=== t=${i}s cache ==="
+              ls -la --time-style=full-iso /tmp/diag-mc || true
+              for lf in /tmp/diag-mc/*.lock; do
+                [ -f "$lf" ] && echo "LOCK $lf: $(cat "$lf" | tr '\n' ' ')"
+              done
+            fi
+            sleep 1
+          done
+          if kill -0 "$PID" 2>/dev/null; then
+            echo "FOUNDATION_TIMED_OUT_35S"
+            kill -9 "$PID" 2>/dev/null || true
+            pkill -9 swift-frontend 2>/dev/null || true
+          fi
+          exit 1
+
       - name: Direct build pure SwiftUI .xcodeproj -> iOS .ipa + .tipa
         id: ios_xc
         uses: ./actions/build-xcodeproj
