@@ -82,10 +82,15 @@ _SWIFT_NONESCAPABLE_RE = re.compile(
     r"(-enable-experimental-feature\s+)NonEscapableTypes\b"
 )
 _SWIFT_STANDALONE_O_RE = re.compile(r"(^|\s)-O(?=\s|$)")
-_SWIFTUI_WRAPPER_MACRO_RE = re.compile(
-    r'\bpublic\s+macro\s+(?:State|Binding|Environment|StateObject|ObservedObject|'
-    r'EnvironmentObject|FocusState|AppStorage|SceneStorage|Namespace|ScaledMetric|'
-    r'GestureState)\s*\([^)]*\)\s*=\s*#externalMacro\(\s*module:\s*"SwiftUIMacros"'
+_SWIFTUI_WRAPPER_MACRO_DECL_RE = re.compile(
+    r"\bmacro\s+`?(?:State|Binding|Environment|StateObject|ObservedObject|"
+    r"EnvironmentObject|FocusState|AppStorage|SceneStorage|Namespace|ScaledMetric|"
+    r"GestureState|Bindable|FocusedValue|FocusedBinding|FocusedObject|"
+    r"AccessibilityFocusState|FetchRequest|SectionedFetchRequest|PhysicalMetric)`?\b"
+)
+_TOP_LEVEL_DECL_START_RE = re.compile(
+    r"^\s*(?:public|internal|private|fileprivate|open|package)\s+"
+    r"(?:struct|class|enum|protocol|func|var|let|typealias|extension|actor|macro)\b"
 )
 _AVAIL_ATTR_RE = re.compile(r'@available\(((?:[^()"]+|"(?:\\.|[^"\\])*")*)\)')
 _AVAIL_KEYWORD_RE = re.compile(
@@ -717,6 +722,99 @@ def _is_pure_attr_line(line: str) -> bool:
     return bool(attr_prefix.strip()) and (not rest_s or rest_s.startswith("//"))
 
 
+def _paren_delta_outside_strings(line: str) -> int:
+    delta = 0
+    i = 0
+    n = len(line)
+    in_str = False
+    while i < n:
+        ch = line[i]
+        if in_str:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and line[i + 1] == "/":
+            break
+        if ch == '"':
+            in_str = True
+        elif ch == "(":
+            delta += 1
+        elif ch == ")":
+            delta -= 1
+        i += 1
+    return delta
+
+
+def _pop_preceding_attrs(out_lines: list[str]) -> None:
+    while out_lines:
+        last = out_lines[-1]
+        if _is_pure_attr_line(last):
+            out_lines.pop()
+            continue
+        if last.rstrip().endswith(")"):
+            depth = 0
+            idx = len(out_lines) - 1
+            matched = False
+            while idx >= 0:
+                cur = out_lines[idx]
+                depth += _paren_delta_outside_strings(cur)
+                if cur.lstrip().startswith("@") and depth == 0:
+                    matched = True
+                    break
+                if depth >= 0:
+                    break
+                idx -= 1
+            if matched:
+                del out_lines[idx:]
+                continue
+        break
+
+
+def _strip_swiftui_wrapper_macros(lines: list[str]) -> list[str]:
+    out_lines: list[str] = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        line = lines[i]
+        if line.lstrip().startswith("//") or not _SWIFTUI_WRAPPER_MACRO_DECL_RE.search(line):
+            out_lines.append(line)
+            i += 1
+            continue
+        max_j = min(n - 1, i + 11)
+        j = i
+        seen_eq = False
+        paren_depth = 0
+        while j <= max_j:
+            cur = lines[j]
+            if j > i:
+                s = cur.lstrip()
+                if s.startswith(("}", "#endif", "#else")) or _TOP_LEVEL_DECL_START_RE.match(cur):
+                    j -= 1
+                    break
+            if not seen_eq and "=" in _strip_quoted_strings(cur):
+                seen_eq = True
+                eq_idx = cur.find("=")
+                paren_depth += _paren_delta_outside_strings(cur[eq_idx + 1 :])
+            elif seen_eq:
+                paren_depth += _paren_delta_outside_strings(cur)
+            if seen_eq and paren_depth <= 0:
+                break
+            j += 1
+        end_idx = min(j, n - 1)
+        joined = "\n".join(lines[i : end_idx + 1])
+        if "SwiftUIMacros" in joined or "externalMacro" in joined:
+            _pop_preceding_attrs(out_lines)
+            i = end_idx + 1
+            continue
+        out_lines.append(line)
+        i += 1
+    return out_lines
+
+
 def _scan_braces_outside_strings(line: str) -> list[str]:
     braces: list[str] = []
     i = 0
@@ -896,19 +994,13 @@ def rewrite_swiftinterface_for_ios(
                 skip_nscontrol_ext = False
             continue
         if re.match(r"^\s*extension\s+NSControl\.ControlSize\b", line):
-            while out_lines and _is_pure_attr_line(out_lines[-1]):
-                out_lines.pop()
+            _pop_preceding_attrs(out_lines)
             nscontrol_brace_depth = line.count("{") - line.count("}")
             if nscontrol_brace_depth > 0:
                 skip_nscontrol_ext = True
             continue
         if "NSControl.ControlSize" in line and re.match(r"^\s*public\s+init\s*\(", line):
-            while out_lines and _is_pure_attr_line(out_lines[-1]):
-                out_lines.pop()
-            continue
-        if _SWIFTUI_WRAPPER_MACRO_RE.search(line):
-            while out_lines and _is_pure_attr_line(out_lines[-1]):
-                out_lines.pop()
+            _pop_preceding_attrs(out_lines)
             continue
         m = _SWIFT_FLAGS_LINE_RE.match(line)
         if m:
@@ -923,6 +1015,7 @@ def rewrite_swiftinterface_for_ios(
             out_lines.append(f"{prefix}{flags}")
         else:
             out_lines.append(line)
+    out_lines = _strip_swiftui_wrapper_macros(out_lines)
     out_lines = _normalize_ios_availability(out_lines)
     trailing_nl = "\n" if content.endswith("\n") else ""
     return "\n".join(out_lines) + trailing_nl
@@ -943,10 +1036,6 @@ def rewrite_swiftinterface_for_macos(
         return f"{prefix}{out_arch}-apple-macos{eff_ver}"
 
     for line in content.splitlines():
-        if _SWIFTUI_WRAPPER_MACRO_RE.search(line):
-            while out_lines and _is_pure_attr_line(out_lines[-1]):
-                out_lines.pop()
-            continue
         m = _SWIFT_FLAGS_LINE_RE.match(line)
         if m:
             prefix, flags = m.group(1), m.group(2)
@@ -957,6 +1046,7 @@ def rewrite_swiftinterface_for_macos(
             out_lines.append(f"{prefix}{flags}")
         else:
             out_lines.append(line)
+    out_lines = _strip_swiftui_wrapper_macros(out_lines)
     trailing_nl = "\n" if content.endswith("\n") else ""
     return "\n".join(out_lines) + trailing_nl
 
@@ -1109,14 +1199,7 @@ def synthesize_ios_swiftinterfaces(
                         lname = leftover.name
                         if lname in keep_names:
                             continue
-                        if lname.endswith(
-                            (
-                                "-macabi.swiftinterface",
-                                "-macabi.private.swiftinterface",
-                                "-macos.swiftinterface",
-                                "-macos.private.swiftinterface",
-                            )
-                        ) or lname.startswith("arm64e.x1-"):
+                        if lname.endswith(".swiftinterface") or lname.startswith("arm64e.x1-"):
                             _remove_path(leftover)
                 elif not cand_dir.is_symlink():
                     next_dirs.append(dname)
@@ -1135,7 +1218,7 @@ def sanitize_macos_sdk_for_swift(
     if not sdk_root.is_dir():
         return 0
     marker = sdk_root / _MACOS_SWIFT_SANITIZE_MARKER
-    expected = f"schema=4\nmin_macos={min_macos_version}\n"
+    expected = f"schema=5\nmin_macos={min_macos_version}\n"
     if not force and marker.is_file():
         try:
             if marker.read_text(encoding="utf-8") == expected:
@@ -1379,7 +1462,7 @@ def synthesize_ios_sdk(
     ios_ver = _derive_ios_version(macos_ver)
     marker = sdk_dir / _SYNTH_MARKER
     expected_marker = (
-        f"schema=17\nplatform={plat}\nsource={macos_ver}\nios={ios_ver}\ndeploy={ios_deployment_target}\n"
+        f"schema=18\nplatform={plat}\nsource={macos_ver}\nios={ios_ver}\ndeploy={ios_deployment_target}\n"
     )
 
     if not force and marker.is_file() and (sdk_dir / "SDKSettings.json").is_file():

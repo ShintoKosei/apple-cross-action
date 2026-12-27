@@ -168,6 +168,17 @@ def test_rewrite_swiftinterface_macabi_and_macos_targets() -> None:
         "@attached(accessor, names: named(init), named(get), named(set))\n"
         '@attached(peer, names: prefixed(`_`))\n'
         'public macro State() = #externalMacro(module: "SwiftUIMacros", type: "StateMacro")\n'
+        "@attached(\n"
+        "  accessor,\n"
+        "  names: named(get)\n"
+        ")\n"
+        "public macro Binding() = #externalMacro(\n"
+        '  module: "SwiftUIMacros",\n'
+        '  type: "BindingMacro"\n'
+        ")\n"
+        "public macro Environment<T>()\n"
+        '  = Swift.#externalMacro(module: "SwiftUIMacros", type: "EnvironmentMacro")\n'
+        "public struct MacroSurvivor {}\n"
     )
     out_macro_ios = synth.rewrite_swiftinterface_for_ios(
         macro_iface, out_arch="arm64", ios_version="27.3", simulator=False
@@ -176,7 +187,11 @@ def test_rewrite_swiftinterface_macabi_and_macos_targets() -> None:
     for out_m in (out_macro_ios, out_macro_mac):
         assert "SwiftUIMacros" not in out_m
         assert "@attached(" not in out_m
+        assert "names: named(get)" not in out_m
+        assert "macro Binding" not in out_m
+        assert "macro Environment" not in out_m
         assert "@propertyWrapper public struct State<Value> {}" in out_m
+        assert "public struct MacroSurvivor {}" in out_m
 
     # macabi NSControl.ControlSize declarations (and preceding @available lines) must be dropped for pure iOS
     swiftui_nscontrol = (
@@ -218,6 +233,10 @@ def test_synthesize_ios_swiftinterfaces_and_shims_schema4(tmp_path: Path) -> Non
         "// swift-module-flags: -target arm64e-apple-ios18.2-macabi -O\nimport Foundation\n",
         encoding="utf-8",
     )
+    (su_mod / "arm64-apple-ios.private.swiftinterface").write_text(
+        "// swift-module-flags: -target arm64-apple-ios18.2 -O\nimport Foundation\n",
+        encoding="utf-8",
+    )
 
     # macOS-only AppKit must NOT get synthesized into iOS
     ak_mod = mac_sdk / "System/Library/Frameworks/AppKit.framework/Modules/AppKit.swiftmodule"
@@ -254,6 +273,7 @@ def test_synthesize_ios_swiftinterfaces_and_shims_schema4(tmp_path: Path) -> Non
     assert su_arm64.is_file()
     assert "-target arm64-apple-ios18.2" in su_arm64.read_text(encoding="utf-8")
     assert not (su_mod_out / "arm64e-apple-ios-macabi.swiftinterface").exists()
+    assert not (su_mod_out / "arm64-apple-ios.private.swiftinterface").exists()
     assert not (ios_sdk / "System/Library/Frameworks/AppKit.framework/Modules/AppKit.swiftmodule/arm64-apple-ios.swiftinterface").exists()
     assert (ios_sdk / "usr/lib/swift/Swift.swiftmodule/arm64-apple-ios.swiftinterface").is_file()
     assert not (ios_sdk / "usr/lib/swift/Swift.swiftmodule/arm64e-apple-macos.swiftinterface").exists()
@@ -261,7 +281,7 @@ def test_synthesize_ios_swiftinterfaces_and_shims_schema4(tmp_path: Path) -> Non
     ca_iface = (ios_sdk / "usr/lib/swift/CoreAudio.swiftmodule/arm64-apple-ios.swiftinterface").read_text(encoding="utf-8")
     assert "-target arm64-apple-ios18.2" in ca_iface
     assert "ios9.0" not in ca_iface
-    assert "schema=17" in (ios_sdk / synth._SYNTH_MARKER).read_text(encoding="utf-8")
+    assert "schema=18" in (ios_sdk / synth._SYNTH_MARKER).read_text(encoding="utf-8")
 
 
 def test_sanitize_macos_sdk_for_swift(tmp_path: Path) -> None:
@@ -310,7 +330,7 @@ def test_sanitize_macos_sdk_for_swift(tmp_path: Path) -> None:
     assert (ios_sup / "arm64e-apple-ios-macabi.swiftinterface").read_text(encoding="utf-8") == sup_orig
     assert not (mac_sdk / "usr/lib/swift/DataDetection.swiftmodule").exists()
     assert not (mac_sdk / "System/Library/PrivateFrameworks/CoreGraphics.framework/Modules/CoreGraphics.swiftmodule").exists()
-    assert "schema=4" in (mac_sdk / synth._MACOS_SWIFT_SANITIZE_MARKER).read_text(encoding="utf-8")
+    assert "schema=5" in (mac_sdk / synth._MACOS_SWIFT_SANITIZE_MARKER).read_text(encoding="utf-8")
     # Second call is idempotent no-op
     assert synth.sanitize_macos_sdk_for_swift(mac_sdk, min_macos_version="13.0") == 0
 

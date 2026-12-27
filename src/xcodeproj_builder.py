@@ -980,8 +980,62 @@ def _compile_mixed_and_swift(
                 header_notes.append(f"\n--- {iface_path} (first 8 lines) ---\n{head}")
             except OSError:
                 continue
+        full_out = "".join(output_lines)
+        if "SwiftUIMacros" in full_out:
+            sdk_root_env = os.environ.get("IPHONEOS_SDKROOT" if is_ios else "SDKROOT", "")
+            diag_lines: list[str] = []
+            if sdk_root_env and Path(sdk_root_env).is_dir():
+                sdk_root = Path(sdk_root_env)
+                hits: list[str] = []
+                search_roots = (
+                    sdk_root / "System/Library/Frameworks",
+                    sdk_root / "System/Library/PrivateFrameworks",
+                    sdk_root / "System/Library/SubFrameworks",
+                    sdk_root / "usr/lib/swift",
+                )
+                for sroot in search_roots:
+                    if not sroot.is_dir():
+                        continue
+                    for mod_dir in sorted(sroot.rglob("SwiftUI*.swiftmodule")):
+                        if not mod_dir.is_dir():
+                            continue
+                        entries = sorted(p.name for p in mod_dir.iterdir())
+                        diag_lines.append(f"{mod_dir}: {entries}")
+                        for iface in sorted(mod_dir.glob("*.swiftinterface")):
+                            if len(hits) >= 15:
+                                break
+                            try:
+                                ilines = iface.read_text(encoding="utf-8", errors="replace").splitlines()
+                            except OSError:
+                                continue
+                            for idx, il in enumerate(ilines):
+                                if "SwiftUIMacros" in il or "macro State" in il:
+                                    lo = max(0, idx - 1)
+                                    hi = min(len(ilines), idx + 2)
+                                    ctx = " / ".join(f"{k + 1}:{ilines[k]}" for k in range(lo, hi))
+                                    hits.append(f"{iface}:{idx + 1}: {ctx}")
+                                    if len(hits) >= 15:
+                                        break
+                if not hits:
+                    for iface in sorted(sdk_root.rglob("*.swiftinterface")):
+                        if len(hits) >= 10:
+                            break
+                        try:
+                            ilines = iface.read_text(encoding="utf-8", errors="replace").splitlines()
+                        except OSError:
+                            continue
+                        for idx, il in enumerate(ilines):
+                            if "StateMacro" in il:
+                                hits.append(f"{iface}:{idx + 1}: {il}")
+                                if len(hits) >= 10:
+                                    break
+                diag_lines.extend(hits)
+            if diag_lines:
+                diag_text = "\n".join(diag_lines)
+                log_error(f"SwiftUIMacros SDK diagnostic:\n{diag_text}")
+                header_notes.append(f"\n--- SwiftUIMacros SDK diagnostic ---\n{diag_text}")
         raise XcodeprojBuildError(
-            f"Swift compilation failed for {module_name} ({platform}):\n{''.join(output_lines)}{''.join(header_notes)}"
+            f"Swift compilation failed for {module_name} ({platform}):\n{full_out}{''.join(header_notes)}"
         )
     if not emit_static_lib and output_bin.is_file():
         ensure_executable([output_bin])
