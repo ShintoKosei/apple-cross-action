@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import plistlib
 import struct
 import sys
@@ -63,6 +64,11 @@ def test_rewrite_swiftinterface_macabi_and_macos_targets() -> None:
     ):
         assert unsupported not in out_ios
     assert "-enable-experimental-feature NonescapableTypes" in out_ios
+    assert "-Onone" in out_ios
+
+    stdlib_iface = "// swift-module-flags: -target arm64-apple-ios27.3 -parse-stdlib -O\n"
+    out_stdlib = synth.rewrite_swiftinterface_for_ios(stdlib_iface, out_arch="arm64", ios_version="27.3", simulator=False)
+    assert "-O" in out_stdlib and "-Onone" not in out_stdlib
 
     out_sim = synth.rewrite_swiftinterface_for_ios(macabi_iface, out_arch="arm64", ios_version="18.2", simulator=True)
     assert "-target arm64-apple-ios18.0-simulator" in out_sim
@@ -152,7 +158,7 @@ def test_synthesize_ios_swiftinterfaces_and_shims_schema4(tmp_path: Path) -> Non
     ca_iface = (ios_sdk / "usr/lib/swift/CoreAudio.swiftmodule/arm64-apple-ios.swiftinterface").read_text(encoding="utf-8")
     assert "-target arm64-apple-ios18.2" in ca_iface
     assert "ios9.0" not in ca_iface
-    assert "schema=10" in (ios_sdk / synth._SYNTH_MARKER).read_text(encoding="utf-8")
+    assert "schema=11" in (ios_sdk / synth._SYNTH_MARKER).read_text(encoding="utf-8")
 
 
 def test_sanitize_macos_sdk_for_swift(tmp_path: Path) -> None:
@@ -192,14 +198,16 @@ def test_sanitize_macos_sdk_for_swift(tmp_path: Path) -> None:
     assert "-target-variant" not in arm64_text
     assert "-enable-experimental-feature AllowUnsafeAttribute" in arm64_text
     assert "-enable-experimental-feature NonescapableTypes" in arm64_text
+    assert "-Onone" in arm64_text
     x64_text = (sw_mod / "x86_64-apple-macos.swiftinterface").read_text(encoding="utf-8")
     assert "-target x86_64-apple-macos13.0" in x64_text
     assert "VariadicGenerics" not in x64_text
+    assert "-Onone" in x64_text
     assert not (sw_mod / "arm64e.x1-apple-macos.swiftinterface").exists()
     assert (ios_sup / "arm64e-apple-ios-macabi.swiftinterface").read_text(encoding="utf-8") == sup_orig
     assert not (mac_sdk / "usr/lib/swift/DataDetection.swiftmodule").exists()
     assert not (mac_sdk / "System/Library/PrivateFrameworks/CoreGraphics.framework/Modules/CoreGraphics.swiftmodule").exists()
-    assert "schema=2" in (mac_sdk / synth._MACOS_SWIFT_SANITIZE_MARKER).read_text(encoding="utf-8")
+    assert "schema=3" in (mac_sdk / synth._MACOS_SWIFT_SANITIZE_MARKER).read_text(encoding="utf-8")
     # Second call is idempotent no-op
     assert synth.sanitize_macos_sdk_for_swift(mac_sdk, min_macos_version="13.0") == 0
 
@@ -461,14 +469,44 @@ def test_compile_mixed_and_swift_uses_wmo_and_cached_modcache(
     )
     cmd = captured["cmd"]
     assert "-whole-module-optimization" in cmd
+    assert "-explicit-module-build" in cmd
     assert "-Xfrontend" in cmd
     assert "-Rmodule-interface-rebuild" in cmd
     assert "-diagnostic-style=llvm" in cmd
-    assert "-disable-interface-lock" in cmd
+    assert "-disable-interface-lock" not in cmd
     j_idx = cmd.index("-j")
-    assert cmd[j_idx + 1] == "1"
+    assert cmd[j_idx + 1] == str(min(os.cpu_count() or 4, 4))
     mc_idx = cmd.index("-module-cache-path")
     assert cmd[mc_idx + 1] == str(mod_cache_root / "ios")
+
+    # Verify TimeoutExpired emits log_error summary
+    logged_errors: list[str] = []
+    monkeypatch.setattr(xcb, "log_error", lambda msg: logged_errors.append(msg))
+
+    class TimeoutProc:
+        def __init__(self, _cmd: list[str], **_kwargs: object) -> None:
+            self.stdout = io.StringIO("rebuilding module SwiftUI\n")
+
+        def wait(self, timeout: int | None = None) -> int:
+            raise xcb.subprocess.TimeoutExpired(_cmd := ["swiftc"], timeout or 1)
+
+        def kill(self) -> None:
+            return None
+
+    monkeypatch.setattr(xcb.subprocess, "Popen", TimeoutProc)
+    with pytest.raises(xcb.XcodeprojBuildError, match="timed out"):
+        xcb._compile_mixed_and_swift(
+            sources=[src],
+            frameworks=[],
+            module_name="App",
+            output_bin=out_bin,
+            platform="ios",
+            deployment_target="17.0",
+            settings={},
+            project_root=tmp_path,
+            work_dir=tmp_path / "work",
+        )
+    assert logged_errors and "timed out" in logged_errors[0]
 
 
 def test_prune_duplicate_usr_swiftmodules_and_drvfs_guard(

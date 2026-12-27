@@ -81,12 +81,15 @@ _SWIFT_UNSUPPORTED_EXP_FEATURE_RE = re.compile(
 _SWIFT_NONESCAPABLE_RE = re.compile(
     r"(-enable-experimental-feature\s+)NonEscapableTypes\b"
 )
+_SWIFT_STANDALONE_O_RE = re.compile(r"(^|\s)-O(?=\s|$)")
 _MACOS_SWIFT_SANITIZE_MARKER = ".apple-cross-macos-swift-v1"
 
 
 def _sanitize_swift_module_flags(flags: str) -> str:
     flags = _SWIFT_UNSUPPORTED_EXP_FEATURE_RE.sub("", flags)
     flags = _SWIFT_NONESCAPABLE_RE.sub(r"\1NonescapableTypes", flags)
+    if "-parse-stdlib" not in flags:
+        flags = _SWIFT_STANDALONE_O_RE.sub(r"\1-Onone", flags)
     return flags
 
 _CLEAN_EAGL_H = """\
@@ -876,7 +879,7 @@ def sanitize_macos_sdk_for_swift(
     if not sdk_root.is_dir():
         return 0
     marker = sdk_root / _MACOS_SWIFT_SANITIZE_MARKER
-    expected = f"schema=2\nmin_macos={min_macos_version}\n"
+    expected = f"schema=3\nmin_macos={min_macos_version}\n"
     if not force and marker.is_file():
         try:
             if marker.read_text(encoding="utf-8") == expected:
@@ -1120,7 +1123,7 @@ def synthesize_ios_sdk(
     ios_ver = _derive_ios_version(macos_ver)
     marker = sdk_dir / _SYNTH_MARKER
     expected_marker = (
-        f"schema=10\nplatform={plat}\nsource={macos_ver}\nios={ios_ver}\ndeploy={ios_deployment_target}\n"
+        f"schema=11\nplatform={plat}\nsource={macos_ver}\nios={ios_ver}\ndeploy={ios_deployment_target}\n"
     )
 
     if not force and marker.is_file() and (sdk_dir / "SDKSettings.json").is_file():
