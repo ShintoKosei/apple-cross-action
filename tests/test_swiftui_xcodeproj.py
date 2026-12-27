@@ -119,6 +119,30 @@ def test_rewrite_swiftinterface_macabi_and_macos_targets() -> None:
     )
     assert "@available(macOS 15.0, *)\nopen class AudioHardwareObject" in out_macabi_avail
 
+    # macabi NSControl.ControlSize declarations (and preceding @available lines) must be dropped for pure iOS
+    swiftui_nscontrol = (
+        "// swift-module-flags: -target arm64e-apple-ios27.3-macabi -O\n"
+        "extension ControlSize {\n"
+        "  @available(macOS 26.0, *)\n"
+        "  @available(visionOS, unavailable)\n"
+        "  @available(watchOS, unavailable)\n"
+        "  public init(_ nsControlSize: NSControl.ControlSize)\n"
+        "}\n"
+        "@available(macOS 26.0, *)\n"
+        "@available(visionOS, unavailable)\n"
+        "@available(watchOS, unavailable)\n"
+        "extension NSControl.ControlSize {\n"
+        "  public init?(_ controlSize: SwiftUICore.ControlSize)\n"
+        "}\n"
+        "public struct KeepMe {}\n"
+    )
+    out_sui = synth.rewrite_swiftinterface_for_ios(
+        swiftui_nscontrol, out_arch="arm64", ios_version="27.3", simulator=False
+    )
+    assert "NSControl" not in out_sui
+    assert "@available" not in out_sui
+    assert "public struct KeepMe {}" in out_sui
+
 
 def test_synthesize_ios_swiftinterfaces_and_shims_schema4(tmp_path: Path) -> None:
     mac_sdk = tmp_path / "MacOSX15.2.sdk"
@@ -178,7 +202,7 @@ def test_synthesize_ios_swiftinterfaces_and_shims_schema4(tmp_path: Path) -> Non
     ca_iface = (ios_sdk / "usr/lib/swift/CoreAudio.swiftmodule/arm64-apple-ios.swiftinterface").read_text(encoding="utf-8")
     assert "-target arm64-apple-ios18.2" in ca_iface
     assert "ios9.0" not in ca_iface
-    assert "schema=15" in (ios_sdk / synth._SYNTH_MARKER).read_text(encoding="utf-8")
+    assert "schema=16" in (ios_sdk / synth._SYNTH_MARKER).read_text(encoding="utf-8")
 
 
 def test_sanitize_macos_sdk_for_swift(tmp_path: Path) -> None:

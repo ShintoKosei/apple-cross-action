@@ -657,7 +657,25 @@ def rewrite_swiftinterface_for_ios(
             eff_ver = ver
         return f"{prefix}{out_arch}-apple-ios{eff_ver}{env_suffix}"
 
+    skip_nscontrol_ext = False
+    nscontrol_brace_depth = 0
     for line in content.splitlines():
+        if skip_nscontrol_ext:
+            nscontrol_brace_depth += line.count("{") - line.count("}")
+            if nscontrol_brace_depth <= 0:
+                skip_nscontrol_ext = False
+            continue
+        if re.match(r"^\s*extension\s+NSControl\.ControlSize\b", line):
+            while out_lines and out_lines[-1].lstrip().startswith("@"):
+                out_lines.pop()
+            nscontrol_brace_depth = line.count("{") - line.count("}")
+            if nscontrol_brace_depth > 0:
+                skip_nscontrol_ext = True
+            continue
+        if "NSControl.ControlSize" in line and re.match(r"^\s*public\s+init\s*\(", line):
+            while out_lines and out_lines[-1].lstrip().startswith("@"):
+                out_lines.pop()
+            continue
         m = _SWIFT_FLAGS_LINE_RE.match(line)
         if m:
             prefix, flags = m.group(1), m.group(2)
@@ -1131,7 +1149,7 @@ def synthesize_ios_sdk(
     ios_ver = _derive_ios_version(macos_ver)
     marker = sdk_dir / _SYNTH_MARKER
     expected_marker = (
-        f"schema=15\nplatform={plat}\nsource={macos_ver}\nios={ios_ver}\ndeploy={ios_deployment_target}\n"
+        f"schema=16\nplatform={plat}\nsource={macos_ver}\nios={ios_ver}\ndeploy={ios_deployment_target}\n"
     )
 
     if not force and marker.is_file() and (sdk_dir / "SDKSettings.json").is_file():
