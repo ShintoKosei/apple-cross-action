@@ -913,6 +913,10 @@ def generate_swift_sdk_bundle(
                     f"-B{darwin_tools_dir}",
                     "-Xclang-linker",
                     f"--ld-path={darwin_tools_dir / 'ld64.lld'}",
+                    "-Xclang-linker",
+                    "-isysroot",
+                    "-Xclang-linker",
+                    str(sdk_path),
                 ]
             )
         if resource_dir is not None and resource_dir.is_dir():
@@ -1006,6 +1010,10 @@ def generate_swift_sdk_bundle(
                         f"-B{darwin_tools_dir}",
                         "-Xclang-linker",
                         f"--ld-path={darwin_tools_dir / 'ld64.lld'}",
+                        "-Xclang-linker",
+                        "-isysroot",
+                        "-Xclang-linker",
+                        str(target_sdk),
                     ]
                 )
             if resource_dir is not None and resource_dir.is_dir():
@@ -1220,7 +1228,12 @@ def install_swift_toolchain(
                 check=False,
                 capture_output=True,
             )
-            if res.returncode != 0 and "already installed" not in (res.stderr + res.stdout):
+            combined = res.stderr + res.stdout
+            if (
+                res.returncode != 0
+                and "already installed" not in combined
+                and "already included in an installed bundle" not in combined
+            ):
                 log_warn(f"`swift sdk install` exited {res.returncode}: {res.stderr.strip()}")
 
     append_github_env("SWIFT_SDK_BUNDLE", bundle_info["bundle_path"])

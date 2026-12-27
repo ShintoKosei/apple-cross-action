@@ -168,6 +168,9 @@ def test_rewrite_swiftinterface_macabi_and_macos_targets() -> None:
         "@attached(accessor, names: named(init), named(get), named(set))\n"
         '@attached(peer, names: prefixed(`_`))\n'
         'public macro State() = #externalMacro(module: "SwiftUIMacros", type: "StateMacro")\n'
+        '@attached(accessor, names: named(init), named(get), named(set)) @attached(peer, names: prefixed(`_`), prefixed(__), prefixed(`$`)) public macro State<Value>(wrappedValue: Value) = #externalMacro(\n'
+        '    module: "SwiftUIMacros", type: "StateMacro"\n'
+        ')\n'
         "@attached(\n"
         "  accessor,\n"
         "  names: named(get)\n"
@@ -186,6 +189,7 @@ def test_rewrite_swiftinterface_macabi_and_macos_targets() -> None:
     out_macro_mac = synth.rewrite_swiftinterface_for_macos(macro_iface, out_arch="arm64")
     for out_m in (out_macro_ios, out_macro_mac):
         assert "SwiftUIMacros" not in out_m
+        assert "StateMacro" not in out_m
         assert "@attached(" not in out_m
         assert "names: named(get)" not in out_m
         assert "macro Binding" not in out_m
@@ -451,9 +455,11 @@ def test_install_swift_toolchain_bridges_ios_resources_and_wrappers(
     assert "-resource-dir" in ios_toolset["swiftCompiler"]["extraCLIOptions"]
     assert str(res_dir) in ios_toolset["swiftCompiler"]["extraCLIOptions"]
     assert expected_ld_flag in ios_toolset["swiftCompiler"]["extraCLIOptions"]
+    assert "-isysroot" in ios_toolset["swiftCompiler"]["extraCLIOptions"]
     assert "-resource-dir" in mac_toolset["swiftCompiler"]["extraCLIOptions"]
     assert str(res_dir) in mac_toolset["swiftCompiler"]["extraCLIOptions"]
     assert expected_ld_flag in mac_toolset["swiftCompiler"]["extraCLIOptions"]
+    assert "-isysroot" in mac_toolset["swiftCompiler"]["extraCLIOptions"]
     tools_entries = sorted(p.name for p in (work_dir / "swift-darwin-tools").iterdir())
     assert tools_entries == ["ld", "ld64.lld"]
     for tname in tools_entries:

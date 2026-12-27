@@ -524,6 +524,18 @@ def test_linkage_closure_negative_controls(tmp_path: Path) -> None:
     with pytest.raises(va.VerificationError, match="forbidden LC_RPATH"):
         va.verify_bundle(app_bad_rp, require_signed=True, check_linkage=True)
 
+    # 3b. Darwin standard Swift system rpath (/usr/lib/swift) allowed alongside @executable_path
+    app_swift_rp = _make_linked_bundle(
+        tmp_path / "swift_rp",
+        main_rpaths=["/usr/lib/swift", "@executable_path/../Frameworks"],
+    )
+    va.verify_bundle(app_swift_rp, require_signed=True, check_linkage=True)
+    va.verify_macho_linkage(
+        app_swift_rp / "Contents/MacOS/LinkedApp",
+        bundle_root=app_swift_rp,
+        executable_dir=app_swift_rp / "Contents/MacOS",
+    )
+
     # 4. LC_RPATH escaping top-level bundle root rejected
     app_escape = _make_linked_bundle(
         tmp_path / "escape",

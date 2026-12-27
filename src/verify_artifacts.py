@@ -843,6 +843,8 @@ def verify_macho_linkage(
         slice_rpath_dirs: list[Path] = []
 
         for rpath in slice_info.rpaths:
+            if rpath.rstrip("/") == "/usr/lib/swift":
+                continue
             if not (
                 rpath == "@executable_path"
                 or rpath.startswith("@executable_path/")
