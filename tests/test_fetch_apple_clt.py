@@ -195,8 +195,11 @@ def test_extract_sdk_pkg_raw_and_xz_chunks_with_symlinks(tmp_path: Path) -> None
     assert (dest / "System" / "Library" / "Frameworks" / "Cocoa.framework" / "Headers" / "Cocoa.h").is_file()
 
     symlink_path = dest / "usr" / "lib" / "libSystem.tbd"
-    assert symlink_path.is_symlink()
-    assert os.readlink(symlink_path) == "libSystem.B.tbd"
+    if os.name == "nt":
+        assert symlink_path.is_file() and not symlink_path.is_symlink()
+    else:
+        assert symlink_path.is_symlink()
+        assert os.readlink(symlink_path) == "libSystem.B.tbd"
 
 
 def test_xar_toc_checksum_tampering_rejected(tmp_path: Path) -> None:

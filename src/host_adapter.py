@@ -381,15 +381,26 @@ def can_create_symlinks(
             pass
 
 
+def _remove_lexisting_path(dst: Path) -> None:
+    if not os.path.lexists(dst):
+        return
+    if dst.is_symlink():
+        try:
+            dst.unlink()
+        except (PermissionError, IsADirectoryError, OSError):
+            os.rmdir(dst)
+    elif dst.is_dir():
+        shutil.rmtree(dst)
+    else:
+        dst.unlink()
+
+
 def _copy_materialized_path(src: Path, dst: Path) -> bool:
     """Copy a resolved file or directory into `dst` without creating symlinks."""
     if not src.exists():
         return False
     dst.parent.mkdir(parents=True, exist_ok=True)
-    if dst.is_symlink() or dst.is_file():
-        dst.unlink()
-    elif dst.is_dir():
-        shutil.rmtree(dst)
+    _remove_lexisting_path(dst)
     if src.is_dir():
         shutil.copytree(src, dst, symlinks=False, dirs_exist_ok=True)
     else:
@@ -407,10 +418,7 @@ def safe_symlink_or_copy(
 ) -> str:
     """Create a symlink at `dst -> src`, or materialize a real copy when symlinks are unavailable."""
     dst.parent.mkdir(parents=True, exist_ok=True)
-    if dst.is_symlink() or dst.is_file():
-        dst.unlink()
-    elif dst.is_dir():
-        shutil.rmtree(dst)
+    _remove_lexisting_path(dst)
 
     use_symlinks = (not is_flat_sdk_requested()) if allow_symlinks is None else allow_symlinks
     if use_symlinks:

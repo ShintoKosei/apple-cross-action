@@ -1065,8 +1065,13 @@ def _safe_write_entry(
         return target
 
     target.parent.mkdir(parents=True, exist_ok=True)
-    if target.is_symlink() or target.exists():
-        if target.is_dir() and not target.is_symlink():
+    if os.path.lexists(target):
+        if target.is_symlink():
+            try:
+                target.unlink()
+            except (PermissionError, IsADirectoryError, OSError):
+                os.rmdir(target)
+        elif target.is_dir():
             shutil.rmtree(target)
         else:
             target.unlink()
@@ -1075,7 +1080,9 @@ def _safe_write_entry(
         from src.host_adapter import DeferredSymlinkQueue, is_flat_sdk_requested
 
         link_target = entry.data.decode("utf-8", errors="surrogateescape")
-        if is_flat_sdk_requested() and isinstance(deferred_symlinks, DeferredSymlinkQueue):
+        if (os.name == "nt" or is_flat_sdk_requested()) and isinstance(
+            deferred_symlinks, DeferredSymlinkQueue
+        ):
             deferred_symlinks.add(target, link_target)
             return target
         try:

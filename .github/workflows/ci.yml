@@ -1309,6 +1309,8 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 25
     needs: [unit-tests]
+    env:
+      APPLE_CROSS_FLAT_SDK: "1"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -1356,7 +1358,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/win-apple-cross-cache
-          key: win-sdk-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/fetch_apple_clt.py', 'src/setup_tools.py', 'src/host_adapter.py') }}
+          key: win-sdk-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/fetch_apple_clt.py', 'src/setup_tools.py', 'src/host_adapter.py', 'src/synthesize_ios_sdk.py') }}
 
       - name: Setup flattened zero-symlink macOS + synthesized iOS SDK & Win64 PE32+ shims
         uses: ./actions/setup

@@ -59,6 +59,13 @@ from src.synthesize_ios_sdk import _SYNTH_MARKER, synthesize_ios_sdk
 from src.xcodeproj_builder import _resolve_swift_module_cache
 
 
+@pytest.fixture(autouse=True)
+def _isolate_github_runner_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Prevent unit tests from writing fake paths/env vars into live CI runner files."""
+    for var in ("GITHUB_ENV", "GITHUB_PATH", "GITHUB_OUTPUT", "GITHUB_STEP_SUMMARY"):
+        monkeypatch.delenv(var, raising=False)
+
+
 def test_detect_host_environment_four_hosts(tmp_path: Path) -> None:
     no_interop = tmp_path / "no-wsl-interop"
     no_proc = tmp_path / "no-proc-ver"

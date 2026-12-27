@@ -389,14 +389,14 @@ def _link_or_copy(
     prefer_overwrite: bool = False,
     allow_symlinks: bool | None = None,
 ) -> None:
-    if dst.exists() or dst.is_symlink():
+    if os.path.lexists(dst):
         if not prefer_overwrite:
             return
         _remove_path(dst)
     dst.parent.mkdir(parents=True, exist_ok=True)
     from src.host_adapter import is_flat_sdk_requested
 
-    use_sym = (not is_flat_sdk_requested()) if allow_symlinks is None else allow_symlinks
+    use_sym = (os.name != "nt") and ((not is_flat_sdk_requested()) if allow_symlinks is None else allow_symlinks)
     if use_sym:
         try:
             os.symlink(src, dst)
@@ -446,7 +446,7 @@ def _mirror_tree_for_ios(
             src_sub = cur / dname
             dst_sub = target_dir / dname
             if src_sub.is_symlink():
-                if dst_sub.exists() or dst_sub.is_symlink():
+                if os.path.lexists(dst_sub):
                     if not prefer_overwrite:
                         continue
                     _remove_path(dst_sub)
@@ -463,7 +463,7 @@ def _mirror_tree_for_ios(
                         continue
                 from src.host_adapter import is_flat_sdk_requested
 
-                if not is_flat_sdk_requested():
+                if os.name != "nt" and not is_flat_sdk_requested():
                     try:
                         os.symlink(link_target, dst_sub)
                         continue
@@ -480,7 +480,7 @@ def _mirror_tree_for_ios(
             src_file = cur / fname
             dst_file = target_dir / fname
             if src_file.is_symlink():
-                if dst_file.exists() or dst_file.is_symlink():
+                if os.path.lexists(dst_file):
                     if not prefer_overwrite:
                         continue
                     _remove_path(dst_file)
@@ -503,7 +503,7 @@ def _mirror_tree_for_ios(
                         continue
                 from src.host_adapter import is_flat_sdk_requested
 
-                if not is_flat_sdk_requested():
+                if os.name != "nt" and not is_flat_sdk_requested():
                     try:
                         os.symlink(link_target, dst_file)
                         continue
@@ -601,7 +601,7 @@ def _bridge_cryptex_nested_frameworks(src_sdk: Path, sdk_dir: Path) -> None:
                 if not nested.is_dir():
                     continue
                 dst_fw = priv_dst / nested.name
-                if dst_fw.exists() or dst_fw.is_symlink():
+                if os.path.lexists(dst_fw):
                     continue
                 _mirror_tree_for_ios(nested.resolve(), dst_fw, prefer_overwrite=False)
                 _normalize_private_framework_tbd(dst_fw)
@@ -618,12 +618,12 @@ def _link_subframeworks(sdk_dir: Path) -> None:
         if not entry.name.endswith(".framework"):
             continue
         dst = fw_dir / entry.name
-        if dst.exists() or dst.is_symlink():
+        if os.path.lexists(dst):
             continue
         from src.host_adapter import is_flat_sdk_requested
 
         rel_target = Path("..") / "SubFrameworks" / entry.name
-        if not is_flat_sdk_requested():
+        if os.name != "nt" and not is_flat_sdk_requested():
             try:
                 os.symlink(rel_target, dst)
                 continue
@@ -1509,7 +1509,9 @@ def synthesize_ios_sdk(
     ios_ver = _derive_ios_version(macos_ver)
     from src.host_adapter import can_create_symlinks
 
-    symlinks_ok = can_create_symlinks(sdk_dir.parent if sdk_dir.parent.exists() else None)
+    symlinks_ok = (os.name != "nt") and can_create_symlinks(
+        sdk_dir.parent if sdk_dir.parent.exists() else None
+    )
     flat_suffix = "" if symlinks_ok else "flat=1\n"
     marker = sdk_dir / _SYNTH_MARKER
     expected_marker = (
