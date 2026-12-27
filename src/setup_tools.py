@@ -266,8 +266,9 @@ def install_apt_packages(tool_cache_dir: Path | None = None) -> None:
         env=env,
     )
     if deb_dir is not None:
-        shutil.rmtree(deb_dir / "partial", ignore_errors=True)
-        (deb_dir / "lock").unlink(missing_ok=True)
+        # apt-get runs as _apt/root and may leave root-owned 0700 partial/ or lock files.
+        run_cmd([*prefix, "rm", "-rf", str(deb_dir / "partial"), str(deb_dir / "lock")], env=env, check=False)
+        run_cmd([*prefix, "chmod", "-R", "a+rX", str(deb_dir)], env=env, check=False)
         if any(deb_dir.glob("*.deb")):
             (deb_dir / ".complete").write_text("ok\n", encoding="utf-8", newline="\n")
 
