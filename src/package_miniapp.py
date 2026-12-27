@@ -49,7 +49,6 @@ def render_webview_ios_main_m(*, respect_safe_area: bool = False) -> str:
         else "UIScrollViewContentInsetAdjustmentNever"
     )
     return f"""// Auto-generated Clean-Room iOS WKWebView host (AppleCrossSceneDelegate, iOS 16-27+)
-#import <AudioToolbox/AudioToolbox.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
@@ -728,7 +727,6 @@ def package_miniapp(
                 "-framework", "Foundation",
                 "-framework", "WebKit",
                 "-framework", "CoreGraphics",
-                "-framework", "AudioToolbox",
                 "-o", str(ios_bin),
             ]
         )
