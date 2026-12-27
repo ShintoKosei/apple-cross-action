@@ -466,7 +466,7 @@ def test_stage_sdk_cache_dir_hit_recovers_runtime_without_cdn(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     cache_dir = tmp_path / "sdk-cache"
-    sdk_root = cache_dir / "sdk"
+    sdk_root = cache_dir / "sdk-v2" / "clt-latest-universal"
     macos_sdk = sdk_root / "MacOSX.sdk"
     (macos_sdk / "System" / "Library" / "Frameworks").mkdir(parents=True)
     (macos_sdk / "SDKSettings.json").write_text('{"Version":"27.3"}', encoding="utf-8")

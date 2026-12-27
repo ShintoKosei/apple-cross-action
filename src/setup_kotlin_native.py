@@ -278,12 +278,15 @@ def normalize_targets(raw_targets: str | Sequence[str]) -> list[str]:
 def validate_host_arch(host_arch: str | None = None) -> str:
     """Assert host architecture is x86_64 because JetBrains only publishes linux-x86_64 K/N."""
     arch = get_host_arch() if host_arch is None else host_arch.strip().lower()
+    if arch in ("arm64", "aarch64"):
+        arch = "aarch64"
     if arch != "x86_64":
         raise RuntimeError(
             f"Unsupported host architecture {arch!r} for setup-kotlin-native. "
-            "JetBrains only publishes kotlin-native-prebuilt-linux-x86_64 (no linux-aarch64 "
-            "Kotlin/Native compiler exists). Run Kotlin/Native jobs on an x86_64 Linux runner "
-            "such as ubuntu-24.04."
+            "JetBrains currently publishes only kotlin-native-prebuilt-linux-x86_64 "
+            "(no linux-aarch64 Kotlin/Native compiler exists). "
+            "Run Kotlin/Native / KMP jobs on `runs-on: ubuntu-24.04` "
+            "(non-KMP actions/setup, actions/package, and actions/verify remain first-class on ubuntu-24.04-arm)."
         )
     return arch
 

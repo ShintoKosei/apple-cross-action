@@ -32,8 +32,10 @@ from src.common import (
     is_github_actions,
     log_info,
     log_warn,
+    redact_url,
     register_scrub_path,
     run_cmd,
+    validate_https_url,
     which_linux_tool,
 )
 
@@ -62,6 +64,21 @@ MACHO_MAGICS = frozenset(
         b"\xbe\xba\xfe\xca",
     }
 )
+
+AR_MAGIC = b"!<arch>\n"
+_FAT_MAGIC = 0xCAFEBABE
+_FAT_MAGIC_64 = 0xCAFEBABF
+_MH_MAGIC = 0xFEEDFACE
+_MH_CIGAM = 0xCEFAEDFE
+_MH_MAGIC_64 = 0xFEEDFACF
+_MH_CIGAM_64 = 0xCFFAEDFE
+_CPU_TYPE_X86_64 = 0x01000007
+_CPU_TYPE_ARM64 = 0x0100000C
+_CPUTYPE_TO_ARCH: dict[int, str] = {
+    _CPU_TYPE_ARM64: "arm64",
+    _CPU_TYPE_X86_64: "x86_64",
+}
+_SDK_CACHE_V2_DIRNAME = "sdk-v2"
 
 XAR_CHECKSUM_ALGS: dict[int, str] = {
     0: "none",
@@ -262,13 +279,158 @@ def _version_matches_major(
     return req in candidates
 
 
-def parse_sucatalog(
+def _cputype_to_arch(cputype: int) -> str | None:
+    return _CPUTYPE_TO_ARCH.get(cputype & 0xFFFFFFFF)
+
+
+def _arch_from_macho_header(head: bytes) -> str | None:
+    if len(head) < 8:
+        return None
+    be_magic = struct.unpack_from(">I", head, 0)[0]
+    if be_magic in (_MH_MAGIC, _MH_MAGIC_64):
+        return _cputype_to_arch(struct.unpack_from(">I", head, 4)[0])
+    le_magic = struct.unpack_from("<I", head, 0)[0]
+    if le_magic in (_MH_MAGIC, _MH_MAGIC_64):
+        return _cputype_to_arch(struct.unpack_from("<I", head, 4)[0])
+    return None
+
+
+def _inspect_ar_stream(fh: BinaryIO, start_offset: int, length: int) -> set[str]:
+    """Scan a BSD/GNU `!<arch>\\n` static archive slice and return detected Mach-O arches."""
+    arches: set[str] = set()
+    end_offset = start_offset + length
+    if length < len(AR_MAGIC):
+        return arches
+    fh.seek(start_offset)
+    if fh.read(len(AR_MAGIC)) != AR_MAGIC:
+        return arches
+
+    pos = start_offset + len(AR_MAGIC)
+    while pos + 60 <= end_offset:
+        fh.seek(pos)
+        hdr = fh.read(60)
+        if len(hdr) < 60 or hdr[58:60] != b"`\n":
+            break
+        raw_name = hdr[0:16].decode("ascii", errors="ignore").rstrip(" ")
+        size_str = hdr[48:58].decode("ascii", errors="ignore").strip()
+        try:
+            member_size = int(size_str)
+        except ValueError:
+            break
+        if member_size < 0:
+            break
+
+        data_start = pos + 60
+        data_end = min(data_start + member_size, end_offset)
+        payload_start = data_start
+        member_name = raw_name
+
+        # BSD extended member name: `#1/<len>` places name bytes at start of member data
+        if raw_name.startswith("#1/"):
+            try:
+                ext_len = int(raw_name[3:])
+            except ValueError:
+                ext_len = 0
+            if ext_len > 0 and data_start + ext_len <= data_end:
+                fh.seek(data_start)
+                member_name = (
+                    fh.read(ext_len)
+                    .split(b"\x00", 1)[0]
+                    .decode("ascii", errors="ignore")
+                )
+                payload_start = data_start + ext_len
+
+        if member_name not in ("/", "//", "__.SYMDEF", "__.SYMDEF SORTED"):
+            if payload_start + 8 <= data_end:
+                fh.seek(payload_start)
+                arch = _arch_from_macho_header(fh.read(8))
+                if arch:
+                    arches.add(arch)
+                    if "arm64" in arches and "x86_64" in arches:
+                        return arches
+
+        pos = data_start + member_size + (member_size & 1)
+
+    return arches
+
+
+def inspect_archive_arches(path: Path) -> set[str]:
+    """Inspect a Fat Mach-O or thin `!<arch>\\n` static archive and return {'arm64', 'x86_64'} subset."""
+    file_path = Path(path)
+    if not file_path.is_file():
+        return set()
+    file_size = file_path.stat().st_size
+    if file_size < 8:
+        return set()
+
+    arches: set[str] = set()
+    with open(file_path, "rb") as fh:
+        head = fh.read(8)
+        if head == AR_MAGIC:
+            return _inspect_ar_stream(fh, 0, file_size)
+
+        be_magic = struct.unpack_from(">I", head, 0)[0]
+        if be_magic in (_FAT_MAGIC, _FAT_MAGIC_64):
+            nfat = struct.unpack_from(">I", head, 4)[0]
+            if nfat > 64:
+                return arches
+            entry_fmt = ">IIIII" if be_magic == _FAT_MAGIC else ">IIQQII"
+            entry_size = struct.calcsize(entry_fmt)
+            entries_raw = fh.read(nfat * entry_size)
+            if len(entries_raw) < nfat * entry_size:
+                return arches
+            for idx in range(nfat):
+                fields = struct.unpack_from(entry_fmt, entries_raw, idx * entry_size)
+                cputype = fields[0]
+                offset = fields[2]
+                size = fields[3]
+                arch = _cputype_to_arch(cputype)
+                if arch:
+                    arches.add(arch)
+                elif offset + size <= file_size and size >= 8:
+                    arches.update(_inspect_ar_stream(fh, offset, size))
+            return arches
+
+        single = _arch_from_macho_header(head)
+        if single:
+            arches.add(single)
+    return arches
+
+
+def normalize_sdk_selector(sdk_major_version: str) -> str:
+    """Normalize sdk-major-version into 'latest-universal', 'latest', or an explicit version."""
+    raw = str(sdk_major_version or "").strip()
+    if not raw or raw.lower() == "latest-universal":
+        return "latest-universal"
+    if raw.lower() == "latest":
+        return "latest"
+    return raw
+
+
+def resolve_sdk_cache_subdir(
+    sdk_cache_dir: str | Path,
+    *,
+    sdk_archive_url: str = "",
+    sdk_major_version: str = "",
+) -> Path:
+    """Return deterministic namespaced cache directory under `<sdk-cache-dir>/sdk-v2/`."""
+    base = Path(os.path.abspath(str(sdk_cache_dir).strip())) / _SDK_CACHE_V2_DIRNAME
+    if sdk_archive_url.strip():
+        clean_url = redact_url(sdk_archive_url.strip())
+        digest = hashlib.sha256(clean_url.encode("utf-8")).hexdigest()[:16]
+        return base / f"url-{digest}"
+    selector = normalize_sdk_selector(sdk_major_version)
+    safe_selector = re.sub(r"[^A-Za-z0-9._-]+", "-", selector).strip("-") or "latest-universal"
+    return base / f"clt-{safe_selector}"
+
+
+def list_clt_candidates(
     catalog_bytes: bytes,
     *,
     sdk_major_version: str = "",
     dist_fetcher: Callable[[str], str] | None = None,
-) -> CLTProduct:
-    """Parse an Apple Software Update catalog (raw or gzipped plist) and select CLT."""
+) -> list[CLTProduct]:
+    """Parse an Apple Software Update catalog and return matching CLT products newest-first."""
     raw = (
         gzip.decompress(catalog_bytes)
         if catalog_bytes[:2] == b"\x1f\x8b"
@@ -359,16 +521,19 @@ def parse_sucatalog(
         reverse=True,
     )
 
-    req_major = sdk_major_version.strip()
-    if not req_major:
-        return candidates[0]
+    selector = normalize_sdk_selector(sdk_major_version)
+    if selector in ("latest-universal", "latest"):
+        return candidates
 
+    matched: list[CLTProduct] = []
     # First check products with inline version metadata
     for candidate in candidates:
         if (candidate.version or candidate.sdk_major) and _version_matches_major(
-            candidate.version, candidate.sdk_major, req_major
+            candidate.version, candidate.sdk_major, selector
         ):
-            return candidate
+            matched.append(candidate)
+    if matched:
+        return matched
 
     # Fall back to inspecting .dist XML metadata when requested major version is set
     if dist_fetcher is not None:
@@ -379,7 +544,7 @@ def parse_sucatalog(
                 dist_text = dist_fetcher(candidate.distribution_url)
             except Exception as exc:
                 log_warn(
-                    f"Failed fetching distribution metadata {candidate.distribution_url}: {exc}"
+                    f"Failed fetching distribution metadata {redact_url(candidate.distribution_url)}: {exc}"
                 )
                 continue
             dist_ver, dist_major = _extract_major_from_dist_xml(dist_text)
@@ -387,21 +552,53 @@ def parse_sucatalog(
                 candidate.version = dist_ver
             if dist_major:
                 candidate.sdk_major = dist_major
-            if _version_matches_major(candidate.version, candidate.sdk_major, req_major):
-                return candidate
+            if _version_matches_major(candidate.version, candidate.sdk_major, selector):
+                matched.append(candidate)
+        if matched:
+            return matched
 
     summary = ", ".join(
         f"{c.product_id}(ver={c.version or 'unknown'})" for c in candidates[:10]
     )
     raise ValueError(
-        f"No Apple Command Line Tools release matching sdk-major-version={req_major!r}. "
+        f"No Apple Command Line Tools release matching sdk-major-version={selector!r}. "
         f"Available products: {summary}"
     )
+
+
+def parse_sucatalog(
+    catalog_bytes: bytes,
+    *,
+    sdk_major_version: str = "",
+    dist_fetcher: Callable[[str], str] | None = None,
+) -> CLTProduct:
+    """Parse an Apple Software Update catalog (raw or gzipped plist) and select CLT."""
+    return list_clt_candidates(
+        catalog_bytes,
+        sdk_major_version=sdk_major_version,
+        dist_fetcher=dist_fetcher,
+    )[0]
 
 
 def _fetch_text_url(url: str) -> str:
     with http_request_with_retry(url, timeout=30.0) as resp:
         return resp.read().decode("utf-8", errors="replace")
+
+
+def resolve_clt_candidates(
+    *,
+    catalog_url: str = DEFAULT_SUCATALOG_URL,
+    sdk_major_version: str = "",
+) -> list[CLTProduct]:
+    """Download Apple's Software Update catalog and return candidate CLT products newest-first."""
+    log_info(f"Fetching Apple Software Update catalog: {redact_url(catalog_url)}")
+    with http_request_with_retry(catalog_url, timeout=60.0) as resp:
+        catalog_bytes = resp.read()
+    return list_clt_candidates(
+        catalog_bytes,
+        sdk_major_version=sdk_major_version,
+        dist_fetcher=_fetch_text_url,
+    )
 
 
 def resolve_latest_clt(
@@ -410,14 +607,10 @@ def resolve_latest_clt(
     sdk_major_version: str = "",
 ) -> CLTProduct:
     """Download Apple's Software Update catalog and resolve the target CLT product."""
-    log_info(f"Fetching Apple Software Update catalog: {catalog_url}")
-    with http_request_with_retry(catalog_url, timeout=60.0) as resp:
-        catalog_bytes = resp.read()
-    product = parse_sucatalog(
-        catalog_bytes,
+    product = resolve_clt_candidates(
+        catalog_url=catalog_url,
         sdk_major_version=sdk_major_version,
-        dist_fetcher=_fetch_text_url,
-    )
+    )[0]
     log_info(
         f"Selected Apple CLT product {product.product_id} "
         f"(post_date={product.post_date.isoformat()}, version={product.version or 'latest'})"
@@ -1418,8 +1611,16 @@ def stage_sdk(
     stage_root = work_dir
     should_scrub_staged = is_github_actions() and not persist_cache
 
+    validated_archive_url = ""
+    if sdk_archive_url.strip():
+        validated_archive_url = validate_https_url(sdk_archive_url, "sdk-archive-url")
+
     if sdk_cache_dir.strip():
-        cache_sdk_root = Path(os.path.abspath(sdk_cache_dir.strip())) / "sdk"
+        cache_sdk_root = resolve_sdk_cache_subdir(
+            sdk_cache_dir,
+            sdk_archive_url=validated_archive_url,
+            sdk_major_version=sdk_major_version,
+        )
         if cache_sdk_root.is_dir() and (
             _has_valid_sdk_dir(cache_sdk_root / "MacOSX.sdk")
             or (cache_sdk_root / "sdk-archive-extracted").is_dir()
@@ -1435,16 +1636,17 @@ def stage_sdk(
         stage_root = cache_sdk_root
         should_scrub_staged = False
 
-    if sdk_archive_url.strip():
-        url = sdk_archive_url.strip()
-        filename = url.split("?", 1)[0].rsplit("/", 1)[-1] or "sdk-archive.tar.gz"
+    if validated_archive_url:
+        url = validated_archive_url
+        safe_url = redact_url(url)
+        filename = safe_url.rsplit("/", 1)[-1] or "sdk-archive.tar.gz"
         archive_path = work_dir / filename
         extract_dir = stage_root / "sdk-archive-extracted"
         if should_scrub_staged:
             register_scrub_path(archive_path)
             register_scrub_path(extract_dir)
 
-        log_info(f"Downloading SDK archive from {url}")
+        log_info(f"Downloading SDK archive from {safe_url}")
         try:
             download_file(url, archive_path, expected_sha256=sdk_archive_sha256)
             log_info(f"Extracting SDK archive to {extract_dir}")
@@ -1454,7 +1656,8 @@ def stage_sdk(
             archive_path.unlink(missing_ok=True)
         return _discover_staged_sdks(extract_dir)
 
-    product = resolve_latest_clt(
+    selector = normalize_sdk_selector(sdk_major_version)
+    candidates = resolve_clt_candidates(
         catalog_url=catalog_url,
         sdk_major_version=sdk_major_version,
     )
@@ -1467,26 +1670,105 @@ def stage_sdk(
         register_scrub_path(runtime_dest)
 
     sdk_pkg_path = pkg_dir / SDK_PKG_NAME
-    exec_pkg_name = product.executables_pkg_url.rsplit("/", 1)[-1]
-    exec_pkg_path = pkg_dir / exec_pkg_name
+    selected_product: CLTProduct | None = None
+    runtime_info: dict[str, Path | None] | None = None
 
     try:
+        if selector == "latest-universal":
+            fallback_product: CLTProduct | None = None
+            fallback_runtime_dir = work_dir / "clt-runtime-fallback"
+            fallback_runtime_info: dict[str, Path | None] | None = None
+            if should_scrub_staged:
+                register_scrub_path(fallback_runtime_dir)
+
+            for idx, candidate in enumerate(candidates):
+                exec_pkg_name = candidate.executables_pkg_url.rsplit("/", 1)[-1]
+                exec_pkg_path = pkg_dir / f"{idx}-{exec_pkg_name}"
+                probe_runtime = work_dir / f"clt-runtime-probe-{idx}"
+                if should_scrub_staged:
+                    register_scrub_path(probe_runtime)
+                if probe_runtime.exists():
+                    shutil.rmtree(probe_runtime, ignore_errors=True)
+
+                log_info(
+                    f"Checking CLT {candidate.product_id} (version={candidate.version or 'unknown'}) "
+                    f"for universal arm64+x86_64 runtime..."
+                )
+                download_file(candidate.executables_pkg_url, exec_pkg_path)
+                cand_runtime = extract_executables_pkg(exec_pkg_path, probe_runtime)
+                exec_pkg_path.unlink(missing_ok=True)
+
+                rt_path = cand_runtime.get("clang_rt_path")
+                arches = inspect_archive_arches(rt_path) if rt_path else set()
+                if {"arm64", "x86_64"}.issubset(arches):
+                    log_info(
+                        f"Selected universal CLT {candidate.product_id} "
+                        f"(version={candidate.version or 'unknown'}, arches={sorted(arches)})"
+                    )
+                    if runtime_dest.exists():
+                        shutil.rmtree(runtime_dest, ignore_errors=True)
+                    shutil.move(str(probe_runtime), str(runtime_dest))
+                    selected_product = candidate
+                    runtime_info = _remap_runtime_info(cand_runtime, probe_runtime, runtime_dest)
+                    break
+
+                log_warn(
+                    f"CLT {candidate.product_id} (version={candidate.version or 'unknown'}) "
+                    f"libclang_rt.osx.a only provides {sorted(arches) or ['none']} (not universal); "
+                    "checking older CLT candidate..."
+                )
+                if fallback_product is None:
+                    fallback_product = candidate
+                    if fallback_runtime_dir.exists():
+                        shutil.rmtree(fallback_runtime_dir, ignore_errors=True)
+                    shutil.move(str(probe_runtime), str(fallback_runtime_dir))
+                    fallback_runtime_info = _remap_runtime_info(
+                        cand_runtime, probe_runtime, fallback_runtime_dir
+                    )
+                else:
+                    shutil.rmtree(probe_runtime, ignore_errors=True)
+
+            if selected_product is None:
+                assert fallback_product is not None and fallback_runtime_info is not None
+                log_warn(
+                    f"No universal (arm64+x86_64) CLT found in catalog; falling back to newest "
+                    f"CLT {fallback_product.product_id} (version={fallback_product.version or 'unknown'})."
+                )
+                if runtime_dest.exists():
+                    shutil.rmtree(runtime_dest, ignore_errors=True)
+                shutil.move(str(fallback_runtime_dir), str(runtime_dest))
+                selected_product = fallback_product
+                runtime_info = _remap_runtime_info(
+                    fallback_runtime_info, fallback_runtime_dir, runtime_dest
+                )
+            else:
+                shutil.rmtree(fallback_runtime_dir, ignore_errors=True)
+        else:
+            selected_product = candidates[0]
+            log_info(
+                f"Selected CLT product {selected_product.product_id} "
+                f"(version={selected_product.version or 'unknown'}, "
+                f"post_date={selected_product.post_date.isoformat()})"
+            )
+            exec_pkg_name = selected_product.executables_pkg_url.rsplit("/", 1)[-1]
+            exec_pkg_path = pkg_dir / exec_pkg_name
+            log_info(f"Downloading {exec_pkg_name} from Apple Software Update...")
+            download_file(selected_product.executables_pkg_url, exec_pkg_path)
+            log_info(f"Selectively extracting runtime libraries & headers from {exec_pkg_name}...")
+            runtime_info = extract_executables_pkg(exec_pkg_path, runtime_dest)
+            exec_pkg_path.unlink(missing_ok=True)
+
         log_info(f"Downloading {SDK_PKG_NAME} from Apple Software Update...")
-        download_file(product.sdk_pkg_url, sdk_pkg_path)
+        download_file(selected_product.sdk_pkg_url, sdk_pkg_path)
         log_info(f"Extracting {SDK_PKG_NAME} -> {sdk_dest}")
         staged_sdk, sdk_version = extract_sdk_pkg(sdk_pkg_path, sdk_dest)
         sdk_pkg_path.unlink(missing_ok=True)
-
-        log_info(f"Downloading {exec_pkg_name} from Apple Software Update...")
-        download_file(product.executables_pkg_url, exec_pkg_path)
-        log_info(f"Selectively extracting runtime libraries & headers from {exec_pkg_name}...")
-        runtime_info = extract_executables_pkg(exec_pkg_path, runtime_dest)
         sanitize_sdk_tbd_files(stage_root, force=True)
     finally:
         sdk_pkg_path.unlink(missing_ok=True)
-        exec_pkg_path.unlink(missing_ok=True)
         shutil.rmtree(pkg_dir, ignore_errors=True)
 
+    assert runtime_info is not None
     return SDKStageResult(
         sdk_path=staged_sdk.resolve(),
         sdk_version=sdk_version,
@@ -1495,3 +1777,19 @@ def stage_sdk(
         cxx_include_dir=runtime_info["cxx_include_dir"],
         clang_include_dir=runtime_info["clang_include_dir"],
     )
+
+
+def _remap_runtime_info(
+    info: dict[str, Path | None], old_root: Path, new_root: Path
+) -> dict[str, Path | None]:
+    remapped: dict[str, Path | None] = {}
+    for key, val in info.items():
+        if val is None:
+            remapped[key] = None
+        else:
+            try:
+                rel = val.relative_to(old_root)
+                remapped[key] = (new_root / rel).resolve()
+            except ValueError:
+                remapped[key] = val
+    return remapped

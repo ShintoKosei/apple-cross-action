@@ -1,0 +1,33 @@
+name: "Verify macOS Artifacts (Mach-O, Linkage, Entitlements, DMG/PKG/XCFramework)"
+author: "ShintoKosei"
+description: "Zero-SDK verifier for macOS Mach-O, @rpath linkage, entitlements, .app/.vst3 bundles, .dmg, .pkg, and .xcframework."
+
+inputs:
+  path:
+    description: "Path to a macOS Mach-O binary, bundle (.app/.vst3/.framework), .dmg, Flat .pkg, or .xcframework(.zip)."
+    required: true
+  arches:
+    description: "Optional comma-separated expected CPU architectures (e.g. 'arm64', 'x86_64', 'arm64,x86_64', 'universal')."
+    required: false
+    default: ""
+  require-signed:
+    description: "Require valid LC_CODE_SIGNATURE SuperBlob and CodeDirectory on every Mach-O slice."
+    required: false
+    default: "true"
+  check-linkage:
+    description: "Audit LC_RPATH and dylib load command closure (rejects non-system absolute paths and bundle escapes)."
+    required: false
+    default: "true"
+  check-nested:
+    description: "Recursively scan and verify all nested Mach-O binaries inside macOS bundles."
+    required: false
+    default: "true"
+  entitlements-path:
+    description: "Optional entitlements .plist file to verify against embedded CSSLOT_ENTITLEMENTS (0xFADE7171) on every slice."
+    required: false
+    default: ""
+
+runs:
+  using: "node24"
+  main: "../../dist/verify-main.mjs"
+  post: "../../dist/post.mjs"

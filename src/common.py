@@ -15,6 +15,7 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
@@ -43,6 +44,63 @@ def log_warn(message: str) -> None:
 def log_error(message: str) -> None:
     """Print an error log line to stderr."""
     print(f"[macos-cross-action] ERROR: {message}", file=sys.stderr, flush=True)
+
+
+def mask_secret(secret: str | None) -> None:
+    """Register every non-empty line of a secret with GitHub Actions ::add-mask::."""
+    if not secret or not isinstance(secret, str):
+        return
+    if os.environ.get("GITHUB_ACTIONS", "").strip().lower() != "true":
+        return
+    for line in secret.splitlines():
+        if line:
+            print(f"::add-mask::{line}", flush=True)
+
+
+def redact_url(url: str) -> str:
+    """Strip credentials, query string, and fragment from a URL for safe logging."""
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+        if parsed.scheme and parsed.hostname:
+            host = parsed.hostname
+            if ":" in host and not host.startswith("["):
+                host = f"[{host}]"
+            try:
+                port = parsed.port
+            except ValueError:
+                port = None
+            netloc = f"{host}:{port}" if port is not None else host
+            return f"{parsed.scheme}://{netloc}{parsed.path}"
+    except ValueError:
+        pass
+    # Safe fallback for malformed URLs: strip credentials, query, and fragment
+    no_frag = raw.split("#", 1)[0]
+    no_query = no_frag.split("?", 1)[0]
+    return re.sub(r"://[^/@\s]+@", "://", no_query)
+
+
+def validate_https_url(url: str, field_name: str = "url") -> str:
+    """Validate that a URL uses https:// with a non-empty hostname."""
+    cleaned = str(url or "").strip()
+    if not cleaned:
+        raise ValueError(f"{field_name} must be a non-empty https:// URL")
+    try:
+        parsed = urllib.parse.urlsplit(cleaned)
+        # Validate port syntax if present
+        _ = parsed.port
+    except ValueError as exc:
+        raise ValueError(
+            f"{field_name} is not a valid https:// URL ({redact_url(cleaned)!r})"
+        ) from exc
+    if parsed.scheme.lower() != "https" or not parsed.hostname:
+        raise ValueError(
+            f"{field_name} must use https:// with a valid hostname "
+            f"(got {redact_url(cleaned)!r})"
+        )
+    return cleaned
 
 
 def get_host_arch() -> str:
@@ -596,7 +654,7 @@ def http_request_with_retry(
             if retry_after and retry_after.isdigit():
                 delay = min(max(float(retry_after), delay), 60.0)
             log_warn(
-                f"HTTP {err.code} fetching {url}; retrying in {delay:.1f}s "
+                f"HTTP {err.code} fetching {redact_url(url)}; retrying in {delay:.1f}s "
                 f"(attempt {attempt + 1}/{max_retries})"
             )
             err.close()
@@ -607,7 +665,7 @@ def http_request_with_retry(
                 raise
             delay = base_delay * (2**attempt)
             log_warn(
-                f"Network error ({err}) fetching {url}; retrying in {delay:.1f}s "
+                f"Network error ({err}) fetching {redact_url(url)}; retrying in {delay:.1f}s "
                 f"(attempt {attempt + 1}/{max_retries})"
             )
             time.sleep(delay)
@@ -672,7 +730,7 @@ def download_file(
                 raise
             delay = base_delay * (2**attempt)
             log_warn(
-                f"Stream error ({err}) downloading {url}; retrying in {delay:.1f}s "
+                f"Stream error ({err}) downloading {redact_url(url)}; retrying in {delay:.1f}s "
                 f"(attempt {attempt + 1}/{max_retries})"
             )
             time.sleep(delay)

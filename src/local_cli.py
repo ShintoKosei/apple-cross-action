@@ -940,6 +940,33 @@ def cmd_package(args: argparse.Namespace) -> int:
         os.environ.update(saved_env)
 
 
+def cmd_verify(args: argparse.Namespace) -> int:
+    """Zero-SDK verification of Mach-O, bundles, .dmg, .pkg, or .xcframework(.zip)."""
+    verify_mod = importlib.import_module("src.verify_artifacts")
+    expected_arches = (
+        [a.strip() for a in args.arches.split(",") if a.strip()]
+        if args.arches.strip()
+        else None
+    )
+    ent_path = args.entitlements_path.strip() or None
+    try:
+        summary = verify_mod.verify_artifact_path(
+            args.path,
+            expected_arches=expected_arches,
+            require_signed=bool(args.require_signed),
+            check_linkage=bool(args.check_linkage),
+            check_nested=bool(args.check_nested),
+            entitlements_path=ent_path,
+        )
+    except verify_mod.VerificationError as exc:
+        log_error(f"Verification failed: {exc}")
+        return 1
+
+    log_info(f"Verification passed ({summary['format']}): {summary['path']}")
+    print(json.dumps(summary, indent=2, sort_keys=True))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="macos-cross",
@@ -1135,6 +1162,45 @@ def build_parser() -> argparse.ArgumentParser:
     p_pkg.add_argument("--homebrew-desc", default="")
     p_pkg.add_argument("--build-updater-archive", action="store_true")
     p_pkg.set_defaults(handler=cmd_package)
+
+    # --- verify ---
+    p_verify = sub.add_parser(
+        "verify",
+        help="Verify Mach-O binaries, bundles, @rpath linkage, entitlements, .dmg, Flat .pkg, or .xcframework(.zip).",
+    )
+    p_verify.add_argument(
+        "path",
+        help="Path to Mach-O binary, macOS bundle, .dmg, .pkg, or .xcframework(.zip).",
+    )
+    p_verify.add_argument(
+        "--arches",
+        default="",
+        help="Comma-separated expected CPU architectures (e.g. 'arm64', 'arm64,x86_64', 'universal').",
+    )
+    p_verify.add_argument(
+        "--require-signed",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Require valid LC_CODE_SIGNATURE SuperBlob and CodeDirectory on every Mach-O slice.",
+    )
+    p_verify.add_argument(
+        "--check-linkage",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Audit LC_RPATH and dylib load command closure (default: enabled).",
+    )
+    p_verify.add_argument(
+        "--check-nested",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Recursively scan and verify nested Mach-O binaries in bundles (default: enabled).",
+    )
+    p_verify.add_argument(
+        "--entitlements-path",
+        default="",
+        help="Optional entitlements .plist file to verify against embedded CSSLOT_ENTITLEMENTS (0xFADE7171).",
+    )
+    p_verify.set_defaults(handler=cmd_verify)
 
     return parser
 

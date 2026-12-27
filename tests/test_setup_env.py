@@ -421,13 +421,13 @@ def test_run_setup_sdk_cache_dir_enforces_license_and_reuses_tools(
     from src.common import APPLE_SDK_SLA_URL
 
     cache_dir = tmp_path / "sdk-cache"
-    macos_sdk = cache_dir / "sdk" / "MacOSX.sdk"
+    sdk_ns = cache_dir / "sdk-v2" / "clt-latest-universal"
+    macos_sdk = sdk_ns / "MacOSX.sdk"
     (macos_sdk / "System" / "Library" / "Frameworks").mkdir(parents=True)
     (macos_sdk / "SDKSettings.json").write_text('{"Version":"27.3"}', encoding="utf-8")
 
     rt_file = (
-        cache_dir
-        / "sdk"
+        sdk_ns
         / "clt-runtime"
         / "usr"
         / "lib"
@@ -440,7 +440,7 @@ def test_run_setup_sdk_cache_dir_enforces_license_and_reuses_tools(
     rt_file.parent.mkdir(parents=True)
     rt_file.write_bytes(b"!<arch>\n")
 
-    swift_dir = cache_dir / "sdk" / "clt-runtime" / "usr" / "lib" / "swift" / "macosx"
+    swift_dir = sdk_ns / "clt-runtime" / "usr" / "lib" / "swift" / "macosx"
     swift_dir.mkdir(parents=True)
 
     arch = get_host_arch()

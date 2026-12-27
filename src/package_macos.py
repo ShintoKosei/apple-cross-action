@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import base64
 import importlib
+import inspect
 import os
 import plistlib
 import re
@@ -28,6 +29,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Mapping, Sequence
 
+import src.common as _common
 from src.common import (
     download_file,
     ensure_executable,
@@ -943,10 +945,40 @@ def collect_sign_targets(app_bundle: Path) -> list[Path]:
     return ordered
 
 
+def _mask_secret(secret: str | None) -> None:
+    fn = getattr(_common, "mask_secret", None)
+    if callable(fn):
+        fn(secret)
+        return
+    if not secret:
+        return
+    if os.environ.get("GITHUB_ACTIONS", "").strip().lower() == "true":
+        for line in str(secret).splitlines():
+            if line:
+                print(f"::add-mask::{line}", flush=True)
+
+
+def _resolve_bundle_main_binary(bundle_path: Path) -> Path | None:
+    """Resolve the primary Mach-O executable inside a macOS bundle for entitlements checks."""
+    exe_name = _read_bundle_executable_name(bundle_path)
+    if exe_name:
+        cand = bundle_path / "Contents" / "MacOS" / exe_name
+        if cand.is_file() and is_macho_file(cand):
+            return cand
+    macos_dir = bundle_path / "Contents" / "MacOS"
+    if macos_dir.is_dir():
+        for item in sorted(macos_dir.iterdir()):
+            if item.is_file() and not item.is_symlink() and is_macho_file(item):
+                return item
+    return None
+
+
 def _prepare_signing_credentials(
     cfg: SigningConfig, secrets_dir: Path
 ) -> tuple[Path | None, Path | None]:
     """Stage temporary .p12 and password files with 0o600 perms and post.mjs scrub registration."""
+    _mask_secret(cfg.p12_base64)
+    _mask_secret(cfg.p12_password)
     if cfg.is_adhoc:
         return None, None
 
@@ -1073,6 +1105,7 @@ def sign_xcframework_bundle(
 
 def notarize_artifact(artifact_path: Path, cfg: SigningConfig, work_dir: Path) -> None:
     """Notarize and staple an artifact using rcodesign notary-submit --wait --staple."""
+    _mask_secret(cfg.asc_private_key)
     if not cfg.notarize:
         return
     if cfg.is_adhoc:
@@ -1435,6 +1468,7 @@ def package_macos(
     frameworks_dir: str = "",
     strip_symbols: bool = True,
     extract_dsym: bool = False,
+    check_linkage: bool = True,
     signing_cfg: SigningConfig | None = None,
     output_dir: str | Path = "dist-macos",
     dmg_out: str | Path = "",
@@ -1469,6 +1503,14 @@ def package_macos(
     min_macos_version, _ = resolve_effective_min_macos_version(min_macos_version)
 
     cfg = SigningConfig() if signing_cfg is None else signing_cfg
+    for secret_val in (
+        cfg.p12_base64,
+        cfg.p12_password,
+        cfg.asc_private_key,
+        installer_p12_base64,
+        installer_p12_password,
+    ):
+        _mask_secret(secret_val)
     final_output_dir = Path(os.path.abspath(str(output_dir)))
     dmg_out_str = str(dmg_out).strip()
 
@@ -1663,6 +1705,25 @@ def package_macos(
                 expected_platform=PLATFORM_MACOS,
                 require_code_signature=True,
             )
+            va_mod = importlib.import_module("src.verify_artifacts")
+            if check_linkage:
+                verify_bundle_fn = getattr(va_mod, "verify_bundle", None)
+                if callable(verify_bundle_fn):
+                    vb_params = inspect.signature(verify_bundle_fn).parameters
+                    if "check_linkage" in vb_params and "check_nested" in vb_params:
+                        vb_kwargs: dict[str, object] = {
+                            "check_linkage": True,
+                            "check_nested": True,
+                        }
+                        if "require_signed" in vb_params:
+                            vb_kwargs["require_signed"] = True
+                        verify_bundle_fn(app_path, **vb_kwargs)
+            if cfg.entitlements_path.strip():
+                verify_ent_fn = getattr(va_mod, "verify_entitlements_slot", None)
+                main_bin = _resolve_bundle_main_binary(app_path)
+                is_entitleable_root = app_path.suffix.lower() in (".app", ".xpc", ".appex")
+                if callable(verify_ent_fn) and main_bin is not None and is_entitleable_root:
+                    verify_ent_fn(main_bin, cfg.entitlements_path.strip())
             log_info(
                 f"Verified signed bundle {app_path.name} "
                 f"({len(verified)} Mach-O binary/binaries checked)"
@@ -1869,16 +1930,30 @@ def package_macos(
 
 def run() -> None:
     """Entry point invoked by `python -m src.cli package`."""
+    p12_base64 = get_input("p12-base64", "")
+    p12_password = get_input("p12-password", "")
+    asc_private_key = get_input("app-store-connect-private-key", "")
+    installer_p12_base64 = get_input("installer-p12-base64", "")
+    installer_p12_password = get_input("installer-p12-password", "")
+    for secret_val in (
+        p12_base64,
+        p12_password,
+        asc_private_key,
+        installer_p12_base64,
+        installer_p12_password,
+    ):
+        _mask_secret(secret_val)
+
     signing_cfg = SigningConfig(
         identity=get_input("codesign-identity", "adhoc"),
         p12_file=get_input("p12-file", ""),
-        p12_base64=get_input("p12-base64", ""),
-        p12_password=get_input("p12-password", ""),
+        p12_base64=p12_base64,
+        p12_password=p12_password,
         entitlements_path=get_input("entitlements-path", ""),
         notarize=get_bool_input("notarize", False),
         asc_key_id=get_input("app-store-connect-key-id", ""),
         asc_issuer_id=get_input("app-store-connect-issuer-id", ""),
-        asc_private_key=get_input("app-store-connect-private-key", ""),
+        asc_private_key=asc_private_key,
     )
     try:
         package_macos(
@@ -1906,6 +1981,7 @@ def run() -> None:
             frameworks_dir=get_input("frameworks-dir", ""),
             strip_symbols=get_bool_input("strip-symbols", True),
             extract_dsym=get_bool_input("extract-dsym", False),
+            check_linkage=get_bool_input("check-linkage", True),
             signing_cfg=signing_cfg,
             output_dir=get_input("output-dir", "dist-macos"),
             dmg_out=get_input("dmg-out", ""),
@@ -1914,8 +1990,8 @@ def run() -> None:
             pkg_install_location=get_input("pkg-install-location", "/Applications"),
             pkg_scripts_dir=get_input("pkg-scripts-dir", ""),
             installer_p12_file=get_input("installer-p12-file", ""),
-            installer_p12_base64=get_input("installer-p12-base64", ""),
-            installer_p12_password=get_input("installer-p12-password", ""),
+            installer_p12_base64=installer_p12_base64,
+            installer_p12_password=installer_p12_password,
             build_xcframework=get_bool_input("build-xcframework", False),
             xcframework_name=get_input("xcframework-name", ""),
             xcframework_slices=get_input("xcframework-slices", ""),

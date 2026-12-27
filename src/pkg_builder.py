@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any, Mapping
 from xml.sax.saxutils import escape as xml_escape
 
+import src.common as _common
 from src.common import (
     is_drvfs_or_9p_path,
     is_wsl_environment,
@@ -723,6 +724,19 @@ def _extract_notarize_fields(notarize_opts: Mapping[str, Any] | Any | None) -> t
     return key_id, issuer_id, private_key
 
 
+def _mask_secret(secret: str | None) -> None:
+    fn = getattr(_common, "mask_secret", None)
+    if callable(fn):
+        fn(secret)
+        return
+    if not secret:
+        return
+    if os.environ.get("GITHUB_ACTIONS", "").strip().lower() == "true":
+        for line in str(secret).splitlines():
+            if line:
+                print(f"::add-mask::{line}", flush=True)
+
+
 def _sign_and_notarize_pkg(
     pkg_path: Path,
     *,
@@ -733,11 +747,15 @@ def _sign_and_notarize_pkg(
     notarize_opts: Mapping[str, Any] | Any | None = None,
     work_dir: Path,
 ) -> None:
+    _mask_secret(p12_base64)
+    _mask_secret(p12_password)
     has_p12 = bool(
         (p12_file is not None and str(p12_file).strip())
         or (p12_base64 is not None and str(p12_base64).strip())
     )
     notary_fields = _extract_notarize_fields(notarize_opts)
+    if notary_fields is not None:
+        _mask_secret(notary_fields[2])
 
     if not has_p12 and notary_fields is None:
         return

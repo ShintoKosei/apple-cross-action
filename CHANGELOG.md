@@ -2,6 +2,41 @@
 
 All notable changes to `macos-cross-action` are documented in this file.
 
+## [v1.1.0] - 2026-12-27
+
+### English
+
+#### Security
+- **Zero-CLI Password Exposure (`src/codesign_shim.py`)**: Removed `--p12-password` CLI argument forwarding; passwords supplied via `MACOS_CROSS_P12_PASSWORD` are now masked via `::add-mask::`, written atomically (`0o600`) inside a `0o700` temporary directory, passed exclusively via `--p12-password-file`, registered for `post.mjs` scrubbing, and unconditionally deleted in `finally`.
+- **Secret Masking, URL Redaction & HTTPS Enforcement (`src/common.py`, `src/fetch_apple_clt.py`, `src/package_macos.py`, `src/pkg_builder.py`)**: Added `mask_secret()`, `redact_url()` (stripping credentials, query strings, and fragments so presigned S3/R2 tokens never leak in logs), and `validate_https_url()` (rejecting `http://`, `file://`, and malformed `sdk-archive-url` inputs).
+
+#### Added
+- **Zero-SDK Binary & Bundle Verifier (`actions/verify`, `macos-cross verify`, `src/verify_artifacts.py`)**:
+  - Pure-Python structural verification of `__LINKEDIT` trailing segment layout, `CS_SuperBlob` (`0xFADE0CC0`) + `CodeDirectory` (`0xFADE0C02`), embedded XML Entitlements (`CSSLOT_ENTITLEMENTS` `0xFADE7171` via `--check-entitlements` / `entitlements-path`), dynamic linkage & `@rpath` / `@executable_path` / `@loader_path` closure (`--check-linkage` rejecting hardcoded non-system paths and bundle escapes while allowing `LC_LOAD_WEAK_DYLIB`), recursive nested Mach-O bundle scanning (`--check-nested`), Flat `.pkg` (`xar!`/`BOMStore`/`PackageInfo`/`Payload`), and `.xcframework`/`.xcframework.zip` slices.
+  - Wired `check-linkage` (default `"true"`) and post-sign entitlements verification directly into `actions/package`.
+- **Universal Runtime Selection, Namespaced SDK Cache & Zig Export (`src/fetch_apple_clt.py`, `src/export_env.py`)**:
+  - Added `inspect_archive_arches()` and made `sdk-major-version: "latest-universal"` the default selector, preferring the newest Apple CLT whose `libclang_rt.osx.a` contains both `arm64` and `x86_64` slices.
+  - Isolated `sdk-cache-dir` under deterministic `sdk-v2/clt-<selector>` and `sdk-v2/url-<sha256[:16]>` namespaces to eliminate cross-selector cache collisions.
+  - Exported `ZIG_MACOS_SDK_ARGS` across `$GITHUB_ENV` and `macos-cross env`.
+- **First-Class `ubuntu-24.04-arm` (`aarch64` Linux) Host Support & Smoke Lane 7**:
+  - Audited `setup_tools.py`, `export_env.py`, `brew_deps.py`, `package_macos.py`, and `pkg_builder.py` for native `aarch64` Linux execution, added an explicit `ubuntu-24.04` x86_64 guard in `setup_kotlin_native.py`, and added live CI **Smoke Lane 7 (`smoke-arm64-linux-host`)** on `ubuntu-24.04-arm` building a Universal `arm64`+`x86_64` `@rpath` app (`tests/fixtures/arm64-rpath-app/`) with custom `entitlements.plist`, `.dmg`, Flat `.pkg`, and `actions/verify`.
+
+### 简体中文
+
+#### 安全加固
+- **彻底消除命令行密码暴露（`src/codesign_shim.py`）**：移除 `--p12-password` 明文参数传递；通过 `MACOS_CROSS_P12_PASSWORD` 传入的密码现自动调用 `::add-mask::` 脱敏、在 `0o700` 临时目录内以 `0o600` 原子落盘并仅通过 `--p12-password-file` 传给 `rcodesign`，同时注册 `post.mjs` 清理并在 `finally` 中无条件删除。
+- **密钥脱敏、URL 凭据清洗与强制 HTTPS（`src/common.py`、`src/fetch_apple_clt.py`、`src/package_macos.py`、`src/pkg_builder.py`）**：新增 `mask_secret()`、`redact_url()`（剥离 `user:pass@`、查询参数与片段以防 S3/R2 预签名令牌泄露）以及 `validate_https_url()`（拒绝 `http://`、`file://` 与非法 `sdk-archive-url`）。
+
+#### 新增特性
+- **免 SDK 二进制与包体审计动作（`actions/verify`、`macos-cross verify`、`src/verify_artifacts.py`）**：
+  - 纯 Python 校验 `__LINKEDIT` 末尾段结构、`CS_SuperBlob`（`0xFADE0CC0`）与 `CodeDirectory`（`0xFADE0C02`）、内嵌 XML Entitlements（`0xFADE7171`）、动态链接与 `@rpath`/`@executable_path`/`@loader_path` 闭包（`--check-linkage` 拒绝非系统绝对路径与越界逃逸，并正确放行 `LC_LOAD_WEAK_DYLIB`）、嵌套 Mach-O 递归扫描（`--check-nested`）、Flat `.pkg` 以及 `.xcframework`/`.xcframework.zip`。
+  - 在 `actions/package` 中默认启用 `check-linkage: "true"` 与签名后 Entitlements 自动校验。
+- **通用运行库选择、命名空间 SDK 缓存与 Zig 导出（`src/fetch_apple_clt.py`、`src/export_env.py`）**：
+  - 新增 `inspect_archive_arches()` 并将 `sdk-major-version` 默认设为 `"latest-universal"`，优先选取 `libclang_rt.osx.a` 同时包含 `arm64` 与 `x86_64` 切片的最新 Apple CLT。
+  - 将 `sdk-cache-dir` 隔离至 `sdk-v2/clt-<selector>` 与 `sdk-v2/url-<sha256[:16]>` 命名空间，消除不同 SDK 选择器间的缓存冲突，并统一导出 `ZIG_MACOS_SDK_ARGS`。
+- **一等 `ubuntu-24.04-arm`（`aarch64` Linux）宿主机支持与 Smoke Lane 7**：
+  - 完成 `setup_tools.py`、`export_env.py`、`brew_deps.py`、`package_macos.py` 与 `pkg_builder.py` 的 ARM64 Linux 宿主机审计，在 `setup_kotlin_native.py` 中补充 `ubuntu-24.04` x86_64 友好前置提示，并在 CI 中新增运行于 `ubuntu-24.04-arm` 的 **Smoke Lane 7（`smoke-arm64-linux-host`）**，全链路实测 Universal `arm64`+`x86_64` `@rpath` 应用、自定义 `entitlements.plist`、`.dmg`、Flat `.pkg` 与 `actions/verify`。
+
 ## [v1.0.1]
 
 ### English

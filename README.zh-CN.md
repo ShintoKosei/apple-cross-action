@@ -52,9 +52,10 @@ jobs:
 | 入口 | 用途 |
 | --- | --- |
 | `ShintoKosei/macos-cross-action@v1` | 一体化入口：`setup` -> 可选 `build-command` -> 可选 `package` |
-| `ShintoKosei/macos-cross-action/actions/setup@v1` | 提取 Apple CLT SDK、LLVM `21 -> 18`、`rcodesign 0.29.0`、`dmg`、`codesign` 垫片、`nsh`、`brew-deps` |
+| `ShintoKosei/macos-cross-action/actions/setup@v1` | 提取 Apple CLT SDK（默认 `latest-universal`、`sdk-v2/` 命名空间缓存）、LLVM `21 -> 18`、`rcodesign 0.29.0`、`dmg`、`codesign` 垫片、`nsh`、`brew-deps`（原生支持 `ubuntu-24.04` 与 `ubuntu-24.04-arm`） |
 | `ShintoKosei/macos-cross-action/actions/setup-kotlin-native@v1` | 解锁 Linux `x86_64` Kotlin/Native 链接（不改 `MINGW_X64` 避免 `P2pKit#614` 元数据缺失） |
-| `ShintoKosei/macos-cross-action/actions/package@v1` | 产出 `.app`、`.dmg`、Flat `.pkg`、`.xcframework`、`.dSYM`、Homebrew Cask/Formula、热更新包 |
+| `ShintoKosei/macos-cross-action/actions/package@v1` | 产出 `.app`、`.dmg`、Flat `.pkg`、`.xcframework`、`.dSYM`、Homebrew Cask/Formula、热更新包，默认执行 `check-linkage` 与 Entitlements 校验 |
+| `ShintoKosei/macos-cross-action/actions/verify@v1` | 免 SDK 零依赖二进制审计（`__LINKEDIT`、`CS_SuperBlob`、`@rpath` 闭包、Entitlements、`.dmg`/`.pkg`/`.xcframework`，支持 `ubuntu-24.04` 与 `ubuntu-24.04-arm`） |
 | `ShintoKosei/macos-cross-action/.github/workflows/reusable-macos.yml@v1` | 开箱即用 `workflow_call` 复用流水线（含制品上传） |
 
 </details>
@@ -197,7 +198,7 @@ jobs:
     install-swift: "true" # 仅使用 SwiftPM 时开启
 - run: |
     # Zig：
-    zig build -Dtarget=aarch64-macos.13.0 -Doptimize=ReleaseFast -- $ZIG_MACOS_SDK_ARGS
+    zig build -Dtarget=aarch64-macos.<ver> -Doptimize=ReleaseFast -- $ZIG_MACOS_SDK_ARGS
     # 或 SwiftPM：
     swift build -c release --swift-sdk "$SWIFT_SDK_ARM64"
 - uses: ShintoKosei/macos-cross-action/actions/package@v1
@@ -327,9 +328,10 @@ CARGO_TARGET_DIR="$HOME/.cache/cargo-macos" cargo build --release --target aarch
 
 | Action | 核心 Inputs（默认值） | 核心 Outputs / 导出变量 |
 | --- | --- | --- |
-| `actions/setup` | `accept-apple-sdk-license`（`"false"`）、`sdk-cache-dir`、`sdk-archive-url`、`local-sdk-path`、`deployment-target`（`"13.0"`）、`install-swift`（`"false"`）、`install-nsh`（`"false"`）、`nsh-version`、`install-codesign-shim`（`"true"`）、`brew-deps` | `sdk-path`、`clang-rt-path`、`cmake-toolchain-{arm64,x64}`、`meson-cross-{arm64,x64}`、`rcodesign-path`、`dmg-path`、`nsh-path`、`codesign-shim-path`；环境变量：`SDKROOT`、`MACOSX_SDKROOT`、`APPLE_CLANG_RT_OSX`、`MESON_CROSS_MACOS_*`、`ZIG_MACOS_SDK_ARGS`、`PYO3_CROSS_MACOS_SDKROOT`、`_PYTHON_HOST_PLATFORM`、`BREW_SYSROOT_*`、`CARGO_TARGET_*`、`CC_*` |
+| `actions/setup` | `accept-apple-sdk-license`（`"false"`）、`sdk-major-version`（默认 `"latest-universal"`，亦支持 `"latest"` / `"26"`）、`sdk-cache-dir`（按 `sdk-v2/` 命名空间隔离）、`sdk-archive-url`（仅允许 HTTPS）、`local-sdk-path`、`deployment-target`（`"13.0"`）、`install-swift`（`"false"`）、`install-nsh`（`"false"`）、`nsh-version`、`install-codesign-shim`（`"true"`）、`brew-deps` | `sdk-path`、`clang-rt-path`、`cmake-toolchain-{arm64,x64}`、`meson-cross-{arm64,x64}`、`rcodesign-path`、`dmg-path`、`nsh-path`、`codesign-shim-path`；环境变量：`SDKROOT`、`MACOSX_SDKROOT`、`APPLE_CLANG_RT_OSX`、`MESON_CROSS_MACOS_*`、`ZIG_MACOS_SDK_ARGS`、`PYO3_CROSS_MACOS_SDKROOT`、`_PYTHON_HOST_PLATFORM`、`BREW_SYSROOT_*`、`CARGO_TARGET_*`、`CC_*` |
 | `actions/setup-kotlin-native` | `kotlin-version`（`"2.5.0"`）、`compose-version`、`targets`（`"macos_arm64"`）、`konan-data-dir`、`sdk-path`、`ios-sdk-path`、`ios-simulator-sdk-path` | `init-script`（`KMP_MACOS_INIT_GRADLE`）、`gradle-args`（`KMP_MACOS_GRADLE_ARGS`）、`konan-dir`（`KONAN_DATA_DIR`）、`overlay-repo` |
-| `actions/package` | `app-name`、`bundle-id`、`version`（`"1.0.0"`）、`min-macos-version`（`"13.0"`）、`bundle-type`（`"app"`\|`"plugin"`\|`"framework"`）、`bundle-extension`、`arm64-binary`、`x64-binary`、`universal`（`"false"`）、`app-bundle`、`jvm-jars-dir`、`main-class`、`jdk-version`（`"21"`）、`icon-path`、`strip-symbols`（`"true"`）、`extract-dsym`（`"false"`）、`build-dmg`（`"true"`）、`dmg-out`、`build-pkg`（`"false"`）、`pkg-install-location`、`pkg-scripts-dir`、`installer-p12-*`、`build-xcframework`（`"false"`）、`xcframework-*`、`generate-homebrew`（`"false"`）、`homebrew-*`、`build-updater-archive`（`"false"`）、`codesign-identity`（`"adhoc"`）、`p12-base64`、`p12-password`、`notarize`（`"false"`）、`app-store-connect-*` | `app-path`、`app-paths`、`dmg-paths`、`dmg-arm64-path`、`dmg-x64-path`、`dmg-universal-path`、`dsym-paths`、`pkg-paths`、`xcframework-path`、`xcframework-checksum`、`homebrew-path`、`updater-archive-paths` |
+| `actions/package` | `app-name`、`bundle-id`、`version`（`"1.0.0"`）、`min-macos-version`（`"13.0"`）、`bundle-type`（`"app"`\|`"plugin"`\|`"framework"`）、`bundle-extension`、`arm64-binary`、`x64-binary`、`universal`（`"false"`）、`app-bundle`、`jvm-jars-dir`、`main-class`、`jdk-version`（`"21"`）、`icon-path`、`strip-symbols`（`"true"`）、`extract-dsym`（`"false"`）、`check-linkage`（`"true"`）、`build-dmg`（`"true"`）、`dmg-out`、`build-pkg`（`"false"`）、`pkg-install-location`、`pkg-scripts-dir`、`installer-p12-*`、`build-xcframework`（`"false"`）、`xcframework-*`、`generate-homebrew`（`"false"`）、`homebrew-*`、`build-updater-archive`（`"false"`）、`codesign-identity`（`"adhoc"`）、`p12-base64`、`p12-password`、`entitlements-path`、`notarize`（`"false"`）、`app-store-connect-*` | `app-path`、`app-paths`、`dmg-paths`、`dmg-arm64-path`、`dmg-x64-path`、`dmg-universal-path`、`dsym-paths`、`pkg-paths`、`xcframework-path`、`xcframework-checksum`、`homebrew-path`、`updater-archive-paths` |
+| `actions/verify` | `path`（必填：Mach-O、`.app`/插件、`.dmg`、`.pkg`、`.xcframework`/`.zip`）、`arches`（`""`）、`require-signed`（`"true"`）、`check-linkage`（`"true"`）、`check-nested`（`"true"`）、`entitlements-path`（`""`） | 免 SDK 结构审计（`__LINKEDIT`、`CS_SuperBlob`/`CodeDirectory`、`0xFADE7171` Entitlements、`@rpath` 闭包、UDIF `koly` v4、XAR/BOM `.pkg`、`.xcframework`），本地同步支持 `macos-cross verify <path>` |
 
 </details>
 

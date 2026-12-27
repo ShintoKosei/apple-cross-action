@@ -748,3 +748,101 @@ jobs:
               b = p.stat().st_size
               print(f"ARTIFACT_SIZE: {label} {b} bytes ({b / (1024 * 1024):.2f} MiB)")
           PY
+
+  smoke-arm64-linux-host:
+    name: Smoke Lane 7 - ubuntu-24.04-arm Host (Universal @rpath, Entitlements & actions/verify)
+    runs-on: ubuntu-24.04-arm
+    needs: [unit-tests]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup macOS cross-compilation toolchain on ARM64 Linux (latest-universal)
+        uses: ./actions/setup
+        with:
+          accept-apple-sdk-license: "true"
+
+      - name: Assert ZIG_MACOS_SDK_ARGS is exported on ARM64 Linux host
+        run: |
+          test -n "$ZIG_MACOS_SDK_ARGS"
+          echo "ZIG_MACOS_SDK_ARGS=$ZIG_MACOS_SDK_ARGS"
+
+      - name: Cross-compile RpathDemo and libdemo.dylib for both arm64 and x86_64
+        run: |
+          cmake -S tests/fixtures/arm64-rpath-app -B build-rpath-arm64 \
+            -DCMAKE_TOOLCHAIN_FILE="$CMAKE_TOOLCHAIN_MACOS_ARM64" \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-rpath-arm64 --parallel
+
+          cmake -S tests/fixtures/arm64-rpath-app -B build-rpath-x64 \
+            -DCMAKE_TOOLCHAIN_FILE="$CMAKE_TOOLCHAIN_MACOS_X86_64" \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-rpath-x64 --parallel
+
+          mkdir -p staged-frameworks
+          LIPO_BIN="$(command -v llvm-lipo || command -v llvm-lipo-21 || command -v llvm-lipo-20 || command -v llvm-lipo-19 || command -v llvm-lipo-18)"
+          "$LIPO_BIN" -create \
+            build-rpath-arm64/libdemo.dylib \
+            build-rpath-x64/libdemo.dylib \
+            -output staged-frameworks/libdemo.dylib
+
+      - name: Package Universal .app, .dmg, and Flat .pkg with Entitlements and Linkage Audit
+        id: pkg
+        uses: ./actions/package
+        with:
+          app-name: "RpathDemo"
+          bundle-id: "org.example.rpathdemo"
+          version: "1.1.0"
+          universal: "true"
+          arm64-binary: "build-rpath-arm64/RpathDemo"
+          x64-binary: "build-rpath-x64/RpathDemo"
+          frameworks-dir: "staged-frameworks"
+          entitlements-path: "tests/fixtures/arm64-rpath-app/entitlements.plist"
+          codesign-identity: "adhoc"
+          build-dmg: "true"
+          build-pkg: "true"
+          check-linkage: "true"
+          output-dir: "dist-rpath"
+
+      - name: Verify Universal .app via actions/verify (arches, linkage, nested, entitlements)
+        uses: ./actions/verify
+        with:
+          path: ${{ steps.pkg.outputs.app-path }}
+          arches: "arm64,x86_64"
+          require-signed: "true"
+          check-linkage: "true"
+          check-nested: "true"
+          entitlements-path: "tests/fixtures/arm64-rpath-app/entitlements.plist"
+
+      - name: Verify Universal .dmg via actions/verify
+        uses: ./actions/verify
+        with:
+          path: ${{ steps.pkg.outputs.dmg-universal-path }}
+          require-signed: "true"
+
+      - name: Verify Flat .pkg via actions/verify
+        uses: ./actions/verify
+        with:
+          path: ${{ steps.pkg.outputs.pkg-paths }}
+          require-signed: "false"
+
+      - name: Report ARM64 Linux host Universal artifact sizes
+        env:
+          APP_PATH: ${{ steps.pkg.outputs.app-path }}
+          DMG_PATH: ${{ steps.pkg.outputs.dmg-universal-path }}
+          PKG_PATH: ${{ steps.pkg.outputs.pkg-paths }}
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          app_path = Path(os.environ["APP_PATH"])
+          artifacts = [
+              ("rpath-universal-macho", app_path / "Contents/MacOS/RpathDemo"),
+              ("rpath-universal-dylib", app_path / "Contents/Frameworks/libdemo.dylib"),
+              ("rpath-universal-dmg", Path(os.environ["DMG_PATH"])),
+              ("rpath-universal-pkg", Path(os.environ["PKG_PATH"].split(",")[0].strip())),
+          ]
+          for label, p in artifacts:
+              b = p.stat().st_size
+              print(f"ARTIFACT_SIZE: {label} {b} bytes ({b / (1024 * 1024):.2f} MiB)")
+          PY

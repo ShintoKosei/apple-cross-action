@@ -9,16 +9,87 @@ Electron/Tauri helpers, and macOS packaging scripts on Linux runners:
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import os
+import shutil
+import stat
 import sys
+import tempfile
 from pathlib import Path
-from typing import Mapping, Sequence
+from typing import Iterator, Mapping, Sequence
 
-from src.common import run_cmd, which_linux_tool
+import src.common as _common
+from src.common import register_scrub_path, run_cmd, which_linux_tool
 from src.verify_artifacts import VerificationError, is_macho_file, verify_macho
 
 APPLE_TIMESTAMP_URL = "http://timestamp.apple.com/ts01"
+
+
+def _mask_secret(secret: str | None) -> None:
+    fn = getattr(_common, "mask_secret", None)
+    if callable(fn):
+        fn(secret)
+        return
+    if not secret:
+        return
+    if os.environ.get("GITHUB_ACTIONS", "").strip().lower() == "true":
+        for line in str(secret).splitlines():
+            if line:
+                print(f"::add-mask::{line}", flush=True)
+
+
+def _create_temp_password_file(pw_raw: str) -> tuple[Path, Path]:
+    """Create a 0o700 temp directory and atomically write a 0o600 password file."""
+    _mask_secret(pw_raw)
+    tmp_dir = Path(tempfile.mkdtemp(prefix="macos-cross-codesign-pw-"))
+    if os.name != "nt":
+        os.chmod(tmp_dir, 0o700)
+    register_scrub_path(tmp_dir)
+
+    pw_path = tmp_dir / "p12.pass"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_BINARY"):
+        flags |= os.O_BINARY
+    fd = os.open(str(pw_path), flags, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(pw_raw.encode("utf-8"))
+    except Exception:
+        pw_path.unlink(missing_ok=True)
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
+    if os.name != "nt":
+        os.chmod(pw_path, stat.S_IRUSR | stat.S_IWUSR)
+    register_scrub_path(pw_path)
+    return tmp_dir, pw_path
+
+
+@contextlib.contextmanager
+def _staged_p12_password_file(
+    parsed: CodesignArgs,
+    environ: Mapping[str, str] | None = None,
+) -> Iterator[Path | None]:
+    """Stage MACOS_CROSS_P12_PASSWORD into a 0o600 temp file and unconditionally scrub in finally."""
+    env = os.environ if environ is None else environ
+    identity = (parsed.sign_identity or "").strip()
+    is_adhoc = identity == "-"
+    if is_adhoc:
+        yield None
+        return
+
+    pw_file = env.get("MACOS_CROSS_P12_PASSWORD_FILE", "").strip()
+    pw_raw = env.get("MACOS_CROSS_P12_PASSWORD", "").strip()
+    if pw_file or not pw_raw:
+        yield None
+        return
+
+    tmp_dir, pw_path = _create_temp_password_file(pw_raw)
+    try:
+        yield pw_path
+    finally:
+        pw_path.unlink(missing_ok=True)
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 @dataclasses.dataclass
@@ -222,8 +293,13 @@ def build_rcodesign_sign_command(
     *,
     rcodesign_bin: str = "rcodesign",
     environ: Mapping[str, str] | None = None,
+    password_file_override: str | Path | None = None,
 ) -> list[str]:
-    """Translate parsed Apple `codesign -s` flags into an `rcodesign sign` command."""
+    """Translate parsed Apple `codesign -s` flags into an `rcodesign sign` command.
+
+    Never passes raw passwords via `--p12-password` CLI arguments; always uses
+    `--p12-password-file` (staging a 0o600 temp file when only MACOS_CROSS_P12_PASSWORD is set).
+    """
     env = os.environ if environ is None else environ
     cmd: list[str] = [rcodesign_bin, "sign"]
 
@@ -245,10 +321,13 @@ def build_rcodesign_sign_command(
         cmd.extend(["--p12-file", p12_path])
         pw_file = env.get("MACOS_CROSS_P12_PASSWORD_FILE", "").strip()
         pw_raw = env.get("MACOS_CROSS_P12_PASSWORD", "").strip()
-        if pw_file:
+        if password_file_override is not None and str(password_file_override).strip():
+            cmd.extend(["--p12-password-file", str(password_file_override)])
+        elif pw_file:
             cmd.extend(["--p12-password-file", pw_file])
         elif pw_raw:
-            cmd.extend(["--p12-password", pw_raw])
+            _, staged_pw = _create_temp_password_file(pw_raw)
+            cmd.extend(["--p12-password-file", str(staged_pw)])
 
     if parsed.entitlements:
         cmd.extend(["--entitlements-xml-path", parsed.entitlements])
@@ -362,19 +441,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     # Sign mode
-    for target in parsed.targets:
-        try:
-            cmd = build_rcodesign_sign_command(
-                parsed,
-                target,
-                rcodesign_bin=rcodesign_bin,
-            )
-        except ValueError as exc:
-            print(str(exc), file=sys.stderr)
-            return 1
-        res = run_cmd(cmd, check=False)
-        if res.returncode != 0:
-            return res.returncode
+    with _staged_p12_password_file(parsed) as staged_pw_path:
+        for target in parsed.targets:
+            try:
+                cmd = build_rcodesign_sign_command(
+                    parsed,
+                    target,
+                    rcodesign_bin=rcodesign_bin,
+                    password_file_override=staged_pw_path,
+                )
+            except ValueError as exc:
+                print(str(exc), file=sys.stderr)
+                return 1
+            res = run_cmd(cmd, check=False)
+            if res.returncode != 0:
+                return res.returncode
 
     return 0
 

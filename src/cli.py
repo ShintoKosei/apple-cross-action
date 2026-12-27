@@ -1,4 +1,4 @@
-"""CLI dispatcher for macos-cross-action modes (`all`, `setup`, `setup-kotlin-native`, `package`)."""
+"""CLI dispatcher for macos-cross-action modes (`all`, `setup`, `setup-kotlin-native`, `package`, `verify`)."""
 
 from __future__ import annotations
 
@@ -236,11 +236,38 @@ def run_all() -> None:
         pkg_mod.run()
 
 
+def run_verify() -> dict[str, object]:
+    """Execute zero-SDK `verify` mode on a Mach-O, bundle, .dmg, .pkg, or .xcframework."""
+    verify_mod = importlib.import_module("src.verify_artifacts")
+
+    target_path = get_input("path", "")
+    if not target_path:
+        raise ValueError("Missing required input 'path' for verify mode.")
+
+    raw_arches = get_input("arches", "")
+    expected_arches = [a.strip() for a in raw_arches.split(",") if a.strip()] or None
+    require_signed = get_bool_input("require-signed", True)
+    check_linkage = get_bool_input("check-linkage", True)
+    check_nested = get_bool_input("check-nested", True)
+    entitlements_path = get_input("entitlements-path", "") or None
+
+    summary = verify_mod.verify_artifact_path(
+        target_path,
+        expected_arches=expected_arches,
+        require_signed=require_signed,
+        check_linkage=check_linkage,
+        check_nested=check_nested,
+        entitlements_path=entitlements_path,
+    )
+    log_info(f"Verification passed ({summary['format']}): {summary['path']}")
+    return summary
+
+
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if not args:
         log_error(
-            "Missing mode argument. Expected one of: all, setup, setup-kotlin-native, package"
+            "Missing mode argument. Expected one of: all, setup, setup-kotlin-native, package, verify"
         )
         return 2
 
@@ -259,9 +286,17 @@ def main(argv: list[str] | None = None) -> int:
         mod = importlib.import_module("src.package_macos")
         mod.run()
         return 0
+    if mode == "verify":
+        verify_mod = importlib.import_module("src.verify_artifacts")
+        try:
+            run_verify()
+            return 0
+        except (verify_mod.VerificationError, ValueError) as exc:
+            log_error(str(exc))
+            return 1
 
     log_error(
-        f"Unknown mode: {mode!r}. Expected one of: all, setup, setup-kotlin-native, package"
+        f"Unknown mode: {mode!r}. Expected one of: all, setup, setup-kotlin-native, package, verify"
     )
     return 2
 

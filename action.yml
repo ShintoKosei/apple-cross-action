@@ -168,6 +168,10 @@ inputs:
     description: "Extract crash symbolication .dSYM.zip archives via dsymutil before stripping."
     required: false
     default: "false"
+  check-linkage:
+    description: "Audit Mach-O dynamic linkage, @rpath closure, and nested bundles after signing."
+    required: false
+    default: "true"
   codesign-identity:
     description: "Signing mode: 'adhoc' (default) or Developer ID certificate identity."
     required: false

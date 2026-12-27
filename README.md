@@ -52,9 +52,10 @@ jobs:
 | Entrypoint | Purpose |
 | --- | --- |
 | `ShintoKosei/macos-cross-action@v1` | All-in-one: `setup` -> optional `build-command` -> optional `package` |
-| `ShintoKosei/macos-cross-action/actions/setup@v1` | Apple CLT SDK (`xar`/`pbzx`/`cpio`), LLVM `21 -> 18`, `rcodesign 0.29.0`, `dmg`, `codesign` shim, `nsh`, `brew-deps` |
+| `ShintoKosei/macos-cross-action/actions/setup@v1` | Apple CLT SDK (`latest-universal` default, namespaced `sdk-v2/` cache), LLVM `21 -> 18`, `rcodesign 0.29.0`, `dmg`, `codesign` shim, `nsh`, `brew-deps` (`ubuntu-24.04` &amp; `ubuntu-24.04-arm`) |
 | `ShintoKosei/macos-cross-action/actions/setup-kotlin-native@v1` | Linux `x86_64` Kotlin/Native unlocker (`LINUX_X64` only, preserving `MINGW_X64` `P2pKit#614` metadata) |
-| `ShintoKosei/macos-cross-action/actions/package@v1` | `.app`, `.dmg`, Flat `.pkg`, `.xcframework`, `.dSYM`, Homebrew Cask/Formula, updater `.app.tar.gz` |
+| `ShintoKosei/macos-cross-action/actions/package@v1` | `.app`, `.dmg`, Flat `.pkg`, `.xcframework`, `.dSYM`, Homebrew Cask/Formula, updater `.app.tar.gz`, automatic `check-linkage` &amp; entitlements checks |
+| `ShintoKosei/macos-cross-action/actions/verify@v1` | Zero-SDK Mach-O/`__LINKEDIT`/`CS_SuperBlob`/`@rpath` closure/Entitlements/`.dmg`/`.pkg`/`.xcframework` verifier (`ubuntu-24.04` &amp; `ubuntu-24.04-arm`) |
 | `ShintoKosei/macos-cross-action/.github/workflows/reusable-macos.yml@v1` | Turnkey `workflow_call` pipeline with artifact upload |
 
 </details>
@@ -197,7 +198,7 @@ Pass `brew-deps` to mount verified unauthenticated macOS Homebrew bottles from G
     install-swift: "true" # Optional: only needed for SwiftPM
 - run: |
     # Zig:
-    zig build -Dtarget=aarch64-macos.13.0 -Doptimize=ReleaseFast -- $ZIG_MACOS_SDK_ARGS
+    zig build -Dtarget=aarch64-macos.<ver> -Doptimize=ReleaseFast -- $ZIG_MACOS_SDK_ARGS
     # Or SwiftPM:
     swift build -c release --swift-sdk "$SWIFT_SDK_ARM64"
 - uses: ShintoKosei/macos-cross-action/actions/package@v1
@@ -327,9 +328,10 @@ Split thin `arm64` / `x64` `.dmg` releases are default (~50% smaller downloads &
 
 | Action | Key Inputs (`default`) | Key Outputs / Exports |
 | --- | --- | --- |
-| `actions/setup` | `accept-apple-sdk-license` (`"false"`), `sdk-cache-dir`, `sdk-archive-url`, `local-sdk-path`, `deployment-target` (`"13.0"`), `install-swift` (`"false"`), `install-nsh` (`"false"`), `nsh-version`, `install-codesign-shim` (`"true"`), `brew-deps` | `sdk-path`, `clang-rt-path`, `cmake-toolchain-{arm64,x64}`, `meson-cross-{arm64,x64}`, `rcodesign-path`, `dmg-path`, `nsh-path`, `codesign-shim-path`; env: `SDKROOT`, `MACOSX_SDKROOT`, `APPLE_CLANG_RT_OSX`, `MESON_CROSS_MACOS_*`, `ZIG_MACOS_SDK_ARGS`, `PYO3_CROSS_MACOS_SDKROOT`, `_PYTHON_HOST_PLATFORM`, `BREW_SYSROOT_*`, `CARGO_TARGET_*`, `CC_*` |
+| `actions/setup` | `accept-apple-sdk-license` (`"false"`), `sdk-major-version` (`"latest-universal"` default, or `"latest"` / `"26"`), `sdk-cache-dir` (isolated under `sdk-v2/`), `sdk-archive-url` (HTTPS only), `local-sdk-path`, `deployment-target` (`"13.0"`), `install-swift` (`"false"`), `install-nsh` (`"false"`), `nsh-version`, `install-codesign-shim` (`"true"`), `brew-deps` | `sdk-path`, `clang-rt-path`, `cmake-toolchain-{arm64,x64}`, `meson-cross-{arm64,x64}`, `rcodesign-path`, `dmg-path`, `nsh-path`, `codesign-shim-path`; env: `SDKROOT`, `MACOSX_SDKROOT`, `APPLE_CLANG_RT_OSX`, `MESON_CROSS_MACOS_*`, `ZIG_MACOS_SDK_ARGS`, `PYO3_CROSS_MACOS_SDKROOT`, `_PYTHON_HOST_PLATFORM`, `BREW_SYSROOT_*`, `CARGO_TARGET_*`, `CC_*` |
 | `actions/setup-kotlin-native` | `kotlin-version` (`"2.5.0"`), `compose-version`, `targets` (`"macos_arm64"`), `konan-data-dir`, `sdk-path`, `ios-sdk-path`, `ios-simulator-sdk-path` | `init-script` (`KMP_MACOS_INIT_GRADLE`), `gradle-args` (`KMP_MACOS_GRADLE_ARGS`), `konan-dir` (`KONAN_DATA_DIR`), `overlay-repo` |
-| `actions/package` | `app-name`, `bundle-id`, `version` (`"1.0.0"`), `min-macos-version` (`"13.0"`), `bundle-type` (`"app"`\|`"plugin"`\|`"framework"`), `bundle-extension`, `arm64-binary`, `x64-binary`, `universal` (`"false"`), `app-bundle`, `jvm-jars-dir`, `main-class`, `jdk-version` (`"21"`), `icon-path`, `strip-symbols` (`"true"`), `extract-dsym` (`"false"`), `build-dmg` (`"true"`), `dmg-out`, `build-pkg` (`"false"`), `pkg-install-location`, `pkg-scripts-dir`, `installer-p12-*`, `build-xcframework` (`"false"`), `xcframework-*`, `generate-homebrew` (`"false"`), `homebrew-*`, `build-updater-archive` (`"false"`), `codesign-identity` (`"adhoc"`), `p12-base64`, `p12-password`, `notarize` (`"false"`), `app-store-connect-*` | `app-path`, `app-paths`, `dmg-paths`, `dmg-arm64-path`, `dmg-x64-path`, `dmg-universal-path`, `dsym-paths`, `pkg-paths`, `xcframework-path`, `xcframework-checksum`, `homebrew-path`, `updater-archive-paths` |
+| `actions/package` | `app-name`, `bundle-id`, `version` (`"1.0.0"`), `min-macos-version` (`"13.0"`), `bundle-type` (`"app"`\|`"plugin"`\|`"framework"`), `bundle-extension`, `arm64-binary`, `x64-binary`, `universal` (`"false"`), `app-bundle`, `jvm-jars-dir`, `main-class`, `jdk-version` (`"21"`), `icon-path`, `strip-symbols` (`"true"`), `extract-dsym` (`"false"`), `check-linkage` (`"true"`), `build-dmg` (`"true"`), `dmg-out`, `build-pkg` (`"false"`), `pkg-install-location`, `pkg-scripts-dir`, `installer-p12-*`, `build-xcframework` (`"false"`), `xcframework-*`, `generate-homebrew` (`"false"`), `homebrew-*`, `build-updater-archive` (`"false"`), `codesign-identity` (`"adhoc"`), `p12-base64`, `p12-password`, `entitlements-path`, `notarize` (`"false"`), `app-store-connect-*` | `app-path`, `app-paths`, `dmg-paths`, `dmg-arm64-path`, `dmg-x64-path`, `dmg-universal-path`, `dsym-paths`, `pkg-paths`, `xcframework-path`, `xcframework-checksum`, `homebrew-path`, `updater-archive-paths` |
+| `actions/verify` | `path` (required: Mach-O, `.app`/plugin, `.dmg`, `.pkg`, `.xcframework`/`.zip`), `arches` (`""`), `require-signed` (`"true"`), `check-linkage` (`"true"`), `check-nested` (`"true"`), `entitlements-path` (`""`) | Zero-SDK structural audit (`__LINKEDIT`, `CS_SuperBlob`/`CodeDirectory`, `0xFADE7171` Entitlements, `@rpath` closure, UDIF `koly` v4, XAR/BOM `.pkg`, `.xcframework`); also available locally via `macos-cross verify <path>` |
 
 </details>
 
