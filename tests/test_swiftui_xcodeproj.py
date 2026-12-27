@@ -53,7 +53,8 @@ def test_rewrite_swiftinterface_macabi_and_macos_targets() -> None:
 
     macos_iface = "// swift-module-flags: -target arm64e-apple-macos15.0 -O\nimport Swift\n"
     out_fallback = synth.rewrite_swiftinterface_for_ios(macos_iface, out_arch="arm64e", ios_version="18.2", simulator=False)
-    assert "-target arm64e-apple-ios18.2" in out_fallback
+    assert "-target arm64e-apple-ios13.0" in out_fallback
+    assert "ios18.2" not in out_fallback
 
 
 def test_synthesize_ios_swiftinterfaces_and_shims_schema4(tmp_path: Path) -> None:
@@ -103,7 +104,7 @@ def test_synthesize_ios_swiftinterfaces_and_shims_schema4(tmp_path: Path) -> Non
     assert not (ios_sdk / "System/Library/Frameworks/AppKit.framework/Modules/AppKit.swiftmodule/arm64-apple-ios.swiftinterface").exists()
     assert (ios_sdk / "usr/lib/swift/Swift.swiftmodule/arm64-apple-ios.swiftinterface").is_file()
     assert (sim_sdk / "usr/lib/swift/Swift.swiftmodule/arm64-apple-ios-simulator.swiftinterface").is_file()
-    assert "schema=6" in (ios_sdk / synth._SYNTH_MARKER).read_text(encoding="utf-8")
+    assert "schema=7" in (ios_sdk / synth._SYNTH_MARKER).read_text(encoding="utf-8")
 
 
 def test_swift_default_patch_versions_include_63_and_64() -> None:
@@ -365,6 +366,7 @@ def test_compile_mixed_and_swift_uses_wmo_and_cached_modcache(
     assert "-whole-module-optimization" in cmd
     assert "-Xfrontend" in cmd
     assert "-Rmodule-interface-rebuild" in cmd
+    assert "-diagnostic-style=llvm" in cmd
     assert "-disable-interface-lock" in cmd
     j_idx = cmd.index("-j")
     assert cmd[j_idx + 1] == "1"

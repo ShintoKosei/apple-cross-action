@@ -852,6 +852,7 @@ def _compile_mixed_and_swift(
         re.sub(r"[^A-Za-z0-9_]", "_", module_name),
         "-module-cache-path",
         str(mod_cache),
+        "-diagnostic-style=llvm",
         "-whole-module-optimization",
         "-j",
         "1",

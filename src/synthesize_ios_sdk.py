@@ -617,6 +617,7 @@ def rewrite_swiftinterface_for_ios(
     out_arch: str,
     ios_version: str,
     simulator: bool = False,
+    min_ios_version: str = "13.0",
 ) -> str:
     """Rewrite a MacCatalyst/macOS .swiftinterface header for iOS or iOS Simulator."""
     env_suffix = "-simulator" if simulator else ""
@@ -630,7 +631,7 @@ def rewrite_swiftinterface_for_ios(
                 flags,
             )
             flags = _SWIFT_TARGET_MACOS_RE.sub(
-                rf"\1{out_arch}-apple-ios{ios_version}{env_suffix}",
+                rf"\1{out_arch}-apple-ios{min_ios_version}{env_suffix}",
                 flags,
             )
             flags = _SWIFT_TARGET_IOS_RE.sub(
@@ -894,7 +895,7 @@ def synthesize_ios_sdk(
     ios_ver = _derive_ios_version(macos_ver)
     marker = sdk_dir / _SYNTH_MARKER
     expected_marker = (
-        f"schema=6\nplatform={plat}\nsource={macos_ver}\nios={ios_ver}\ndeploy={ios_deployment_target}\n"
+        f"schema=7\nplatform={plat}\nsource={macos_ver}\nios={ios_ver}\ndeploy={ios_deployment_target}\n"
     )
 
     if not force and marker.is_file() and (sdk_dir / "SDKSettings.json").is_file():
