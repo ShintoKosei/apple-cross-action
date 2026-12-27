@@ -877,22 +877,30 @@ jobs:
           test -f "$APPLE_CLANG_RT_IOS"
           mkdir -p build-ios/SmokeKit.framework build-ios/icons
 
-          ios-arm64-clang++ -std=c++20 -fobjc-arc -dynamiclib \
+          if ! ios-arm64-clang++ -std=c++20 -fobjc-arc -dynamiclib \
             -install_name @rpath/SmokeKit.framework/SmokeKit \
             -I tests/fixtures/ios-smoke-app \
             tests/fixtures/ios-smoke-app/SmokeKit.mm \
             -framework Foundation -framework UIKit -framework Metal -framework QuartzCore -framework CoreMotion \
-            -o build-ios/SmokeKit.framework/SmokeKit 2> build-ios/fw.stderr
+            -o build-ios/SmokeKit.framework/SmokeKit 2> build-ios/fw.stderr; then
+            echo "::error::SmokeKit.framework compile/link failed"
+            cat build-ios/fw.stderr
+            exit 1
+          fi
           cat build-ios/fw.stderr
           ! grep -qE "option '-ios_version_min' is not yet implemented|Wincompatible-sysroot" build-ios/fw.stderr
 
-          ios-arm64-clang++ -std=c++20 -fobjc-arc \
+          if ! ios-arm64-clang++ -std=c++20 -fobjc-arc \
             -I tests/fixtures/ios-smoke-app \
             tests/fixtures/ios-smoke-app/main.mm \
             -F build-ios -framework SmokeKit \
             -framework Foundation -framework UIKit \
             -Wl,-rpath,@executable_path/Frameworks \
-            -o build-ios/SmokeApp 2> build-ios/app.stderr
+            -o build-ios/SmokeApp 2> build-ios/app.stderr; then
+            echo "::error::SmokeApp compile/link failed"
+            cat build-ios/app.stderr
+            exit 1
+          fi
           cat build-ios/app.stderr
           ! grep -qE "option '-ios_version_min' is not yet implemented|Wincompatible-sysroot" build-ios/app.stderr
 
