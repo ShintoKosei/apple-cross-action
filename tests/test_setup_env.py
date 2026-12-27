@@ -163,9 +163,9 @@ def test_export_toolchain_env_wrappers_cmake_cargo_go(
     assert "set(CMAKE_SYSTEM_NAME Darwin)" in cmake_arm64_text
     assert "set(CMAKE_SYSTEM_VERSION 22.0.0)" in cmake_arm64_text
     assert "set(CMAKE_SYSTEM_PROCESSOR arm64)" in cmake_arm64_text
-    assert 'set(CMAKE_SHARED_LIBRARY_RUNTIME_C_FLAG "-Wl,-rpath,")' in cmake_arm64_text
-    assert 'set(CMAKE_SHARED_LIBRARY_RUNTIME_C_FLAG_SEP "")' in cmake_arm64_text
-    assert 'set(CMAKE_SHARED_LIBRARY_RUNTIME_OBJC_FLAG "-Wl,-rpath,")' in cmake_arm64_text
+    assert 'set(CMAKE_SHARED_LIBRARY_RUNTIME_C_FLAG "-Wl,-rpath," CACHE STRING "" FORCE)' in cmake_arm64_text
+    assert 'set(CMAKE_SHARED_LIBRARY_RUNTIME_C_FLAG_SEP "" CACHE STRING "" FORCE)' in cmake_arm64_text
+    assert 'set(CMAKE_SHARED_LIBRARY_RUNTIME_OBJC_FLAG "-Wl,-rpath," CACHE STRING "" FORCE)' in cmake_arm64_text
     assert 'set(CMAKE_C_COMPILER_TARGET "arm64-apple-darwin")' in cmake_arm64_text
     assert "CMAKE_OSX_SYSROOT" in cmake_arm64_text
     assert "macos-arm64-clang" in cmake_arm64_text
@@ -173,7 +173,7 @@ def test_export_toolchain_env_wrappers_cmake_cargo_go(
     cmake_x64_text = exported.cmake_toolchain_x64.read_text(encoding="utf-8")
     assert "set(CMAKE_SYSTEM_VERSION 22.0.0)" in cmake_x64_text
     assert "set(CMAKE_SYSTEM_PROCESSOR x86_64)" in cmake_x64_text
-    assert 'set(CMAKE_SHARED_LIBRARY_RUNTIME_C_FLAG "-Wl,-rpath,")' in cmake_x64_text
+    assert 'set(CMAKE_SHARED_LIBRARY_RUNTIME_C_FLAG "-Wl,-rpath," CACHE STRING "" FORCE)' in cmake_x64_text
     assert 'set(CMAKE_C_COMPILER_TARGET "x86_64-apple-darwin")' in cmake_x64_text
     assert "macos-x64-clang" in cmake_x64_text
 

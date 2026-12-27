@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.28)
-project(RpathDemo LANGUAGES OBJC)
+project(RpathDemo LANGUAGES C OBJC)
 
 add_library(demo SHARED src/demo_lib.m)
 set_target_properties(demo PROPERTIES
