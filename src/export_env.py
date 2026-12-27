@@ -499,6 +499,28 @@ def _darwin_kernel_version(deployment_target: str) -> str:
     return f"{darwin_major}.0.0"
 
 
+def _render_cmake_darwin_rules() -> str:
+    """Render CMake user make rules override loaded after Platform/Darwin.cmake."""
+    return "\n".join(
+        [
+            "# Auto-generated CMake Darwin rules override (loaded via CMAKE_USER_MAKE_RULES_OVERRIDE)",
+            "# Ensures @rpath works when cross-compiling from Linux (where sw_vers is absent).",
+            'set(CMAKE_SHARED_LIBRARY_RUNTIME_C_FLAG "-Wl,-rpath,")',
+            'set(CMAKE_SHARED_LIBRARY_RUNTIME_C_FLAG_SEP "")',
+            'set(CMAKE_SHARED_LIBRARY_RUNTIME_CXX_FLAG "-Wl,-rpath,")',
+            'set(CMAKE_SHARED_LIBRARY_RUNTIME_CXX_FLAG_SEP "")',
+            'set(CMAKE_SHARED_LIBRARY_RUNTIME_OBJC_FLAG "-Wl,-rpath,")',
+            'set(CMAKE_SHARED_LIBRARY_RUNTIME_OBJC_FLAG_SEP "")',
+            'set(CMAKE_SHARED_LIBRARY_RUNTIME_OBJCXX_FLAG "-Wl,-rpath,")',
+            'set(CMAKE_SHARED_LIBRARY_RUNTIME_OBJCXX_FLAG_SEP "")',
+            "if(NOT DEFINED CMAKE_MACOSX_RPATH)",
+            "  set(CMAKE_MACOSX_RPATH ON)",
+            "endif()",
+            "",
+        ]
+    )
+
+
 def _render_cmake_toolchain(
     *,
     arch: str,
@@ -507,6 +529,7 @@ def _render_cmake_toolchain(
     sdk_path: Path,
     deployment_target: str,
     brew_sysroot_dir: Path | None = None,
+    rules_override_path: Path | None = None,
 ) -> str:
     llvm_ar = find_llvm_tool("llvm-ar") or "llvm-ar-18"
     llvm_ranlib = find_llvm_tool("llvm-ranlib") or "llvm-ranlib-18"
@@ -527,6 +550,18 @@ def _render_cmake_toolchain(
         find_roots.append(brew_posix)
         extra_lines.append(f'list(APPEND CMAKE_PREFIX_PATH "{brew_posix}")')
 
+    rules_lines: list[str] = []
+    if rules_override_path is not None:
+        rules_posix = _cmake_path(rules_override_path)
+        rules_lines = [
+            f'set(CMAKE_USER_MAKE_RULES_OVERRIDE "{rules_posix}" CACHE FILEPATH "" FORCE)',
+            f'set(CMAKE_USER_MAKE_RULES_OVERRIDE_C "{rules_posix}" CACHE FILEPATH "" FORCE)',
+            f'set(CMAKE_USER_MAKE_RULES_OVERRIDE_CXX "{rules_posix}" CACHE FILEPATH "" FORCE)',
+            f'set(CMAKE_USER_MAKE_RULES_OVERRIDE_OBJC "{rules_posix}" CACHE FILEPATH "" FORCE)',
+            f'set(CMAKE_USER_MAKE_RULES_OVERRIDE_OBJCXX "{rules_posix}" CACHE FILEPATH "" FORCE)',
+            "",
+        ]
+
     roots_str = " ".join(f'"{r}"' for r in find_roots)
     return "\n".join(
         [
@@ -538,6 +573,7 @@ def _render_cmake_toolchain(
             f'set(CMAKE_OSX_DEPLOYMENT_TARGET "{deployment_target}" CACHE STRING "" FORCE)',
             f'set(CMAKE_OSX_SYSROOT "{_cmake_path(sdk_path)}" CACHE PATH "" FORCE)',
             "",
+            *rules_lines,
             "# Ensure @rpath works on Linux 6.x hosts and OBJC-only projects without enabling C",
             'set(CMAKE_SHARED_LIBRARY_RUNTIME_C_FLAG "-Wl,-rpath," CACHE STRING "" FORCE)',
             'set(CMAKE_SHARED_LIBRARY_RUNTIME_C_FLAG_SEP "" CACHE STRING "" FORCE)',
@@ -791,6 +827,13 @@ def export_toolchain_env(
 
     ensure_executable(wrappers.values())
 
+    cmake_darwin_rules = toolchains_dir / "macos-darwin-rules.cmake"
+    cmake_darwin_rules.write_text(
+        _render_cmake_darwin_rules(),
+        encoding="utf-8",
+        newline="\n",
+    )
+
     cmake_arm64 = toolchains_dir / "macos-arm64.cmake"
     cmake_arm64.write_text(
         _render_cmake_toolchain(
@@ -800,6 +843,7 @@ def export_toolchain_env(
             sdk_path=staged.sdk_path,
             deployment_target=deployment_target,
             brew_sysroot_dir=brew_sysroot_arm64,
+            rules_override_path=cmake_darwin_rules,
         ),
         encoding="utf-8",
         newline="\n",
@@ -814,6 +858,7 @@ def export_toolchain_env(
             sdk_path=staged.sdk_path,
             deployment_target=deployment_target,
             brew_sysroot_dir=brew_sysroot_x64,
+            rules_override_path=cmake_darwin_rules,
         ),
         encoding="utf-8",
         newline="\n",
