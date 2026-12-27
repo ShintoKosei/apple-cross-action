@@ -945,8 +945,25 @@ def _compile_mixed_and_swift(
         )
     reader.join(timeout=5)
     if rc != 0:
+        header_notes: list[str] = []
+        seen_ifaces: list[Path] = []
+        for ln in output_lines:
+            if "error:" in ln and ".swiftinterface" in ln:
+                m_iface = re.search(r"(/[^\s:]+\.swiftinterface)", ln)
+                if m_iface:
+                    iface_path = Path(m_iface.group(1))
+                    if iface_path not in seen_ifaces and iface_path.is_file():
+                        seen_ifaces.append(iface_path)
+                        if len(seen_ifaces) >= 2:
+                            break
+        for iface_path in seen_ifaces:
+            try:
+                head = "\n".join(iface_path.read_text(encoding="utf-8", errors="replace").splitlines()[:8])
+                header_notes.append(f"\n--- {iface_path} (first 8 lines) ---\n{head}")
+            except OSError:
+                continue
         raise XcodeprojBuildError(
-            f"Swift compilation failed for {module_name} ({platform}):\n{''.join(output_lines)}"
+            f"Swift compilation failed for {module_name} ({platform}):\n{''.join(output_lines)}{''.join(header_notes)}"
         )
     if not emit_static_lib and output_bin.is_file():
         ensure_executable([output_bin])

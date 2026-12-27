@@ -66,17 +66,22 @@ _MACOS_ONLY_FRAMEWORKS = frozenset(
     }
 )
 _SWIFT_FLAGS_LINE_RE = re.compile(r"^(\s*//\s*swift-module-flags(?:-ignorable)?:)(.*)$")
-_SWIFT_TARGET_MACABI_RE = re.compile(
-    r"(-target\s+)[A-Za-z0-9_.]+-apple-ios([0-9]+(?:\.[0-9]+)*)-macabi\b"
-)
-_SWIFT_TARGET_MACOS_RE = re.compile(
-    r"(-target\s+)[A-Za-z0-9_.]+-apple-macos(?:x)?[0-9]+(?:\.[0-9]+)*\b"
-)
-_SWIFT_TARGET_IOS_RE = re.compile(
-    r"(-target\s+)[A-Za-z0-9_.]+-apple-ios([0-9]+(?:\.[0-9]+)*)(?:-simulator)?\b"
+_SWIFT_TARGET_ANY_RE = re.compile(
+    r"(-target(?:\s+|=))[A-Za-z0-9_.]+-apple-(ios|macos|macosx)([0-9]+(?:\.[0-9]+)*)?(-macabi|-simulator)?\b"
 )
 _SWIFT_TARGET_ARCH_VARIANT_RE = re.compile(r"\s+-target-arch-variant\s+\S+")
 _SWIFT_TARGET_VARIANT_RE = re.compile(r"\s+-target-variant\s+\S+")
+
+
+def _clamp_ios_min_version(ver_str: str | None, floor: str = "13.1") -> str:
+    if not ver_str:
+        return floor
+    def _parse(v: str) -> tuple[int, ...]:
+        parts = [int(p) for p in v.split(".") if p.isdigit()]
+        while len(parts) < 3:
+            parts.append(0)
+        return tuple(parts[:3])
+    return floor if _parse(ver_str) < _parse(floor) else ver_str
 
 _CLEAN_EAGL_H = """\
 #ifndef __OPENGLES_EAGL_H__
@@ -617,27 +622,27 @@ def rewrite_swiftinterface_for_ios(
     out_arch: str,
     ios_version: str,
     simulator: bool = False,
-    min_ios_version: str = "13.0",
+    min_ios_version: str = "13.1",
 ) -> str:
     """Rewrite a MacCatalyst/macOS .swiftinterface header for iOS or iOS Simulator."""
     env_suffix = "-simulator" if simulator else ""
     out_lines: list[str] = []
+
+    def _replace_target(match: re.Match[str]) -> str:
+        prefix, os_name, ver, _old_env = match.group(1), match.group(2), match.group(3), match.group(4)
+        if os_name.startswith("macos"):
+            eff_ver = min_ios_version
+        else:
+            eff_ver = _clamp_ios_min_version(ver, min_ios_version)
+        return f"{prefix}{out_arch}-apple-ios{eff_ver}{env_suffix}"
+
     for line in content.splitlines():
         m = _SWIFT_FLAGS_LINE_RE.match(line)
         if m:
             prefix, flags = m.group(1), m.group(2)
-            flags = _SWIFT_TARGET_MACABI_RE.sub(
-                rf"\1{out_arch}-apple-ios\2{env_suffix}",
-                flags,
-            )
-            flags = _SWIFT_TARGET_MACOS_RE.sub(
-                rf"\1{out_arch}-apple-ios{min_ios_version}{env_suffix}",
-                flags,
-            )
-            flags = _SWIFT_TARGET_IOS_RE.sub(
-                rf"\1{out_arch}-apple-ios\2{env_suffix}",
-                flags,
-            )
+            flags, count = _SWIFT_TARGET_ANY_RE.subn(_replace_target, flags)
+            if count == 0 and "-ignorable" not in prefix:
+                flags = f" -target {out_arch}-apple-ios{min_ios_version}{env_suffix}{flags}"
             flags = _SWIFT_TARGET_ARCH_VARIANT_RE.sub("", flags)
             flags = _SWIFT_TARGET_VARIANT_RE.sub("", flags)
             flags = _strip_iossupport_and_flatten_versions(flags)
@@ -693,6 +698,22 @@ def _pick_swiftinterface_source(
             cand = swiftmod_dir / name
             if cand.is_file() or cand.is_symlink():
                 return cand
+    ios_order = (
+        (
+            "x86_64-apple-ios-simulator.swiftinterface",
+            "arm64-apple-ios-simulator.swiftinterface",
+            "arm64-apple-ios.swiftinterface",
+        )
+        if out_arch == "x86_64"
+        else (
+            "arm64e-apple-ios.swiftinterface",
+            "arm64-apple-ios.swiftinterface",
+        )
+    )
+    for name in ios_order:
+        cand = swiftmod_dir / name
+        if cand.is_file() or cand.is_symlink():
+            return cand
     return None
 
 
@@ -725,6 +746,7 @@ def synthesize_ios_swiftinterfaces(
     )
 
     written = 0
+    visited_swiftmods: set[Path] = set()
     for root, in_usr_lib_swift in roots:
         if not root.is_dir():
             continue
@@ -733,14 +755,19 @@ def synthesize_ios_swiftinterfaces(
             next_dirs: list[str] = []
             for dname in sorted(dirnames):
                 cand_dir = cur / dname
-                if cand_dir.is_symlink():
-                    continue
                 if dname.endswith(".swiftmodule"):
+                    try:
+                        resolved_mod = cand_dir.resolve()
+                    except OSError:
+                        continue
+                    if not resolved_mod.is_dir() or resolved_mod in visited_swiftmods:
+                        continue
+                    visited_swiftmods.add(resolved_mod)
                     fw_stem = "" if in_usr_lib_swift else _framework_stem_for_path(cand_dir)
                     allow_macos = in_usr_lib_swift or (fw_stem not in _MACOS_ONLY_FRAMEWORKS)
                     for out_arch, out_name in targets:
                         src = _pick_swiftinterface_source(
-                            cand_dir,
+                            resolved_mod,
                             out_arch=out_arch,
                             allow_macos_fallback=allow_macos,
                         )
@@ -759,12 +786,12 @@ def synthesize_ios_swiftinterfaces(
                             ios_version=ios_version,
                             simulator=is_sim,
                         )
-                        dst = cand_dir / out_name
+                        dst = resolved_mod / out_name
                         if dst.exists() or dst.is_symlink():
                             dst.unlink()
                         dst.write_text(rewritten, encoding="utf-8", errors="surrogateescape", newline="\n")
                         written += 1
-                else:
+                elif not cand_dir.is_symlink():
                     next_dirs.append(dname)
             dirnames[:] = next_dirs
     return written
@@ -895,7 +922,7 @@ def synthesize_ios_sdk(
     ios_ver = _derive_ios_version(macos_ver)
     marker = sdk_dir / _SYNTH_MARKER
     expected_marker = (
-        f"schema=7\nplatform={plat}\nsource={macos_ver}\nios={ios_ver}\ndeploy={ios_deployment_target}\n"
+        f"schema=8\nplatform={plat}\nsource={macos_ver}\nios={ios_ver}\ndeploy={ios_deployment_target}\n"
     )
 
     if not force and marker.is_file() and (sdk_dir / "SDKSettings.json").is_file():

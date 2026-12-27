@@ -53,8 +53,23 @@ def test_rewrite_swiftinterface_macabi_and_macos_targets() -> None:
 
     macos_iface = "// swift-module-flags: -target arm64e-apple-macos15.0 -O\nimport Swift\n"
     out_fallback = synth.rewrite_swiftinterface_for_ios(macos_iface, out_arch="arm64e", ios_version="18.2", simulator=False)
-    assert "-target arm64e-apple-ios13.0" in out_fallback
+    assert "-target arm64e-apple-ios13.1" in out_fallback
     assert "ios18.2" not in out_fallback
+
+    versionless_mac = "// swift-module-flags: -target arm64-apple-macos -O\nimport Swift\n"
+    assert "-target arm64-apple-ios13.1" in synth.rewrite_swiftinterface_for_ios(
+        versionless_mac, out_arch="arm64", ios_version="18.2", simulator=False
+    )
+
+    low_ios = "// swift-module-flags: -target arm64-apple-ios9.0 -O\nimport Swift\n"
+    assert "-target arm64-apple-ios13.1" in synth.rewrite_swiftinterface_for_ios(
+        low_ios, out_arch="arm64", ios_version="18.2", simulator=False
+    )
+
+    versionless_ios = "// swift-module-flags: -target arm64-apple-ios -O\nimport Swift\n"
+    assert "-target arm64-apple-ios13.1" in synth.rewrite_swiftinterface_for_ios(
+        versionless_ios, out_arch="arm64", ios_version="18.2", simulator=False
+    )
 
 
 def test_synthesize_ios_swiftinterfaces_and_shims_schema4(tmp_path: Path) -> None:
@@ -90,6 +105,11 @@ def test_synthesize_ios_swiftinterfaces_and_shims_schema4(tmp_path: Path) -> Non
         "// swift-module-flags: -target arm64e-apple-macos15.2 -O\n",
         encoding="utf-8",
     )
+    (rt_swift / "CoreAudio.swiftmodule").mkdir(parents=True)
+    (rt_swift / "CoreAudio.swiftmodule/arm64-apple-ios.swiftinterface").write_text(
+        "// swift-module-flags: -target arm64-apple-ios9.0 -O\n",
+        encoding="utf-8",
+    )
 
     ios_sdk, sim_sdk = synth.synthesize_ios_sdks(
         mac_sdk,
@@ -104,7 +124,10 @@ def test_synthesize_ios_swiftinterfaces_and_shims_schema4(tmp_path: Path) -> Non
     assert not (ios_sdk / "System/Library/Frameworks/AppKit.framework/Modules/AppKit.swiftmodule/arm64-apple-ios.swiftinterface").exists()
     assert (ios_sdk / "usr/lib/swift/Swift.swiftmodule/arm64-apple-ios.swiftinterface").is_file()
     assert (sim_sdk / "usr/lib/swift/Swift.swiftmodule/arm64-apple-ios-simulator.swiftinterface").is_file()
-    assert "schema=7" in (ios_sdk / synth._SYNTH_MARKER).read_text(encoding="utf-8")
+    ca_iface = (ios_sdk / "usr/lib/swift/CoreAudio.swiftmodule/arm64-apple-ios.swiftinterface").read_text(encoding="utf-8")
+    assert "-target arm64-apple-ios13.1" in ca_iface
+    assert "ios9.0" not in ca_iface
+    assert "schema=8" in (ios_sdk / synth._SYNTH_MARKER).read_text(encoding="utf-8")
 
 
 def test_swift_default_patch_versions_include_63_and_64() -> None:
