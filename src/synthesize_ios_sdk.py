@@ -847,7 +847,10 @@ def synthesize_ios_swiftinterfaces(
                             out_arch=out_arch,
                             ios_version=ios_version,
                             simulator=is_sim,
-                            from_macos_fallback=src.name.endswith("-macos.swiftinterface"),
+                            from_macos_fallback=(
+                                src.name.endswith("-macos.swiftinterface")
+                                or resolved_mod.stem == "CoreAudio"
+                            ),
                         )
                         dst = resolved_mod / out_name
                         if dst.exists() or dst.is_symlink():
@@ -1128,7 +1131,7 @@ def synthesize_ios_sdk(
     ios_ver = _derive_ios_version(macos_ver)
     marker = sdk_dir / _SYNTH_MARKER
     expected_marker = (
-        f"schema=14\nplatform={plat}\nsource={macos_ver}\nios={ios_ver}\ndeploy={ios_deployment_target}\n"
+        f"schema=15\nplatform={plat}\nsource={macos_ver}\nios={ios_ver}\ndeploy={ios_deployment_target}\n"
     )
 
     if not force and marker.is_file() and (sdk_dir / "SDKSettings.json").is_file():
