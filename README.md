@@ -1,12 +1,30 @@
 # apple-cross-action
 
-> Formerly **`ShintoKosei/macos-cross-action`** (permanent Git/Web `301` redirect preserved; both `apple-cross` and `macos-cross` CLIs are supported).
+**Zero-Mac, Zero-Xcode Cross-Compiler, Signer & Packager for Native macOS and iOS Apps on Linux & WSL2**
 
-[![CI](https://github.com/ShintoKosei/apple-cross-action/actions/workflows/ci.yml/badge.svg)](https://github.com/ShintoKosei/apple-cross-action/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/ShintoKosei/apple-cross-action?display_name=tag)](https://github.com/ShintoKosei/apple-cross-action/releases) [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE) [![Platform](https://img.shields.io/badge/platform-ubuntu--24.04%20%7C%20WSL2%20%7C%20PowerShell-brightgreen.svg)](#quickstart) [![Targets](https://img.shields.io/badge/targets-macOS%20(.dmg%2F.pkg)%20%7C%20iOS%20(.ipa%2F.tipa)-blueviolet.svg)](#quickstart)
+**English** · [简体中文](README.zh-CN.md)
 
-**English** | [简体中文](README.zh-CN.md)
+Cross-compile, strip, sign, notarize, and package **both native macOS** (`.app`, `.dmg`, Flat `.pkg`, `.xcframework`, `.dSYM`) **and native iOS** (`.ipa`, `.tipa` — synthesized on the fly in ~6s from Apple's public login-free CLT `iPhoneOS.sdk` + official `libclang_rt.ios.a`, with **zero Xcode**, **zero private R2 bucket**, and **zero secrets**) directly on free `ubuntu-24.04` / `ubuntu-24.04-arm` runners or locally from Windows PowerShell / WSL2 and Linux — with **zero macOS hardware**, **zero redistributed Apple binaries**, and **zero npm dependencies** (`node24` with guaranteed `post:` SDK/secret scrubbing). In production, [`ShintoKosei/Opuix`](https://github.com/ShintoKosei/Opuix) migrated to `apple-cross-action` on `ubuntu-24.04`, shrinking its signed native macOS `.dmg` from **`67.41 MiB`** to **`10.89 MiB`** at zero macOS CI cost. Pair with [`ShintoKosei/xcode-linux-arm-action`](https://github.com/ShintoKosei/xcode-linux-arm-action) for **equally zero-secret headless real iOS 27.2.1 / macOS boot &amp; screenshot verification** (`actions/boot-and-test@v1`, `actions/test-binary@v1`), plus headless `xcodebuild` for pure SwiftUI / Storyboard / CocoaPods `.xcodeproj` projects.
 
-Cross-compile, strip, sign, notarize, and package **both native macOS** (`.app`, `.dmg`, Flat `.pkg`, `.xcframework`, `.dSYM`) **and native iOS** (`.ipa`, `.tipa` — synthesized on the fly in ~6s from Apple's public login-free CLT `iPhoneOS.sdk` + official `libclang_rt.ios.a`, with **zero Xcode**, **zero private R2 bucket**, and **zero secrets**) directly on free `ubuntu-24.04` / `ubuntu-24.04-arm` runners or locally from Windows PowerShell / WSL2 and Linux — with **zero macOS hardware**, **zero redistributed Apple binaries**, and **zero npm dependencies** (`node24` with guaranteed `post:` SDK/secret scrubbing). In production, [`ShintoKosei/Opuix`](https://github.com/ShintoKosei/Opuix) migrated to `macos-cross-action` on `ubuntu-24.04`, shrinking its signed native macOS `.dmg` from **`67.41 MiB`** to **`10.89 MiB`** at zero macOS CI cost. Pair with [`ShintoKosei/xcode-linux-arm-action`](https://github.com/ShintoKosei/xcode-linux-arm-action) for **equally zero-secret headless real iOS 27.2.1 / macOS boot &amp; screenshot verification** (`actions/boot-and-test@v1`, `actions/test-binary@v1`), plus headless `xcodebuild` for pure SwiftUI / Storyboard / CocoaPods `.xcodeproj` projects.
+[![CI](https://img.shields.io/github/actions/workflow/status/ShintoKosei/apple-cross-action/ci.yml?branch=main&logo=githubactions&logoColor=white&label=CI)](https://github.com/ShintoKosei/apple-cross-action/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/ShintoKosei/apple-cross-action?display_name=tag&logo=github&logoColor=white&label=Release)](https://github.com/ShintoKosei/apple-cross-action/releases)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-2563EB?logo=apache&logoColor=white)](LICENSE)
+[![Platform](https://img.shields.io/badge/Platform-ubuntu--24.04%20%7C%20WSL2%20%7C%20PowerShell-E95420?logo=ubuntu&logoColor=white)](#quickstart)
+[![Targets](https://img.shields.io/badge/Targets-macOS%20(.dmg%2F.pkg)%20%7C%20iOS%20(.ipa%2F.tipa)-111827?logo=apple&logoColor=white)](#supported-targets)
+
+> Formerly **`ShintoKosei/macos-cross-action`** — permanent Git/Web `301` redirect preserved; both `apple-cross` and `macos-cross` CLIs are supported.
+
+---
+
+## Supported Targets
+
+![macOS](https://img.shields.io/badge/macOS-arm64%20%26%20x86__64%20(.app%2F.dmg%2F.pkg)-111827?logo=apple&logoColor=white)
+![iOS](https://img.shields.io/badge/iOS-16--27%2B%20arm64%20(.ipa%2F.tipa)-111827?logo=apple&logoColor=white)
+![Mini-Program & WebView](https://img.shields.io/badge/Mini--Program%20%26%20WebView-H5%20%7C%20FinClip%20%7C%20uni--app-0F766E?logo=safari&logoColor=white)
+![Ubuntu](https://img.shields.io/badge/Ubuntu-24.04%20x86__64%20%26%20ARM64-E95420?logo=ubuntu&logoColor=white)
+![Windows WSL2](https://img.shields.io/badge/Windows-WSL2%20%2F%20PowerShell-0078D4?logo=windows&logoColor=white)
+
+### Companion Repository Split
 
 | Need | Recommended Repository | License |
 | --- | --- | --- |
@@ -15,9 +33,11 @@ Cross-compile, strip, sign, notarize, and package **both native macOS** (`.app`,
 | Zero-secret headless real **iOS 27.2.1 / macOS** boot &amp; screenshot/audio verification (`actions/boot-and-test@v1`, `actions/test-binary@v1`) | [**`ShintoKosei/xcode-linux-arm-action`**](https://github.com/ShintoKosei/xcode-linux-arm-action) | `GPL-3.0-only` |
 | Headless `xcodebuild` for pure SwiftUI / Storyboard / CocoaPods `.xcodeproj` / `.xcworkspace` / Flutter / Unity / RN | [**`ShintoKosei/xcode-linux-arm-action`**](https://github.com/ShintoKosei/xcode-linux-arm-action) | `GPL-3.0-only` |
 
-### Quickstart
+---
 
-**1. macOS `.dmg` (Rust -> `ubuntu-24.04`)**
+## Quickstart
+
+### 1. macOS `.dmg` (Rust -> `ubuntu-24.04`)
 
 ```yaml
 jobs:
@@ -37,7 +57,7 @@ jobs:
           arm64-binary: target/aarch64-apple-darwin/release/my-app
 ```
 
-**2. Zero-Xcode / Zero-Secret iOS `.ipa` (`ubuntu-24.04` -> optional headless iOS 27.2.1 E2E)**
+### 2. Zero-Xcode / Zero-Secret iOS `.ipa` (`ubuntu-24.04` -> optional headless iOS 27.2.1 E2E)
 
 ```yaml
 jobs:
@@ -63,6 +83,8 @@ jobs:
 ```
 
 ---
+
+## Ecosystem Guides & Reference
 
 <details><summary><b>Ecosystem Support Matrix &amp; Action Entrypoints</b></summary>
 
@@ -449,4 +471,6 @@ Split thin `arm64` / `x64` `.dmg` releases are default (~50% smaller downloads &
 
 ---
 
-**License &amp; Compliance**: Licensed under [`Apache-2.0`](LICENSE) (see [`NOTICE`](NOTICE) and [`SECURITY.md`](SECURITY.md)). Zero Apple or JetBrains proprietary files are committed or redistributed; setting `accept-apple-sdk-license: "true"` confirms acceptance of the [Apple Xcode and Apple SDKs Agreement](https://www.apple.com/legal/sla/docs/xcode.pdf), and `dist/post.mjs` unconditionally wipes staged SDKs and signing secrets at job teardown.
+## License & Compliance
+
+Licensed under [`Apache-2.0`](LICENSE) (see [`NOTICE`](NOTICE) and [`SECURITY.md`](SECURITY.md)). Zero Apple or JetBrains proprietary files are committed or redistributed; setting `accept-apple-sdk-license: "true"` confirms acceptance of the [Apple Xcode and Apple SDKs Agreement](https://www.apple.com/legal/sla/docs/xcode.pdf), and `dist/post.mjs` unconditionally wipes staged SDKs and signing secrets at job teardown.

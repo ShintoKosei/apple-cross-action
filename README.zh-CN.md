@@ -1,12 +1,30 @@
 # apple-cross-action
 
-> 原名 **`ShintoKosei/macos-cross-action`**（保留永久 Git/Web `301` 重定向，同时兼容 `apple-cross` 与 `macos-cross` 双 CLI）。
+**在免费 Linux、WSL2 与 Windows PowerShell 上，零 Mac、零 Xcode 一站式交叉编译、签名与打包原生 macOS 与 iOS 应用**
 
-[![CI](https://github.com/ShintoKosei/apple-cross-action/actions/workflows/ci.yml/badge.svg)](https://github.com/ShintoKosei/apple-cross-action/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/ShintoKosei/apple-cross-action?display_name=tag)](https://github.com/ShintoKosei/apple-cross-action/releases) [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE) [![Platform](https://img.shields.io/badge/platform-ubuntu--24.04%20%7C%20WSL2%20%7C%20PowerShell-brightgreen.svg)](#最小快速上手) [![Targets](https://img.shields.io/badge/targets-macOS%20(.dmg%2F.pkg)%20%7C%20iOS%20(.ipa%2F.tipa)-blueviolet.svg)](#最小快速上手)
-
-[English](README.md) | **简体中文**
+[English](README.md) · **简体中文**
 
 在免费的 `ubuntu-24.04` / `ubuntu-24.04-arm` Runner 或本地 Windows PowerShell / WSL2 与 Linux 工作站上，**同时零密钥直出原生 macOS**（`.app`、`.dmg`、Flat `.pkg`、`.xcframework`、`.dSYM`）**与原生 iOS**（`.ipa`、`.tipa`，基于 Apple 公开免密 CLT 现场约 6 秒合成 `iPhoneOS.sdk` + 官方 `libclang_rt.ios.a`，**零 Xcode、零 R2 私有桶、零秘钥、零 macOS 硬件**）——**零苹果文件再分发**、**零 npm 依赖**（纯 `node24` 入口 + `post:` 强制擦除 SDK 与密钥）。生产实证：[`ShintoKosei/Opuix`](https://github.com/ShintoKosei/Opuix) 迁移至本方案在 `ubuntu-24.04` 构建，签名原生 macOS `.dmg` 体积从 **`67.41 MiB`** 降至 **`10.89 MiB`** 且 macOS Runner 消耗归零。姊妹仓 [`ShintoKosei/xcode-linux-arm-action`](https://github.com/ShintoKosei/xcode-linux-arm-action) 负责**同样零密钥的无头真 iOS 27.2.1 / macOS 启动截屏验收**（`actions/boot-and-test@v1`、`actions/test-binary@v1`），以及纯 SwiftUI / Storyboard / CocoaPods `.xcodeproj` 的无头 `xcodebuild`。
+
+[![CI](https://img.shields.io/github/actions/workflow/status/ShintoKosei/apple-cross-action/ci.yml?branch=main&logo=githubactions&logoColor=white&label=CI)](https://github.com/ShintoKosei/apple-cross-action/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/ShintoKosei/apple-cross-action?display_name=tag&logo=github&logoColor=white&label=Release)](https://github.com/ShintoKosei/apple-cross-action/releases)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-2563EB?logo=apache&logoColor=white)](LICENSE)
+[![Platform](https://img.shields.io/badge/Platform-ubuntu--24.04%20%7C%20WSL2%20%7C%20PowerShell-E95420?logo=ubuntu&logoColor=white)](#快速上手)
+[![Targets](https://img.shields.io/badge/Targets-macOS%20(.dmg%2F.pkg)%20%7C%20iOS%20(.ipa%2F.tipa)-111827?logo=apple&logoColor=white)](#支持目标与产物)
+
+> 原名 **`ShintoKosei/macos-cross-action`** —— 保留永久 Git/Web `301` 重定向，同时兼容 `apple-cross` 与 `macos-cross` 双 CLI。
+
+---
+
+## 支持目标与产物
+
+![macOS](https://img.shields.io/badge/macOS-arm64%20%26%20x86__64%20(.app%2F.dmg%2F.pkg)-111827?logo=apple&logoColor=white)
+![iOS](https://img.shields.io/badge/iOS-16--27%2B%20arm64%20(.ipa%2F.tipa)-111827?logo=apple&logoColor=white)
+![小程序与 WebView](https://img.shields.io/badge/小程序%20%26%20WebView-H5%20%7C%20FinClip%20%7C%20uni--app-0F766E?logo=safari&logoColor=white)
+![Ubuntu](https://img.shields.io/badge/Ubuntu-24.04%20x86__64%20%26%20ARM64-E95420?logo=ubuntu&logoColor=white)
+![Windows WSL2](https://img.shields.io/badge/Windows-WSL2%20%2F%20PowerShell-0078D4?logo=windows&logoColor=white)
+
+### 姊妹仓分工
 
 | 场景需求 | 推荐仓库 | 许可证 |
 | --- | --- | --- |
@@ -15,9 +33,11 @@
 | 零密钥无头真 **iOS 27.2.1 / macOS** 启动截屏验收与五端 E2E（`actions/boot-and-test@v1`、`actions/test-binary@v1`） | [**`ShintoKosei/xcode-linux-arm-action`**](https://github.com/ShintoKosei/xcode-linux-arm-action) | `GPL-3.0-only` |
 | 纯 SwiftUI / Storyboard / CocoaPods `.xcodeproj` / `.xcworkspace` / Flutter / Unity / RN 的无头 `xcodebuild` | [**`ShintoKosei/xcode-linux-arm-action`**](https://github.com/ShintoKosei/xcode-linux-arm-action) | `GPL-3.0-only` |
 
-### 最小快速上手
+---
 
-**1. macOS `.dmg`（Rust -> `ubuntu-24.04`）**
+## 快速上手
+
+### 1. macOS `.dmg`（Rust -> `ubuntu-24.04`）
 
 ```yaml
 jobs:
@@ -37,7 +57,7 @@ jobs:
           arm64-binary: target/aarch64-apple-darwin/release/my-app
 ```
 
-**2. 零 Xcode / 零密钥 iOS `.ipa`（`ubuntu-24.04` -> 可选接二仓无头 iOS 27.2.1 截屏验收）**
+### 2. 零 Xcode / 零密钥 iOS `.ipa`（`ubuntu-24.04` -> 可选接二仓无头 iOS 27.2.1 截屏验收）
 
 ```yaml
 jobs:
@@ -63,6 +83,8 @@ jobs:
 ```
 
 ---
+
+## 生态指南与参数速查
 
 <details><summary><b>十大生态支持矩阵与 Action 入口总览</b></summary>
 
@@ -449,4 +471,6 @@ CARGO_TARGET_DIR="$HOME/.cache/cargo-macos" cargo build --release --target aarch
 
 ---
 
-**许可与合规**：本仓库采用 [`Apache-2.0`](LICENSE) 开源许可（详见 [`NOTICE`](NOTICE) 与 [`SECURITY.md`](SECURITY.md)），不提交、不镜像也不再分发任何 Apple 或 JetBrains 专有文件；传入 `accept-apple-sdk-license: "true"` 即表示你已阅读并接受 [Apple Xcode 与 SDK 许可协议](https://www.apple.com/legal/sla/docs/xcode.pdf)，作业结束时 `dist/post.mjs` 将无条件清理临时 SDK 与签名密钥。
+## 许可与合规
+
+本仓库采用 [`Apache-2.0`](LICENSE) 开源许可（详见 [`NOTICE`](NOTICE) 与 [`SECURITY.md`](SECURITY.md)），不提交、不镜像也不再分发任何 Apple 或 JetBrains 专有文件；传入 `accept-apple-sdk-license: "true"` 即表示你已阅读并接受 [Apple Xcode 与 SDK 许可协议](https://www.apple.com/legal/sla/docs/xcode.pdf)，作业结束时 `dist/post.mjs` 将无条件清理临时 SDK 与签名密钥。
