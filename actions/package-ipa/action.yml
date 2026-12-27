@@ -1,0 +1,122 @@
+name: "Package, Sign, and Verify iOS .ipa / .tipa (Zero-Mac)"
+author: "ShintoKosei"
+description: "Assemble, strip, bottom-up sign, and verify iOS .ipa/.tipa bundles on Linux without macOS runners or Xcode."
+
+inputs:
+  app-name:
+    description: "Application bundle name (produces <app-name>.app inside Payload/)."
+    required: true
+  bundle-id:
+    description: "Reverse-DNS CFBundleIdentifier (e.g. com.example.myapp)."
+    required: true
+  display-name:
+    description: "Optional CFBundleDisplayName (defaults to app-name)."
+    required: false
+    default: ""
+  version:
+    description: "CFBundleVersion build number."
+    required: false
+    default: "1"
+  short-version:
+    description: "CFBundleShortVersionString marketing version."
+    required: false
+    default: "1.0.0"
+  min-ios-version:
+    description: "MinimumOSVersion in Info.plist."
+    required: false
+    default: "16.0"
+  arm64-binary:
+    description: "Path to compiled arm64 iOS Mach-O executable (or supply app-bundle)."
+    required: false
+    default: ""
+  app-bundle:
+    description: "Optional pre-assembled iOS <App>.app directory."
+    required: false
+    default: ""
+  icon-path:
+    description: "Optional .png or .icns icon (>=120x120; auto-extracts largest PNG slice from .icns)."
+    required: false
+    default: ""
+  info-plist-path:
+    description: "Optional custom Info.plist (auto-generated with standard iOS keys when omitted)."
+    required: false
+    default: ""
+  privacy-manifest-path:
+    description: "Optional custom PrivacyInfo.xcprivacy (auto-generated when omitted)."
+    required: false
+    default: ""
+  resources-dir:
+    description: "Optional directory whose contents are copied to Payload/<App>.app/."
+    required: false
+    default: ""
+  frameworks-dir:
+    description: "Optional *.framework directory or parent directory of *.framework/*.dylib copied to Frameworks/."
+    required: false
+    default: ""
+  strip-symbols:
+    description: "Strip local symbols via llvm-strip -x before signing."
+    required: false
+    default: "true"
+  extract-dsym:
+    description: "Extract .dSYM.zip symbol archives via dsymutil before stripping."
+    required: false
+    default: "false"
+  codesign-identity:
+    description: "Signing mode: 'adhoc' (default) or certificate signing with p12 credentials."
+    required: false
+    default: "adhoc"
+  p12-file:
+    description: "Optional path to a PKCS#12 (.p12) iOS signing certificate."
+    required: false
+    default: ""
+  p12-base64:
+    description: "Optional base64-encoded PKCS#12 (.p12) certificate (scrubbed by post.mjs)."
+    required: false
+    default: ""
+  p12-password:
+    description: "Optional password protecting the .p12 certificate (passed via 0o600 file only)."
+    required: false
+    default: ""
+  mobileprovision-file:
+    description: "Optional .mobileprovision file embedded as embedded.mobileprovision."
+    required: false
+    default: ""
+  mobileprovision-base64:
+    description: "Optional base64-encoded .mobileprovision (scrubbed by post.mjs)."
+    required: false
+    default: ""
+  entitlements-path:
+    description: "Optional XML entitlements plist for outer .app signing and verification."
+    required: false
+    default: ""
+  package-format:
+    description: "Output package format: 'ipa' (default), 'tipa', or 'both'."
+    required: false
+    default: "ipa"
+  output-dir:
+    description: "Output directory for packaged .app, .ipa, .tipa, and .dSYM.zip artifacts."
+    required: false
+    default: "dist-ios"
+  ipa-out:
+    description: "Optional exact output file path for the generated .ipa archive."
+    required: false
+    default: ""
+  check-linkage:
+    description: "Run deep verify_artifacts audit (.ipa/.tipa, Info.plist, PrivacyInfo, @rpath, signatures) after packing."
+    required: false
+    default: "true"
+
+outputs:
+  app-path:
+    description: "Path to the assembled and signed flat iOS <App>.app bundle."
+  ipa-path:
+    description: "Path to the generated .ipa archive (when package-format is 'ipa' or 'both')."
+  tipa-path:
+    description: "Path to the generated .tipa archive (when package-format is 'tipa' or 'both')."
+  dsym-paths:
+    description: "Comma-separated list of generated .dSYM.zip archive paths."
+
+runs:
+  using: "node24"
+  main: "../../dist/package-ipa-main.mjs"
+  post: "../../dist/post.mjs"

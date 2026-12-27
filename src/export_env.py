@@ -85,17 +85,28 @@ class ExportedToolchain:
     codesign_shim_path: Path | None = None
     meson_cross_arm64: Path | None = None
     meson_cross_x64: Path | None = None
+    cmake_toolchain_ios_arm64: Path | None = None
+    meson_cross_ios_arm64: Path | None = None
 
 
 def _prepare_clang_resource_dir(
-    work_dir: Path, clang_rt_path: Path | None
+    work_dir: Path,
+    clang_rt_path: Path | None,
+    *,
+    clang_rt_ios_path: Path | None = None,
+    clang_rt_iossim_path: Path | None = None,
 ) -> Path | None:
-    """Build a runner-local Clang resource dir linking staged libclang_rt.osx.a.
+    """Build a runner-local Clang resource dir with C++20 float.h shim and Darwin compiler-rt links.
 
-    Allows `clang -target <arch>-apple-macos<ver>` to satisfy its automatic
-    `<resource-dir>/lib/darwin/libclang_rt.osx.a` lookup without modifying system dirs.
+    Allows `clang -target <arch>-apple-{macos,ios}<ver>` to satisfy automatic
+    `<resource-dir>/lib/darwin/libclang_rt.*.a` lookup and ensures C++20
+    `Metal/MTLAccelerationStructureTypes.h` sees INFINITY/NAN on Linux Clang 18-20.
     """
-    if clang_rt_path is None or not clang_rt_path.is_file():
+    if (
+        (clang_rt_path is None or not clang_rt_path.is_file())
+        and (clang_rt_ios_path is None or not clang_rt_ios_path.is_file())
+        and (clang_rt_iossim_path is None or not clang_rt_iossim_path.is_file())
+    ):
         return None
     clang_exe = find_llvm_tool("clang")
     if not clang_exe:
@@ -114,14 +125,62 @@ def _prepare_clang_resource_dir(
     darwin_lib_dir = local_res / "lib" / "darwin"
     darwin_lib_dir.mkdir(parents=True, exist_ok=True)
 
-    inc_link = local_res / "include"
-    if not inc_link.exists() and not inc_link.is_symlink():
-        os.symlink(sys_inc, inc_link)
+    # Real include dir so we can place a C++20 float.h compatibility shim without touching system dirs.
+    inc_dir = local_res / "include"
+    if inc_dir.is_symlink():
+        inc_dir.unlink()
+    inc_dir.mkdir(parents=True, exist_ok=True)
 
-    rt_link = darwin_lib_dir / "libclang_rt.osx.a"
-    if rt_link.is_symlink() or rt_link.exists():
-        rt_link.unlink()
-    os.symlink(clang_rt_path, rt_link)
+    for entry in sorted(sys_inc.iterdir()):
+        if entry.name == "float.h":
+            sys_float_link = inc_dir / "_clang_sys_float.h"
+            if sys_float_link.is_symlink() or sys_float_link.exists():
+                sys_float_link.unlink()
+            try:
+                os.symlink(entry, sys_float_link)
+            except OSError:
+                continue
+            continue
+        link_dst = inc_dir / entry.name
+        if link_dst.is_symlink() or link_dst.exists():
+            continue
+        try:
+            os.symlink(entry, link_dst)
+        except OSError:
+            continue
+
+    float_shim = inc_dir / "float.h"
+    float_shim.write_text(
+        "\n".join(
+            [
+                "/* Runner-local C++20 compatibility shim for Apple usr/include/math.h */",
+                '#include "_clang_sys_float.h"',
+                "#ifdef __need_infinity_nan",
+                "#ifndef INFINITY",
+                "#define INFINITY (__builtin_huge_valf())",
+                "#endif",
+                "#ifndef NAN",
+                '#define NAN (__builtin_nanf("0x7fc00000"))',
+                "#endif",
+                "#endif",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+        newline="\n",
+    )
+
+    for lib_name, lib_path in (
+        ("libclang_rt.osx.a", clang_rt_path),
+        ("libclang_rt.ios.a", clang_rt_ios_path),
+        ("libclang_rt.iossim.a", clang_rt_iossim_path),
+    ):
+        if lib_path is None or not lib_path.is_file():
+            continue
+        rt_link = darwin_lib_dir / lib_name
+        if rt_link.is_symlink() or rt_link.exists():
+            rt_link.unlink()
+        os.symlink(lib_path, rt_link)
     return local_res
 
 
@@ -722,11 +781,281 @@ def _create_llvm_tool_symlinks(bin_dir: Path) -> None:
             os.symlink(target, link_path)
 
 
+def _create_ios_ld_bin_dir(work_dir: Path) -> Path:
+    """Create a shim dir exposing `ld64.lld` -> `src/ld64_wrapper.py` for zero-warning iOS links."""
+    ios_ld_dir = work_dir / "ios-ld-bin"
+    ios_ld_dir.mkdir(parents=True, exist_ok=True)
+    wrapper_py = Path(__file__).resolve().parent / "ld64_wrapper.py"
+    shim = ios_ld_dir / "ld64.lld"
+    shim.write_text(
+        "\n".join(
+            [
+                "#!/usr/bin/env bash",
+                "set -euo pipefail",
+                *_WSL_PATH_SANITIZE_LINES,
+                'PYTHON_BIN="${MACOS_CROSS_PYTHON:-}"',
+                'if [ -z "$PYTHON_BIN" ]; then',
+                '  if command -v python3 >/dev/null 2>&1 && python3 --version >/dev/null 2>&1; then',
+                '    PYTHON_BIN="python3"',
+                "  else",
+                '    PYTHON_BIN="python"',
+                "  fi",
+                "fi",
+                f'exec "$PYTHON_BIN" {shlex.quote(str(wrapper_py))} "$@"',
+                "",
+            ]
+        ),
+        encoding="utf-8",
+        newline="\n",
+    )
+    ensure_executable([shim])
+    return ios_ld_dir
+
+
+def _render_ios_clang_wrapper(
+    *,
+    is_cxx: bool,
+    is_sim: bool,
+    sdk_path: Path,
+    ios_deployment_target: str,
+    clang_rt_path: Path | None,
+    cxx_include_dir: Path | None,
+    clang_include_dir: Path | None,
+    clang_resource_dir: Path | None,
+    ios_ld_bin_dir: Path,
+) -> str:
+    compiler_var = "MACOS_CROSS_CLANGXX" if is_cxx else "MACOS_CROSS_CLANG"
+    compiler_stem = "clang++" if is_cxx else "clang"
+    sdk_env_var = "IPHONESIMULATOR_SDKROOT" if is_sim else "IPHONEOS_SDKROOT"
+    rt_env_var = "APPLE_CLANG_RT_IOSSIM" if is_sim else "APPLE_CLANG_RT_IOS"
+    triple_suffix = "-simulator" if is_sim else ""
+    q = shlex.quote
+    lines = [
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        *_WSL_PATH_SANITIZE_LINES,
+        *_LLVM_PROBE_FUNC_LINES,
+        f'if [ -n "${{{compiler_var}:-}}" ]; then',
+        f'  COMPILER="${{{compiler_var}}}"',
+        "else",
+        f'  COMPILER="$(_mc_find_llvm {compiler_stem})"',
+        "fi",
+        f"DEFAULT_SDK={q(str(sdk_path))}",
+        f'SDK="${{{sdk_env_var}:-$DEFAULT_SDK}}"',
+        f"DEFAULT_DEPLOY={q(ios_deployment_target)}",
+        'DEPLOY="${IPHONEOS_DEPLOYMENT_TARGET:-$DEFAULT_DEPLOY}"',
+        f"DEFAULT_CLANG_RT={q(str(clang_rt_path) if clang_rt_path else '')}",
+        f'CLANG_RT="${{{rt_env_var}:-$DEFAULT_CLANG_RT}}"',
+        f"CXX_INC={q(str(cxx_include_dir) if (is_cxx and cxx_include_dir) else '')}",
+        f"CLANG_INC={q(str(clang_include_dir) if clang_include_dir else '')}",
+        f"CLANG_RES_DIR={q(str(clang_resource_dir) if clang_resource_dir else '')}",
+        f"IOS_LD_BIN_DIR={q(str(ios_ld_bin_dir))}",
+        "",
+        "IS_INFO=0",
+        "IS_COMPILE_ONLY=0",
+        "HAS_TARGET=0",
+        "HAS_SYSROOT=0",
+        "HAS_CLANG_RT=0",
+        'if [ "$#" -eq 1 ] && [ "$1" = "-v" ]; then IS_INFO=1; fi',
+        'for arg in "$@"; do',
+        '  case "$arg" in',
+        "    --version|-dumpversion|-dumpmachine|-print-*|--print-*)",
+        "      IS_INFO=1 ;;",
+        "    -c|-E|-S|-M|-MM|-fsyntax-only)",
+        "      IS_COMPILE_ONLY=1 ;;",
+        "    -target|--target|--target=*)",
+        "      HAS_TARGET=1 ;;",
+        "    -isysroot|--sysroot|--sysroot=*)",
+        "      HAS_SYSROOT=1 ;;",
+        "    *libclang_rt.ios*.a)",
+        "      HAS_CLANG_RT=1 ;;",
+        "  esac",
+        "done",
+        'if [ "$IS_INFO" -eq 1 ]; then exec "$COMPILER" "$@"; fi',
+        "",
+        "COMMON_ARGS=()",
+        'if [ "$HAS_TARGET" -eq 0 ]; then',
+        f'  COMMON_ARGS+=("-target" "arm64-apple-ios${{DEPLOY}}{triple_suffix}")',
+        "fi",
+        'if [ "$HAS_SYSROOT" -eq 0 ]; then',
+        '  COMMON_ARGS+=("-isysroot" "$SDK")',
+        "fi",
+        'COMMON_ARGS+=("-iframework" "$SDK/System/Library/Frameworks")',
+        'if [ -n "$CLANG_RES_DIR" ] && [ -d "$CLANG_RES_DIR/include" ]; then',
+        '  COMMON_ARGS+=("-resource-dir" "$CLANG_RES_DIR")',
+        "fi",
+        'if [ -n "$CXX_INC" ] && [ -d "$CXX_INC" ]; then',
+        '  COMMON_ARGS+=("-idirafter" "$CXX_INC")',
+        "fi",
+        'if [ -n "$CLANG_INC" ] && [ -d "$CLANG_INC" ]; then',
+        '  COMMON_ARGS+=("-idirafter" "$CLANG_INC")',
+        "fi",
+        'if [ "$IS_COMPILE_ONLY" -eq 1 ]; then',
+        '  exec "$COMPILER" "${COMMON_ARGS[@]}" "$@"',
+        "fi",
+        "",
+        'LINK_ARGS=("-fuse-ld=lld" "-B$IOS_LD_BIN_DIR" "-F$SDK/System/Library/Frameworks" "-L$SDK/usr/lib")',
+        "TAIL_ARGS=()",
+        'if [ "$HAS_CLANG_RT" -eq 0 ] && [ -n "$CLANG_RT" ] && [ -f "$CLANG_RT" ]; then',
+        '  TAIL_ARGS+=("-x" "none" "$CLANG_RT")',
+        "fi",
+        'exec "$COMPILER" "${COMMON_ARGS[@]}" "${LINK_ARGS[@]}" "$@" "${TAIL_ARGS[@]}"',
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def _render_ios_go_wrapper(
+    *,
+    cc_wrapper: Path,
+    cxx_wrapper: Path,
+    sdk_path: Path,
+    ios_deployment_target: str,
+    go_bin_dir: Path,
+) -> str:
+    q = shlex.quote
+    cgo_cflags = (
+        f"-isysroot {sdk_path} "
+        f"-miphoneos-version-min={ios_deployment_target} "
+        f"-iframework {sdk_path / 'System' / 'Library' / 'Frameworks'}"
+    )
+    cgo_ldflags = (
+        f"-isysroot {sdk_path} "
+        f"-F{sdk_path / 'System' / 'Library' / 'Frameworks'} "
+        f"-L{sdk_path / 'usr' / 'lib'}"
+    )
+    lines = [
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        *_WSL_PATH_SANITIZE_LINES,
+        f"GO_HELPER_BIN={q(str(go_bin_dir))}",
+        'export PATH="${GO_HELPER_BIN}:${PATH:-}"',
+        "export GOOS=ios",
+        "export GOARCH=arm64",
+        "export CGO_ENABLED=1",
+        f"export CC={q(str(cc_wrapper))}",
+        f"export CXX={q(str(cxx_wrapper))}",
+        f"DEFAULT_DEPLOY={q(ios_deployment_target)}",
+        'export IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-$DEFAULT_DEPLOY}"',
+        f"EXTRA_CGO_CFLAGS={q(cgo_cflags)}",
+        f"EXTRA_CGO_LDFLAGS={q(cgo_ldflags)}",
+        'export CGO_CFLAGS="${CGO_CFLAGS:+$CGO_CFLAGS }${EXTRA_CGO_CFLAGS}"',
+        'export CGO_CXXFLAGS="${CGO_CXXFLAGS:+$CGO_CXXFLAGS }${EXTRA_CGO_CFLAGS}"',
+        'export CGO_LDFLAGS="${CGO_LDFLAGS:+$CGO_LDFLAGS }${EXTRA_CGO_LDFLAGS}"',
+        'if [ "${MACOS_CROSS_GO_KEEP_DWARF:-0}" = "1" ] || [ "$#" -eq 0 ]; then',
+        '  exec go "$@"',
+        "fi",
+        'SUBCMD="$1"',
+        'case "$SUBCMD" in',
+        "  build|install|run|test)",
+        "    shift",
+        '    exec go "$SUBCMD" "-ldflags=-w" "$@" ;;',
+        "  *)",
+        '    exec go "$@" ;;',
+        "esac",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def _render_ios_cmake_toolchain(
+    *,
+    cc_wrapper: Path,
+    cxx_wrapper: Path,
+    sdk_path: Path,
+    ios_deployment_target: str,
+    rules_override_path: Path,
+) -> str:
+    llvm_ar = find_llvm_tool("llvm-ar") or "llvm-ar-18"
+    llvm_ranlib = find_llvm_tool("llvm-ranlib") or "llvm-ranlib-18"
+    llvm_strip = find_llvm_tool("llvm-strip") or "llvm-strip-18"
+    llvm_install_name_tool = find_llvm_tool("llvm-install-name-tool") or "llvm-install-name-tool-18"
+    triple = f"arm64-apple-ios{ios_deployment_target}"
+
+    def _p(val: str | Path) -> str:
+        return str(val).replace("\\", "/")
+
+    return "\n".join(
+        [
+            "# Auto-generated CMake toolchain file for iOS (arm64)",
+            "set(CMAKE_SYSTEM_NAME iOS)",
+            "set(CMAKE_SYSTEM_PROCESSOR arm64)",
+            'set(CMAKE_OSX_ARCHITECTURES "arm64" CACHE STRING "" FORCE)',
+            f'set(CMAKE_OSX_DEPLOYMENT_TARGET "{ios_deployment_target}" CACHE STRING "" FORCE)',
+            f'set(CMAKE_OSX_SYSROOT "{_p(sdk_path)}" CACHE PATH "" FORCE)',
+            f'set(CMAKE_USER_MAKE_RULES_OVERRIDE "{_p(rules_override_path)}")',
+            f'set(CMAKE_USER_MAKE_RULES_OVERRIDE_C "{_p(rules_override_path)}")',
+            f'set(CMAKE_USER_MAKE_RULES_OVERRIDE_CXX "{_p(rules_override_path)}")',
+            f'set(CMAKE_USER_MAKE_RULES_OVERRIDE_OBJC "{_p(rules_override_path)}")',
+            f'set(CMAKE_USER_MAKE_RULES_OVERRIDE_OBJCXX "{_p(rules_override_path)}")',
+            f'set(CMAKE_C_COMPILER "{_p(cc_wrapper)}")',
+            f'set(CMAKE_CXX_COMPILER "{_p(cxx_wrapper)}")',
+            f'set(CMAKE_OBJC_COMPILER "{_p(cc_wrapper)}")',
+            f'set(CMAKE_OBJCXX_COMPILER "{_p(cxx_wrapper)}")',
+            f'set(CMAKE_C_COMPILER_TARGET "{triple}")',
+            f'set(CMAKE_CXX_COMPILER_TARGET "{triple}")',
+            f'set(CMAKE_OBJC_COMPILER_TARGET "{triple}")',
+            f'set(CMAKE_OBJCXX_COMPILER_TARGET "{triple}")',
+            f'set(CMAKE_AR "{_p(llvm_ar)}" CACHE FILEPATH "" FORCE)',
+            f'set(CMAKE_RANLIB "{_p(llvm_ranlib)}" CACHE FILEPATH "" FORCE)',
+            f'set(CMAKE_STRIP "{_p(llvm_strip)}" CACHE FILEPATH "" FORCE)',
+            f'set(CMAKE_INSTALL_NAME_TOOL "{_p(llvm_install_name_tool)}" CACHE FILEPATH "" FORCE)',
+            f'set(CMAKE_FIND_ROOT_PATH "{_p(sdk_path)}")',
+            "set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)",
+            "set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)",
+            "set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)",
+            "set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)",
+            "",
+        ]
+    )
+
+
+def _render_ios_meson_cross_file(
+    *,
+    cc_wrapper: Path,
+    cxx_wrapper: Path,
+    sdk_path: Path,
+) -> str:
+    llvm_ar = find_llvm_tool("llvm-ar") or "llvm-ar-18"
+    llvm_strip = find_llvm_tool("llvm-strip") or "llvm-strip-18"
+    pkgconfig = which_linux_tool("pkg-config") or "pkg-config"
+
+    def _s(val: str | Path) -> str:
+        return "'" + str(val).replace("\\", "/").replace("'", "\\'") + "'"
+
+    return "\n".join(
+        [
+            "# Auto-generated Meson cross file for iOS (arm64)",
+            "[binaries]",
+            f"c = {_s(cc_wrapper)}",
+            f"cpp = {_s(cxx_wrapper)}",
+            f"objc = {_s(cc_wrapper)}",
+            f"objcpp = {_s(cxx_wrapper)}",
+            f"ar = {_s(llvm_ar)}",
+            f"strip = {_s(llvm_strip)}",
+            f"pkgconfig = {_s(pkgconfig)}",
+            "",
+            "[properties]",
+            "needs_exe_wrapper = true",
+            f"sys_root = {_s(sdk_path)}",
+            "",
+            "[host_machine]",
+            "system = 'darwin'",
+            "subsystem = 'ios'",
+            "cpu_family = 'aarch64'",
+            "cpu = 'arm64'",
+            "endian = 'little'",
+            "",
+        ]
+    )
+
+
 def export_toolchain_env(
     *,
     work_dir: Path,
     staged: SDKStageResult,
     deployment_target: str = "13.0",
+    ios_deployment_target: str = "16.0",
     rcodesign_path: Path | None = None,
     dmg_path: Path | None = None,
     write_github_files: bool = True,
@@ -742,7 +1071,12 @@ def export_toolchain_env(
     toolchains_dir.mkdir(parents=True, exist_ok=True)
 
     _create_llvm_tool_symlinks(bin_dir)
-    clang_res_dir = _prepare_clang_resource_dir(work_dir, staged.clang_rt_path)
+    clang_res_dir = _prepare_clang_resource_dir(
+        work_dir,
+        staged.clang_rt_path,
+        clang_rt_ios_path=staged.clang_rt_ios_path,
+        clang_rt_iossim_path=staged.clang_rt_iossim_path,
+    )
 
     wrappers: dict[str, Path] = {}
     for label, arch, is_cxx, brew_dir in (
@@ -976,6 +1310,134 @@ def export_toolchain_env(
         env_vars["IPHONEOS_SDKROOT"] = str(staged.iphoneos_sdk_path)
     if staged.iphonesimulator_sdk_path:
         env_vars["IPHONESIMULATOR_SDKROOT"] = str(staged.iphonesimulator_sdk_path)
+    if staged.clang_rt_ios_path:
+        env_vars["APPLE_CLANG_RT_IOS"] = str(staged.clang_rt_ios_path)
+    if staged.clang_rt_iossim_path:
+        env_vars["APPLE_CLANG_RT_IOSSIM"] = str(staged.clang_rt_iossim_path)
+
+    cmake_ios_arm64: Path | None = None
+    meson_ios_arm64: Path | None = None
+    if staged.iphoneos_sdk_path:
+        ios_ld_bin_dir = _create_ios_ld_bin_dir(work_dir)
+        ios_wrappers: dict[str, Path] = {}
+        for label, is_cxx, is_sim, sdk_p, rt_p in (
+            ("ios-arm64-clang", False, False, staged.iphoneos_sdk_path, staged.clang_rt_ios_path),
+            ("ios-arm64-clang++", True, False, staged.iphoneos_sdk_path, staged.clang_rt_ios_path),
+            (
+                "ios-sim-arm64-clang",
+                False,
+                True,
+                staged.iphonesimulator_sdk_path or staged.iphoneos_sdk_path,
+                staged.clang_rt_iossim_path,
+            ),
+            (
+                "ios-sim-arm64-clang++",
+                True,
+                True,
+                staged.iphonesimulator_sdk_path or staged.iphoneos_sdk_path,
+                staged.clang_rt_iossim_path,
+            ),
+        ):
+            wp = bin_dir / label
+            wp.write_text(
+                _render_ios_clang_wrapper(
+                    is_cxx=is_cxx,
+                    is_sim=is_sim,
+                    sdk_path=sdk_p,
+                    ios_deployment_target=ios_deployment_target,
+                    clang_rt_path=rt_p,
+                    cxx_include_dir=staged.cxx_include_dir,
+                    clang_include_dir=staged.clang_include_dir,
+                    clang_resource_dir=clang_res_dir,
+                    ios_ld_bin_dir=ios_ld_bin_dir,
+                ),
+                encoding="utf-8",
+                newline="\n",
+            )
+            ios_wrappers[label] = wp
+
+        ios_go_arm64 = bin_dir / "ios-go-arm64"
+        ios_go_arm64.write_text(
+            _render_ios_go_wrapper(
+                cc_wrapper=ios_wrappers["ios-arm64-clang"],
+                cxx_wrapper=ios_wrappers["ios-arm64-clang++"],
+                sdk_path=staged.iphoneos_sdk_path,
+                ios_deployment_target=ios_deployment_target,
+                go_bin_dir=go_bin_dir,
+            ),
+            encoding="utf-8",
+            newline="\n",
+        )
+        ios_wrappers["ios-go-arm64"] = ios_go_arm64
+        ensure_executable(ios_wrappers.values())
+        wrappers.update(ios_wrappers)
+
+        cmake_ios_arm64 = toolchains_dir / "ios-arm64.cmake"
+        cmake_ios_arm64.write_text(
+            _render_ios_cmake_toolchain(
+                cc_wrapper=ios_wrappers["ios-arm64-clang"],
+                cxx_wrapper=ios_wrappers["ios-arm64-clang++"],
+                sdk_path=staged.iphoneos_sdk_path,
+                ios_deployment_target=ios_deployment_target,
+                rules_override_path=cmake_darwin_rules,
+            ),
+            encoding="utf-8",
+            newline="\n",
+        )
+        meson_ios_arm64 = toolchains_dir / "ios-arm64.meson.ini"
+        meson_ios_arm64.write_text(
+            _render_ios_meson_cross_file(
+                cc_wrapper=ios_wrappers["ios-arm64-clang"],
+                cxx_wrapper=ios_wrappers["ios-arm64-clang++"],
+                sdk_path=staged.iphoneos_sdk_path,
+            ),
+            encoding="utf-8",
+            newline="\n",
+        )
+
+        ios_fw_dir = staged.iphoneos_sdk_path / "System" / "Library" / "Frameworks"
+        ios_lib_dir = staged.iphoneos_sdk_path / "usr" / "lib"
+        ios_rust_parts = [
+            f"-C link-arg=-isysroot -C link-arg={staged.iphoneos_sdk_path}",
+            f"-C link-arg=-F{ios_fw_dir}",
+            f"-C link-arg=-L{ios_lib_dir}",
+        ]
+        if staged.clang_rt_ios_path:
+            ios_rust_parts.append(f"-C link-arg={staged.clang_rt_ios_path}")
+        ios_sim_sdk = staged.iphonesimulator_sdk_path or staged.iphoneos_sdk_path
+        ios_sim_parts = [
+            f"-C link-arg=-isysroot -C link-arg={ios_sim_sdk}",
+            f"-C link-arg=-F{ios_sim_sdk / 'System' / 'Library' / 'Frameworks'}",
+            f"-C link-arg=-L{ios_sim_sdk / 'usr' / 'lib'}",
+        ]
+        if staged.clang_rt_iossim_path:
+            ios_sim_parts.append(f"-C link-arg={staged.clang_rt_iossim_path}")
+        ios_cflags = (
+            f"-target arm64-apple-ios{ios_deployment_target} "
+            f"-isysroot {staged.iphoneos_sdk_path} -iframework {ios_fw_dir}"
+        )
+        ios_bindgen = (
+            f"--target=arm64-apple-ios{ios_deployment_target} "
+            f"-isysroot {staged.iphoneos_sdk_path} -iframework {ios_fw_dir}"
+        )
+        env_vars.update(
+            {
+                "IPHONEOS_DEPLOYMENT_TARGET": ios_deployment_target,
+                "CMAKE_TOOLCHAIN_IOS_ARM64": str(cmake_ios_arm64),
+                "MESON_CROSS_IOS_ARM64": str(meson_ios_arm64),
+                "CARGO_TARGET_AARCH64_APPLE_IOS_LINKER": str(ios_wrappers["ios-arm64-clang"]),
+                "CARGO_TARGET_AARCH64_APPLE_IOS_RUSTFLAGS": " ".join(ios_rust_parts),
+                "CARGO_TARGET_AARCH64_APPLE_IOS_SIM_LINKER": str(ios_wrappers["ios-sim-arm64-clang"]),
+                "CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUSTFLAGS": " ".join(ios_sim_parts),
+                "CC_aarch64_apple_ios": str(ios_wrappers["ios-arm64-clang"]),
+                "CXX_aarch64_apple_ios": str(ios_wrappers["ios-arm64-clang++"]),
+                "AR_aarch64_apple_ios": llvm_ar,
+                "CFLAGS_aarch64_apple_ios": ios_cflags,
+                "OBJCFLAGS_aarch64_apple_ios": ios_cflags,
+                "BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_ios": ios_bindgen,
+                "ZIG_IOS_SDK_ARGS": f"-isysroot {staged.iphoneos_sdk_path} -F{ios_fw_dir} -L{ios_lib_dir}",
+            }
+        )
 
     if brew_sysroot_arm64 is not None:
         pc_arm64 = ":".join(
@@ -1027,4 +1489,6 @@ def export_toolchain_env(
         codesign_shim_path=codesign_shim_path,
         meson_cross_arm64=meson_arm64,
         meson_cross_x64=meson_x64,
+        cmake_toolchain_ios_arm64=cmake_ios_arm64,
+        meson_cross_ios_arm64=meson_ios_arm64,
     )

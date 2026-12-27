@@ -1,0 +1,607 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Pure-Linux iOS .app bundler, bottom-up rcodesign signer, and .ipa / .tipa packager.
+
+Zero macOS runners required. Supports:
+  - `.png` or `.icns` icon extraction (auto-selects largest PNG chunk inside `.icns`)
+  - Standard iOS `Info.plist` & `PrivacyInfo.xcprivacy` generation
+  - Nested `Frameworks/*.framework` and `*.dylib` copying + `llvm-strip -x` + optional `.dSYM.zip`
+  - Ad-hoc or `.p12` + `.mobileprovision` bottom-up signing (`0o700` dir / `0o600` `--p12-password-file`)
+  - POSIX-permission-preserving ZIP packing (`0o100755` execs, `0o100644` files, `0o120777` symlinks)
+  - Optional post-package deep verification via `src.verify_artifacts.verify_artifact_path`
+"""
+
+from __future__ import annotations
+
+import base64
+import os
+import plistlib
+import shutil
+import stat
+import struct
+import tempfile
+import zipfile
+from pathlib import Path
+from typing import Sequence
+
+from src.common import (
+    ensure_executable,
+    get_bool_input,
+    get_input,
+    get_work_dir,
+    log_info,
+    mask_secret,
+    register_scrub_path,
+    run_cmd,
+    set_github_output,
+)
+from src.icns_gen import parse_icns_chunks
+from src.package_macos import (
+    _copy_tree_contents,
+    _find_tool,
+    extract_dsym_archive,
+    sanitize_filename,
+    strip_app_bundle_machos,
+)
+from src.verify_artifacts import is_macho_file, verify_artifact_path
+
+_PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+_MIN_IOS_ICON_SIZE = 120
+
+
+def _read_png_dimensions(png_bytes: bytes) -> tuple[int, int]:
+    if len(png_bytes) < 24 or png_bytes[:8] != _PNG_MAGIC:
+        raise ValueError("Invalid PNG image header")
+    width, height = struct.unpack_from(">II", png_bytes, 16)
+    return int(width), int(height)
+
+
+def extract_icon_png(icon_path: str | Path, dst_png: Path) -> tuple[int, int]:
+    """Extract a >=120x120 AppIcon.png from a `.png` or `.icns` file."""
+    src = Path(icon_path)
+    if not src.is_file():
+        raise FileNotFoundError(f"icon-path not found: {src}")
+
+    if src.suffix.lower() == ".icns":
+        chunks = parse_icns_chunks(src)
+        best_bytes: bytes | None = None
+        best_area = 0
+        for _ostype, payload in chunks.items():
+            if not payload.startswith(_PNG_MAGIC):
+                continue
+            try:
+                w, h = _read_png_dimensions(payload)
+            except ValueError:
+                continue
+            if w * h > best_area:
+                best_area = w * h
+                best_bytes = payload
+        if best_bytes is None:
+            raise ValueError(f"No embedded PNG slice found inside ICNS file: {src}")
+        png_bytes = best_bytes
+    else:
+        png_bytes = src.read_bytes()
+
+    width, height = _read_png_dimensions(png_bytes)
+    if width < _MIN_IOS_ICON_SIZE or height < _MIN_IOS_ICON_SIZE:
+        raise ValueError(
+            f"iOS AppIcon dimensions {width}x{height} are smaller than required "
+            f"{_MIN_IOS_ICON_SIZE}x{_MIN_IOS_ICON_SIZE}: {src}"
+        )
+
+    dst_png.parent.mkdir(parents=True, exist_ok=True)
+    dst_png.write_bytes(png_bytes)
+    return width, height
+
+
+def build_ios_info_plist(
+    *,
+    app_name: str,
+    bundle_id: str,
+    display_name: str = "",
+    version: str = "1",
+    short_version: str = "1.0.0",
+    min_ios_version: str = "16.0",
+    executable_name: str = "",
+    has_icon: bool = False,
+) -> bytes:
+    exe = executable_name.strip() or app_name
+    disp = display_name.strip() or app_name
+    payload: dict[str, object] = {
+        "CFBundleDevelopmentRegion": "en",
+        "CFBundleDisplayName": disp,
+        "CFBundleExecutable": exe,
+        "CFBundleIdentifier": bundle_id,
+        "CFBundleInfoDictionaryVersion": "6.0",
+        "CFBundleName": app_name,
+        "CFBundlePackageType": "APPL",
+        "CFBundleShortVersionString": short_version.strip() or "1.0.0",
+        "CFBundleVersion": version.strip() or "1",
+        "LSRequiresIPhoneOS": True,
+        "MinimumOSVersion": min_ios_version.strip() or "16.0",
+        "UIDeviceFamily": [1, 2],
+        "UIRequiredDeviceCapabilities": ["arm64"],
+        "UILaunchScreen": {},
+        "CADisableMinimumFrameDurationOnPhone": True,
+        "UISupportedInterfaceOrientations": [
+            "UIInterfaceOrientationPortrait",
+            "UIInterfaceOrientationLandscapeLeft",
+            "UIInterfaceOrientationLandscapeRight",
+        ],
+    }
+    if has_icon:
+        payload["CFBundleIconFile"] = "AppIcon.png"
+        payload["CFBundleIconFiles"] = ["AppIcon.png"]
+        payload["CFBundleIcons"] = {
+            "CFBundlePrimaryIcon": {
+                "CFBundleIconFiles": ["AppIcon.png"],
+                "UIPrerenderedIcon": False,
+            }
+        }
+    return plistlib.dumps(payload, fmt=plistlib.FMT_XML, sort_keys=True)
+
+
+def build_privacy_manifest() -> bytes:
+    return plistlib.dumps(
+        {
+            "NSPrivacyTracking": False,
+            "NSPrivacyTrackingDomains": [],
+            "NSPrivacyAccessedAPITypes": [],
+            "NSPrivacyCollectedDataTypes": [],
+        },
+        fmt=plistlib.FMT_XML,
+        sort_keys=True,
+    )
+
+
+def _copy_frameworks_into_app(frameworks_dir: str, dst_frameworks: Path) -> None:
+    if not frameworks_dir.strip():
+        return
+    src = Path(frameworks_dir)
+    if not src.exists():
+        raise FileNotFoundError(f"frameworks-dir not found: {src}")
+    dst_frameworks.mkdir(parents=True, exist_ok=True)
+    if src.is_dir() and src.name.endswith(".framework"):
+        shutil.copytree(src, dst_frameworks / src.name, symlinks=True, dirs_exist_ok=True)
+    elif src.is_file():
+        shutil.copy2(src, dst_frameworks / src.name)
+    else:
+        _copy_tree_contents(src, dst_frameworks)
+
+
+def _write_secure_temp_file(directory: Path, name: str, data: bytes) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        os.chmod(directory, 0o700)
+    target = directory / name
+    fd = os.open(
+        str(target),
+        os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+        0o600,
+    )
+    try:
+        os.write(fd, data)
+    finally:
+        os.close(fd)
+    register_scrub_path(target)
+    return target
+
+
+def assemble_ios_app_bundle(
+    *,
+    app_bundle: Path,
+    app_name: str,
+    bundle_id: str,
+    display_name: str = "",
+    version: str = "1",
+    short_version: str = "1.0.0",
+    min_ios_version: str = "16.0",
+    arm64_binary: str = "",
+    source_app_bundle: str = "",
+    icon_path: str = "",
+    info_plist_path: str = "",
+    privacy_manifest_path: str = "",
+    resources_dir: str = "",
+    frameworks_dir: str = "",
+    mobileprovision_file: str = "",
+    mobileprovision_base64: str = "",
+) -> Path:
+    """Assemble a flat iOS `<App>.app` directory ready for bottom-up signing and IPA zipping."""
+    if app_bundle.exists():
+        shutil.rmtree(app_bundle)
+
+    if source_app_bundle.strip():
+        src_app = Path(source_app_bundle)
+        if not src_app.is_dir():
+            raise FileNotFoundError(f"app-bundle not found: {src_app}")
+        shutil.copytree(src_app, app_bundle, symlinks=True)
+    else:
+        if not arm64_binary.strip():
+            raise ValueError("Provide either 'arm64-binary' or 'app-bundle' for package-ipa.")
+        src_bin = Path(arm64_binary)
+        if not src_bin.is_file():
+            raise FileNotFoundError(f"arm64-binary not found: {src_bin}")
+        app_bundle.mkdir(parents=True, exist_ok=True)
+        dst_bin = app_bundle / app_name
+        shutil.copy2(src_bin, dst_bin)
+        ensure_executable([dst_bin])
+
+    has_icon = False
+    if icon_path.strip():
+        extract_icon_png(icon_path, app_bundle / "AppIcon.png")
+        has_icon = True
+    elif (app_bundle / "AppIcon.png").is_file():
+        has_icon = True
+
+    if resources_dir.strip():
+        src_res = Path(resources_dir)
+        if not src_res.is_dir():
+            raise FileNotFoundError(f"resources-dir not found: {src_res}")
+        _copy_tree_contents(src_res, app_bundle)
+
+    if frameworks_dir.strip():
+        _copy_frameworks_into_app(frameworks_dir, app_bundle / "Frameworks")
+
+    if info_plist_path.strip():
+        src_plist = Path(info_plist_path)
+        if not src_plist.is_file():
+            raise FileNotFoundError(f"info-plist-path not found: {src_plist}")
+        shutil.copy2(src_plist, app_bundle / "Info.plist")
+    elif not (app_bundle / "Info.plist").is_file():
+        (app_bundle / "Info.plist").write_bytes(
+            build_ios_info_plist(
+                app_name=app_name,
+                bundle_id=bundle_id,
+                display_name=display_name,
+                version=version,
+                short_version=short_version,
+                min_ios_version=min_ios_version,
+                executable_name=app_name,
+                has_icon=has_icon,
+            )
+        )
+
+    if privacy_manifest_path.strip():
+        src_priv = Path(privacy_manifest_path)
+        if not src_priv.is_file():
+            raise FileNotFoundError(f"privacy-manifest-path not found: {src_priv}")
+        shutil.copy2(src_priv, app_bundle / "PrivacyInfo.xcprivacy")
+    elif not (app_bundle / "PrivacyInfo.xcprivacy").is_file():
+        (app_bundle / "PrivacyInfo.xcprivacy").write_bytes(build_privacy_manifest())
+
+    mask_secret(mobileprovision_base64)
+    if mobileprovision_file.strip():
+        src_mp = Path(mobileprovision_file)
+        if not src_mp.is_file():
+            raise FileNotFoundError(f"mobileprovision-file not found: {src_mp}")
+        mp_dst = app_bundle / "embedded.mobileprovision"
+        shutil.copy2(src_mp, mp_dst)
+        register_scrub_path(mp_dst)
+    elif mobileprovision_base64.strip():
+        mp_bytes = base64.b64decode(mobileprovision_base64.strip())
+        mp_dst = app_bundle / "embedded.mobileprovision"
+        mp_dst.write_bytes(mp_bytes)
+        register_scrub_path(mp_dst)
+
+    return app_bundle
+
+
+def collect_ios_sign_targets(app_bundle: Path) -> list[Path]:
+    """Return nested signing targets bottom-up: dylibs/frameworks/appex first, outer .app last."""
+    root = app_bundle.resolve()
+    targets: list[tuple[int, int, str, Path]] = []
+    seen: set[Path] = set()
+
+    for cur_str, dirnames, filenames in os.walk(root, followlinks=False):
+        cur = Path(cur_str)
+        for dname in sorted(dirnames):
+            dp = cur / dname
+            if dp.is_symlink():
+                continue
+            ext = dp.suffix.lower()
+            if ext in (".framework", ".appex", ".bundle"):
+                rel = dp.relative_to(root)
+                prio = 1 if ext == ".framework" else 2
+                targets.append((-len(rel.parts), prio, rel.as_posix(), dp))
+                seen.add(dp.resolve())
+        for fname in sorted(filenames):
+            fp = cur / fname
+            if fp.is_symlink():
+                continue
+            if fname.endswith(".dylib") or (fp.parent != root and is_macho_file(fp)):
+                # Skip the main binary inside a .framework or .appex (it is signed by its bundle wrapper).
+                if fp.parent.resolve() in seen:
+                    continue
+                rel = fp.relative_to(root)
+                targets.append((-len(rel.parts), 0, rel.as_posix(), fp))
+
+    targets.sort(key=lambda item: (item[0], item[1], item[2]))
+    ordered = [item[3] for item in targets]
+    ordered.append(root)
+    return ordered
+
+
+def sign_ios_app_bundle(
+    app_bundle: Path,
+    *,
+    codesign_identity: str = "adhoc",
+    p12_file: str = "",
+    p12_base64: str = "",
+    p12_password: str = "",
+    entitlements_path: str = "",
+    work_dir: Path,
+) -> list[Path]:
+    """Sign an iOS .app bundle strictly bottom-up via rcodesign (never exposes --p12-password)."""
+    mask_secret(p12_base64)
+    mask_secret(p12_password)
+
+    rcodesign = _find_tool(("rcodesign",), env_var="RCODESIGN_PATH")
+    targets = collect_ios_sign_targets(app_bundle)
+
+    work_dir.mkdir(parents=True, exist_ok=True)
+    secrets_dir = Path(tempfile.mkdtemp(prefix="ios-sign-", dir=str(work_dir)))
+    if os.name != "nt":
+        os.chmod(secrets_dir, 0o700)
+    register_scrub_path(secrets_dir)
+
+    is_adhoc = codesign_identity.strip().lower() == "adhoc" and not p12_file.strip() and not p12_base64.strip()
+    p12_path: Path | None = None
+    pw_path: Path | None = None
+
+    try:
+        if not is_adhoc:
+            if p12_file.strip():
+                p12_path = Path(p12_file).resolve()
+                if not p12_path.is_file():
+                    raise FileNotFoundError(f"p12-file not found: {p12_path}")
+            elif p12_base64.strip():
+                p12_path = _write_secure_temp_file(
+                    secrets_dir, "cert.p12", base64.b64decode(p12_base64.strip())
+                )
+            else:
+                raise ValueError(
+                    "Non-adhoc signing requested but neither p12-file nor p12-base64 was provided."
+                )
+            if p12_password != "":
+                pw_path = _write_secure_temp_file(
+                    secrets_dir, "cert.pass", p12_password.encode("utf-8")
+                )
+
+        ent_file: Path | None = None
+        if entitlements_path.strip():
+            ent_file = Path(entitlements_path).resolve()
+            if not ent_file.is_file():
+                raise FileNotFoundError(f"entitlements-path not found: {ent_file}")
+
+        for target in targets:
+            cmd = [rcodesign, "sign"]
+            if p12_path is not None:
+                cmd.extend(["--p12-file", str(p12_path)])
+                if pw_path is not None:
+                    cmd.extend(["--p12-password-file", str(pw_path)])
+            if ent_file is not None and target.resolve() == app_bundle.resolve():
+                cmd.extend(["--entitlements-xml-file", str(ent_file)])
+            cmd.append(str(target))
+            log_info(f"Signing iOS target ({'adhoc' if is_adhoc else 'certificate'}): {target.name}")
+            run_cmd(cmd)
+    finally:
+        shutil.rmtree(secrets_dir, ignore_errors=True)
+
+    return targets
+
+
+def pack_ipa_zip(app_bundle: Path, output_zip: Path) -> Path:
+    """Pack `<App>.app` into `Payload/<App>.app/...` preserving POSIX permissions & symlinks."""
+    output_zip.parent.mkdir(parents=True, exist_ok=True)
+    app_name = app_bundle.name
+
+    with zipfile.ZipFile(output_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for cur_str, dirnames, filenames in os.walk(app_bundle, followlinks=False):
+            cur = Path(cur_str)
+            rel_dir = cur.relative_to(app_bundle)
+            arc_dir = (
+                f"Payload/{app_name}/"
+                if str(rel_dir) == "."
+                else f"Payload/{app_name}/{rel_dir.as_posix()}/"
+            )
+            dir_info = zipfile.ZipInfo(arc_dir)
+            dir_info.external_attr = (0o040755 << 16) | 0x10
+            zf.writestr(dir_info, b"")
+
+            for dname in sorted(dirnames):
+                dp = cur / dname
+                if dp.is_symlink():
+                    link_target = os.readlink(dp)
+                    arc_name = f"Payload/{app_name}/{dp.relative_to(app_bundle).as_posix()}"
+                    info = zipfile.ZipInfo(arc_name)
+                    info.create_system = 3
+                    info.compress_type = zipfile.ZIP_STORED
+                    info.external_attr = 0o120777 << 16
+                    zf.writestr(info, link_target.encode("utf-8"))
+
+            for fname in sorted(filenames):
+                fp = cur / fname
+                arc_name = f"Payload/{app_name}/{fp.relative_to(app_bundle).as_posix()}"
+                if fp.is_symlink():
+                    link_target = os.readlink(fp)
+                    info = zipfile.ZipInfo(arc_name)
+                    info.create_system = 3
+                    info.compress_type = zipfile.ZIP_STORED
+                    info.external_attr = 0o120777 << 16
+                    zf.writestr(info, link_target.encode("utf-8"))
+                    continue
+
+                raw = fp.read_bytes()
+                is_exec = is_macho_file(fp) or (os.name != "nt" and bool(fp.stat().st_mode & stat.S_IXUSR))
+                mode = 0o100755 if is_exec else 0o100644
+                info = zipfile.ZipInfo(arc_name)
+                info.create_system = 3
+                info.compress_type = zipfile.ZIP_DEFLATED
+                info.external_attr = mode << 16
+                zf.writestr(info, raw)
+
+    return output_zip
+
+
+def package_ios(
+    *,
+    app_name: str,
+    bundle_id: str,
+    display_name: str = "",
+    version: str = "1",
+    short_version: str = "1.0.0",
+    min_ios_version: str = "16.0",
+    arm64_binary: str = "",
+    source_app_bundle: str = "",
+    icon_path: str = "",
+    info_plist_path: str = "",
+    privacy_manifest_path: str = "",
+    resources_dir: str = "",
+    frameworks_dir: str = "",
+    strip_symbols: bool = True,
+    extract_dsym: bool = False,
+    codesign_identity: str = "adhoc",
+    p12_file: str = "",
+    p12_base64: str = "",
+    p12_password: str = "",
+    mobileprovision_file: str = "",
+    mobileprovision_base64: str = "",
+    entitlements_path: str = "",
+    package_format: str = "ipa",
+    output_dir: str = "dist-ios",
+    ipa_out: str = "",
+    check_linkage: bool = True,
+    work_dir: Path | None = None,
+) -> dict[str, object]:
+    """Assemble, strip, sign, pack, and verify iOS `.ipa` and/or `.tipa` artifacts."""
+    fmt = (package_format or "ipa").strip().lower()
+    if fmt not in ("ipa", "tipa", "both"):
+        raise ValueError(f"Unsupported package-format {package_format!r}; expected ipa, tipa, or both.")
+
+    wd = work_dir or get_work_dir(prefix="macos-cross-ipa-", register_scrub=True)
+    out_root = Path(os.path.abspath(output_dir.strip() or "dist-ios"))
+    out_root.mkdir(parents=True, exist_ok=True)
+    app_bundle = out_root / f"{app_name}.app"
+
+    assemble_ios_app_bundle(
+        app_bundle=app_bundle,
+        app_name=app_name,
+        bundle_id=bundle_id,
+        display_name=display_name,
+        version=version,
+        short_version=short_version,
+        min_ios_version=min_ios_version,
+        arm64_binary=arm64_binary,
+        source_app_bundle=source_app_bundle,
+        icon_path=icon_path,
+        info_plist_path=info_plist_path,
+        privacy_manifest_path=privacy_manifest_path,
+        resources_dir=resources_dir,
+        frameworks_dir=frameworks_dir,
+        mobileprovision_file=mobileprovision_file,
+        mobileprovision_base64=mobileprovision_base64,
+    )
+
+    dsym_paths: list[str] = []
+    if extract_dsym:
+        for cur_str, _dirs, files in os.walk(app_bundle, followlinks=False):
+            for fname in sorted(files):
+                cand = Path(cur_str) / fname
+                if is_macho_file(cand):
+                    dsym_zip = out_root / f"{cand.name}.dSYM.zip"
+                    extract_dsym_archive(cand, dsym_zip, work_dir=wd)
+                    dsym_paths.append(str(dsym_zip))
+
+    if strip_symbols:
+        strip_app_bundle_machos(app_bundle)
+
+    sign_ios_app_bundle(
+        app_bundle,
+        codesign_identity=codesign_identity,
+        p12_file=p12_file,
+        p12_base64=p12_base64,
+        p12_password=p12_password,
+        entitlements_path=entitlements_path,
+        work_dir=wd,
+    )
+
+    slug = sanitize_filename(app_name)
+    ipa_path = ""
+    tipa_path = ""
+    if fmt in ("ipa", "both"):
+        dst_ipa = Path(os.path.abspath(ipa_out.strip())) if ipa_out.strip() else (out_root / f"{slug}-arm64.ipa")
+        pack_ipa_zip(app_bundle, dst_ipa)
+        ipa_path = str(dst_ipa)
+        if check_linkage:
+            verify_artifact_path(
+                dst_ipa,
+                expected_arches=["arm64"],
+                require_signed=True,
+                check_linkage=True,
+                check_nested=True,
+                entitlements_path=entitlements_path or None,
+            )
+
+    if fmt in ("tipa", "both"):
+        dst_tipa = out_root / f"{slug}-arm64.tipa"
+        if ipa_path and Path(ipa_path).is_file():
+            dst_tipa.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ipa_path, dst_tipa)
+        else:
+            pack_ipa_zip(app_bundle, dst_tipa)
+        tipa_path = str(dst_tipa)
+        if check_linkage and not ipa_path:
+            verify_artifact_path(
+                dst_tipa,
+                expected_arches=["arm64"],
+                require_signed=True,
+                check_linkage=True,
+                check_nested=True,
+                entitlements_path=entitlements_path or None,
+            )
+
+    return {
+        "app-path": str(app_bundle),
+        "ipa-path": ipa_path,
+        "tipa-path": tipa_path,
+        "dsym-paths": ",".join(dsym_paths),
+    }
+
+
+def run() -> dict[str, object]:
+    app_name = get_input("app-name", "")
+    bundle_id = get_input("bundle-id", "")
+    if not app_name or not bundle_id:
+        raise ValueError("package-ipa requires both 'app-name' and 'bundle-id'.")
+
+    result = package_ios(
+        app_name=app_name,
+        bundle_id=bundle_id,
+        display_name=get_input("display-name", ""),
+        version=get_input("version", "1"),
+        short_version=get_input("short-version", "1.0.0"),
+        min_ios_version=get_input("min-ios-version", "16.0"),
+        arm64_binary=get_input("arm64-binary", ""),
+        source_app_bundle=get_input("app-bundle", ""),
+        icon_path=get_input("icon-path", ""),
+        info_plist_path=get_input("info-plist-path", ""),
+        privacy_manifest_path=get_input("privacy-manifest-path", ""),
+        resources_dir=get_input("resources-dir", ""),
+        frameworks_dir=get_input("frameworks-dir", ""),
+        strip_symbols=get_bool_input("strip-symbols", True),
+        extract_dsym=get_bool_input("extract-dsym", False),
+        codesign_identity=get_input("codesign-identity", "adhoc"),
+        p12_file=get_input("p12-file", ""),
+        p12_base64=get_input("p12-base64", ""),
+        p12_password=get_input("p12-password", ""),
+        mobileprovision_file=get_input("mobileprovision-file", ""),
+        mobileprovision_base64=get_input("mobileprovision-base64", ""),
+        entitlements_path=get_input("entitlements-path", ""),
+        package_format=get_input("package-format", "ipa"),
+        output_dir=get_input("output-dir", "dist-ios"),
+        ipa_out=get_input("ipa-out", ""),
+        check_linkage=get_bool_input("check-linkage", True),
+    )
+    for key, val in result.items():
+        set_github_output(key, str(val))
+    log_info(f"Packaged iOS bundle: {result['app-path']}")
+    return result

@@ -847,3 +847,116 @@ jobs:
               b = p.stat().st_size
               print(f"ARTIFACT_SIZE: {label} {b} bytes ({b / (1024 * 1024):.2f} MiB)")
           PY
+
+  ios-ipa-smoke:
+    name: Smoke Lane 8 - Zero-Xcode iOS IPA (Synthesized SDK + SmokeKit.framework + package-ipa + verify)
+    runs-on: ubuntu-24.04
+    needs: [unit-tests, stage-sdk]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Restore cached Apple SDK and toolchain
+        uses: actions/cache/restore@v6
+        with:
+          path: /tmp/macos-cross-sdk-cache
+          key: macos-sdk-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/fetch_apple_clt.py', 'src/setup_tools.py') }}
+          fail-on-cache-miss: true
+
+      - name: Setup macOS + synthesized iOS SDK and toolchains (zero Xcode)
+        uses: ./actions/setup
+        with:
+          accept-apple-sdk-license: "true"
+          sdk-cache-dir: "/tmp/macos-cross-sdk-cache"
+          enable-ios: "true"
+
+      - name: Compile SmokeKit.framework and SmokeApp with ios-arm64-clang++ (-std=c++20 -fobjc-arc)
+        run: |
+          set -euo pipefail
+          test -n "$IPHONEOS_SDKROOT"
+          test -f "$APPLE_CLANG_RT_IOS"
+          mkdir -p build-ios/SmokeKit.framework build-ios/icons
+
+          ios-arm64-clang++ -std=c++20 -fobjc-arc -dynamiclib \
+            -install_name @rpath/SmokeKit.framework/SmokeKit \
+            -I tests/fixtures/ios-smoke-app \
+            tests/fixtures/ios-smoke-app/SmokeKit.mm \
+            -framework Foundation -framework UIKit -framework Metal -framework QuartzCore -framework CoreMotion \
+            -o build-ios/SmokeKit.framework/SmokeKit 2> build-ios/fw.stderr
+          cat build-ios/fw.stderr
+          ! grep -qE "option '-ios_version_min' is not yet implemented|Wincompatible-sysroot" build-ios/fw.stderr
+
+          ios-arm64-clang++ -std=c++20 -fobjc-arc \
+            -I tests/fixtures/ios-smoke-app \
+            tests/fixtures/ios-smoke-app/main.mm \
+            -F build-ios -framework SmokeKit \
+            -framework Foundation -framework UIKit \
+            -Wl,-rpath,@executable_path/Frameworks \
+            -o build-ios/SmokeApp 2> build-ios/app.stderr
+          cat build-ios/app.stderr
+          ! grep -qE "option '-ios_version_min' is not yet implemented|Wincompatible-sysroot" build-ios/app.stderr
+
+          python3 - <<'PY'
+          import pathlib, struct, zlib
+          def make_png(w: int, h: int) -> bytes:
+              def chunk(t: bytes, d: bytes) -> bytes:
+                  return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
+              ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+              raw = b"".join(b"\x00" + (b"\x20\x60\xd0" * w) for _ in range(h))
+              return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+          from src.icns_gen import generate_icns
+          png = pathlib.Path("build-ios/icons/src.png")
+          png.write_bytes(make_png(256, 256))
+          generate_icns(png, pathlib.Path("build-ios/icons/AppIcon.icns"))
+          PY
+
+      - name: Package ad-hoc signed .ipa and .tipa via actions/package-ipa
+        id: ipa
+        uses: ./actions/package-ipa
+        with:
+          app-name: "SmokeApp"
+          bundle-id: "org.example.smokeios"
+          version: "1"
+          short-version: "1.2.0"
+          min-ios-version: "16.0"
+          arm64-binary: "build-ios/SmokeApp"
+          frameworks-dir: "build-ios/SmokeKit.framework"
+          icon-path: "build-ios/icons/AppIcon.icns"
+          codesign-identity: "adhoc"
+          package-format: "both"
+          output-dir: "dist-ios"
+          check-linkage: "true"
+
+      - name: Deep verify .ipa via actions/verify
+        uses: ./actions/verify
+        with:
+          path: ${{ steps.ipa.outputs.ipa-path }}
+          arches: "arm64"
+          require-signed: "true"
+          check-linkage: "true"
+          check-nested: "true"
+
+      - name: Deep verify .tipa via actions/verify
+        uses: ./actions/verify
+        with:
+          path: ${{ steps.ipa.outputs.tipa-path }}
+          arches: "arm64"
+          require-signed: "true"
+          check-linkage: "true"
+          check-nested: "true"
+
+      - name: Report Zero-Xcode iOS artifact sizes
+        env:
+          IPA_PATH: ${{ steps.ipa.outputs.ipa-path }}
+          TIPA_PATH: ${{ steps.ipa.outputs.tipa-path }}
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          for label, p in [
+              ("ios-smoke-ipa", Path(os.environ["IPA_PATH"])),
+              ("ios-smoke-tipa", Path(os.environ["TIPA_PATH"])),
+          ]:
+              b = p.stat().st_size
+              print(f"ARTIFACT_SIZE: {label} {b} bytes ({b / (1024 * 1024):.2f} MiB)")
+          PY

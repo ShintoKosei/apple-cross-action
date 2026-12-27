@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | macOS 多语言极速交叉编译（Rust、KMP/CMP、Go、C/C++/CMake/Meson、Zig、Swift、.NET、Electron、Bun/Deno） | [**`ShintoKosei/macos-cross-action`**](https://github.com/ShintoKosei/macos-cross-action)（本仓） | `Apache-2.0` |
 | `.app` / `.dmg` / Flat `.pkg` / `.xcframework` / `.dSYM` / Homebrew Cask / 苹果公证 | [**`ShintoKosei/macos-cross-action`**](https://github.com/ShintoKosei/macos-cross-action)（本仓） | `Apache-2.0` |
-| Linux JVM 全速预编译 KMP `iosArm64` `.framework`（双 Job iOS 接力 Job 1） | [**`ShintoKosei/macos-cross-action`**](https://github.com/ShintoKosei/macos-cross-action)（本仓） | `Apache-2.0` |
+| **Linux JVM 全速预编译 KMP `iosArm64` `.framework` 与零 Xcode iOS `.ipa` / `.tipa` 直出（KMP / Rust / Go CGO / C++ / Zig）** | [**`ShintoKosei/macos-cross-action`**](https://github.com/ShintoKosei/macos-cross-action)（本仓） | `Apache-2.0` |
 | 无头 `xcodebuild`（`.xcodeproj`/`.xcworkspace`/CocoaPods/SwiftUI/Flutter/Unity/RN）出 `.ipa` 与直传 TestFlight | [**`ShintoKosei/xcode-linux-arm-action`**](https://github.com/ShintoKosei/xcode-linux-arm-action) | `GPL-3.0-only` |
 | 免秘钥苹果真系统无头单测 &amp; 五端（iOS/iPadOS/watchOS/tvOS/macOS）截屏验音 E2E | [**`ShintoKosei/xcode-linux-arm-action`**](https://github.com/ShintoKosei/xcode-linux-arm-action) | `GPL-3.0-only` |
 
@@ -52,10 +52,11 @@ jobs:
 | 入口 | 用途 |
 | --- | --- |
 | `ShintoKosei/macos-cross-action@v1` | 一体化入口：`setup` -> 可选 `build-command` -> 可选 `package` |
-| `ShintoKosei/macos-cross-action/actions/setup@v1` | 提取 Apple CLT SDK（默认 `latest-universal`、`sdk-v2/` 命名空间缓存）、LLVM `21 -> 18`、`rcodesign 0.29.0`、`dmg`、`codesign` 垫片、`nsh`、`brew-deps`（原生支持 `ubuntu-24.04` 与 `ubuntu-24.04-arm`） |
+| `ShintoKosei/macos-cross-action/actions/setup@v1` | 提取 Apple CLT SDK（默认 `latest-universal`、`sdk-v2/` 命名空间缓存）、可选零 Xcode `enable-ios: "true"`（合成 `iPhoneOS.sdk` / `iPhoneSimulator.sdk`）、LLVM `21 -> 18`、`rcodesign 0.29.0`、`dmg`、`codesign` 垫片、`nsh`、`brew-deps`（原生支持 `ubuntu-24.04` 与 `ubuntu-24.04-arm`） |
 | `ShintoKosei/macos-cross-action/actions/setup-kotlin-native@v1` | 解锁 Linux `x86_64` Kotlin/Native 链接（不改 `MINGW_X64` 避免 `P2pKit#614` 元数据缺失） |
 | `ShintoKosei/macos-cross-action/actions/package@v1` | 产出 `.app`、`.dmg`、Flat `.pkg`、`.xcframework`、`.dSYM`、Homebrew Cask/Formula、热更新包，默认执行 `check-linkage` 与 Entitlements 校验 |
-| `ShintoKosei/macos-cross-action/actions/verify@v1` | 免 SDK 零依赖二进制审计（`__LINKEDIT`、`CS_SuperBlob`、`@rpath` 闭包、Entitlements、`.dmg`/`.pkg`/`.xcframework`，支持 `ubuntu-24.04` 与 `ubuntu-24.04-arm`） |
+| `ShintoKosei/macos-cross-action/actions/package-ipa@v1` | 零 Xcode iOS `.app` -> `.ipa` / `.tipa` 组装、`.icns`->`AppIcon.png`、`PrivacyInfo.xcprivacy`、自底向上 `rcodesign` 签名与 POSIX ZIP 权限封装 |
+| `ShintoKosei/macos-cross-action/actions/verify@v1` | 免 SDK 零依赖二进制审计（`__LINKEDIT`、`CS_SuperBlob`、`@rpath` 闭包、Entitlements、`.ipa`/`.tipa`/`.dmg`/`.pkg`/`.xcframework`，支持 `ubuntu-24.04` 与 `ubuntu-24.04-arm`） |
 | `ShintoKosei/macos-cross-action/.github/workflows/reusable-macos.yml@v1` | 开箱即用 `workflow_call` 复用流水线（含制品上传） |
 
 </details>
@@ -328,10 +329,35 @@ CARGO_TARGET_DIR="$HOME/.cache/cargo-macos" cargo build --release --target aarch
 
 | Action | 核心 Inputs（默认值） | 核心 Outputs / 导出变量 |
 | --- | --- | --- |
-| `actions/setup` | `accept-apple-sdk-license`（`"false"`）、`sdk-major-version`（默认 `"latest-universal"`，亦支持 `"latest"` / `"26"`）、`sdk-cache-dir`（按 `sdk-v2/` 命名空间隔离）、`sdk-archive-url`（仅允许 HTTPS）、`local-sdk-path`、`deployment-target`（`"13.0"`）、`install-swift`（`"false"`）、`install-nsh`（`"false"`）、`nsh-version`、`install-codesign-shim`（`"true"`）、`brew-deps` | `sdk-path`、`clang-rt-path`、`cmake-toolchain-{arm64,x64}`、`meson-cross-{arm64,x64}`、`rcodesign-path`、`dmg-path`、`nsh-path`、`codesign-shim-path`；环境变量：`SDKROOT`、`MACOSX_SDKROOT`、`APPLE_CLANG_RT_OSX`、`MESON_CROSS_MACOS_*`、`ZIG_MACOS_SDK_ARGS`、`PYO3_CROSS_MACOS_SDKROOT`、`_PYTHON_HOST_PLATFORM`、`BREW_SYSROOT_*`、`CARGO_TARGET_*`、`CC_*` |
+| `actions/setup` | `accept-apple-sdk-license`（`"false"`）、`enable-ios`（`"false"`）、`ios-deployment-target`（`"16.0"`）、`sdk-major-version`（默认 `"latest-universal"`，亦支持 `"latest"` / `"26"`）、`sdk-cache-dir`（按 `sdk-v2/` 命名空间隔离）、`sdk-archive-url`（仅允许 HTTPS）、`local-sdk-path`、`deployment-target`（`"13.0"`）、`install-swift`（`"false"`）、`install-nsh`（`"false"`）、`nsh-version`、`install-codesign-shim`（`"true"`）、`brew-deps` | `sdk-path`、`ios-sdk-path`、`ios-simulator-sdk-path`、`clang-rt-path`、`clang-rt-ios-path`、`cmake-toolchain-{arm64,x64,ios-arm64}`、`meson-cross-{arm64,x64,ios-arm64}`、`rcodesign-path`、`dmg-path`、`nsh-path`、`codesign-shim-path`；环境变量：`SDKROOT`、`MACOSX_SDKROOT`、`IPHONEOS_SDKROOT`、`APPLE_CLANG_RT_{OSX,IOS,IOSSIM}`、`ZIG_{MACOS,IOS}_SDK_ARGS`、`CARGO_TARGET_*`、`CC_*` |
 | `actions/setup-kotlin-native` | `kotlin-version`（`"2.5.0"`）、`compose-version`、`targets`（`"macos_arm64"`）、`konan-data-dir`、`sdk-path`、`ios-sdk-path`、`ios-simulator-sdk-path` | `init-script`（`KMP_MACOS_INIT_GRADLE`）、`gradle-args`（`KMP_MACOS_GRADLE_ARGS`）、`konan-dir`（`KONAN_DATA_DIR`）、`overlay-repo` |
 | `actions/package` | `app-name`、`bundle-id`、`version`（`"1.0.0"`）、`min-macos-version`（`"13.0"`）、`bundle-type`（`"app"`\|`"plugin"`\|`"framework"`）、`bundle-extension`、`arm64-binary`、`x64-binary`、`universal`（`"false"`）、`app-bundle`、`jvm-jars-dir`、`main-class`、`jdk-version`（`"21"`）、`icon-path`、`strip-symbols`（`"true"`）、`extract-dsym`（`"false"`）、`check-linkage`（`"true"`）、`build-dmg`（`"true"`）、`dmg-out`、`build-pkg`（`"false"`）、`pkg-install-location`、`pkg-scripts-dir`、`installer-p12-*`、`build-xcframework`（`"false"`）、`xcframework-*`、`generate-homebrew`（`"false"`）、`homebrew-*`、`build-updater-archive`（`"false"`）、`codesign-identity`（`"adhoc"`）、`p12-base64`、`p12-password`、`entitlements-path`、`notarize`（`"false"`）、`app-store-connect-*` | `app-path`、`app-paths`、`dmg-paths`、`dmg-arm64-path`、`dmg-x64-path`、`dmg-universal-path`、`dsym-paths`、`pkg-paths`、`xcframework-path`、`xcframework-checksum`、`homebrew-path`、`updater-archive-paths` |
-| `actions/verify` | `path`（必填：Mach-O、`.app`/插件、`.dmg`、`.pkg`、`.xcframework`/`.zip`）、`arches`（`""`）、`require-signed`（`"true"`）、`check-linkage`（`"true"`）、`check-nested`（`"true"`）、`entitlements-path`（`""`） | 免 SDK 结构审计（`__LINKEDIT`、`CS_SuperBlob`/`CodeDirectory`、`0xFADE7171` Entitlements、`@rpath` 闭包、UDIF `koly` v4、XAR/BOM `.pkg`、`.xcframework`），本地同步支持 `macos-cross verify <path>` |
+| `actions/package-ipa` | `app-name`、`bundle-id`、`display-name`、`version`（`"1"`）、`short-version`（`"1.0.0"`）、`min-ios-version`（`"16.0"`）、`arm64-binary`、`app-bundle`、`icon-path`（`.png`\|`.icns`）、`info-plist-path`、`privacy-manifest-path`、`resources-dir`、`frameworks-dir`、`strip-symbols`（`"true"`）、`extract-dsym`（`"false"`）、`codesign-identity`（`"adhoc"`）、`p12-*`、`mobileprovision-*`、`entitlements-path`、`package-format`（`"ipa"`\|`"tipa"`\|`"both"`）、`output-dir`（`"dist-ios"`）、`ipa-out`、`check-linkage`（`"true"`） | `app-path`、`ipa-path`、`tipa-path`、`dsym-paths` |
+| `actions/verify` | `path`（必填：Mach-O、`.app`/插件、`.ipa`/`.tipa`、`.dmg`、`.pkg`、`.xcframework`/`.zip`）、`arches`（`""`）、`require-signed`（`"true"`）、`check-linkage`（`"true"`）、`check-nested`（`"true"`）、`entitlements-path`（`""`） | 免 SDK 结构审计（`__LINKEDIT`、`CS_SuperBlob`/`CodeDirectory`、`0xFADE7171` Entitlements、`@rpath` 闭包、`.ipa`/`.tipa` 元数据、UDIF `koly` v4、XAR/BOM `.pkg`、`.xcframework`），本地同步支持 `macos-cross verify <path>` |
+
+</details>
+
+<details><summary><b>零 Xcode 纯 Linux iOS 交叉编译与 .ipa / .tipa 直出（KMP / Rust / Go CGO / C++ / Zig）</b></summary>
+
+设置 `enable-ios: "true"` 即可从 Apple 公开免登录 CLT 的 `MacOSX.sdk`（`System/iOSSupport`）与官方 `libclang_rt.ios.a` / `libclang_rt.iossim.a` 现场合成 `iPhoneOS.sdk` 与 `iPhoneSimulator.sdk`——**零 Xcode、零 R2 私有桶、零 macOS Runner**。可搭配 `ShintoKosei/xcode-linux-arm-action/actions/boot-and-test@v1` 起无头 iOS 27.2.1 截屏验收：
+
+```yaml
+- uses: ShintoKosei/macos-cross-action/actions/setup@v1
+  with: { accept-apple-sdk-license: "true", enable-ios: "true" }
+- run: |
+    # C/C++/ObjC/ObjC++: ios-arm64-clang++ -std=c++20 -fobjc-arc ...（或 -DCMAKE_TOOLCHAIN_FILE="$CMAKE_TOOLCHAIN_IOS_ARM64"）
+    # Go 1.26+ CGO:      ios-go-arm64 build -o build/MyApp ./...
+    # Rust:              cargo build --release --target aarch64-apple-ios
+    # Zig:               zig build $ZIG_IOS_SDK_ARGS -Dtarget=aarch64-ios
+    ios-arm64-clang++ -std=c++20 -fobjc-arc main.mm -framework UIKit -framework Metal -o build/MyApp
+- uses: ShintoKosei/macos-cross-action/actions/package-ipa@v1
+  with:
+    app-name: MyApp
+    bundle-id: com.example.myapp
+    arm64-binary: build/MyApp
+    icon-path: assets/AppIcon.icns
+    package-format: both   # 同时生成 .ipa + .tipa 并自动运行 actions/verify 深度校验
+```
 
 </details>
 

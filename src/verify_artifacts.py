@@ -633,7 +633,7 @@ def verify_macho(
     path: str | Path,
     *,
     expected_archs: Sequence[str] | None = None,
-    expected_platform: int | None = PLATFORM_MACOS,
+    expected_platform: int | Sequence[int] | None = PLATFORM_MACOS,
     allowed_filetypes: Sequence[int] | None = None,
     require_code_signature: bool = True,
     require_build_version: bool = True,
@@ -658,13 +658,15 @@ def verify_macho(
                 raise VerificationError(
                     f"{file_path} ({s.arch}): missing LC_BUILD_VERSION (0x{LC_BUILD_VERSION:02x}) load command"
                 )
-            if expected_platform is not None and s.build_platform != expected_platform:
-                got_name = PLATFORM_NAMES.get(s.build_platform, str(s.build_platform))
-                exp_name = PLATFORM_NAMES.get(expected_platform, str(expected_platform))
-                raise VerificationError(
-                    f"{file_path} ({s.arch}): LC_BUILD_VERSION platform mismatch: "
-                    f"got {s.build_platform} ({got_name}), expected {expected_platform} ({exp_name})"
-                )
+            if expected_platform is not None:
+                allowed_plats = (expected_platform,) if isinstance(expected_platform, int) else tuple(expected_platform)
+                if s.build_platform not in allowed_plats:
+                    got_name = PLATFORM_NAMES.get(s.build_platform, str(s.build_platform))
+                    exp_names = "/".join(PLATFORM_NAMES.get(x, str(x)) for x in allowed_plats)
+                    raise VerificationError(
+                        f"{file_path} ({s.arch}): LC_BUILD_VERSION platform mismatch: "
+                        f"got {s.build_platform} ({got_name}), expected {exp_names}"
+                    )
         if require_code_signature and not s.has_code_signature:
             raise VerificationError(
                 f"{file_path} ({s.arch}): missing LC_CODE_SIGNATURE (0x{LC_CODE_SIGNATURE:02x}) load command"
@@ -972,6 +974,151 @@ def _locate_bundle_main_executable(bundle: Path, macho_files: Sequence[Path]) ->
     return macho_files[0] if macho_files else None
 
 
+def is_ios_flat_app_bundle(bundle: Path) -> bool:
+    """Return True if bundle is a flat iOS .app (Info.plist at root rather than Contents/)."""
+    return (
+        bundle.is_dir()
+        and bundle.suffix.lower() == ".app"
+        and (bundle / "Info.plist").is_file()
+        and not (bundle / "Contents" / "Info.plist").is_file()
+    )
+
+
+def _verify_ios_bundle_metadata(app_dir: Path) -> dict[str, Any]:
+    """Validate required iOS Info.plist keys, PrivacyInfo.xcprivacy, and icon PNG dimensions."""
+    info_path = app_dir / "Info.plist"
+    if not info_path.is_file():
+        raise VerificationError(f"{app_dir}: missing iOS Info.plist")
+    try:
+        info = plistlib.loads(info_path.read_bytes())
+    except Exception as exc:
+        raise VerificationError(f"{info_path}: malformed Info.plist: {exc}") from exc
+    if not isinstance(info, dict):
+        raise VerificationError(f"{info_path}: Info.plist must be a dictionary")
+    required_keys = (
+        "CFBundleIdentifier",
+        "CFBundleExecutable",
+        "CFBundleShortVersionString",
+        "CFBundleVersion",
+        "MinimumOSVersion",
+    )
+    missing = [k for k in required_keys if not str(info.get(k) or "").strip()]
+    if missing:
+        raise VerificationError(
+            f"{info_path}: missing required iOS Info.plist key(s): {', '.join(missing)}"
+        )
+    privacy_path = app_dir / "PrivacyInfo.xcprivacy"
+    if not privacy_path.is_file():
+        raise VerificationError(f"{app_dir}: missing required PrivacyInfo.xcprivacy")
+    try:
+        privacy = plistlib.loads(privacy_path.read_bytes())
+    except Exception as exc:
+        raise VerificationError(f"{privacy_path}: malformed PrivacyInfo.xcprivacy: {exc}") from exc
+    if not isinstance(privacy, dict):
+        raise VerificationError(f"{privacy_path}: PrivacyInfo.xcprivacy must be a dictionary")
+    icon_names: list[str] = []
+    icon_file = info.get("CFBundleIconFile")
+    if isinstance(icon_file, str) and icon_file.strip():
+        icon_names.append(icon_file.strip())
+    icon_files = info.get("CFBundleIconFiles")
+    if isinstance(icon_files, list):
+        icon_names.extend(str(x).strip() for x in icon_files if str(x).strip())
+    for icon_name in icon_names:
+        cand = app_dir / icon_name
+        if not cand.is_file() and not icon_name.lower().endswith(".png"):
+            cand = app_dir / f"{icon_name}.png"
+        if not cand.is_file():
+            continue
+        raw = cand.read_bytes()
+        if len(raw) >= 24 and raw[:8] == b"\x89PNG\r\n\x1a\n":
+            w, h = struct.unpack_from(">II", raw, 16)
+            if w < 120 or h < 120:
+                raise VerificationError(
+                    f"{cand}: iOS icon PNG dimensions {w}x{h} below required 120x120"
+                )
+    return {
+        "bundle_id": str(info["CFBundleIdentifier"]),
+        "executable": str(info["CFBundleExecutable"]),
+        "min_ios_version": str(info["MinimumOSVersion"]),
+        "privacy_manifest": True,
+    }
+
+
+def _safe_extract_zip_with_symlinks(archive_path: Path, dest_dir: Path) -> None:
+    try:
+        with zipfile.ZipFile(archive_path, "r") as zf:
+            for member in zf.infolist():
+                norm = Path(member.filename)
+                if norm.is_absolute() or ".." in norm.parts:
+                    raise VerificationError(
+                        f"{archive_path}: unsafe path in zip archive: {member.filename!r}"
+                    )
+                target = dest_dir / member.filename
+                unix_mode = (member.external_attr >> 16) & 0o170000
+                if unix_mode == 0o120000:
+                    link_target = zf.read(member).decode("utf-8")
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    if target.exists() or target.is_symlink():
+                        target.unlink()
+                    try:
+                        os.symlink(link_target, target)
+                    except OSError:
+                        pass
+                elif member.is_dir():
+                    target.mkdir(parents=True, exist_ok=True)
+                else:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    with zf.open(member, "r") as src, open(target, "wb") as dst:
+                        dst.write(src.read())
+    except zipfile.BadZipFile as exc:
+        raise VerificationError(f"{archive_path}: invalid zip archive: {exc}") from exc
+
+
+def verify_ipa(
+    ipa_path: str | Path,
+    *,
+    expected_arches: Sequence[str] | None = None,
+    require_signed: bool = True,
+    check_linkage: bool = True,
+    check_nested: bool = True,
+    entitlements_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Verify an iOS .ipa or .tipa archive (Payload/<App>.app, metadata, Mach-O, linkage, signature)."""
+    archive = Path(ipa_path)
+    if not archive.is_file():
+        raise VerificationError(f"IPA/TIPA file does not exist: {archive}")
+    with tempfile.TemporaryDirectory(prefix="macos-cross-ipa-verify-") as tmp:
+        tmp_root = Path(tmp)
+        _safe_extract_zip_with_symlinks(archive, tmp_root)
+        payload_dir = tmp_root / "Payload"
+        if not payload_dir.is_dir():
+            raise VerificationError(f"{archive}: missing Payload/ directory")
+        app_dirs = sorted(x for x in payload_dir.iterdir() if x.is_dir() and x.suffix.lower() == ".app")
+        if not app_dirs:
+            raise VerificationError(f"{archive}: no .app bundle found under Payload/")
+        app_dir = app_dirs[0]
+        meta = _verify_ios_bundle_metadata(app_dir)
+        results = verify_bundle(
+            app_dir,
+            expected_arches=expected_arches,
+            require_signed=require_signed,
+            check_linkage=check_linkage,
+            check_nested=check_nested,
+            check_entitlements_path=entitlements_path,
+            expected_platform=(PLATFORM_IOS, PLATFORM_IOSSIMULATOR),
+            strict_code_signature=require_signed,
+        )
+        return {
+            "format": "ipa" if archive.name.lower().endswith(".ipa") else "tipa",
+            "path": str(archive),
+            "app_name": app_dir.name,
+            "verified_macho_count": len(results),
+            "arches": sorted({a for r in results for a in r.archs}),
+            "signed": all(all(s.has_code_signature for s in r.slices) for r in results),
+            **meta,
+        }
+
+
 def verify_bundle(
     bundle_path: str | Path,
     *,
@@ -980,7 +1127,7 @@ def verify_bundle(
     check_linkage: bool = True,
     check_nested: bool = True,
     check_entitlements_path: str | Path | None = None,
-    expected_platform: int | None = PLATFORM_MACOS,
+    expected_platform: int | Sequence[int] | None = PLATFORM_MACOS,
     allowed_filetypes: Sequence[int] | None = None,
     require_code_signature: bool | None = None,
     strict_code_signature: bool = False,
@@ -1059,7 +1206,7 @@ def verify_bundle(
 def verify_app_bundle(
     app_path: str | Path,
     *,
-    expected_platform: int | None = PLATFORM_MACOS,
+    expected_platform: int | Sequence[int] | None = PLATFORM_MACOS,
     require_code_signature: bool = True,
 ) -> list[MachOVerificationResult]:
     """Walk a .app (or plugin/framework) bundle and verify every Mach-O binary inside it."""
@@ -1516,7 +1663,7 @@ def verify_artifact_path(
     check_linkage: bool = True,
     check_nested: bool = True,
     entitlements_path: str | Path | None = None,
-    expected_platform: int | None = PLATFORM_MACOS,
+    expected_platform: int | Sequence[int] | None = PLATFORM_MACOS,
 ) -> dict[str, Any]:
     """Auto-detect and verify a Mach-O file, macOS bundle, .dmg, .pkg, or .xcframework(.zip)."""
     target = Path(target_path)
@@ -1525,10 +1672,23 @@ def verify_artifact_path(
 
     lower_name = target.name.lower()
 
+    if lower_name.endswith(".ipa") or lower_name.endswith(".tipa"):
+        return verify_ipa(
+            target,
+            expected_arches=expected_arches,
+            require_signed=require_signed,
+            check_linkage=check_linkage,
+            check_nested=check_nested,
+            entitlements_path=entitlements_path,
+        )
+
     if lower_name.endswith(".xcframework") or lower_name.endswith(".xcframework.zip"):
         return verify_xcframework(target, expected_arches=expected_arches)
 
     if target.is_dir():
+        is_ios = is_ios_flat_app_bundle(target)
+        meta = _verify_ios_bundle_metadata(target) if is_ios else {}
+        eff_platform = (PLATFORM_IOS, PLATFORM_IOSSIMULATOR) if is_ios else expected_platform
         results = verify_bundle(
             target,
             expected_arches=expected_arches,
@@ -1536,15 +1696,16 @@ def verify_artifact_path(
             check_linkage=check_linkage,
             check_nested=check_nested,
             check_entitlements_path=entitlements_path,
-            expected_platform=expected_platform,
+            expected_platform=eff_platform,
             strict_code_signature=require_signed,
         )
         return {
-            "format": "bundle",
+            "format": "ios-app" if is_ios else "bundle",
             "path": str(target),
             "verified_macho_count": len(results),
             "arches": sorted({a for r in results for a in r.archs}),
             "signed": all(all(s.has_code_signature for s in r.slices) for r in results),
+            **meta,
         }
 
     if lower_name.endswith(".dmg"):

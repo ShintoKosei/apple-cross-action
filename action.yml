@@ -1,5 +1,5 @@
 name: "macOS Cross-Compile & DMG Packager (Linux)"
-description: "Build, sign, notarize & package native macOS .app, .dmg, .pkg & .xcframework on Linux & WSL2 without macOS runners."
+description: "Cross-compile, sign & package macOS .app/.dmg/.pkg & zero-Xcode iOS .ipa on Linux/WSL2 without macOS runners."
 author: "ShintoKosei"
 
 branding:
@@ -36,6 +36,14 @@ inputs:
     description: "MACOSX_DEPLOYMENT_TARGET version (e.g. '13.0')."
     required: false
     default: "13.0"
+  enable-ios:
+    description: "Set to 'true' to synthesize zero-Xcode iPhoneOS.sdk & iPhoneSimulator.sdk from MacOSX.sdk/System/iOSSupport and export full-language iOS cross toolchains."
+    required: false
+    default: "false"
+  ios-deployment-target:
+    description: "IPHONEOS_DEPLOYMENT_TARGET version when enable-ios is 'true' (e.g. '16.0')."
+    required: false
+    default: "16.0"
   brew-deps:
     description: "Optional comma-separated Homebrew Core formulas to stage as prebuilt macOS arm64/x86_64 sysroots (e.g. 'sdl3,libusb,zstd')."
     required: false
@@ -310,6 +318,16 @@ outputs:
     description: "Path to the installed Native Shell (`nsh`) binary (when install-nsh is 'true')."
   codesign-shim-path:
     description: "Path to the installed drop-in Linux `codesign` shim wrapper."
+  ios-sdk-path:
+    description: "Path to the synthesized or staged iPhoneOS.sdk directory (when enable-ios is 'true')."
+  ios-simulator-sdk-path:
+    description: "Path to the synthesized or staged iPhoneSimulator.sdk directory (when enable-ios is 'true')."
+  clang-rt-ios-path:
+    description: "Path to the extracted official libclang_rt.ios.a runtime archive."
+  cmake-toolchain-ios-arm64:
+    description: "Path to the generated iOS arm64 CMake toolchain file (when enable-ios is 'true')."
+  meson-cross-ios-arm64:
+    description: "Path to the generated iOS arm64 Meson cross file (.ini) (when enable-ios is 'true')."
   app-path:
     description: "Primary generated .app bundle path (when packaging ran)."
   app-paths:

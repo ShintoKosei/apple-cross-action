@@ -97,6 +97,12 @@ def _core_cache_is_valid(
         return False
     if state.get("deployment_target") != effective_deployment_target:
         return False
+    if bool(state.get("enable_ios", False)) != bool(getattr(args, "enable_ios", False)):
+        return False
+    if getattr(args, "enable_ios", False) and (
+        state.get("ios_deployment_target", "16.0") != getattr(args, "ios_deployment_target", "16.0")
+    ):
+        return False
     if state.get("sdk_major_version", "") != args.sdk_major_version:
         return False
     if state.get("sdk_archive_url", "") != args.sdk_archive_url:
@@ -330,6 +336,8 @@ def cmd_setup(args: argparse.Namespace) -> int:
             sdk_archive_sha256=args.sdk_archive_sha256,
             sdk_major_version=args.sdk_major_version,
             persist_cache=True,
+            enable_ios=bool(getattr(args, "enable_ios", False)),
+            ios_deployment_target=getattr(args, "ios_deployment_target", "16.0"),
         )
         if args.local_sdk_path.strip():
             if staged.clang_rt_path is None:
@@ -389,6 +397,7 @@ def cmd_setup(args: argparse.Namespace) -> int:
             work_dir=env_dir,
             staged=staged,
             deployment_target=effective_deployment_target,
+            ios_deployment_target=getattr(args, "ios_deployment_target", "16.0"),
             rcodesign_path=rcodesign_path,
             dmg_path=dmg_path,
             write_github_files=False,
@@ -940,6 +949,40 @@ def cmd_package(args: argparse.Namespace) -> int:
         os.environ.update(saved_env)
 
 
+def cmd_package_ipa(args: argparse.Namespace) -> int:
+    pkg_ios = importlib.import_module("src.package_ios")
+    res = pkg_ios.package_ios(
+        app_name=args.app_name,
+        bundle_id=args.bundle_id,
+        display_name=args.display_name,
+        version=args.version,
+        short_version=args.short_version,
+        min_ios_version=args.min_ios_version,
+        arm64_binary=args.arm64_binary,
+        source_app_bundle=args.app_bundle,
+        icon_path=args.icon_path,
+        info_plist_path=args.info_plist_path,
+        privacy_manifest_path=args.privacy_manifest_path,
+        resources_dir=args.resources_dir,
+        frameworks_dir=args.frameworks_dir,
+        strip_symbols=not args.no_strip_symbols,
+        extract_dsym=bool(args.extract_dsym),
+        codesign_identity=args.codesign_identity,
+        p12_file=args.p12_file,
+        p12_base64=args.p12_base64,
+        p12_password=args.p12_password,
+        mobileprovision_file=args.mobileprovision_file,
+        mobileprovision_base64=args.mobileprovision_base64,
+        entitlements_path=args.entitlements_path,
+        package_format=args.package_format,
+        output_dir=args.output_dir,
+        ipa_out=args.ipa_out,
+        check_linkage=bool(args.check_linkage),
+    )
+    print(json.dumps(res, indent=2, sort_keys=True))
+    return 0
+
+
 def cmd_verify(args: argparse.Namespace) -> int:
     """Zero-SDK verification of Mach-O, bundles, .dmg, .pkg, or .xcframework(.zip)."""
     verify_mod = importlib.import_module("src.verify_artifacts")
@@ -998,6 +1041,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Fail immediately instead of auto-falling back to ~/.cache/macos-cross when --cache-dir is on DrvFS/9p.",
     )
     p_setup.add_argument("--deployment-target", default="13.0")
+    p_setup.add_argument(
+        "--enable-ios",
+        action="store_true",
+        help="Synthesize zero-Xcode iPhoneOS.sdk & iPhoneSimulator.sdk from MacOSX.sdk/System/iOSSupport and export iOS cross toolchains.",
+    )
+    p_setup.add_argument("--ios-deployment-target", default="16.0")
     p_setup.add_argument("--sdk-major-version", default="")
     p_setup.add_argument("--sdk-archive-url", default="")
     p_setup.add_argument("--sdk-archive-sha256", default="")
@@ -1162,6 +1211,43 @@ def build_parser() -> argparse.ArgumentParser:
     p_pkg.add_argument("--homebrew-desc", default="")
     p_pkg.add_argument("--build-updater-archive", action="store_true")
     p_pkg.set_defaults(handler=cmd_package)
+
+    # --- package-ipa ---
+    p_ipa = sub.add_parser(
+        "package-ipa",
+        help="Assemble, strip, bottom-up sign, pack, and verify iOS .ipa / .tipa bundles locally on Linux/WSL2.",
+    )
+    p_ipa.add_argument("--app-name", required=True)
+    p_ipa.add_argument("--bundle-id", required=True)
+    p_ipa.add_argument("--display-name", default="")
+    p_ipa.add_argument("--version", default="1")
+    p_ipa.add_argument("--short-version", default="1.0.0")
+    p_ipa.add_argument("--min-ios-version", default="16.0")
+    p_ipa.add_argument("--arm64-binary", default="")
+    p_ipa.add_argument("--app-bundle", default="")
+    p_ipa.add_argument("--icon-path", default="")
+    p_ipa.add_argument("--info-plist-path", default="")
+    p_ipa.add_argument("--privacy-manifest-path", default="")
+    p_ipa.add_argument("--resources-dir", default="")
+    p_ipa.add_argument("--frameworks-dir", default="")
+    p_ipa.add_argument("--no-strip-symbols", action="store_true")
+    p_ipa.add_argument("--extract-dsym", action="store_true")
+    p_ipa.add_argument("--codesign-identity", default="adhoc")
+    p_ipa.add_argument("--p12-file", default="")
+    p_ipa.add_argument("--p12-base64", default="")
+    p_ipa.add_argument("--p12-password", default="")
+    p_ipa.add_argument("--mobileprovision-file", default="")
+    p_ipa.add_argument("--mobileprovision-base64", default="")
+    p_ipa.add_argument("--entitlements-path", default="")
+    p_ipa.add_argument("--package-format", default="ipa", choices=("ipa", "tipa", "both"))
+    p_ipa.add_argument("--output-dir", default="dist-ios")
+    p_ipa.add_argument("--ipa-out", default="")
+    p_ipa.add_argument(
+        "--check-linkage",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+    )
+    p_ipa.set_defaults(handler=cmd_package_ipa)
 
     # --- verify ---
     p_verify = sub.add_parser(

@@ -263,5 +263,36 @@ def test_ld64_descending_llvm_probe_avoids_swift_lld_and_adds_sdk_swift_lib(tmp_
     try:
         assert f"-L{Path(env['MACOSX_SDKROOT']) / 'usr' / 'lib' / 'swift'}" in link_args
         assert "-platform_version" in link_args
+        assert "-macos_version_min" not in link_args
     finally:
         link_ctx.cleanup()
+
+
+def test_ld64_strips_ios_version_min_and_injects_ios_clang_rt(tmp_path: Path):
+    env = _make_fake_sdk_env(tmp_path)
+    rt_dir = Path(env["APPLE_CLANG_RT_OSX"]).parent
+    rt_ios = rt_dir / "libclang_rt.ios.a"
+    rt_sim = rt_dir / "libclang_rt.iossim.a"
+    rt_ios.write_bytes(b"!<arch>\n")
+    rt_sim.write_bytes(b"!<arch>\n")
+
+    ios_args, ios_ctx = ldw.build_linker_args(
+        ["-arch", "arm64", "-ios_version_min", "16.0", "main.o"], env=env
+    )
+    try:
+        assert "-ios_version_min" not in ios_args
+        assert "16.0" in ios_args
+        assert "-platform_version" in ios_args
+        assert str(rt_ios) in ios_args
+        assert env["APPLE_CLANG_RT_OSX"] not in ios_args
+    finally:
+        ios_ctx.cleanup()
+
+    sim_args, sim_ctx = ldw.build_linker_args(
+        ["-arch", "arm64", "-ios_simulator_version_min", "16.0", "main.o"], env=env
+    )
+    try:
+        assert "-ios_simulator_version_min" not in sim_args
+        assert str(rt_sim) in sim_args
+    finally:
+        sim_ctx.cleanup()

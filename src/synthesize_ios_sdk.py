@@ -1,0 +1,566 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Clean-room pure-Python synthesizer for iPhoneOS.sdk & iPhoneSimulator.sdk.
+
+Builds low-footprint symlinked iOS SDK trees directly from a locally staged
+Apple Command Line Tools `MacOSX.sdk` (including `System/iOSSupport`), rewriting
+`.tbd` symbol stubs for iOS targets and injecting a minimal Clean-Room
+`OpenGLES.framework` compatibility stub so iOS UIKit/CoreImage/QuartzCore headers
+compile and link cleanly on Linux with zero Xcode archive and zero redistribution.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+from pathlib import Path
+from typing import Any
+
+from src.common import log_info
+from src.fetch_apple_clt import sanitize_tbd_content
+
+_SYNTH_MARKER = ".macos-cross-ios-synth-v1"
+
+_FRAMEWORK_VERSIONS_RE = re.compile(r"(\.framework)/Versions/[^/\"',\s\]\}]+/")
+_IOS_SUPPORT_SYS_RE = re.compile(r"/System/iOSSupport/System/Library/")
+_IOS_SUPPORT_USR_RE = re.compile(r"/System/iOSSupport/usr/lib/")
+_IOS_SUPPORT_ANY_RE = re.compile(r"/System/iOSSupport/")
+
+_YAML_FLOW_ARRAY_RE = re.compile(r"^(\s*(?:-\s+)?)((?:targets|archs):\s*)\[([^\]]*)\](.*)$")
+_YAML_BLOCK_SECTION_RE = re.compile(r"^(\s*(?:-\s+)?)(targets|archs):\s*$")
+_YAML_BLOCK_ITEM_RE = re.compile(r"^(\s*)-\s+(['\"]?)([^'\"#\s]+)\2(\s*)$")
+
+_ARM_CATALYST_OR_MAC = frozenset(
+    {"arm64-maccatalyst", "arm64e-maccatalyst", "arm64-macos", "arm64e-macos"}
+)
+_X64_CATALYST_OR_MAC = frozenset({"x86_64-maccatalyst", "x86_64-macos"})
+_ARM_IOS_TARGETS = ("arm64-ios", "arm64e-ios", "arm64-ios-simulator")
+_X64_IOS_TARGETS = ("x86_64-ios-simulator",)
+
+_CLEAN_EAGL_H = """\
+#ifndef __OPENGLES_EAGL_H__
+#define __OPENGLES_EAGL_H__
+
+#import <Foundation/Foundation.h>
+
+NS_ASSUME_NONNULL_BEGIN
+
+typedef NS_ENUM(NSUInteger, EAGLRenderingAPI) {
+    kEAGLRenderingAPIOpenGLES1 = 1,
+    kEAGLRenderingAPIOpenGLES2 = 2,
+    kEAGLRenderingAPIOpenGLES3 = 3
+};
+
+@interface EAGLSharegroup : NSObject
+@property (nullable, copy, nonatomic) NSString *debugLabel;
+@end
+
+@interface EAGLContext : NSObject
+- (nullable instancetype)initWithAPI:(EAGLRenderingAPI)api;
+- (nullable instancetype)initWithAPI:(EAGLRenderingAPI)api sharegroup:(EAGLSharegroup *)sharegroup;
++ (BOOL)setCurrentContext:(nullable EAGLContext *)context;
++ (nullable EAGLContext *)currentContext;
+@property (readonly) EAGLRenderingAPI API;
+@property (nonnull, readonly) EAGLSharegroup *sharegroup;
+@property (nullable, copy, nonatomic) NSString *debugLabel;
+@property (getter=isMultiThreaded, nonatomic) BOOL multiThreaded;
+@end
+
+NS_ASSUME_NONNULL_END
+
+#endif /* __OPENGLES_EAGL_H__ */
+"""
+
+_CLEAN_EAGL_DRAWABLE_H = """\
+#ifndef __OPENGLES_EAGL_DRAWABLE_H__
+#define __OPENGLES_EAGL_DRAWABLE_H__
+
+#import <Foundation/Foundation.h>
+
+NS_ASSUME_NONNULL_BEGIN
+
+@protocol EAGLDrawable
+@property (nullable, copy) NSDictionary<NSString *, id> *drawableProperties;
+@end
+
+FOUNDATION_EXPORT NSString *const kEAGLDrawablePropertyRetainedBacking;
+FOUNDATION_EXPORT NSString *const kEAGLDrawablePropertyColorFormat;
+FOUNDATION_EXPORT NSString *const kEAGLColorFormatRGBA8;
+FOUNDATION_EXPORT NSString *const kEAGLColorFormatRGB565;
+FOUNDATION_EXPORT NSString *const kEAGLColorFormatSRGBA8;
+
+NS_ASSUME_NONNULL_END
+
+#endif /* __OPENGLES_EAGL_DRAWABLE_H__ */
+"""
+
+_CLEAN_OPENGLES_MODULEMAP = """\
+framework module OpenGLES [system] {
+  header "EAGL.h"
+  header "EAGLDrawable.h"
+  export *
+}
+"""
+
+_CLEAN_OPENGLES_TBD = """\
+--- !tapi-tbd
+tbd-version:     4
+targets:         [ arm64-ios, arm64e-ios, arm64-ios-simulator, x86_64-ios-simulator ]
+install-name:    '/System/Library/Frameworks/OpenGLES.framework/OpenGLES'
+exports:
+  - targets:     [ arm64-ios, arm64e-ios, arm64-ios-simulator, x86_64-ios-simulator ]
+    symbols:     [ _kEAGLColorFormatRGB565, _kEAGLColorFormatRGBA8,
+                   _kEAGLColorFormatSRGBA8, _kEAGLDrawablePropertyColorFormat,
+                   _kEAGLDrawablePropertyRetainedBacking ]
+    objc-classes: [ EAGLContext, EAGLSharegroup ]
+...
+"""
+
+
+def _expand_target_tokens(tokens: list[str]) -> list[str]:
+    """Append iOS & iOS Simulator targets when macOS/MacCatalyst targets are present."""
+    cleaned = [t.strip() for t in tokens if t.strip()]
+    bare = {t.strip("'\"") for t in cleaned}
+    has_arm = any(t in _ARM_CATALYST_OR_MAC for t in bare)
+    has_x64 = any(t in _X64_CATALYST_OR_MAC for t in bare)
+    result = list(cleaned)
+    if has_arm:
+        for extra in _ARM_IOS_TARGETS:
+            if extra not in bare:
+                result.append(extra)
+                bare.add(extra)
+    if has_x64:
+        for extra in _X64_IOS_TARGETS:
+            if extra not in bare:
+                result.append(extra)
+                bare.add(extra)
+    return result
+
+
+def _strip_iossupport_and_flatten_versions(text: str) -> str:
+    text = _IOS_SUPPORT_SYS_RE.sub("/System/Library/", text)
+    text = _IOS_SUPPORT_USR_RE.sub("/usr/lib/", text)
+    text = _IOS_SUPPORT_ANY_RE.sub("/", text)
+    text = _FRAMEWORK_VERSIONS_RE.sub(r"\1/", text)
+    return text
+
+
+def _expand_tbd_json(obj: Any) -> Any:
+    if isinstance(obj, list):
+        return [_expand_tbd_json(item) for item in obj]
+    if isinstance(obj, dict):
+        updated: dict[str, Any] = {}
+        for key, value in obj.items():
+            if key == "targets" and isinstance(value, list) and all(isinstance(v, str) for v in value):
+                updated[key] = _expand_target_tokens(value)
+            elif key == "target_info" and isinstance(value, list):
+                new_entries: list[dict[str, Any]] = []
+                seen_targets: set[str] = set()
+                for entry in value:
+                    if isinstance(entry, dict) and isinstance(entry.get("target"), str):
+                        seen_targets.add(entry["target"])
+                    new_entries.append(entry)
+                for entry in value:
+                    if not (isinstance(entry, dict) and isinstance(entry.get("target"), str)):
+                        continue
+                    t_name = entry["target"]
+                    extras = (
+                        _ARM_IOS_TARGETS
+                        if t_name in _ARM_CATALYST_OR_MAC
+                        else (_X64_IOS_TARGETS if t_name in _X64_CATALYST_OR_MAC else ())
+                    )
+                    for extra in extras:
+                        if extra not in seen_targets:
+                            clone = dict(entry)
+                            clone["target"] = extra
+                            new_entries.append(clone)
+                            seen_targets.add(extra)
+                updated[key] = new_entries
+            else:
+                updated[key] = _expand_tbd_json(value)
+        return updated
+    return obj
+
+
+def _expand_tbd_yaml(content: str) -> str:
+    lines = content.splitlines()
+    out: list[str] = []
+    idx = 0
+    total = len(lines)
+
+    while idx < total:
+        line = lines[idx]
+
+        # 1. Flow array: `targets: [ arm64-macos, arm64e-maccatalyst ]` (or multi-line)
+        flow_start = re.match(r"^(\s*(?:-\s+)?)((?:targets|archs):\s*)\[(.*)$", line)
+        if flow_start:
+            buf_parts = [flow_start.group(3)]
+            end_idx = idx
+            while "]" not in buf_parts[-1] and (end_idx + 1) < total:
+                end_idx += 1
+                buf_parts.append(lines[end_idx])
+            combined = f"{flow_start.group(1)}{flow_start.group(2)}[" + " ".join(
+                p.strip() for p in buf_parts
+            )
+            fm = _YAML_FLOW_ARRAY_RE.match(combined)
+            if fm:
+                tokens = [t.strip() for t in fm.group(3).split(",") if t.strip()]
+                expanded = _expand_target_tokens(tokens)
+                out.append(f"{fm.group(1)}{fm.group(2)}[ {', '.join(expanded)} ]{fm.group(4)}")
+                idx = end_idx + 1
+                continue
+
+        # 2. Block sequence: `targets:\n  - arm64-maccatalyst`
+        sec_m = _YAML_BLOCK_SECTION_RE.match(line)
+        if sec_m:
+            out.append(line)
+            sec_indent = len(sec_m.group(1))
+            j = idx + 1
+            block_items: list[tuple[str, str, str]] = []
+            while j < total:
+                nxt = lines[j]
+                if not nxt.strip():
+                    out.append(nxt)
+                    j += 1
+                    continue
+                im = _YAML_BLOCK_ITEM_RE.match(nxt)
+                if im and len(im.group(1)) >= sec_indent:
+                    block_items.append((im.group(1), im.group(2), im.group(3)))
+                    out.append(nxt)
+                    j += 1
+                    continue
+                break
+            if block_items:
+                item_indent = block_items[0][0]
+                quote = block_items[0][1]
+                orig_tokens = [tok for _, _, tok in block_items]
+                expanded = _expand_target_tokens(orig_tokens)
+                for extra in expanded[len(orig_tokens) :]:
+                    out.append(f"{item_indent}- {quote}{extra}{quote}")
+            idx = j
+            continue
+
+        out.append(line)
+        idx += 1
+
+    trailing_nl = "\n" if content.endswith("\n") else ""
+    return "\n".join(out) + trailing_nl
+
+
+def rewrite_tbd_for_ios(content: str) -> str:
+    """Rewrite a macOS/MacCatalyst .tbd stub for iOS & iOS Simulator linking."""
+    cleaned = sanitize_tbd_content(content)
+    cleaned = _strip_iossupport_and_flatten_versions(cleaned)
+
+    stripped = cleaned.lstrip()
+    if stripped.startswith("{"):
+        try:
+            parsed = json.loads(cleaned)
+        except json.JSONDecodeError:
+            return cleaned
+        expanded = _expand_tbd_json(parsed)
+        return json.dumps(expanded, indent=2) + "\n"
+
+    return _expand_tbd_yaml(cleaned)
+
+
+def _derive_ios_version(macos_version: str) -> str:
+    parts = [p for p in macos_version.strip().split(".") if p.isdigit()]
+    if not parts:
+        return "18.0"
+    major = int(parts[0])
+    minor = parts[1] if len(parts) > 1 else "0"
+    if major >= 26:
+        return f"{major}.{minor}"
+    if major >= 11:
+        return f"{major + 3}.{minor}"
+    return "18.0"
+
+
+def _read_macos_sdk_version(macos_sdk: Path) -> str:
+    settings = macos_sdk / "SDKSettings.json"
+    if settings.is_file():
+        try:
+            data = json.loads(settings.read_text(encoding="utf-8"))
+            ver = str(data.get("Version") or "").strip()
+            if ver:
+                return ver
+        except Exception:
+            pass
+    m = re.search(r"MacOSX(\d+(?:\.\d+)*)\.sdk", macos_sdk.name)
+    return m.group(1) if m else "15.0"
+
+
+def _remove_path(target: Path) -> None:
+    if target.is_symlink() or target.is_file():
+        target.unlink()
+    elif target.is_dir():
+        shutil.rmtree(target)
+
+
+def _link_or_copy(src: Path, dst: Path, *, prefer_overwrite: bool = False) -> None:
+    if dst.exists() or dst.is_symlink():
+        if not prefer_overwrite:
+            return
+        _remove_path(dst)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.symlink(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
+
+def _mirror_tree_for_ios(
+    src_root: Path,
+    dst_root: Path,
+    *,
+    prefer_overwrite: bool = False,
+) -> None:
+    """Mirror src_root into dst_root with real dirs, leaf symlinks, and rewritten .tbd files."""
+    if not src_root.is_dir():
+        return
+    dst_root.mkdir(parents=True, exist_ok=True)
+    for cur_str, dirnames, filenames in os.walk(src_root, followlinks=False):
+        cur = Path(cur_str)
+        rel_dir = cur.relative_to(src_root)
+        target_dir = dst_root if str(rel_dir) == "." else (dst_root / rel_dir)
+        target_dir.mkdir(parents=True, exist_ok=True)
+
+        # Preserve symlinked subdirectories (e.g. Framework/Headers -> Versions/Current/Headers).
+        real_subdirs: list[str] = []
+        for dname in dirnames:
+            src_sub = cur / dname
+            dst_sub = target_dir / dname
+            if src_sub.is_symlink():
+                if dst_sub.exists() or dst_sub.is_symlink():
+                    if not prefer_overwrite:
+                        continue
+                    _remove_path(dst_sub)
+                link_target = os.readlink(src_sub)
+                try:
+                    os.symlink(link_target, dst_sub)
+                except OSError:
+                    if src_sub.is_dir():
+                        shutil.copytree(src_sub, dst_sub, symlinks=False, dirs_exist_ok=True)
+            else:
+                real_subdirs.append(dname)
+        dirnames[:] = real_subdirs
+
+        for fname in filenames:
+            src_file = cur / fname
+            dst_file = target_dir / fname
+            if src_file.is_symlink():
+                if dst_file.exists() or dst_file.is_symlink():
+                    if not prefer_overwrite:
+                        continue
+                    _remove_path(dst_file)
+                link_target = os.readlink(src_file)
+                try:
+                    os.symlink(link_target, dst_file)
+                except OSError:
+                    resolved = (src_file.parent / link_target).resolve()
+                    if resolved.is_file():
+                        shutil.copy2(resolved, dst_file)
+                continue
+
+            if fname.endswith(".tbd"):
+                if dst_file.exists() or dst_file.is_symlink():
+                    if not prefer_overwrite:
+                        continue
+                    _remove_path(dst_file)
+                try:
+                    original = src_file.read_text(encoding="utf-8", errors="surrogateescape")
+                    rewritten = rewrite_tbd_for_ios(original)
+                    dst_file.write_text(rewritten, encoding="utf-8", errors="surrogateescape")
+                except OSError:
+                    continue
+            else:
+                _link_or_copy(src_file, dst_file, prefer_overwrite=prefer_overwrite)
+
+
+def _link_subframeworks(sdk_dir: Path) -> None:
+    """Symlink System/Library/SubFrameworks/*.framework into Frameworks/ if not present."""
+    sub_dir = sdk_dir / "System" / "Library" / "SubFrameworks"
+    fw_dir = sdk_dir / "System" / "Library" / "Frameworks"
+    if not sub_dir.is_dir():
+        return
+    fw_dir.mkdir(parents=True, exist_ok=True)
+    for entry in sorted(sub_dir.iterdir()):
+        if not entry.name.endswith(".framework"):
+            continue
+        dst = fw_dir / entry.name
+        if dst.exists() or dst.is_symlink():
+            continue
+        rel_target = Path("..") / "SubFrameworks" / entry.name
+        try:
+            os.symlink(rel_target, dst)
+        except OSError:
+            if entry.is_dir():
+                shutil.copytree(entry, dst, dirs_exist_ok=True)
+
+
+def _inject_opengles_stub(sdk_dir: Path) -> None:
+    """Inject a Clean-Room OpenGLES.framework compatibility stub required under TARGET_OS_IOS=1."""
+    fw = sdk_dir / "System" / "Library" / "Frameworks" / "OpenGLES.framework"
+    eagl_h = fw / "Headers" / "EAGL.h"
+    if eagl_h.exists():
+        return
+    (fw / "Headers").mkdir(parents=True, exist_ok=True)
+    (fw / "Modules").mkdir(parents=True, exist_ok=True)
+    eagl_h.write_text(_CLEAN_EAGL_H, encoding="utf-8", newline="\n")
+    (fw / "Headers" / "EAGLDrawable.h").write_text(
+        _CLEAN_EAGL_DRAWABLE_H, encoding="utf-8", newline="\n"
+    )
+    (fw / "Modules" / "module.modulemap").write_text(
+        _CLEAN_OPENGLES_MODULEMAP, encoding="utf-8", newline="\n"
+    )
+    (fw / "OpenGLES.tbd").write_text(_CLEAN_OPENGLES_TBD, encoding="utf-8", newline="\n")
+
+
+def _write_ios_sdk_settings(
+    sdk_dir: Path,
+    *,
+    platform: str,
+    ios_version: str,
+    ios_deployment_target: str,
+) -> None:
+    is_sim = platform == "iphonesimulator"
+    plat_name = "iphonesimulator" if is_sim else "iphoneos"
+    archs = ["arm64", "x86_64"] if is_sim else ["arm64", "arm64e"]
+    target_cfg: dict[str, Any] = {
+        "Archs": archs,
+        "DefaultDeploymentTarget": ios_deployment_target,
+        "LLVMTargetTripleVendor": "apple",
+        "LLVMTargetTripleSys": "ios",
+        "MinimumDeploymentTarget": "12.0",
+        "MaximumDeploymentTarget": ios_version,
+        "ValidDeploymentTargets": [ios_deployment_target, ios_version],
+    }
+    if is_sim:
+        target_cfg["LLVMTargetTripleEnvironment"] = "simulator"
+
+    settings = {
+        "CanonicalName": f"{plat_name}{ios_version}",
+        "DisplayName": f"{'Simulator - ' if is_sim else ''}iOS {ios_version}",
+        "IsBaseSDK": "YES",
+        "MinimalDisplayName": ios_version,
+        "Version": ios_version,
+        "DefaultProperties": {
+            "PLATFORM_NAME": plat_name,
+            "IPHONEOS_DEPLOYMENT_TARGET": ios_deployment_target,
+        },
+        "SupportedTargets": {plat_name: target_cfg},
+    }
+    (sdk_dir / "SDKSettings.json").write_text(
+        json.dumps(settings, indent=2) + "\n", encoding="utf-8", newline="\n"
+    )
+
+
+def synthesize_ios_sdk(
+    macos_sdk: Path,
+    output_dir: Path,
+    *,
+    platform: str = "iphoneos",
+    ios_deployment_target: str = "16.0",
+    force: bool = False,
+) -> Path:
+    """Synthesize a single iPhoneOS.sdk or iPhoneSimulator.sdk from MacOSX.sdk."""
+    plat = platform.strip().lower()
+    if plat not in ("iphoneos", "iphonesimulator"):
+        raise ValueError(f"Unsupported iOS SDK platform: {platform!r}")
+
+    src_sdk = Path(macos_sdk).resolve()
+    if not src_sdk.is_dir():
+        raise FileNotFoundError(f"MacOSX.sdk directory not found: {src_sdk}")
+
+    sdk_dir = Path(output_dir)
+    macos_ver = _read_macos_sdk_version(src_sdk)
+    ios_ver = _derive_ios_version(macos_ver)
+    marker = sdk_dir / _SYNTH_MARKER
+    expected_marker = f"platform={plat}\nsource={macos_ver}\nios={ios_ver}\ndeploy={ios_deployment_target}\n"
+
+    if not force and marker.is_file() and (sdk_dir / "SDKSettings.json").is_file():
+        try:
+            if marker.read_text(encoding="utf-8") == expected_marker:
+                return sdk_dir.resolve()
+        except OSError:
+            pass
+
+    if sdk_dir.exists():
+        shutil.rmtree(sdk_dir)
+    sdk_dir.mkdir(parents=True, exist_ok=True)
+
+    ios_support = src_sdk / "System" / "iOSSupport"
+
+    # 1. usr/include
+    src_inc = src_sdk / "usr" / "include"
+    sup_inc = ios_support / "usr" / "include"
+    dst_inc = sdk_dir / "usr" / "include"
+    if sup_inc.is_dir() and src_inc.is_dir():
+        _mirror_tree_for_ios(src_inc, dst_inc, prefer_overwrite=False)
+        _mirror_tree_for_ios(sup_inc, dst_inc, prefer_overwrite=True)
+    elif src_inc.is_dir():
+        dst_inc.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.symlink(src_inc, dst_inc)
+        except OSError:
+            shutil.copytree(src_inc, dst_inc, dirs_exist_ok=True)
+
+    # 2. Mirror base MacOSX.sdk usr/lib & System/Library/{Frameworks,PrivateFrameworks,SubFrameworks}
+    rel_subtrees = (
+        Path("usr") / "lib",
+        Path("System") / "Library" / "Frameworks",
+        Path("System") / "Library" / "PrivateFrameworks",
+        Path("System") / "Library" / "SubFrameworks",
+    )
+    for rel in rel_subtrees:
+        _mirror_tree_for_ios(src_sdk / rel, sdk_dir / rel, prefer_overwrite=False)
+
+    # 3. Overlay System/iOSSupport with prefer_overwrite=True
+    for rel in rel_subtrees:
+        _mirror_tree_for_ios(ios_support / rel, sdk_dir / rel, prefer_overwrite=True)
+
+    # 4. Complete SubFrameworks -> Frameworks symlinks (e.g. UIUtilities.framework)
+    _link_subframeworks(sdk_dir)
+
+    # 5. Inject Clean-Room OpenGLES.framework stub required by CoreImage/QuartzCore on iOS
+    _inject_opengles_stub(sdk_dir)
+
+    # 6. Emit SDKSettings.json + idempotency marker
+    _write_ios_sdk_settings(
+        sdk_dir,
+        platform=plat,
+        ios_version=ios_ver,
+        ios_deployment_target=ios_deployment_target,
+    )
+    marker.write_text(expected_marker, encoding="utf-8", newline="\n")
+    log_info(f"Synthesized {sdk_dir.name} ({ios_ver}, deploy={ios_deployment_target}) from {src_sdk.name}")
+    return sdk_dir.resolve()
+
+
+def synthesize_ios_sdks(
+    macos_sdk: Path,
+    output_root: Path,
+    *,
+    ios_deployment_target: str = "16.0",
+    force: bool = False,
+) -> tuple[Path, Path]:
+    """Synthesize both `<output_root>/iPhoneOS.sdk` and `<output_root>/iPhoneSimulator.sdk`."""
+    root = Path(output_root)
+    root.mkdir(parents=True, exist_ok=True)
+    ios_sdk = synthesize_ios_sdk(
+        macos_sdk,
+        root / "iPhoneOS.sdk",
+        platform="iphoneos",
+        ios_deployment_target=ios_deployment_target,
+        force=force,
+    )
+    sim_sdk = synthesize_ios_sdk(
+        macos_sdk,
+        root / "iPhoneSimulator.sdk",
+        platform="iphonesimulator",
+        ios_deployment_target=ios_deployment_target,
+        force=force,
+    )
+    return ios_sdk, sim_sdk

@@ -103,7 +103,8 @@ _CLANG_INCLUDE_RE = re.compile(
     r"^Library/Developer/CommandLineTools/usr/lib/clang/([^/]+)/include(?:/(.*))?$"
 )
 _CLANG_RT_RE = re.compile(
-    r"^Library/Developer/CommandLineTools/usr/lib/clang/([^/]+)/lib/darwin/libclang_rt\.osx\.a$"
+    r"^Library/Developer/CommandLineTools/usr/lib/clang/([^/]+)/lib/darwin/"
+    r"(libclang_rt\.(?:osx|ios|iossim|cc_kext_ios|profile_ios)\.a)$"
 )
 _SWIFT_MACOSX_RE = re.compile(
     r"^Library/Developer/CommandLineTools/usr/lib/swift/macosx(?:/(.*))?$"
@@ -181,6 +182,8 @@ class SDKStageResult:
     sdk_path: Path
     sdk_version: str = ""
     clang_rt_path: Path | None = None
+    clang_rt_ios_path: Path | None = None
+    clang_rt_iossim_path: Path | None = None
     swift_macosx_dir: Path | None = None
     cxx_include_dir: Path | None = None
     clang_include_dir: Path | None = None
@@ -1173,6 +1176,8 @@ def extract_executables_pkg(
         return _executables_entry_relpath(name, mode) is not None
 
     clang_rt_path: Path | None = None
+    clang_rt_ios_path: Path | None = None
+    clang_rt_iossim_path: Path | None = None
     swift_macosx_dir: Path | None = None
     cxx_include_dir: Path | None = None
     clang_include_dir: Path | None = None
@@ -1184,11 +1189,11 @@ def extract_executables_pkg(
                 rel = _executables_entry_relpath(entry.name, entry.mode)
                 if rel is None:
                     continue
-                # Guard against accidentally writing host Mach-O binaries outside usr/lib/swift/macosx and libclang_rt.osx.a
+                # Guard against accidentally writing host Mach-O binaries outside usr/lib/swift/macosx and libclang_rt.*.a
                 if (
                     entry.is_regular
                     and not rel.startswith("usr/lib/swift/macosx/")
-                    and not rel.endswith("/lib/darwin/libclang_rt.osx.a")
+                    and "/lib/darwin/libclang_rt." not in rel
                     and len(entry.data) >= 4
                     and entry.data[:4] in MACHO_MAGICS
                 ):
@@ -1197,6 +1202,10 @@ def extract_executables_pkg(
                 written = _safe_write_entry(dest_dir, rel, entry)
                 if rel.endswith("/lib/darwin/libclang_rt.osx.a"):
                     clang_rt_path = written
+                elif rel.endswith("/lib/darwin/libclang_rt.ios.a"):
+                    clang_rt_ios_path = written
+                elif rel.endswith("/lib/darwin/libclang_rt.iossim.a"):
+                    clang_rt_iossim_path = written
                 elif rel.startswith("usr/lib/swift/macosx"):
                     swift_macosx_dir = dest_dir / "usr" / "lib" / "swift" / "macosx"
                 elif rel.startswith("usr/include/c++"):
@@ -1213,6 +1222,8 @@ def extract_executables_pkg(
 
     return {
         "clang_rt_path": clang_rt_path,
+        "clang_rt_ios_path": clang_rt_ios_path,
+        "clang_rt_iossim_path": clang_rt_iossim_path,
         "swift_macosx_dir": swift_macosx_dir
         if swift_macosx_dir and swift_macosx_dir.exists()
         else None,
@@ -1265,6 +1276,8 @@ def _discover_staged_sdks(root_dir: Path) -> SDKStageResult:
     iphoneos_sdk: Path | None = None
     iphonesim_sdk: Path | None = None
     clang_rt: Path | None = None
+    clang_rt_ios: Path | None = None
+    clang_rt_iossim: Path | None = None
     swift_macosx: Path | None = None
     cxx_inc: Path | None = None
     clang_inc: Path | None = None
@@ -1306,6 +1319,10 @@ def _discover_staged_sdks(root_dir: Path) -> SDKStageResult:
 
         if "libclang_rt.osx.a" in files and clang_rt is None:
             clang_rt = cur / "libclang_rt.osx.a"
+        if "libclang_rt.ios.a" in files and clang_rt_ios is None:
+            clang_rt_ios = cur / "libclang_rt.ios.a"
+        if "libclang_rt.iossim.a" in files and clang_rt_iossim is None:
+            clang_rt_iossim = cur / "libclang_rt.iossim.a"
         if cur.name == "macosx" and cur.parent.name == "swift" and swift_macosx is None:
             swift_macosx = cur
         if cur.name == "v1" and cur.parent.name == "c++" and cxx_inc is None:
@@ -1334,6 +1351,8 @@ def _discover_staged_sdks(root_dir: Path) -> SDKStageResult:
         sdk_path=macos_sdk.resolve(),
         sdk_version=_detect_sdk_version_from_dir(macos_sdk),
         clang_rt_path=clang_rt.resolve() if clang_rt else None,
+        clang_rt_ios_path=clang_rt_ios.resolve() if clang_rt_ios else None,
+        clang_rt_iossim_path=clang_rt_iossim.resolve() if clang_rt_iossim else None,
         swift_macosx_dir=swift_macosx.resolve() if swift_macosx else None,
         cxx_include_dir=cxx_inc.resolve() if cxx_inc else None,
         clang_include_dir=clang_inc.resolve() if clang_inc else None,
@@ -1589,6 +1608,75 @@ def _has_valid_sdk_dir(sdk_dir: Path) -> bool:
     )
 
 
+def _heal_cached_ios_runtime(
+    cached: SDKStageResult,
+    cache_sdk_root: Path,
+    work_dir: Path,
+    *,
+    sdk_major_version: str = "",
+    catalog_url: str = DEFAULT_SUCATALOG_URL,
+) -> SDKStageResult:
+    """Re-fetch CLTools_Executables*.pkg when a cached sdk-v2/ lacks libclang_rt.ios.a."""
+    if cached.clang_rt_ios_path and cached.clang_rt_ios_path.is_file():
+        return cached
+    log_info(
+        "Cached SDK is missing libclang_rt.ios.a; healing cache from CLTools_Executables..."
+    )
+    candidates = resolve_clt_candidates(
+        catalog_url=catalog_url,
+        sdk_major_version=sdk_major_version,
+    )
+    pkg_dir = work_dir / "clt-pkgs-heal"
+    pkg_dir.mkdir(parents=True, exist_ok=True)
+    runtime_dest = cache_sdk_root / "clt-runtime"
+    try:
+        chosen = candidates[0]
+        exec_pkg_name = chosen.executables_pkg_url.rsplit("/", 1)[-1]
+        exec_pkg_path = pkg_dir / exec_pkg_name
+        download_file(chosen.executables_pkg_url, exec_pkg_path)
+        info = extract_executables_pkg(exec_pkg_path, runtime_dest)
+        exec_pkg_path.unlink(missing_ok=True)
+        return dataclasses.replace(
+            cached,
+            clang_rt_path=info.get("clang_rt_path") or cached.clang_rt_path,
+            clang_rt_ios_path=info.get("clang_rt_ios_path") or cached.clang_rt_ios_path,
+            clang_rt_iossim_path=info.get("clang_rt_iossim_path") or cached.clang_rt_iossim_path,
+            swift_macosx_dir=info.get("swift_macosx_dir") or cached.swift_macosx_dir,
+            cxx_include_dir=info.get("cxx_include_dir") or cached.cxx_include_dir,
+            clang_include_dir=info.get("clang_include_dir") or cached.clang_include_dir,
+        )
+    finally:
+        shutil.rmtree(pkg_dir, ignore_errors=True)
+
+
+def _maybe_synthesize_ios(
+    result: SDKStageResult,
+    synth_root: Path,
+    *,
+    enable_ios: bool,
+    ios_deployment_target: str,
+    should_scrub: bool,
+) -> SDKStageResult:
+    if not enable_ios:
+        return result
+    if result.iphoneos_sdk_path and result.iphonesimulator_sdk_path:
+        return result
+    from src.synthesize_ios_sdk import synthesize_ios_sdks
+
+    if should_scrub:
+        register_scrub_path(synth_root)
+    ios_sdk, sim_sdk = synthesize_ios_sdks(
+        result.sdk_path,
+        synth_root,
+        ios_deployment_target=ios_deployment_target,
+    )
+    return dataclasses.replace(
+        result,
+        iphoneos_sdk_path=result.iphoneos_sdk_path or ios_sdk,
+        iphonesimulator_sdk_path=result.iphonesimulator_sdk_path or sim_sdk,
+    )
+
+
 def stage_sdk(
     work_dir: Path,
     *,
@@ -1599,17 +1687,27 @@ def stage_sdk(
     catalog_url: str = DEFAULT_SUCATALOG_URL,
     persist_cache: bool = False,
     sdk_cache_dir: str = "",
+    enable_ios: bool = False,
+    ios_deployment_target: str = "16.0",
 ) -> SDKStageResult:
-    """Stage macOS SDK from local path, sdk-cache-dir, archive URL, or Apple CLT."""
+    """Stage macOS SDK (and optional synthesized iOS SDKs) from local path, cache, URL, or Apple CLT."""
+    should_scrub_default = is_github_actions() and not persist_cache
     if local_sdk_path.strip():
         local_root = Path(os.path.abspath(local_sdk_path.strip()))
         if not local_root.exists():
             raise FileNotFoundError(f"local-sdk-path does not exist: {local_root}")
         log_info(f"Using pre-staged local SDK: {local_root}")
-        return _discover_staged_sdks(local_root)
+        discovered = _discover_staged_sdks(local_root)
+        return _maybe_synthesize_ios(
+            discovered,
+            work_dir / "synthesized",
+            enable_ios=enable_ios,
+            ios_deployment_target=ios_deployment_target,
+            should_scrub=should_scrub_default,
+        )
 
     stage_root = work_dir
-    should_scrub_staged = is_github_actions() and not persist_cache
+    should_scrub_staged = should_scrub_default
 
     validated_archive_url = ""
     if sdk_archive_url.strip():
@@ -1628,6 +1726,22 @@ def stage_sdk(
             try:
                 sanitize_sdk_tbd_files(cache_sdk_root)
                 cached = _discover_staged_sdks(cache_sdk_root)
+                if enable_ios:
+                    if not validated_archive_url:
+                        cached = _heal_cached_ios_runtime(
+                            cached,
+                            cache_sdk_root,
+                            work_dir,
+                            sdk_major_version=sdk_major_version,
+                            catalog_url=catalog_url,
+                        )
+                    cached = _maybe_synthesize_ios(
+                        cached,
+                        cache_sdk_root / "synthesized",
+                        enable_ios=True,
+                        ios_deployment_target=ios_deployment_target,
+                        should_scrub=False,
+                    )
                 log_info(f"Reusing cached macOS SDK from {cache_sdk_root} (0s reuse)")
                 return cached
             except ValueError:
@@ -1654,7 +1768,14 @@ def stage_sdk(
             sanitize_sdk_tbd_files(stage_root, force=True)
         finally:
             archive_path.unlink(missing_ok=True)
-        return _discover_staged_sdks(extract_dir)
+        discovered = _discover_staged_sdks(extract_dir)
+        return _maybe_synthesize_ios(
+            discovered,
+            stage_root / "synthesized",
+            enable_ios=enable_ios,
+            ios_deployment_target=ios_deployment_target,
+            should_scrub=should_scrub_staged,
+        )
 
     selector = normalize_sdk_selector(sdk_major_version)
     candidates = resolve_clt_candidates(
@@ -1769,13 +1890,22 @@ def stage_sdk(
         shutil.rmtree(pkg_dir, ignore_errors=True)
 
     assert runtime_info is not None
-    return SDKStageResult(
+    result = SDKStageResult(
         sdk_path=staged_sdk.resolve(),
         sdk_version=sdk_version,
         clang_rt_path=runtime_info["clang_rt_path"],
+        clang_rt_ios_path=runtime_info.get("clang_rt_ios_path"),
+        clang_rt_iossim_path=runtime_info.get("clang_rt_iossim_path"),
         swift_macosx_dir=runtime_info["swift_macosx_dir"],
         cxx_include_dir=runtime_info["cxx_include_dir"],
         clang_include_dir=runtime_info["clang_include_dir"],
+    )
+    return _maybe_synthesize_ios(
+        result,
+        stage_root / "synthesized",
+        enable_ios=enable_ios,
+        ios_deployment_target=ios_deployment_target,
+        should_scrub=should_scrub_staged,
     )
 
 

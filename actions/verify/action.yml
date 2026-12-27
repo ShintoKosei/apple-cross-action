@@ -1,10 +1,10 @@
-name: "Verify macOS Artifacts (Mach-O, Linkage, Entitlements, DMG/PKG/XCFramework)"
+name: "Verify macOS & iOS Artifacts (Mach-O, IPA, Linkage, Entitlements, DMG/PKG/XCFramework)"
 author: "ShintoKosei"
-description: "Zero-SDK verifier for macOS Mach-O, @rpath linkage, entitlements, .app/.vst3 bundles, .dmg, .pkg, and .xcframework."
+description: "Zero-SDK verifier for macOS/iOS Mach-O, .ipa/.tipa, @rpath linkage, entitlements, .dmg, .pkg, and .xcframework."
 
 inputs:
   path:
-    description: "Path to a macOS Mach-O binary, bundle (.app/.vst3/.framework), .dmg, Flat .pkg, or .xcframework(.zip)."
+    description: "Path to a Mach-O binary, .app/.vst3/.framework bundle, .ipa/.tipa, .dmg, Flat .pkg, or .xcframework(.zip)."
     required: true
   arches:
     description: "Optional comma-separated expected CPU architectures (e.g. 'arm64', 'x86_64', 'arm64,x86_64', 'universal')."

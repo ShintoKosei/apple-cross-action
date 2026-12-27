@@ -2,6 +2,39 @@
 
 All notable changes to `macos-cross-action` are documented in this file.
 
+## [v1.2.0] - 2026-12-27
+
+### English
+
+Adds **zero-Xcode, zero-secret, zero-Mac-runner iOS cross-compilation and `.ipa` / `.tipa` packaging** synthesized directly from Apple's public Command Line Tools (`MacOSX.sdk/System/iOSSupport` + official `libclang_rt.ios.a` / `libclang_rt.iossim.a`).
+
+#### Added
+- **Official iOS Compiler-RT Extraction & Cache Self-Healing (`src/fetch_apple_clt.py`)**: Extracts `libclang_rt.ios.a` and `libclang_rt.iossim.a` (plus optional `cc_kext_ios`/`profile_ios`) alongside `libclang_rt.osx.a` from `CLTools_Executables*.pkg`, and automatically heals older `sdk-v2/` caches missing `libclang_rt.ios.a` when `enable-ios: "true"`.
+- **Clean-Room iOS SDK Synthesizer (`src/synthesize_ios_sdk.py`)**: Synthesizes low-footprint `iPhoneOS.sdk` and `iPhoneSimulator.sdk` in ~6s from `MacOSX.sdk` + `System/iOSSupport`, rewriting `.tbd` stubs (stripping `/System/iOSSupport`, flattening `.framework/Versions/<V>/`, expanding `targets:`/`archs:` for `arm64-ios`/`arm64e-ios`/`arm64-ios-simulator`/`x86_64-ios-simulator`), linking `SubFrameworks/*.framework` (e.g. `UIUtilities.framework`), injecting a minimal Clean-Room `OpenGLES.framework` stub (`EAGL.h` / `EAGLDrawable.h`), and writing standard `SDKSettings.json`. Auto-invoked by `setup_kotlin_native` when `ios_arm64`/`ios_simulator_arm64` targets are requested without an external `IPHONEOS_SDKROOT`.
+- **Full-Language iOS Cross Toolchains & C++20 / `ld64.lld` Zero-Warning Fixes (`src/export_env.py`, `src/ld64_wrapper.py`, `actions/setup`)**:
+  - Added `enable-ios` (default `"false"`) and `ios-deployment-target` (default `"16.0"`) inputs plus `ios-sdk-path`, `ios-simulator-sdk-path`, `clang-rt-ios-path`, `cmake-toolchain-ios-arm64`, and `meson-cross-ios-arm64` outputs.
+  - Exported `ios-arm64-clang`, `ios-arm64-clang++`, `ios-sim-arm64-clang`, `ios-sim-arm64-clang++`, `ios-go-arm64` (auto `-ldflags=-w`), `ios-arm64.cmake`, `ios-arm64.meson.ini`, `CARGO_TARGET_AARCH64_APPLE_IOS_*`, `CC_aarch64_apple_ios`, `BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_ios`, and `ZIG_IOS_SDK_ARGS`.
+  - Added runner-local C++20 `float.h` shim (`__need_infinity_nan` -> `INFINITY`/`NAN` for `Metal/MTLAccelerationStructureTypes.h`) and stripped legacy `-ios*_version_min` flags in `ld64_wrapper.py` while auto-appending `libclang_rt.ios.a`/`iossim.a`.
+- **Zero-Mac iOS Packager (`actions/package-ipa`, `macos-cross package-ipa`, `src/package_ios.py`) & IPA Verifier (`src/verify_artifacts.py`)**:
+  - Assembles flat `<App>.app`, extracts `>=120x120` `AppIcon.png` from `.png` or `.icns`, generates `Info.plist` & `PrivacyInfo.xcprivacy`, embeds `Frameworks/` & `resources-dir`, strips/extracts `.dSYM`, signs bottom-up via `rcodesign` (using `0o700` dir / `0o600` `--p12-password-file`), and packs POSIX-permission-preserving `.ipa` / `.tipa`.
+  - Upgraded `actions/verify` (`src/verify_artifacts.py`) to verify `.ipa`, `.tipa`, and flat iOS `.app` bundles (`Info.plist`, `PrivacyInfo.xcprivacy`, icon dimensions, `arm64`, `LC_BUILD_VERSION` iOS/Simulator, `__LINKEDIT`, `CS_SuperBlob`, entitlements, and `@rpath` closure).
+- **CI Smoke Lane 8 (`ios-ipa-smoke`)**: Zero-secret `ubuntu-24.04` lane compiling `SmokeKit.framework` + `SmokeApp` (`-std=c++20 -fobjc-arc`, `UIKit`, `Metal`, `QuartzCore`, `CoreMotion`, `@available(iOS 17.0, *)`) -> `actions/package-ipa` -> `actions/verify` `.ipa`/`.tipa`.
+
+### 简体中文
+
+新增**零 Xcode、零 R2/私仓密钥、零 macOS Runner** 的纯 Linux iOS SDK 现场合成、全语言 iOS 交叉工具链及 `.ipa`/`.tipa` 打包与校验能力（基于 Apple 公开免登录 Command Line Tools 的 `MacOSX.sdk/System/iOSSupport` 与官方 `libclang_rt.ios.a` / `libclang_rt.iossim.a`）。
+
+#### 新增特性
+- **提取官方 `libclang_rt.ios.a` / `libclang_rt.iossim.a` 与缓存自愈（`src/fetch_apple_clt.py`）**：从 `CLTools_Executables*.pkg` 一并提取官方 `libclang_rt.ios.a`、`libclang_rt.iossim.a`（及可选 `cc_kext_ios`/`profile_ios`），当 `enable-ios: "true"` 命中缺少 iOS 运行时的旧版 `sdk-v2/` 缓存时自动补拉自愈。
+- **Clean-Room iOS SDK 现场合成器（`src/synthesize_ios_sdk.py`）**：约 6 秒从本地 `MacOSX.sdk` + `System/iOSSupport` 合成 `iPhoneOS.sdk` 与 `iPhoneSimulator.sdk`，自动重写 `.tbd`（剥离 `/System/iOSSupport`、拍平 `.framework/Versions/<V>/`、扩充 iOS/Simulator `targets:`）、补齐 `SubFrameworks/*.framework` 软链（如 `UIUtilities.framework`）、注入极简 Clean-Room `OpenGLES.framework` 兼容桩并生成标准 `SDKSettings.json`；`setup_kotlin_native` 请求 `ios_arm64` 时亦自动兜底合成。
+- **全语言 iOS 交叉工具链与 C++20 / `ld64.lld` 零警告加固（`src/export_env.py`、`src/ld64_wrapper.py`、`actions/setup`）**：
+  - 新增 `enable-ios`（默认 `"false"`）、`ios-deployment-target`（默认 `"16.0"`）输入及对应 outputs；导出 `ios-arm64-clang{,++}`、`ios-sim-arm64-clang{,++}`、`ios-go-arm64`（自动 `-ldflags=-w`）、`ios-arm64.cmake`、`ios-arm64.meson.ini`、`CARGO_TARGET_AARCH64_APPLE_IOS_*` 与 `ZIG_IOS_SDK_ARGS`。
+  - 在本地 `clang-resource/include/float.h` 写入 C++20 `__need_infinity_nan` 兼容垫片（解决 `Metal/MTLAccelerationStructureTypes.h` 编译问题），并在 `ld64_wrapper.py` 中自动剥离旧 `-ios*_version_min` 参数同时补齐 `libclang_rt.ios.a`/`iossim.a`。
+- **纯 Linux iOS 打包子 Action（`actions/package-ipa`、`macos-cross package-ipa`、`src/package_ios.py`）与 `.ipa` 深度校验（`src/verify_artifacts.py`）**：
+  - 支持 `.png`/`.icns` 自动提取 `>=120x120` `AppIcon.png`、生成 `Info.plist` 与 `PrivacyInfo.xcprivacy`、嵌套 `Frameworks/`、自底向上 `rcodesign` 签名（密码严格走 `0o700` 目录 + `0o600` `--p12-password-file`）以及保留 POSIX 权限位的 `.ipa`/`.tipa` ZIP 打包。
+  - 升级 `actions/verify`（`src/verify_artifacts.py`）原生校验 `.ipa`、`.tipa` 与扁平 iOS `.app` 的元数据、签名、`__LINKEDIT`、`0xFADE7171` Entitlements 与 `@rpath` 链接闭包。
+- **CI 新增 Smoke Lane 8（`ios-ipa-smoke`）**：零密钥在 `ubuntu-24.04` 实编带 `@rpath` `SmokeKit.framework` + `UIKit`/`Metal`/`QuartzCore`/`CoreMotion` 的 `-std=c++20 -fobjc-arc` iOS App -> `actions/package-ipa` -> `actions/verify` 校验 `.ipa` 与 `.tipa`。
+
 ## [v1.1.0] - 2026-12-27
 
 ### English

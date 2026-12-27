@@ -187,6 +187,8 @@ class LinkerContext:
     iphonesimulator_sdk: str = ""
     swift_lib_dir: str = ""
     clang_rt_osx: str = ""
+    clang_rt_ios: str = ""
+    clang_rt_iossim: str = ""
     temp_files: list[Path] = field(default_factory=list)
 
     def sdk_for_platform(self, plat: str | None = None) -> str:
@@ -267,6 +269,14 @@ def build_context(
     iphoneos_sdk = environ.get("IPHONEOS_SDKROOT", "").strip()
     iphonesimulator_sdk = environ.get("IPHONESIMULATOR_SDKROOT", "").strip()
     clang_rt_osx = environ.get("APPLE_CLANG_RT_OSX", "").strip()
+    clang_rt_ios = environ.get("APPLE_CLANG_RT_IOS", "").strip()
+    clang_rt_iossim = environ.get("APPLE_CLANG_RT_IOSSIM", "").strip()
+    if clang_rt_osx:
+        rt_parent = Path(clang_rt_osx).parent
+        if not clang_rt_ios and (rt_parent / "libclang_rt.ios.a").is_file():
+            clang_rt_ios = str(rt_parent / "libclang_rt.ios.a")
+        if not clang_rt_iossim and (rt_parent / "libclang_rt.iossim.a").is_file():
+            clang_rt_iossim = str(rt_parent / "libclang_rt.iossim.a")
 
     swift_lib_dir = (
         environ.get("APPLE_SWIFT_LIB_DIR", "").strip()
@@ -305,6 +315,8 @@ def build_context(
         iphonesimulator_sdk=iphonesimulator_sdk,
         swift_lib_dir=swift_lib_dir,
         clang_rt_osx=clang_rt_osx,
+        clang_rt_ios=clang_rt_ios,
+        clang_rt_iossim=clang_rt_iossim,
     )
 
 
@@ -338,6 +350,10 @@ def rewrite_path_token(token: str, ctx: LinkerContext) -> str:
         lib_name = match.group(1)
         if lib_name == "libclang_rt.osx.a" and ctx.clang_rt_osx:
             return ctx.clang_rt_osx
+        if lib_name == "libclang_rt.ios.a" and ctx.clang_rt_ios:
+            return ctx.clang_rt_ios
+        if lib_name == "libclang_rt.iossim.a" and ctx.clang_rt_iossim:
+            return ctx.clang_rt_iossim
         if ctx.clang_rt_osx:
             sibling = Path(ctx.clang_rt_osx).parent / lib_name
             if sibling.exists():
@@ -538,6 +554,22 @@ def _infer_platform_version_from_legacy_flags(
     return None
 
 
+def _strip_legacy_version_min_flags(tokens: Sequence[str]) -> list[str]:
+    """Remove legacy `*_version_min <ver>` flags so ld64.lld emits zero warnings."""
+    cleaned: list[str] = []
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok in _VERSION_MIN_TO_PLATFORM_META:
+            idx += 1
+            if idx < len(tokens) and not tokens[idx].startswith("-"):
+                idx += 1
+            continue
+        cleaned.append(tok)
+        idx += 1
+    return cleaned
+
+
 def build_linker_args(
     argv: Sequence[str],
     env: Mapping[str, str] | None = None,
@@ -596,10 +628,20 @@ def build_linker_args(
         has_rt = any("libclang_rt.osx.a" in tok for tok in inspected)
         if not has_rt:
             rewritten.append(ctx.clang_rt_osx)
+    elif ctx.platform == "ios" and ctx.clang_rt_ios:
+        has_rt = any("libclang_rt.ios.a" in tok for tok in inspected)
+        if not has_rt:
+            rewritten.append(ctx.clang_rt_ios)
+    elif ctx.platform == "ios-simulator" and ctx.clang_rt_iossim:
+        has_rt = any("libclang_rt.iossim.a" in tok for tok in inspected)
+        if not has_rt:
+            rewritten.append(ctx.clang_rt_iossim)
 
     inferred_pv = _infer_platform_version_from_legacy_flags(inspected, sdk)
     if inferred_pv is not None:
-        rewritten = [*inferred_pv, *rewritten]
+        rewritten = [*inferred_pv, *_strip_legacy_version_min_flags(rewritten)]
+    elif "-platform_version" in inspected:
+        rewritten = _strip_legacy_version_min_flags(rewritten)
 
     return rewritten, ctx
 

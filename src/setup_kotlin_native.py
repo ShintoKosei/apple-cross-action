@@ -1623,6 +1623,25 @@ def setup_kotlin_native(
             "MacOSX SDK path is required for macOS Kotlin/Native targets. "
             "Run actions/setup (or `macos-cross setup`) first or pass sdk-path / MACOSX_SDKROOT."
         )
+    if (
+        ("ios_arm64" in normalized_targets and not resolved_ios_sdk)
+        or ("ios_simulator_arm64" in normalized_targets and not resolved_ios_sim_sdk)
+    ) and resolved_sdk and Path(resolved_sdk).is_dir():
+        from src.synthesize_ios_sdk import synthesize_ios_sdks
+
+        synth_root = Path(resolved_sdk).parent / "synthesized"
+        if is_github_actions():
+            register_scrub_path(synth_root)
+        ios_synth, sim_synth = synthesize_ios_sdks(
+            Path(resolved_sdk),
+            synth_root,
+            ios_deployment_target=os.environ.get("IPHONEOS_DEPLOYMENT_TARGET", "16.0"),
+        )
+        if not resolved_ios_sdk:
+            resolved_ios_sdk = str(ios_synth)
+        if not resolved_ios_sim_sdk:
+            resolved_ios_sim_sdk = str(sim_synth)
+
     if "ios_arm64" in normalized_targets and not resolved_ios_sdk:
         raise RuntimeError(
             "iPhoneOS SDK path is required for ios_arm64 target. "

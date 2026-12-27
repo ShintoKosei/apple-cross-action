@@ -62,6 +62,8 @@ def run_setup() -> dict[str, str]:
     sdk_archive_sha256 = get_input("sdk-archive-sha256", "")
     sdk_major_version = get_input("sdk-major-version", "")
     deployment_target = get_input("deployment-target", "13.0")
+    enable_ios = get_bool_input("enable-ios", False)
+    ios_deployment_target = get_input("ios-deployment-target", "16.0")
     install_swift = get_bool_input("install-swift", False)
     swift_version = get_input("swift-version", "")
     should_install_nsh = get_bool_input("install-nsh", False)
@@ -93,6 +95,8 @@ def run_setup() -> dict[str, str]:
         sdk_archive_sha256=sdk_archive_sha256,
         sdk_major_version=sdk_major_version,
         sdk_cache_dir=sdk_cache_dir,
+        enable_ios=enable_ios,
+        ios_deployment_target=ios_deployment_target,
     )
 
     rcodesign_path = install_rcodesign(
@@ -123,6 +127,7 @@ def run_setup() -> dict[str, str]:
         work_dir=work_dir,
         staged=staged,
         deployment_target=effective_deployment_target,
+        ios_deployment_target=ios_deployment_target,
         rcodesign_path=rcodesign_path,
         dmg_path=dmg_path,
         install_codesign_shim=install_codesign_shim,
@@ -182,6 +187,21 @@ def run_setup() -> dict[str, str]:
         "nsh-path": nsh_path,
         "codesign-shim-path": (
             str(exported.codesign_shim_path) if exported.codesign_shim_path else ""
+        ),
+        "ios-sdk-path": str(staged.iphoneos_sdk_path) if staged.iphoneos_sdk_path else "",
+        "ios-simulator-sdk-path": (
+            str(staged.iphonesimulator_sdk_path) if staged.iphonesimulator_sdk_path else ""
+        ),
+        "clang-rt-ios-path": str(staged.clang_rt_ios_path) if staged.clang_rt_ios_path else "",
+        "cmake-toolchain-ios-arm64": (
+            str(exported.cmake_toolchain_ios_arm64)
+            if exported.cmake_toolchain_ios_arm64
+            else ""
+        ),
+        "meson-cross-ios-arm64": (
+            str(exported.meson_cross_ios_arm64)
+            if exported.meson_cross_ios_arm64
+            else ""
         ),
     }
     for key, val in outputs.items():
@@ -284,6 +304,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if mode == "package":
         mod = importlib.import_module("src.package_macos")
+        mod.run()
+        return 0
+    if mode == "package-ipa":
+        mod = importlib.import_module("src.package_ios")
         mod.run()
         return 0
     if mode == "verify":

@@ -320,6 +320,16 @@ def test_extract_executables_pkg_selective_filter(tmp_path: Path) -> None:
             0o100644,
             fat_archive_dummy,
         ),
+        (
+            "./Library/Developer/CommandLineTools/usr/lib/clang/16/lib/darwin/libclang_rt.ios.a",
+            0o100644,
+            fat_archive_dummy,
+        ),
+        (
+            "./Library/Developer/CommandLineTools/usr/lib/clang/16/lib/darwin/libclang_rt.iossim.a",
+            0o100644,
+            fat_archive_dummy,
+        ),
     ]
     cpio = _build_cpio_odc(entries)
     pbzx = _build_pbzx(cpio, split_raw_and_xz=True)
@@ -333,6 +343,14 @@ def test_extract_executables_pkg_selective_filter(tmp_path: Path) -> None:
         runtime_dir / "usr" / "lib" / "clang" / "16" / "lib" / "darwin" / "libclang_rt.osx.a"
     )
     assert info["clang_rt_path"].is_file()
+    assert info["clang_rt_ios_path"] == (
+        runtime_dir / "usr" / "lib" / "clang" / "16" / "lib" / "darwin" / "libclang_rt.ios.a"
+    )
+    assert info["clang_rt_ios_path"].is_file()
+    assert info["clang_rt_iossim_path"] == (
+        runtime_dir / "usr" / "lib" / "clang" / "16" / "lib" / "darwin" / "libclang_rt.iossim.a"
+    )
+    assert info["clang_rt_iossim_path"].is_file()
     assert info["swift_macosx_dir"] == runtime_dir / "usr" / "lib" / "swift" / "macosx"
     assert (info["swift_macosx_dir"] / "libswiftCore.tbd").is_file()
     assert (runtime_dir / "usr" / "lib" / "swift" / "shims" / "SwiftStddef.h").is_file()
