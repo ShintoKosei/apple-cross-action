@@ -1183,3 +1183,115 @@ jobs:
               b = p.stat().st_size
               print(f"ARTIFACT_SIZE: {label} {b} bytes ({b / (1024 * 1024):.2f} MiB)")
           PY
+
+  smoke-swiftui-xcodeproj:
+    name: Smoke Lane 10 - Zero-Secret Pure SwiftUI .xcodeproj -> iOS IPA & macOS DMG
+    runs-on: ubuntu-24.04
+    needs: [unit-tests, stage-sdk]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Restore cached Apple SDK and toolchain
+        uses: actions/cache/restore@v6
+        with:
+          path: /tmp/macos-cross-sdk-cache
+          key: macos-sdk-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/fetch_apple_clt.py', 'src/setup_tools.py') }}
+          fail-on-cache-miss: true
+
+      - name: Restore cached Swift Linux toolchain
+        uses: actions/cache@v6
+        with:
+          path: /tmp/macos-cross-sdk-cache/tools/swift
+          key: swift-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/setup_tools.py') }}
+
+      - name: Setup macOS + synthesized iOS SDK + Swift 6.x toolchain (zero Xcode, zero secrets)
+        uses: ./actions/setup
+        with:
+          accept-apple-sdk-license: "true"
+          sdk-cache-dir: "/tmp/macos-cross-sdk-cache"
+          enable-ios: "true"
+          ios-deployment-target: "17.0"
+          install-swift: "true"
+
+      - name: Direct build pure SwiftUI .xcodeproj -> iOS .ipa + .tipa
+        id: ios_xc
+        uses: ./actions/build-xcodeproj
+        with:
+          project-path: "tests/fixtures/swiftui-xcodeproj-app/SwiftUISmoke.xcodeproj"
+          platform: "ios"
+          output-dir: "dist-swiftui"
+          ipa-out: "dist-swiftui/SwiftUISmoke.ipa"
+          create-tipa: "true"
+
+      - name: Deep verify SwiftUI iOS .ipa via actions/verify
+        uses: ./actions/verify
+        with:
+          path: ${{ steps.ios_xc.outputs.ipa-path }}
+          arches: "arm64"
+          require-signed: "true"
+          check-linkage: "true"
+          check-nested: "true"
+
+      - name: Assert SwiftUI linkage, zero iOSSupport paths, xcassets & xcstrings in .ipa
+        env:
+          IPA_PATH: ${{ steps.ios_xc.outputs.ipa-path }}
+        run: |
+          python3 - <<'PY'
+          import os, plistlib, tempfile, zipfile
+          from pathlib import Path
+          from src.verify_artifacts import verify_macho
+
+          ipa = Path(os.environ["IPA_PATH"])
+          with tempfile.TemporaryDirectory() as td:
+              with zipfile.ZipFile(ipa, "r") as zf:
+                  names = set(zf.namelist())
+                  assert "Payload/SwiftUISmoke.app/AppIcon.png" in names, "Missing AppIcon.png"
+                  assert "Payload/SwiftUISmoke.app/AccentBadge.png" in names, "Missing AccentBadge.png"
+                  assert "Payload/SwiftUISmoke.app/zh-Hans.lproj/Localizable.strings" in names, "Missing zh-Hans strings"
+                  assert "Payload/SwiftUISmoke.app/en.lproj/Localizable.strings" in names, "Missing en strings"
+                  info = plistlib.loads(zf.read("Payload/SwiftUISmoke.app/Info.plist"))
+                  assert "UIApplicationSceneManifest" in info, "Missing UIApplicationSceneManifest"
+                  assert "UILaunchScreen" in info, "Missing UILaunchScreen"
+                  bin_out = Path(td) / "SwiftUISmoke"
+                  bin_out.write_bytes(zf.read("Payload/SwiftUISmoke.app/SwiftUISmoke"))
+              res = verify_macho(bin_out, expected_archs=["arm64"], require_code_signature=True)
+              dylibs = [d.path for d in res.slices[0].dylib_deps]
+              print("SwiftUISmoke LC_LOAD_DYLIB:", dylibs)
+              assert any("SwiftUI.framework/SwiftUI" in d for d in dylibs), f"SwiftUI not linked: {dylibs}"
+              assert not any("/System/iOSSupport/" in d for d in dylibs), f"Forbidden iOSSupport path: {dylibs}"
+          PY
+
+      - name: Direct build SAME SwiftUI .xcodeproj -> macOS .dmg
+        id: mac_xc
+        uses: ./actions/build-xcodeproj
+        with:
+          project-path: "tests/fixtures/swiftui-xcodeproj-app/SwiftUISmoke.xcodeproj"
+          platform: "macos"
+          output-dir: "dist-swiftui-mac"
+          dmg-out: "dist-swiftui-mac/SwiftUISmoke.dmg"
+
+      - name: Verify SwiftUI macOS .dmg via actions/verify
+        uses: ./actions/verify
+        with:
+          path: ${{ steps.mac_xc.outputs.dmg-path }}
+          arches: "arm64"
+          require-signed: "true"
+
+      - name: Report Zero-Secret SwiftUI .xcodeproj artifact sizes
+        env:
+          IPA_PATH: ${{ steps.ios_xc.outputs.ipa-path }}
+          TIPA_PATH: ${{ steps.ios_xc.outputs.tipa-path }}
+          DMG_PATH: ${{ steps.mac_xc.outputs.dmg-path }}
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          for label, p in [
+              ("swiftui-ios-ipa", Path(os.environ["IPA_PATH"])),
+              ("swiftui-ios-tipa", Path(os.environ["TIPA_PATH"])),
+              ("swiftui-macos-dmg", Path(os.environ["DMG_PATH"])),
+          ]:
+              b = p.stat().st_size
+              print(f"ARTIFACT_SIZE: {label} {b} bytes ({b / (1024 * 1024):.2f} MiB)")
+          PY

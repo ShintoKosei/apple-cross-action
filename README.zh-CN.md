@@ -29,9 +29,9 @@
 | 场景需求 | 推荐仓库 | 许可证 |
 | --- | --- | --- |
 | 零密钥 **macOS** 交叉编译与打包（`.app`、`.dmg`、Flat `.pkg`、`.xcframework`、`.dSYM`、Homebrew Cask、苹果公证） | [**`ShintoKosei/apple-cross-action`**](https://github.com/ShintoKosei/apple-cross-action)（本仓） | `Apache-2.0` |
-| 零 Xcode / 零密钥 **iOS** 交叉编译与 `.ipa` / `.tipa` 签名直出（KMP/Compose、Rust/`nsh`、Go CGO、C/C++/ObjC、Zig） | [**`ShintoKosei/apple-cross-action`**](https://github.com/ShintoKosei/apple-cross-action)（本仓） | `Apache-2.0` |
+| 零 Xcode / 零密钥 **iOS** 交叉编译与 `.ipa` / `.tipa` 签名直出（纯 SwiftUI `.xcodeproj`、KMP/Compose、Rust/`nsh`、Go CGO、C/C++/ObjC、Zig） | [**`ShintoKosei/apple-cross-action`**](https://github.com/ShintoKosei/apple-cross-action)（本仓） | `Apache-2.0` |
 | 零密钥无头真 **iOS 27.2.1 / macOS** 启动截屏验收与五端 E2E（`actions/boot-and-test@v1`、`actions/test-binary@v1`） | [**`ShintoKosei/xcode-linux-arm-action`**](https://github.com/ShintoKosei/xcode-linux-arm-action) | `GPL-3.0-only` |
-| 纯 SwiftUI / Storyboard / CocoaPods `.xcodeproj` / `.xcworkspace` / Flutter / Unity / RN 的无头 `xcodebuild` | [**`ShintoKosei/xcode-linux-arm-action`**](https://github.com/ShintoKosei/xcode-linux-arm-action) | `GPL-3.0-only` |
+| Storyboard/XIB / CoreData / Metal / CocoaPods `.xcodeproj` / Flutter / Unity / RN 的无头 `xcodebuild` | [**`ShintoKosei/xcode-linux-arm-action`**](https://github.com/ShintoKosei/xcode-linux-arm-action) | `GPL-3.0-only` |
 
 ---
 
@@ -82,6 +82,23 @@ jobs:
       #     screenshot-path: artifacts/ios-launch.png
 ```
 
+### 3. 零密钥纯 SwiftUI `.xcodeproj` -> iOS `.ipa` 与 macOS `.dmg`
+
+```yaml
+jobs:
+  build-swiftui:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ShintoKosei/apple-cross-action/actions/setup@v1
+        with: { accept-apple-sdk-license: "true", enable-ios: "true", install-swift: "true" }
+      - uses: ShintoKosei/apple-cross-action/actions/build-xcodeproj@v1
+        with:
+          project-path: MyApp.xcodeproj
+          platform: ios          # 或 "macos" 直出签名 .dmg
+          create-tipa: "true"
+```
+
 ---
 
 ## 生态指南与参数速查
@@ -95,7 +112,7 @@ jobs:
 | **JVM 桌面应用（`jlink`）**（`JDK 21` / `25`） | `arm64`, `x86_64` | 裁剪版 Temurin macOS JDK + 原生 Mach-O `JLI_Launch` C 启动器 | 独立 `.app` + `.dmg` |
 | **Go**（`Go 1.26+`、`CGO_ENABLED=1`、`GOOS=ios`、`Wails`、`Fyne`） | `arm64`, `x86_64`, `ios/arm64` | `macos-go-arm64` / `macos-go-x64` / `ios-go-arm64`（自动 `-ldflags=-w` 保证 `__LINKEDIT` 末尾段） | 拆分架构或 Universal `.dmg`、`.ipa`、`.tipa` |
 | **C / C++ / Objective-C**（`CMake 3.28`、`Meson`、`brew-deps`） | `arm64`, `x86_64`, `iosArm64` | LLVM `21 -> 18` 高版本优先包装（`ios-arm64-clang++`）、`$CMAKE_TOOLCHAIN_IOS_ARM64`、`$MESON_CROSS_IOS_ARM64`、GHCR 瓶装依赖 | `.app`、`.dmg`、`.pkg`、`.xcframework`、`.ipa`、`.tipa` |
-| **Zig 与 SwiftPM** | `arm64`, `x86_64`, `aarch64-ios` | `$ZIG_MACOS_SDK_ARGS`、`$ZIG_IOS_SDK_ARGS`、`install-swift: "true"`（`$SWIFT_SDK_*`） | `.app`、`.dmg`、`.xcframework`、`.ipa`、`.tipa` |
+| **Zig、SwiftPM 与纯 SwiftUI `.xcodeproj`** | `arm64`, `x86_64`, `aarch64-ios` | `$ZIG_*_SDK_ARGS`、`install-swift: "true"`（`ios-arm64-swiftc`）、`actions/build-xcodeproj@v1`、纯 Python `.xcassets`/`.xcstrings` | `.app`、`.dmg`、`.ipa`、`.tipa`、`.xcframework` |
 | **游戏引擎与音视频插件**（`Unity`、`Godot 4`、`LÖVE`、`SDL2`、`VST3`、`CLAP`、`AU`、`OBS`） | `arm64`, `x86_64`, `iosArm64`（`Godot 4` / `SDL2`） | `bundle-type: "plugin"`（`MH_BUNDLE`/`MH_DYLIB`）、`ios-arm64-clang++`、自动 `0755` 修复与自底向上深签 | `.vst3`/`.plugin`/`.app` + `.pkg`/`.dmg`、`.ipa`、`.tipa` |
 | **.NET 8/9/10 &amp; Avalonia、Electron、Bun / Deno** | `arm64`, `x86_64` | 预构建 `.app`（`app-bundle:`）或单文件 Mach-O 经 `rcodesign` 重签打包 | 签名 `.app` + `.dmg` + `.app.tar.gz` |
 
@@ -106,6 +123,7 @@ jobs:
 | `ShintoKosei/apple-cross-action/actions/setup-kotlin-native@v1` | 解锁 Linux `x86_64` Kotlin/Native 链接（不改 `MINGW_X64` 避免 `P2pKit#614` 元数据缺失） |
 | `ShintoKosei/apple-cross-action/actions/package@v1` | 产出 `.app`、`.dmg`、Flat `.pkg`、`.xcframework`、`.dSYM`、Homebrew Cask/Formula、热更新包，默认执行 `check-linkage` 与 Entitlements 校验 |
 | `ShintoKosei/apple-cross-action/actions/package-ipa@v1` | 零 Xcode iOS `.app` -> `.ipa` / `.tipa` 组装、`.icns`->`AppIcon.png`、`PrivacyInfo.xcprivacy`、自底向上 `rcodesign` 签名与 POSIX ZIP 权限封装 |
+| `ShintoKosei/apple-cross-action/actions/build-xcodeproj@v1` | 零密钥纯 SwiftUI `.xcodeproj` / `.xcworkspace` / `Package.swift` 直编引擎（`.xcassets` / `.xcstrings` / iOS `.ipa`/`.tipa` / macOS `.dmg`） |
 | `ShintoKosei/apple-cross-action/actions/verify@v1` | 免 SDK 零依赖二进制审计（`__LINKEDIT`、`CS_SuperBlob`、`@rpath` 闭包、Entitlements、`.ipa`/`.tipa`/`.dmg`/`.pkg`/`.xcframework`，支持 `ubuntu-24.04` 与 `ubuntu-24.04-arm`） |
 | `ShintoKosei/apple-cross-action/.github/workflows/reusable-macos.yml@v1` | 开箱即用 `workflow_call` 复用流水线（含制品上传） |
 

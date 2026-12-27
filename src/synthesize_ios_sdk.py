@@ -44,6 +44,40 @@ _X64_CATALYST_OR_MAC = frozenset({"x86_64-maccatalyst", "x86_64-macos"})
 _ARM_IOS_TARGETS = ("arm64-ios", "arm64e-ios", "arm64-ios-simulator")
 _X64_IOS_TARGETS = ("x86_64-ios-simulator",)
 
+_MACOS_ONLY_FRAMEWORKS = frozenset(
+    {
+        "AppKit",
+        "Cocoa",
+        "Carbon",
+        "ApplicationServices",
+        "Automator",
+        "FinderSync",
+        "InputMethodKit",
+        "PreferencePanes",
+        "ScriptingBridge",
+        "ServiceManagement",
+        "Virtualization",
+        "ScreenSaver",
+        "OpenDirectory",
+        "Quartz",
+        "Tcl",
+        "Tk",
+        "TWAIN",
+    }
+)
+_SWIFT_FLAGS_LINE_RE = re.compile(r"^(\s*//\s*swift-module-flags(?:-ignorable)?:)(.*)$")
+_SWIFT_TARGET_MACABI_RE = re.compile(
+    r"(-target\s+)[A-Za-z0-9_.]+-apple-ios([0-9]+(?:\.[0-9]+)*)-macabi\b"
+)
+_SWIFT_TARGET_MACOS_RE = re.compile(
+    r"(-target\s+)[A-Za-z0-9_.]+-apple-macos(?:x)?[0-9]+(?:\.[0-9]+)*\b"
+)
+_SWIFT_TARGET_IOS_RE = re.compile(
+    r"(-target\s+)[A-Za-z0-9_.]+-apple-ios([0-9]+(?:\.[0-9]+)*)(?:-simulator)?\b"
+)
+_SWIFT_TARGET_ARCH_VARIANT_RE = re.compile(r"\s+-target-arch-variant\s+\S+")
+_SWIFT_TARGET_VARIANT_RE = re.compile(r"\s+-target-variant\s+\S+")
+
 _CLEAN_EAGL_H = """\
 #ifndef __OPENGLES_EAGL_H__
 #define __OPENGLES_EAGL_H__
@@ -577,12 +611,218 @@ def _write_ios_sdk_settings(
     )
 
 
+def rewrite_swiftinterface_for_ios(
+    content: str,
+    *,
+    out_arch: str,
+    ios_version: str,
+    simulator: bool = False,
+) -> str:
+    """Rewrite a MacCatalyst/macOS .swiftinterface header for iOS or iOS Simulator."""
+    env_suffix = "-simulator" if simulator else ""
+    out_lines: list[str] = []
+    for line in content.splitlines():
+        m = _SWIFT_FLAGS_LINE_RE.match(line)
+        if m:
+            prefix, flags = m.group(1), m.group(2)
+            flags = _SWIFT_TARGET_MACABI_RE.sub(
+                rf"\1{out_arch}-apple-ios\2{env_suffix}",
+                flags,
+            )
+            flags = _SWIFT_TARGET_MACOS_RE.sub(
+                rf"\1{out_arch}-apple-ios{ios_version}{env_suffix}",
+                flags,
+            )
+            flags = _SWIFT_TARGET_IOS_RE.sub(
+                rf"\1{out_arch}-apple-ios\2{env_suffix}",
+                flags,
+            )
+            flags = _SWIFT_TARGET_ARCH_VARIANT_RE.sub("", flags)
+            flags = _SWIFT_TARGET_VARIANT_RE.sub("", flags)
+            flags = _strip_iossupport_and_flatten_versions(flags)
+            out_lines.append(f"{prefix}{flags}")
+        else:
+            out_lines.append(line)
+    trailing_nl = "\n" if content.endswith("\n") else ""
+    return "\n".join(out_lines) + trailing_nl
+
+
+def _pick_swiftinterface_source(
+    swiftmod_dir: Path,
+    *,
+    out_arch: str,
+    allow_macos_fallback: bool,
+) -> Path | None:
+    if out_arch == "x86_64":
+        macabi_order = (
+            "x86_64-apple-ios-macabi.swiftinterface",
+            "arm64-apple-ios-macabi.swiftinterface",
+            "arm64e-apple-ios-macabi.swiftinterface",
+        )
+        macos_order = (
+            "x86_64-apple-macos.swiftinterface",
+            "arm64-apple-macos.swiftinterface",
+        )
+    else:
+        macabi_order = (
+            "arm64e-apple-ios-macabi.swiftinterface",
+            "arm64-apple-ios-macabi.swiftinterface",
+            "arm64e.x1-apple-ios-macabi.swiftinterface",
+        )
+        macos_order = (
+            "arm64e-apple-macos.swiftinterface",
+            "arm64-apple-macos.swiftinterface",
+            "arm64e.x1-apple-macos.swiftinterface",
+        )
+
+    for name in macabi_order:
+        cand = swiftmod_dir / name
+        if cand.is_file() or cand.is_symlink():
+            return cand
+
+    # Any non-private *-ios-macabi.swiftinterface
+    for cand in sorted(swiftmod_dir.glob("*-ios-macabi.swiftinterface")):
+        if ".private." in cand.name:
+            continue
+        if cand.is_file() or cand.is_symlink():
+            return cand
+
+    if allow_macos_fallback:
+        for name in macos_order:
+            cand = swiftmod_dir / name
+            if cand.is_file() or cand.is_symlink():
+                return cand
+    return None
+
+
+def _framework_stem_for_path(swiftmod_dir: Path) -> str:
+    for parent in swiftmod_dir.parents:
+        if parent.name.endswith(".framework"):
+            return parent.stem
+    return ""
+
+
+def synthesize_ios_swiftinterfaces(
+    sdk_dir: Path,
+    *,
+    platform: str,
+    ios_version: str,
+) -> int:
+    """Synthesize iOS / iOS Simulator .swiftinterface files across a staged SDK tree."""
+    plat = platform.strip().lower()
+    is_sim = plat == "iphonesimulator"
+    targets = (
+        (("arm64", "arm64-apple-ios-simulator.swiftinterface"), ("x86_64", "x86_64-apple-ios-simulator.swiftinterface"))
+        if is_sim
+        else (("arm64", "arm64-apple-ios.swiftinterface"), ("arm64e", "arm64e-apple-ios.swiftinterface"))
+    )
+    roots = (
+        (sdk_dir / "System" / "Library" / "Frameworks", False),
+        (sdk_dir / "System" / "Library" / "PrivateFrameworks", False),
+        (sdk_dir / "System" / "Library" / "SubFrameworks", False),
+        (sdk_dir / "usr" / "lib" / "swift", True),
+    )
+
+    written = 0
+    for root, in_usr_lib_swift in roots:
+        if not root.is_dir():
+            continue
+        for cur_str, dirnames, _filenames in os.walk(root, followlinks=False):
+            cur = Path(cur_str)
+            next_dirs: list[str] = []
+            for dname in sorted(dirnames):
+                cand_dir = cur / dname
+                if cand_dir.is_symlink():
+                    continue
+                if dname.endswith(".swiftmodule"):
+                    fw_stem = "" if in_usr_lib_swift else _framework_stem_for_path(cand_dir)
+                    allow_macos = in_usr_lib_swift or (fw_stem not in _MACOS_ONLY_FRAMEWORKS)
+                    for out_arch, out_name in targets:
+                        src = _pick_swiftinterface_source(
+                            cand_dir,
+                            out_arch=out_arch,
+                            allow_macos_fallback=allow_macos,
+                        )
+                        if src is None:
+                            continue
+                        try:
+                            resolved_src = src.resolve()
+                            if not resolved_src.is_file():
+                                continue
+                            raw_text = resolved_src.read_text(encoding="utf-8", errors="surrogateescape")
+                        except OSError:
+                            continue
+                        rewritten = rewrite_swiftinterface_for_ios(
+                            raw_text,
+                            out_arch=out_arch,
+                            ios_version=ios_version,
+                            simulator=is_sim,
+                        )
+                        dst = cand_dir / out_name
+                        if dst.exists() or dst.is_symlink():
+                            dst.unlink()
+                        dst.write_text(rewritten, encoding="utf-8", errors="surrogateescape", newline="\n")
+                        written += 1
+                else:
+                    next_dirs.append(dname)
+            dirnames[:] = next_dirs
+    return written
+
+
+def _mirror_runtime_swift_support(
+    runtime_swift_root: Path,
+    sdk_dir: Path,
+    *,
+    platform: str,
+) -> None:
+    """Link/mirror Swift shims, bridging, clang, and platform swiftmodules into sdk_dir."""
+    if not runtime_swift_root.is_dir():
+        return
+    dst_swift = sdk_dir / "usr" / "lib" / "swift"
+    dst_swift.mkdir(parents=True, exist_ok=True)
+    for name in ("shims", "clang", "bridging", "swiftToCxx"):
+        src_entry = runtime_swift_root / name
+        if src_entry.is_dir():
+            _mirror_tree_for_ios(src_entry, dst_swift / name, prefer_overwrite=False)
+        elif src_entry.is_file():
+            _link_or_copy(src_entry, dst_swift / name, prefer_overwrite=False)
+
+    # Mirror top-level *.swiftmodule dirs from CLT runtime if present
+    for entry in sorted(runtime_swift_root.iterdir()):
+        if entry.name.endswith(".swiftmodule") and entry.is_dir():
+            _mirror_tree_for_ios(entry, dst_swift / entry.name, prefer_overwrite=False)
+
+    plat_dir = runtime_swift_root / platform
+    if plat_dir.is_dir():
+        _mirror_tree_for_ios(plat_dir, dst_swift, prefer_overwrite=True)
+
+
+def _ensure_usr_lib_swift_tbds_rewritten(sdk_dir: Path) -> None:
+    swift_dir = sdk_dir / "usr" / "lib" / "swift"
+    if not swift_dir.is_dir():
+        return
+    for tbd in sorted(swift_dir.glob("libswift*.tbd")):
+        try:
+            resolved = tbd.resolve() if tbd.is_symlink() else tbd
+            if not resolved.is_file():
+                continue
+            orig = resolved.read_text(encoding="utf-8", errors="surrogateescape")
+            updated = rewrite_tbd_for_ios(orig)
+            if updated != orig:
+                if tbd.is_symlink():
+                    tbd.unlink()
+                tbd.write_text(updated, encoding="utf-8", errors="surrogateescape")
+        except OSError:
+            continue
+
+
 def synthesize_ios_sdk(
     macos_sdk: Path,
     output_dir: Path,
     *,
     platform: str = "iphoneos",
     ios_deployment_target: str = "16.0",
+    runtime_swift_root: Path | None = None,
     force: bool = False,
 ) -> Path:
     """Synthesize a single iPhoneOS.sdk or iPhoneSimulator.sdk from MacOSX.sdk."""
@@ -599,7 +839,7 @@ def synthesize_ios_sdk(
     ios_ver = _derive_ios_version(macos_ver)
     marker = sdk_dir / _SYNTH_MARKER
     expected_marker = (
-        f"schema=3\nplatform={plat}\nsource={macos_ver}\nios={ios_ver}\ndeploy={ios_deployment_target}\n"
+        f"schema=4\nplatform={plat}\nsource={macos_ver}\nios={ios_ver}\ndeploy={ios_deployment_target}\n"
     )
 
     if not force and marker.is_file() and (sdk_dir / "SDKSettings.json").is_file():
@@ -646,13 +886,21 @@ def synthesize_ios_sdk(
     # 3b. Bridge Cryptex nested frameworks (WebKitLegacy, WebCore) into PrivateFrameworks
     _bridge_cryptex_nested_frameworks(src_sdk, sdk_dir)
 
+    # 3c. Mirror CLT runtime Swift shims/clang/bridging/swiftToCxx & platform swiftmodules
+    if runtime_swift_root is not None:
+        _mirror_runtime_swift_support(runtime_swift_root, sdk_dir, platform=plat)
+
     # 4. Complete SubFrameworks -> Frameworks symlinks (e.g. UIUtilities.framework)
     _link_subframeworks(sdk_dir)
 
     # 5. Inject Clean-Room OpenGLES.framework stub required by CoreImage/QuartzCore on iOS
     _inject_opengles_stub(sdk_dir)
 
-    # 6. Emit SDKSettings.json + idempotency marker
+    # 6. Synthesize iOS / Simulator .swiftinterface files & normalize libswift*.tbd
+    iface_count = synthesize_ios_swiftinterfaces(sdk_dir, platform=plat, ios_version=ios_ver)
+    _ensure_usr_lib_swift_tbds_rewritten(sdk_dir)
+
+    # 7. Emit SDKSettings.json + idempotency marker
     _write_ios_sdk_settings(
         sdk_dir,
         platform=plat,
@@ -660,7 +908,10 @@ def synthesize_ios_sdk(
         ios_deployment_target=ios_deployment_target,
     )
     marker.write_text(expected_marker, encoding="utf-8", newline="\n")
-    log_info(f"Synthesized {sdk_dir.name} ({ios_ver}, deploy={ios_deployment_target}) from {src_sdk.name}")
+    log_info(
+        f"Synthesized {sdk_dir.name} ({ios_ver}, deploy={ios_deployment_target}, "
+        f"swiftinterfaces={iface_count}) from {src_sdk.name}"
+    )
     return sdk_dir.resolve()
 
 
@@ -669,6 +920,7 @@ def synthesize_ios_sdks(
     output_root: Path,
     *,
     ios_deployment_target: str = "16.0",
+    runtime_swift_root: Path | None = None,
     force: bool = False,
 ) -> tuple[Path, Path]:
     """Synthesize both `<output_root>/iPhoneOS.sdk` and `<output_root>/iPhoneSimulator.sdk`."""
@@ -679,6 +931,7 @@ def synthesize_ios_sdks(
         root / "iPhoneOS.sdk",
         platform="iphoneos",
         ios_deployment_target=ios_deployment_target,
+        runtime_swift_root=runtime_swift_root,
         force=force,
     )
     sim_sdk = synthesize_ios_sdk(
@@ -686,6 +939,7 @@ def synthesize_ios_sdks(
         root / "iPhoneSimulator.sdk",
         platform="iphonesimulator",
         ios_deployment_target=ios_deployment_target,
+        runtime_swift_root=runtime_swift_root,
         force=force,
     )
     return ios_sdk, sim_sdk

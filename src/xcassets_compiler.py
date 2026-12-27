@@ -1,0 +1,320 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Pure-Python Assets.xcassets and Xcode 15+ .xcstrings compiler.
+
+Compiles `.appiconset`, `.imageset`, `.dataset`, and `.xcstrings` String Catalogs
+into standard Apple bundle resources without proprietary `actool` or `xcstringstool`.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import struct
+from pathlib import Path
+from typing import Any
+
+from src.icns_gen import generate_icns
+
+_PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+
+
+def _png_dimensions(path: Path) -> tuple[int, int]:
+    try:
+        header = path.read_bytes()[:24]
+    except OSError:
+        return (0, 0)
+    if len(header) >= 24 and header[:8] == _PNG_MAGIC:
+        return struct.unpack_from(">II", header, 16)
+    return (0, 0)
+
+
+def _resize_or_copy_png(src: Path, dst: Path, size: int) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        from PIL import Image
+
+        resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS")
+        with Image.open(src) as img:
+            rgba = img.convert("RGBA")
+            out_img = rgba if rgba.size == (size, size) else rgba.resize((size, size), resample=resample)
+            out_img.save(dst, format="PNG")
+            return
+    except ImportError:
+        pass
+    shutil.copy2(src, dst)
+
+
+def _compile_appiconset(
+    appicon_dir: Path,
+    resources_out: Path,
+    *,
+    platform: str,
+    icon_out_dir: Path | None = None,
+) -> dict[str, Any]:
+    contents_path = appicon_dir / "Contents.json"
+    if not contents_path.is_file():
+        return {}
+    try:
+        contents = json.loads(contents_path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+    images = contents.get("images")
+    if not isinstance(images, list):
+        return {}
+
+    best_path: Path | None = None
+    best_score = (-1, -1)
+    for entry in images:
+        if not isinstance(entry, dict):
+            continue
+        fname = str(entry.get("filename") or "").strip()
+        if not fname:
+            continue
+        cand = appicon_dir / fname
+        if not cand.is_file():
+            continue
+        w, h = _png_dimensions(cand)
+        is_1024 = 1 if (w == 1024 and h == 1024) else 0
+        score = (is_1024, max(w, h))
+        if score > best_score:
+            best_score = score
+            best_path = cand
+
+    if best_path is None:
+        return {}
+
+    plat = platform.strip().lower()
+    if plat == "macos":
+        out_dir = icon_out_dir or resources_out
+        out_dir.mkdir(parents=True, exist_ok=True)
+        icns_path = out_dir / "AppIcon.icns"
+        generate_icns(best_path, icns_path)
+        return {
+            "icon_path": str(icns_path),
+            "plist_keys": {"CFBundleIconFile": "AppIcon"},
+        }
+
+    # iOS app icon variants
+    resources_out.mkdir(parents=True, exist_ok=True)
+    main_icon = resources_out / "AppIcon.png"
+    shutil.copy2(best_path, main_icon)
+    for fname, px in (
+        ("AppIcon60x60@2x.png", 120),
+        ("AppIcon60x60@3x.png", 180),
+        ("AppIcon76x76@2x~ipad.png", 152),
+    ):
+        _resize_or_copy_png(best_path, resources_out / fname, px)
+
+    icon_files = [
+        "AppIcon.png",
+        "AppIcon60x60@2x.png",
+        "AppIcon60x60@3x.png",
+        "AppIcon76x76@2x~ipad.png",
+    ]
+    return {
+        "icon_path": str(main_icon),
+        "plist_keys": {
+            "CFBundleIconFile": "AppIcon.png",
+            "CFBundleIconFiles": icon_files,
+            "CFBundleIcons": {
+                "CFBundlePrimaryIcon": {
+                    "CFBundleIconFiles": icon_files,
+                    "UIPrerenderedIcon": False,
+                }
+            },
+        },
+    }
+
+
+def _compile_imageset(imageset_dir: Path, resources_out: Path) -> int:
+    contents_path = imageset_dir / "Contents.json"
+    if not contents_path.is_file():
+        return 0
+    try:
+        contents = json.loads(contents_path.read_text(encoding="utf-8"))
+    except Exception:
+        return 0
+
+    images = contents.get("images")
+    if not isinstance(images, list):
+        return 0
+
+    name = imageset_dir.stem
+    copied = 0
+    first_src: Path | None = None
+    has_base = False
+    resources_out.mkdir(parents=True, exist_ok=True)
+
+    for entry in images:
+        if not isinstance(entry, dict):
+            continue
+        fname = str(entry.get("filename") or "").strip()
+        if not fname:
+            continue
+        src = imageset_dir / fname
+        if not src.is_file():
+            continue
+        if first_src is None:
+            first_src = src
+        scale = str(entry.get("scale") or "").strip().lower()
+        ext = src.suffix
+        if scale in ("2x", "3x"):
+            dst_name = f"{name}@{scale}{ext}"
+        else:
+            dst_name = f"{name}{ext}"
+            has_base = True
+        dst = resources_out / dst_name
+        shutil.copy2(src, dst)
+        copied += 1
+
+    if not has_base and first_src is not None:
+        base_dst = resources_out / f"{name}{first_src.suffix}"
+        if not base_dst.exists():
+            shutil.copy2(first_src, base_dst)
+            copied += 1
+    return copied
+
+
+def _compile_dataset(dataset_dir: Path, resources_out: Path) -> int:
+    contents_path = dataset_dir / "Contents.json"
+    if not contents_path.is_file():
+        return 0
+    try:
+        contents = json.loads(contents_path.read_text(encoding="utf-8"))
+    except Exception:
+        return 0
+
+    data_items = contents.get("data")
+    if not isinstance(data_items, list):
+        return 0
+
+    copied = 0
+    resources_out.mkdir(parents=True, exist_ok=True)
+    for entry in data_items:
+        if not isinstance(entry, dict):
+            continue
+        fname = str(entry.get("filename") or "").strip()
+        if not fname:
+            continue
+        src = dataset_dir / fname
+        if not src.is_file():
+            continue
+        shutil.copy2(src, resources_out / fname)
+        copied += 1
+    return copied
+
+
+def compile_xcassets(
+    xcassets_dir: str | Path,
+    resources_out: str | Path,
+    *,
+    platform: str = "ios",
+    icon_out_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Compile an Apple `.xcassets` catalog into a flat bundle resources directory."""
+    src_root = Path(xcassets_dir)
+    out_root = Path(resources_out)
+    icon_dir = Path(icon_out_dir) if icon_out_dir is not None else None
+    result: dict[str, Any] = {
+        "icon_path": "",
+        "plist_keys": {},
+        "images_copied": 0,
+        "datasets_copied": 0,
+    }
+    if not src_root.is_dir():
+        return result
+
+    out_root.mkdir(parents=True, exist_ok=True)
+    for entry in sorted(src_root.rglob("*")):
+        if not entry.is_dir():
+            continue
+        lower = entry.name.lower()
+        if lower.endswith(".appiconset") and not result["icon_path"]:
+            icon_info = _compile_appiconset(entry, out_root, platform=platform, icon_out_dir=icon_dir)
+            if icon_info:
+                result["icon_path"] = icon_info["icon_path"]
+                result["plist_keys"] = icon_info["plist_keys"]
+        elif lower.endswith(".imageset"):
+            result["images_copied"] += _compile_imageset(entry, out_root)
+        elif lower.endswith(".dataset"):
+            result["datasets_copied"] += _compile_dataset(entry, out_root)
+
+    return result
+
+
+def _escape_strings_literal(value: str) -> str:
+    return (
+        value.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\r\n", "\\n")
+        .replace("\r", "\\n")
+        .replace("\n", "\\n")
+        .replace("\t", "\\t")
+    )
+
+
+def _extract_string_unit(loc_entry: dict[str, Any]) -> str | None:
+    unit = loc_entry.get("stringUnit")
+    if isinstance(unit, dict) and isinstance(unit.get("value"), str):
+        return unit["value"]
+    variations = loc_entry.get("variations")
+    if isinstance(variations, dict):
+        plural = variations.get("plural")
+        if isinstance(plural, dict):
+            for key in ("other", "one", "zero"):
+                item = plural.get(key)
+                if isinstance(item, dict):
+                    punit = item.get("stringUnit")
+                    if isinstance(punit, dict) and isinstance(punit.get("value"), str):
+                        return punit["value"]
+    return None
+
+
+def compile_xcstrings(xcstrings_path: str | Path, resources_out: str | Path) -> list[Path]:
+    """Compile an Xcode 15+ `.xcstrings` JSON catalog into `<lang>.lproj/<Table>.strings` files."""
+    src = Path(xcstrings_path)
+    out_root = Path(resources_out)
+    if not src.is_file():
+        return []
+
+    catalog = json.loads(src.read_text(encoding="utf-8"))
+    source_lang = str(catalog.get("sourceLanguage") or "en").strip() or "en"
+    strings_map = catalog.get("strings")
+    if not isinstance(strings_map, dict):
+        return []
+
+    table_name = src.stem
+    per_lang: dict[str, dict[str, str]] = {source_lang: {}}
+
+    for key, meta in strings_map.items():
+        if not isinstance(key, str):
+            continue
+        meta_dict = meta if isinstance(meta, dict) else {}
+        if meta_dict.get("shouldTranslate") is False:
+            continue
+        locs = meta_dict.get("localizations")
+        if isinstance(locs, dict):
+            for lang, loc_entry in locs.items():
+                if not isinstance(loc_entry, dict):
+                    continue
+                val = _extract_string_unit(loc_entry)
+                if val is not None:
+                    per_lang.setdefault(lang, {})[key] = val
+        if key not in per_lang[source_lang]:
+            per_lang[source_lang][key] = key
+
+    written: list[Path] = []
+    for lang, kv in sorted(per_lang.items()):
+        if not kv:
+            continue
+        lproj_dir = out_root / f"{lang}.lproj"
+        lproj_dir.mkdir(parents=True, exist_ok=True)
+        out_file = lproj_dir / f"{table_name}.strings"
+        lines = [
+            f'"{_escape_strings_literal(k)}" = "{_escape_strings_literal(v)}";'
+            for k, v in sorted(kv.items())
+        ]
+        out_file.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+        written.append(out_file)
+    return written

@@ -149,6 +149,11 @@ def run_setup() -> dict[str, str]:
             swift_version=swift_version,
             clang_rt_path=staged.clang_rt_path,
             swift_macosx_dir=staged.swift_macosx_dir,
+            ios_sdk_path=staged.iphoneos_sdk_path,
+            ios_sim_sdk_path=staged.iphonesimulator_sdk_path,
+            ios_deployment_target=ios_deployment_target,
+            clang_rt_ios_path=staged.clang_rt_ios_path,
+            clang_rt_iossim_path=staged.clang_rt_iossim_path,
             tool_cache_dir=tool_cache_dir,
         )
 
@@ -316,6 +321,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if mode == "package-miniapp":
         mod = importlib.import_module("src.package_miniapp")
+        mod.run()
+        return 0
+    if mode == "build-xcodeproj":
+        mod = importlib.import_module("src.xcodeproj_builder")
         mod.run()
         return 0
     if mode == "verify":

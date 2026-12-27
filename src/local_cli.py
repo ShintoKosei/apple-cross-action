@@ -419,6 +419,11 @@ def cmd_setup(args: argparse.Namespace) -> int:
                 swift_version=args.swift_version,
                 clang_rt_path=staged.clang_rt_path,
                 swift_macosx_dir=staged.swift_macosx_dir,
+                ios_sdk_path=staged.iphoneos_sdk_path,
+                ios_sim_sdk_path=staged.iphonesimulator_sdk_path,
+                ios_deployment_target=getattr(args, "ios_deployment_target", "17.0"),
+                clang_rt_ios_path=staged.clang_rt_ios_path,
+                clang_rt_iossim_path=staged.clang_rt_iossim_path,
                 tool_cache_dir=tools_dir,
             )
             swift_state = {
@@ -426,11 +431,16 @@ def cmd_setup(args: argparse.Namespace) -> int:
                 "bundle_path": bundle_info.get("bundle_path", ""),
                 "arm64": bundle_info.get("arm64", "arm64-apple-macosx"),
                 "x86_64": bundle_info.get("x86_64", "x86_64-apple-macosx"),
+                "ios_bundle_path": bundle_info.get("ios_bundle_path", ""),
+                "ios_arm64": bundle_info.get("ios_arm64", ""),
                 "swift_bin_dir": bundle_info.get("swift_bin_dir", ""),
             }
             env_vars["SWIFT_SDK_BUNDLE"] = swift_state["bundle_path"]
             env_vars["SWIFT_SDK_ARM64"] = swift_state["arm64"]
             env_vars["SWIFT_SDK_X86_64"] = swift_state["x86_64"]
+            if swift_state["ios_arm64"]:
+                env_vars["SWIFT_IOS_SDK_BUNDLE"] = swift_state["ios_bundle_path"]
+                env_vars["SWIFT_IOS_SDK_ARM64"] = swift_state["ios_arm64"]
 
         if getattr(args, "install_nsh", False):
             nsh_state = install_nsh(
@@ -1046,6 +1056,43 @@ def cmd_miniapp(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_xcodebuild(args: argparse.Namespace) -> int:
+    mod = importlib.import_module("src.xcodeproj_builder")
+    res = mod.build_xcodeproj(
+        project_path=args.project_path,
+        workspace_path=args.workspace_path,
+        package_path=args.package_path,
+        scheme=args.scheme,
+        target=args.target,
+        configuration=args.configuration,
+        platform=args.platform,
+        bundle_id=args.bundle_id,
+        version=args.version,
+        short_version=args.short_version,
+        deployment_target=args.deployment_target,
+        scene_delegate_class=args.scene_delegate_class,
+        allow_skip_proprietary_assets=args.allow_skip_proprietary_assets,
+        strip_symbols=not args.no_strip_symbols,
+        codesign_identity=args.codesign_identity,
+        p12_file=args.p12_file,
+        p12_base64=args.p12_base64,
+        p12_password=args.p12_password,
+        mobileprovision_file=args.mobileprovision_file,
+        mobileprovision_base64=args.mobileprovision_base64,
+        entitlements_path=args.entitlements_path,
+        output_dir=args.output_dir,
+        ipa_out=args.ipa_out,
+        create_tipa=args.create_tipa,
+        dmg_out=args.dmg_out,
+        altstore_source_out=args.altstore_source_out,
+        download_url=args.download_url,
+        icon_url=args.icon_url,
+        check_linkage=args.check_linkage,
+    )
+    print(json.dumps(res, indent=2, sort_keys=True))
+    return 0
+
+
 def cmd_verify(args: argparse.Namespace) -> int:
     """Zero-SDK verification of Mach-O, bundles, .dmg, .pkg, or .xcframework(.zip)."""
     verify_mod = importlib.import_module("src.verify_artifacts")
@@ -1372,6 +1419,42 @@ def build_parser() -> argparse.ArgumentParser:
     p_mini.add_argument("--localized-description", default="")
     p_mini.add_argument("--check-linkage", action=argparse.BooleanOptionalAction, default=True)
     p_mini.set_defaults(handler=cmd_miniapp)
+
+    # --- xcodebuild ---
+    p_xc = sub.add_parser(
+        "xcodebuild",
+        help="Directly compile pure SwiftUI .xcodeproj / .xcworkspace / Package.swift to iOS .ipa/.tipa or macOS .dmg.",
+    )
+    p_xc.add_argument("--project-path", default="")
+    p_xc.add_argument("--workspace-path", default="")
+    p_xc.add_argument("--package-path", default="")
+    p_xc.add_argument("--scheme", default="")
+    p_xc.add_argument("--target", default="")
+    p_xc.add_argument("--configuration", default="Release")
+    p_xc.add_argument("--platform", default="ios", choices=("ios", "macos"))
+    p_xc.add_argument("--bundle-id", default="")
+    p_xc.add_argument("--version", default="")
+    p_xc.add_argument("--short-version", default="")
+    p_xc.add_argument("--deployment-target", default="")
+    p_xc.add_argument("--scene-delegate-class", default="")
+    p_xc.add_argument("--allow-skip-proprietary-assets", action="store_true")
+    p_xc.add_argument("--no-strip-symbols", action="store_true")
+    p_xc.add_argument("--codesign-identity", default="adhoc")
+    p_xc.add_argument("--p12-file", default="")
+    p_xc.add_argument("--p12-base64", default="")
+    p_xc.add_argument("--p12-password", default="")
+    p_xc.add_argument("--mobileprovision-file", default="")
+    p_xc.add_argument("--mobileprovision-base64", default="")
+    p_xc.add_argument("--entitlements-path", default="")
+    p_xc.add_argument("--output-dir", default="dist-xcodebuild")
+    p_xc.add_argument("--ipa-out", default="")
+    p_xc.add_argument("--create-tipa", action="store_true")
+    p_xc.add_argument("--dmg-out", default="")
+    p_xc.add_argument("--altstore-source-out", default="")
+    p_xc.add_argument("--download-url", default="")
+    p_xc.add_argument("--icon-url", default="")
+    p_xc.add_argument("--check-linkage", action=argparse.BooleanOptionalAction, default=True)
+    p_xc.set_defaults(handler=cmd_xcodebuild)
 
     # --- verify ---
     p_verify = sub.add_parser(

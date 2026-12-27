@@ -29,9 +29,9 @@ Cross-compile, strip, sign, notarize, and package **both native macOS** (`.app`,
 | Need | Recommended Repository | License |
 | --- | --- | --- |
 | Zero-secret **macOS** cross-compile &amp; packaging (`.app`, `.dmg`, Flat `.pkg`, `.xcframework`, `.dSYM`, Homebrew Cask, Notary API) | [**`ShintoKosei/apple-cross-action`**](https://github.com/ShintoKosei/apple-cross-action) (this repo) | `Apache-2.0` |
-| Zero-Xcode / zero-secret **iOS** cross-compile &amp; `.ipa` / `.tipa` signing (KMP/Compose, Rust/`nsh`, Go CGO, C/C++/ObjC, Zig) | [**`ShintoKosei/apple-cross-action`**](https://github.com/ShintoKosei/apple-cross-action) (this repo) | `Apache-2.0` |
+| Zero-Xcode / zero-secret **iOS** cross-compile &amp; `.ipa` / `.tipa` signing (pure SwiftUI `.xcodeproj`, KMP/Compose, Rust/`nsh`, Go CGO, C/C++/ObjC, Zig) | [**`ShintoKosei/apple-cross-action`**](https://github.com/ShintoKosei/apple-cross-action) (this repo) | `Apache-2.0` |
 | Zero-secret headless real **iOS 27.2.1 / macOS** boot &amp; screenshot/audio verification (`actions/boot-and-test@v1`, `actions/test-binary@v1`) | [**`ShintoKosei/xcode-linux-arm-action`**](https://github.com/ShintoKosei/xcode-linux-arm-action) | `GPL-3.0-only` |
-| Headless `xcodebuild` for pure SwiftUI / Storyboard / CocoaPods `.xcodeproj` / `.xcworkspace` / Flutter / Unity / RN | [**`ShintoKosei/xcode-linux-arm-action`**](https://github.com/ShintoKosei/xcode-linux-arm-action) | `GPL-3.0-only` |
+| Headless `xcodebuild` for Storyboard/XIB / CoreData / Metal / CocoaPods `.xcodeproj` / Flutter / Unity / RN | [**`ShintoKosei/xcode-linux-arm-action`**](https://github.com/ShintoKosei/xcode-linux-arm-action) | `GPL-3.0-only` |
 
 ---
 
@@ -82,6 +82,23 @@ jobs:
       #     screenshot-path: artifacts/ios-launch.png
 ```
 
+### 3. Zero-Secret Pure SwiftUI `.xcodeproj` -> iOS `.ipa` &amp; macOS `.dmg`
+
+```yaml
+jobs:
+  build-swiftui:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ShintoKosei/apple-cross-action/actions/setup@v1
+        with: { accept-apple-sdk-license: "true", enable-ios: "true", install-swift: "true" }
+      - uses: ShintoKosei/apple-cross-action/actions/build-xcodeproj@v1
+        with:
+          project-path: MyApp.xcodeproj
+          platform: ios          # or "macos" for signed .dmg
+          create-tipa: "true"
+```
+
 ---
 
 ## Ecosystem Guides & Reference
@@ -95,7 +112,7 @@ jobs:
 | **JVM Desktop (`jlink`)** (`JDK 21` / `25`) | `arm64`, `x86_64` | Minimized Temurin macOS JDK + native Mach-O `JLI_Launch` launcher | Self-contained `.app` + `.dmg` |
 | **Go** (`Go 1.26+`, `CGO_ENABLED=1`, `GOOS=ios`, `Wails`, `Fyne`) | `arm64`, `x86_64`, `ios/arm64` | `macos-go-arm64` / `macos-go-x64` / `ios-go-arm64` (auto `-ldflags=-w` `__LINKEDIT` hygiene) | Split thin or Universal `.dmg`, `.ipa`, `.tipa` |
 | **C / C++ / Objective-C** (`CMake 3.28`, `Meson`, `brew-deps`) | `arm64`, `x86_64`, `iosArm64` | LLVM `21 -> 18` wrappers (`ios-arm64-clang++`), `$CMAKE_TOOLCHAIN_IOS_ARM64`, `$MESON_CROSS_IOS_ARM64`, GHCR bottles | `.app`, `.dmg`, `.pkg`, `.xcframework`, `.ipa`, `.tipa` |
-| **Zig &amp; SwiftPM** | `arm64`, `x86_64`, `aarch64-ios` | `$ZIG_MACOS_SDK_ARGS`, `$ZIG_IOS_SDK_ARGS`, `install-swift: "true"` (`$SWIFT_SDK_*`) | `.app`, `.dmg`, `.xcframework`, `.ipa`, `.tipa` |
+| **Zig, SwiftPM &amp; Pure SwiftUI `.xcodeproj`** | `arm64`, `x86_64`, `aarch64-ios` | `$ZIG_*_SDK_ARGS`, `install-swift: "true"` (`ios-arm64-swiftc`), `actions/build-xcodeproj@v1`, pure-Python `.xcassets`/`.xcstrings` | `.app`, `.dmg`, `.ipa`, `.tipa`, `.xcframework` |
 | **Game Engines &amp; Audio/Video Plugins** (`Unity`, `Godot 4`, `LÖVE`, `SDL2`, `VST3`, `CLAP`, `AU`, `OBS`) | `arm64`, `x86_64`, `iosArm64` (`Godot 4` / `SDL2`) | `bundle-type: "plugin"` (`MH_BUNDLE`/`MH_DYLIB`), `ios-arm64-clang++`, recursive `0755` &amp; bottom-up signing | `.vst3`/`.plugin`/`.app` + `.pkg`/`.dmg`, `.ipa`, `.tipa` |
 | **.NET 8/9/10 &amp; Avalonia, Electron, Bun / Deno** | `arm64`, `x86_64` | Pre-built `.app` (`app-bundle:`) or single-file Mach-O re-signing via `rcodesign` | Signed `.app` + `.dmg` + `.app.tar.gz` |
 
@@ -106,6 +123,7 @@ jobs:
 | `ShintoKosei/apple-cross-action/actions/setup-kotlin-native@v1` | Linux `x86_64` Kotlin/Native unlocker (`LINUX_X64` only, preserving `MINGW_X64` `P2pKit#614` metadata) |
 | `ShintoKosei/apple-cross-action/actions/package@v1` | `.app`, `.dmg`, Flat `.pkg`, `.xcframework`, `.dSYM`, Homebrew Cask/Formula, updater `.app.tar.gz`, automatic `check-linkage` &amp; entitlements checks |
 | `ShintoKosei/apple-cross-action/actions/package-ipa@v1` | Zero-Xcode iOS `.app` -> `.ipa` / `.tipa` assembler, `.icns`->`AppIcon.png`, `PrivacyInfo.xcprivacy`, bottom-up `rcodesign` signer, POSIX ZIP modes |
+| `ShintoKosei/apple-cross-action/actions/build-xcodeproj@v1` | Zero-secret pure SwiftUI `.xcodeproj` / `.xcworkspace` / `Package.swift` direct compiler (`.xcassets`, `.xcstrings`, iOS `.ipa`/`.tipa`, macOS `.dmg`) |
 | `ShintoKosei/apple-cross-action/actions/verify@v1` | Zero-SDK Mach-O/`__LINKEDIT`/`CS_SuperBlob`/`@rpath` closure/Entitlements/`.ipa`/`.tipa`/`.dmg`/`.pkg`/`.xcframework` verifier (`ubuntu-24.04` &amp; `ubuntu-24.04-arm`) |
 | `ShintoKosei/apple-cross-action/.github/workflows/reusable-macos.yml@v1` | Turnkey `workflow_call` pipeline with artifact upload |
 

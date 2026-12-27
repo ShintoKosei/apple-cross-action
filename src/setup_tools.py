@@ -72,11 +72,23 @@ NSH_INSTALL_SCRIPT_URL = "https://nsh.dev/install.sh"
 
 # Default Ubuntu 24.04 Swift release mapping by major.minor when SDK version is inferred
 SWIFT_DEFAULT_PATCH_VERSIONS: dict[str, str] = {
+    "6.4": "6.4.4",
+    "6.3": "6.3.3",
     "6.2": "6.2",
     "6.1": "6.1.2",
     "6.0": "6.0.3",
     "5.10": "5.10.1",
 }
+
+_SWIFT_COMPAT_ARCHIVES: tuple[str, ...] = (
+    "libswiftCompatibility50.a",
+    "libswiftCompatibility51.a",
+    "libswiftCompatibility56.a",
+    "libswiftCompatibilityConcurrency.a",
+    "libswiftCompatibilityPacks.a",
+    "libswiftCompatibilityDynamicReplacements.a",
+    "libswiftCompatibilitySpan.a",
+)
 
 
 def _resolve_tool_cache(explicit: Path | None = None, fallback: Path | None = None) -> Path:
@@ -470,6 +482,241 @@ def resolve_swift_download_url(swift_version: str, arch: str) -> tuple[str, str]
     return ver, url
 
 
+def _symlink_or_copy_file(src: Path, dst: Path) -> None:
+    if dst.exists() or dst.is_symlink():
+        return
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.symlink(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
+
+def _symlink_or_copy_dir(src: Path, dst: Path) -> None:
+    if dst.exists() or dst.is_symlink():
+        return
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.symlink(src, dst)
+    except OSError:
+        shutil.copytree(src, dst, dirs_exist_ok=True)
+
+
+def _create_swift_darwin_tools_dir(work_dir: Path) -> Path:
+    """Create `<work_dir>/swift-darwin-tools/` with `ld -> ld64_wrapper.py` and real `ld64.lld`."""
+    import shlex
+
+    tools_dir = work_dir / "swift-darwin-tools"
+    tools_dir.mkdir(parents=True, exist_ok=True)
+    wrapper_py = Path(__file__).resolve().parent / "ld64_wrapper.py"
+    ld_shim = tools_dir / "ld"
+    ld_shim.write_text(
+        "\n".join(
+            [
+                "#!/usr/bin/env bash",
+                "set -euo pipefail",
+                'PYTHON_BIN="${APPLE_CROSS_PYTHON:-${MACOS_CROSS_PYTHON:-}}"',
+                'if [ -z "$PYTHON_BIN" ]; then',
+                '  if command -v python3 >/dev/null 2>&1 && python3 --version >/dev/null 2>&1; then',
+                '    PYTHON_BIN="python3"',
+                "  else",
+                '    PYTHON_BIN="python"',
+                "  fi",
+                "fi",
+                f'exec "$PYTHON_BIN" {shlex.quote(str(wrapper_py))} "$@"',
+                "",
+            ]
+        ),
+        encoding="utf-8",
+        newline="\n",
+    )
+    ensure_executable([ld_shim])
+
+    real_lld = find_llvm_tool("ld64.lld")
+    if real_lld:
+        lld_link = tools_dir / "ld64.lld"
+        try:
+            if Path(real_lld).resolve() != wrapper_py.resolve():
+                if lld_link.exists() or lld_link.is_symlink():
+                    lld_link.unlink()
+                try:
+                    os.symlink(real_lld, lld_link)
+                except OSError:
+                    shutil.copy2(real_lld, lld_link)
+        except OSError:
+            pass
+    return tools_dir
+
+
+def _bridge_swift_darwin_resources(
+    *,
+    install_dir: Path,
+    sdk_path: Path,
+    ios_sdk_path: Path | None = None,
+    ios_sim_sdk_path: Path | None = None,
+    ios_deployment_target: str = "17.0",
+    clang_rt_path: Path | None = None,
+    clang_rt_ios_path: Path | None = None,
+    clang_rt_iossim_path: Path | None = None,
+) -> None:
+    """Bridge SwiftShims, Darwin compiler-rt archives, and empty compat archives for Swift 6.x."""
+    swift_shims = install_dir / "usr" / "lib" / "swift" / "shims"
+    if swift_shims.is_dir():
+        for target_sdk in (sdk_path, ios_sdk_path, ios_sim_sdk_path):
+            if target_sdk is not None and target_sdk.is_dir():
+                dst_shims = target_sdk / "usr" / "lib" / "swift" / "shims"
+                if not dst_shims.exists() and not dst_shims.is_symlink():
+                    _symlink_or_copy_dir(swift_shims, dst_shims)
+
+    # Link libclang_rt.*.a into every clang/<ver>/lib/darwin/ and usr/lib/swift/clang/lib/darwin/
+    darwin_rt_dirs: list[Path] = []
+    clang_root = install_dir / "usr" / "lib" / "clang"
+    if clang_root.is_dir():
+        for child in sorted(clang_root.iterdir()):
+            if child.is_dir():
+                darwin_rt_dirs.append(child / "lib" / "darwin")
+    swift_clang = install_dir / "usr" / "lib" / "swift" / "clang"
+    if swift_clang.is_dir():
+        darwin_rt_dirs.append(swift_clang / "lib" / "darwin")
+
+    rt_items = (
+        ("libclang_rt.osx.a", clang_rt_path),
+        ("libclang_rt.ios.a", clang_rt_ios_path),
+        ("libclang_rt.iossim.a", clang_rt_iossim_path),
+    )
+    for ddir in darwin_rt_dirs:
+        for fname, src_rt in rt_items:
+            if src_rt is not None and src_rt.is_file():
+                _symlink_or_copy_file(src_rt, ddir / fname)
+
+    if ios_sdk_path is not None:
+        dep_parts = [p for p in ios_deployment_target.strip().split(".") if p.isdigit()]
+        if dep_parts and int(dep_parts[0]) < 16:
+            log_warn(
+                f"ios-deployment-target={ios_deployment_target} is below 16.0; "
+                "empty libswiftCompatibility*.a stubs do not provide pre-iOS-16 back-deploy runtime symbols."
+            )
+        for plat_leaf in ("iphoneos", "iphonesimulator"):
+            plat_dir = install_dir / "usr" / "lib" / "swift" / plat_leaf
+            plat_dir.mkdir(parents=True, exist_ok=True)
+            for archive_name in _SWIFT_COMPAT_ARCHIVES:
+                archive_path = plat_dir / archive_name
+                if not archive_path.exists() and not archive_path.is_symlink():
+                    archive_path.write_bytes(b"!<arch>\n")
+
+
+def _render_swiftc_wrapper(
+    *,
+    swiftc_exe: Path,
+    default_target: str,
+    sdk_path: Path,
+    tools_dir: Path,
+    extra_include_dirs: tuple[Path, ...] = (),
+    extra_lib_dirs: tuple[Path, ...] = (),
+) -> str:
+    import shlex
+
+    q = shlex.quote
+    base_flags: list[str] = [
+        "-F",
+        str(sdk_path / "System" / "Library" / "Frameworks"),
+        "-L",
+        str(sdk_path / "usr" / "lib"),
+        "-tools-directory",
+        str(tools_dir),
+    ]
+    for inc_dir in extra_include_dirs:
+        base_flags.extend(["-I", str(inc_dir)])
+    for lib_dir in extra_lib_dirs:
+        base_flags.extend(["-L", str(lib_dir)])
+
+    lines = [
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        "HAS_TARGET=0",
+        "HAS_SDK=0",
+        'for arg in "$@"; do',
+        '  case "$arg" in',
+        "    -target|--target|-target=*) HAS_TARGET=1 ;;",
+        "    -sdk|--sdk|-sdk=*) HAS_SDK=1 ;;",
+        "  esac",
+        "done",
+        "DEFAULT_ARGS=()",
+        'if [ "$HAS_TARGET" -eq 0 ]; then',
+        f"  DEFAULT_ARGS+=(-target {q(default_target)})",
+        "fi",
+        'if [ "$HAS_SDK" -eq 0 ]; then',
+        f"  DEFAULT_ARGS+=(-sdk {q(str(sdk_path))})",
+        "fi",
+        f"EXTRA_ARGS=({' '.join(q(x) for x in base_flags)})",
+        f'exec {q(str(swiftc_exe))} "${{DEFAULT_ARGS[@]}}" "${{EXTRA_ARGS[@]}}" "$@"',
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def _create_swiftc_wrappers(
+    *,
+    bin_dir: Path,
+    swiftc_exe: Path,
+    tools_dir: Path,
+    sdk_path: Path,
+    deployment_target: str,
+    swift_macosx_dir: Path | None = None,
+    ios_sdk_path: Path | None = None,
+    ios_sim_sdk_path: Path | None = None,
+    ios_deployment_target: str = "17.0",
+) -> dict[str, Path]:
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    mac_inc = (swift_macosx_dir,) if (swift_macosx_dir and swift_macosx_dir.is_dir()) else ()
+    mac_lib = (swift_macosx_dir,) if (swift_macosx_dir and swift_macosx_dir.is_dir()) else ()
+
+    created: dict[str, Path] = {}
+    specs: list[tuple[str, str, Path, tuple[Path, ...], tuple[Path, ...]]] = [
+        ("macos-arm64-swiftc", f"arm64-apple-macos{deployment_target}", sdk_path, mac_inc, mac_lib),
+        ("macos-x64-swiftc", f"x86_64-apple-macos{deployment_target}", sdk_path, mac_inc, mac_lib),
+    ]
+    if ios_sdk_path is not None:
+        ios_swift = ios_sdk_path / "usr" / "lib" / "swift"
+        ios_inc = (ios_swift,) if ios_swift.is_dir() else ()
+        ios_lib = (ios_swift,) if ios_swift.is_dir() else ()
+        specs.append(
+            ("ios-arm64-swiftc", f"arm64-apple-ios{ios_deployment_target}", ios_sdk_path, ios_inc, ios_lib)
+        )
+        sim_sdk = ios_sim_sdk_path or ios_sdk_path
+        sim_swift = sim_sdk / "usr" / "lib" / "swift"
+        sim_inc = (sim_swift,) if sim_swift.is_dir() else ()
+        sim_lib = (sim_swift,) if sim_swift.is_dir() else ()
+        specs.append(
+            (
+                "ios-sim-arm64-swiftc",
+                f"arm64-apple-ios{ios_deployment_target}-simulator",
+                sim_sdk,
+                sim_inc,
+                sim_lib,
+            )
+        )
+
+    for label, triple, target_sdk, inc_dirs, lib_dirs in specs:
+        wp = bin_dir / label
+        wp.write_text(
+            _render_swiftc_wrapper(
+                swiftc_exe=swiftc_exe,
+                default_target=triple,
+                sdk_path=target_sdk,
+                tools_dir=tools_dir,
+                extra_include_dirs=inc_dirs,
+                extra_lib_dirs=lib_dirs,
+            ),
+            encoding="utf-8",
+            newline="\n",
+        )
+        created[label] = wp
+
+    ensure_executable(created.values())
+    return created
+
+
 def generate_swift_sdk_bundle(
     *,
     work_dir: Path,
@@ -478,8 +725,14 @@ def generate_swift_sdk_bundle(
     deployment_target: str,
     clang_rt_path: Path | None = None,
     swift_macosx_dir: Path | None = None,
+    ios_sdk_path: Path | None = None,
+    ios_sim_sdk_path: Path | None = None,
+    ios_deployment_target: str = "17.0",
+    clang_rt_ios_path: Path | None = None,
+    clang_rt_iossim_path: Path | None = None,
+    darwin_tools_dir: Path | None = None,
 ) -> dict[str, str]:
-    """Generate a SwiftPM cross-compilation Swift SDK artifact bundle for macOS arm64 & x86_64."""
+    """Generate SwiftPM cross-compilation Swift SDK artifact bundles for macOS (and optional iOS)."""
     bundle_dir = work_dir / "swift-sdks" / "macos-cross.artifactbundle"
     sdk_def_dir = bundle_dir / "macos-cross-sdk"
     sdk_def_dir.mkdir(parents=True, exist_ok=True)
@@ -503,6 +756,8 @@ def generate_swift_sdk_bundle(
             "-target",
             f"{triple}{deployment_target}",
         ]
+        if darwin_tools_dir is not None:
+            swift_flags.extend(["-tools-directory", str(darwin_tools_dir)])
         if swift_macosx_dir and swift_macosx_dir.is_dir():
             swift_flags.extend(["-I", str(swift_macosx_dir), "-L", str(swift_macosx_dir)])
 
@@ -554,11 +809,102 @@ def generate_swift_sdk_bundle(
         json.dumps(info_json, indent=2) + "\n", encoding="utf-8"
     )
 
-    return {
+    result: dict[str, str] = {
         "bundle_path": str(bundle_dir),
         "arm64": "arm64-apple-macosx",
         "x86_64": "x86_64-apple-macosx",
     }
+
+    if ios_sdk_path is not None:
+        ios_bundle_dir = work_dir / "swift-sdks" / "ios-cross.artifactbundle"
+        ios_def_dir = ios_bundle_dir / "ios-cross-sdk"
+        ios_def_dir.mkdir(parents=True, exist_ok=True)
+        sim_sdk = ios_sim_sdk_path or ios_sdk_path
+        ld_path = str(darwin_tools_dir / "ld") if darwin_tools_dir is not None else str(bin_dir / "macos-ld64")
+
+        def _ios_toolset(wrapper_prefix: str, triple: str, target_sdk: Path, rt_path: Path | None) -> dict[str, object]:
+            extra_linker_flags = [
+                f"-F{target_sdk / 'System' / 'Library' / 'Frameworks'}",
+                f"-L{target_sdk / 'usr' / 'lib'}",
+                f"-L{target_sdk / 'usr' / 'lib' / 'swift'}",
+            ]
+            if rt_path is not None and rt_path.is_file():
+                extra_linker_flags.append(str(rt_path))
+            swift_flags = [
+                "-sdk",
+                str(target_sdk),
+                "-target",
+                triple,
+                "-I",
+                str(target_sdk / "usr" / "lib" / "swift"),
+                "-L",
+                str(target_sdk / "usr" / "lib" / "swift"),
+            ]
+            if darwin_tools_dir is not None:
+                swift_flags.extend(["-tools-directory", str(darwin_tools_dir)])
+            return {
+                "schemaVersion": "1.0",
+                "swiftCompiler": {"extraCLIOptions": swift_flags},
+                "cCompiler": {"path": str(bin_dir / f"{wrapper_prefix}-clang")},
+                "cxxCompiler": {"path": str(bin_dir / f"{wrapper_prefix}-clang++")},
+                "linker": {"path": ld_path, "extraCLIOptions": extra_linker_flags},
+            }
+
+        (ios_def_dir / "toolset-ios-arm64.json").write_text(
+            json.dumps(
+                _ios_toolset("ios-arm64", f"arm64-apple-ios{ios_deployment_target}", ios_sdk_path, clang_rt_ios_path),
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        (ios_def_dir / "toolset-ios-sim-arm64.json").write_text(
+            json.dumps(
+                _ios_toolset(
+                    "ios-sim-arm64",
+                    f"arm64-apple-ios{ios_deployment_target}-simulator",
+                    sim_sdk,
+                    clang_rt_iossim_path,
+                ),
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        ios_sdk_json = {
+            "schemaVersion": "4.0",
+            "targetTriples": {
+                "arm64-apple-ios": {
+                    "sdkRootPath": str(ios_sdk_path),
+                    "toolsetPaths": ["toolset-ios-arm64.json"],
+                },
+                "arm64-apple-ios-simulator": {
+                    "sdkRootPath": str(sim_sdk),
+                    "toolsetPaths": ["toolset-ios-sim-arm64.json"],
+                },
+            },
+        }
+        (ios_def_dir / "swift-sdk.json").write_text(
+            json.dumps(ios_sdk_json, indent=2) + "\n", encoding="utf-8"
+        )
+        ios_info_json = {
+            "schemaVersion": "1.0",
+            "artifacts": {
+                "ios-cross-sdk": {
+                    "version": ios_deployment_target,
+                    "type": "swiftSDK",
+                    "variants": [{"path": "ios-cross-sdk"}],
+                }
+            },
+        }
+        (ios_bundle_dir / "info.json").write_text(
+            json.dumps(ios_info_json, indent=2) + "\n", encoding="utf-8"
+        )
+        result["ios_bundle_path"] = str(ios_bundle_dir)
+        result["ios_arm64"] = "arm64-apple-ios"
+        result["ios_sim_arm64"] = "arm64-apple-ios-simulator"
+
+    return result
 
 
 def install_swift_toolchain(
@@ -570,10 +916,15 @@ def install_swift_toolchain(
     swift_version: str = "",
     clang_rt_path: Path | None = None,
     swift_macosx_dir: Path | None = None,
+    ios_sdk_path: Path | None = None,
+    ios_sim_sdk_path: Path | None = None,
+    ios_deployment_target: str = "17.0",
+    clang_rt_ios_path: Path | None = None,
+    clang_rt_iossim_path: Path | None = None,
     arch: str | None = None,
     tool_cache_dir: Path | None = None,
 ) -> dict[str, str]:
-    """Install matching swift.org Ubuntu 24.04 toolchain and register Swift SDK bundle."""
+    """Install matching swift.org Ubuntu 24.04 toolchain, bridge Darwin resources, and emit wrappers."""
     resolved_arch = arch or get_host_arch()
     requested = swift_version.strip()
     if not requested:
@@ -623,6 +974,30 @@ def install_swift_toolchain(
         finally:
             archive_path.unlink(missing_ok=True)
 
+    _bridge_swift_darwin_resources(
+        install_dir=install_dir,
+        sdk_path=sdk_path,
+        ios_sdk_path=ios_sdk_path,
+        ios_sim_sdk_path=ios_sim_sdk_path,
+        ios_deployment_target=ios_deployment_target,
+        clang_rt_path=clang_rt_path,
+        clang_rt_ios_path=clang_rt_ios_path,
+        clang_rt_iossim_path=clang_rt_iossim_path,
+    )
+    darwin_tools_dir = _create_swift_darwin_tools_dir(work_dir)
+    swiftc_exe = swift_bin_dir / "swiftc"
+    _create_swiftc_wrappers(
+        bin_dir=bin_dir,
+        swiftc_exe=swiftc_exe,
+        tools_dir=darwin_tools_dir,
+        sdk_path=sdk_path,
+        deployment_target=deployment_target,
+        swift_macosx_dir=swift_macosx_dir,
+        ios_sdk_path=ios_sdk_path,
+        ios_sim_sdk_path=ios_sim_sdk_path,
+        ios_deployment_target=ios_deployment_target,
+    )
+
     append_github_path(swift_bin_dir)
 
     bundle_info = generate_swift_sdk_bundle(
@@ -632,24 +1007,39 @@ def install_swift_toolchain(
         deployment_target=deployment_target,
         clang_rt_path=clang_rt_path,
         swift_macosx_dir=swift_macosx_dir,
+        ios_sdk_path=ios_sdk_path,
+        ios_sim_sdk_path=ios_sim_sdk_path,
+        ios_deployment_target=ios_deployment_target,
+        clang_rt_ios_path=clang_rt_ios_path,
+        clang_rt_iossim_path=clang_rt_iossim_path,
+        darwin_tools_dir=darwin_tools_dir,
     )
     bundle_info["swift_bin_dir"] = str(swift_bin_dir)
     bundle_info["swift_version"] = resolved_ver
+    bundle_info["darwin_tools_dir"] = str(darwin_tools_dir)
 
     swift_exe = swift_bin_dir / "swift"
     if swift_exe.is_file() and os.name != "nt":
         ensure_executable([swift_exe])
-        res = run_cmd(
-            [str(swift_exe), "sdk", "install", bundle_info["bundle_path"]],
-            check=False,
-            capture_output=True,
-        )
-        if res.returncode != 0 and "already installed" not in (res.stderr + res.stdout):
-            log_warn(f"`swift sdk install` exited {res.returncode}: {res.stderr.strip()}")
+        for bpath in [bundle_info["bundle_path"], bundle_info.get("ios_bundle_path", "")]:
+            if not bpath:
+                continue
+            res = run_cmd(
+                [str(swift_exe), "sdk", "install", bpath],
+                check=False,
+                capture_output=True,
+            )
+            if res.returncode != 0 and "already installed" not in (res.stderr + res.stdout):
+                log_warn(f"`swift sdk install` exited {res.returncode}: {res.stderr.strip()}")
 
     append_github_env("SWIFT_SDK_BUNDLE", bundle_info["bundle_path"])
     append_github_env("SWIFT_SDK_ARM64", bundle_info["arm64"])
     append_github_env("SWIFT_SDK_X86_64", bundle_info["x86_64"])
+    append_github_env("SWIFT_DARWIN_TOOLS_DIR", str(darwin_tools_dir))
+    if bundle_info.get("ios_bundle_path"):
+        append_github_env("SWIFT_IOS_SDK_BUNDLE", bundle_info["ios_bundle_path"])
+        append_github_env("SWIFT_IOS_SDK_ARM64", bundle_info["ios_arm64"])
+        append_github_env("SWIFT_IOS_SDK_SIM_ARM64", bundle_info["ios_sim_arm64"])
     return bundle_info
 
 

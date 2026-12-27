@@ -63,7 +63,25 @@ def generate_icns(
         shutil.copy2(src, dst)
         return dst
 
-    from PIL import Image
+    try:
+        from PIL import Image
+    except ImportError:
+        png_bytes = src.read_bytes()
+        if len(png_bytes) < 24 or png_bytes[:8] != b"\x89PNG\r\n\x1a\n":
+            raise ValueError(f"Unsupported non-PNG icon source without Pillow: {src}")
+        w, h = struct.unpack_from(">II", png_bytes, 16)
+        side = max(w, h)
+        if side >= 1024:
+            ostype = b"ic10"
+        elif side >= 512:
+            ostype = b"ic09"
+        elif side >= 256:
+            ostype = b"ic08"
+        else:
+            ostype = b"ic07"
+        entry = ostype + struct.pack(">I", 8 + len(png_bytes)) + png_bytes
+        dst.write_bytes(ICNS_MAGIC + struct.pack(">I", 8 + len(entry)) + entry)
+        return dst
 
     resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS")
 

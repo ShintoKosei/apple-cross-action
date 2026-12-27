@@ -1,0 +1,140 @@
+name: "Build Pure SwiftUI .xcodeproj / SwiftPM to iOS .ipa & macOS .dmg"
+author: "ShintoKosei"
+description: "Directly compile pure SwiftUI .xcodeproj, .xcworkspace, or Package.swift to signed iOS .ipa/.tipa & macOS .dmg on Linux."
+
+inputs:
+  project-path:
+    description: "Path to .xcodeproj bundle."
+    required: false
+    default: ""
+  workspace-path:
+    description: "Path to .xcworkspace bundle."
+    required: false
+    default: ""
+  package-path:
+    description: "Path to standalone SwiftPM Package.swift directory."
+    required: false
+    default: ""
+  scheme:
+    description: "Optional scheme name."
+    required: false
+    default: ""
+  target:
+    description: "Optional target name."
+    required: false
+    default: ""
+  configuration:
+    description: "Build configuration (default 'Release')."
+    required: false
+    default: "Release"
+  platform:
+    description: "Target platform: 'ios' (default) or 'macos'."
+    required: false
+    default: "ios"
+  bundle-id:
+    description: "Optional CFBundleIdentifier override."
+    required: false
+    default: ""
+  version:
+    description: "Optional CFBundleVersion override."
+    required: false
+    default: ""
+  short-version:
+    description: "Optional CFBundleShortVersionString override."
+    required: false
+    default: ""
+  deployment-target:
+    description: "Optional minimum OS deployment target override."
+    required: false
+    default: ""
+  scene-delegate-class:
+    description: "Optional explicit UISceneDelegate class name for iOS Info.plist."
+    required: false
+    default: ""
+  allow-skip-proprietary-assets:
+    description: "Skip proprietary .storyboard/.xib/.xcdatamodeld/.mlmodel/.metal files instead of failing."
+    required: false
+    default: "false"
+  strip-symbols:
+    description: "Strip local symbols before signing."
+    required: false
+    default: "true"
+  codesign-identity:
+    description: "Signing mode: 'adhoc' (default) or certificate signing with p12."
+    required: false
+    default: "adhoc"
+  p12-file:
+    description: "Optional path to .p12 signing certificate."
+    required: false
+    default: ""
+  p12-base64:
+    description: "Optional base64-encoded .p12 certificate."
+    required: false
+    default: ""
+  p12-password:
+    description: "Optional .p12 password."
+    required: false
+    default: ""
+  mobileprovision-file:
+    description: "Optional .mobileprovision file."
+    required: false
+    default: ""
+  mobileprovision-base64:
+    description: "Optional base64-encoded .mobileprovision."
+    required: false
+    default: ""
+  entitlements-path:
+    description: "Optional entitlements .plist."
+    required: false
+    default: ""
+  output-dir:
+    description: "Output directory for packaged artifacts."
+    required: false
+    default: "dist-xcodebuild"
+  ipa-out:
+    description: "Optional explicit output path for signed .ipa."
+    required: false
+    default: ""
+  create-tipa:
+    description: "Also emit a .tipa TrollStore archive when platform is 'ios'."
+    required: false
+    default: "false"
+  dmg-out:
+    description: "Optional explicit output path for signed macOS .dmg."
+    required: false
+    default: ""
+  altstore-source-out:
+    description: "Optional output path for AltStore/SideStore source JSON."
+    required: false
+    default: ""
+  download-url:
+    description: "Optional download URL for AltStore/SideStore feed entry."
+    required: false
+    default: ""
+  icon-url:
+    description: "Optional icon URL for AltStore/SideStore feed entry."
+    required: false
+    default: ""
+  check-linkage:
+    description: "Audit Mach-O linkage and signature after packaging."
+    required: false
+    default: "true"
+
+outputs:
+  binary-path:
+    description: "Path to the compiled Mach-O binary."
+  app-path:
+    description: "Path to the packaged .app bundle."
+  ipa-path:
+    description: "Path to the signed iOS .ipa archive (when platform is 'ios')."
+  tipa-path:
+    description: "Path to the signed iOS .tipa archive (when create-tipa is 'true')."
+  dmg-path:
+    description: "Path to the signed macOS .dmg image (when platform is 'macos')."
+  altstore-source-path:
+    description: "Path to the emitted AltStore/SideStore JSON feed."
+
+runs:
+  using: "node24"
+  main: "../../dist/build-xcodeproj-main.mjs"
+  post: "../../dist/post.mjs"

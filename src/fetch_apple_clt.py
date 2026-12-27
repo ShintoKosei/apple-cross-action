@@ -110,6 +110,9 @@ _CLANG_RT_RE = re.compile(
 _SWIFT_MACOSX_RE = re.compile(
     r"^Library/Developer/CommandLineTools/usr/lib/swift/macosx(?:/(.*))?$"
 )
+_SWIFT_IOS_RE = re.compile(
+    r"^Library/Developer/CommandLineTools/usr/lib/swift/(?:iphoneos|iphonesimulator)(?:/(.*))?$"
+)
 _SWIFT_ANY_RE = re.compile(
     r"^Library/Developer/CommandLineTools/usr/lib/swift(?:/(.*))?$"
 )
@@ -186,6 +189,7 @@ class SDKStageResult:
     clang_rt_ios_path: Path | None = None
     clang_rt_iossim_path: Path | None = None
     swift_macosx_dir: Path | None = None
+    runtime_swift_root: Path | None = None
     cxx_include_dir: Path | None = None
     clang_include_dir: Path | None = None
     iphoneos_sdk_path: Path | None = None
@@ -1102,6 +1106,8 @@ def _executables_entry_relpath(clean_name: str, mode: int) -> str | None:
 
     if _SWIFT_MACOSX_RE.match(clean_name):
         return rel
+    if _SWIFT_IOS_RE.match(clean_name):
+        return rel
     if _CXX_INCLUDE_RE.match(clean_name):
         return rel
     if _CLANG_INCLUDE_RE.match(clean_name):
@@ -1118,6 +1124,8 @@ def _executables_entry_relpath(clean_name: str, mode: int) -> str | None:
             return rel
         lower_rel = rel.lower()
         if any(lower_rel.endswith(ext) for ext in _SWIFT_INTEROP_ALLOWED_EXTS):
+            return rel
+        if ".swiftmodule/" in rel:
             return rel
         # Also allow extensionless C++ interop header files under known header dirs
         if rel.startswith(
@@ -1192,10 +1200,16 @@ def extract_executables_pkg(
                 rel = _executables_entry_relpath(entry.name, entry.mode)
                 if rel is None:
                     continue
-                # Guard against accidentally writing host Mach-O binaries outside usr/lib/swift/macosx and libclang_rt.*.a
+                # Guard against accidentally writing host Mach-O binaries outside target swift libs and libclang_rt.*.a
                 if (
                     entry.is_regular
-                    and not rel.startswith("usr/lib/swift/macosx/")
+                    and not rel.startswith(
+                        (
+                            "usr/lib/swift/macosx/",
+                            "usr/lib/swift/iphoneos/",
+                            "usr/lib/swift/iphonesimulator/",
+                        )
+                    )
                     and "/lib/darwin/libclang_rt." not in rel
                     and len(entry.data) >= 4
                     and entry.data[:4] in MACHO_MAGICS
@@ -1223,12 +1237,17 @@ def extract_executables_pkg(
     if cxx_include_dir and (cxx_include_dir / "v1").is_dir():
         cxx_include_dir = cxx_include_dir / "v1"
 
+    runtime_swift_root = dest_dir / "usr" / "lib" / "swift"
+
     return {
         "clang_rt_path": clang_rt_path,
         "clang_rt_ios_path": clang_rt_ios_path,
         "clang_rt_iossim_path": clang_rt_iossim_path,
         "swift_macosx_dir": swift_macosx_dir
         if swift_macosx_dir and swift_macosx_dir.exists()
+        else None,
+        "runtime_swift_root": runtime_swift_root
+        if runtime_swift_root.is_dir()
         else None,
         "cxx_include_dir": cxx_include_dir
         if cxx_include_dir and cxx_include_dir.exists()
@@ -1350,6 +1369,18 @@ def _discover_staged_sdks(root_dir: Path) -> SDKStageResult:
             f"Could not locate a MacOSX*.sdk directory inside {root_dir}"
         )
 
+    runtime_swift_root: Path | None = None
+    if swift_macosx is not None and swift_macosx.parent.is_dir():
+        runtime_swift_root = swift_macosx.parent
+    else:
+        for candidate in (
+            root_dir / "clt-runtime" / "usr" / "lib" / "swift",
+            root_dir / "usr" / "lib" / "swift",
+        ):
+            if candidate.is_dir():
+                runtime_swift_root = candidate
+                break
+
     return SDKStageResult(
         sdk_path=macos_sdk.resolve(),
         sdk_version=_detect_sdk_version_from_dir(macos_sdk),
@@ -1357,6 +1388,7 @@ def _discover_staged_sdks(root_dir: Path) -> SDKStageResult:
         clang_rt_ios_path=clang_rt_ios.resolve() if clang_rt_ios else None,
         clang_rt_iossim_path=clang_rt_iossim.resolve() if clang_rt_iossim else None,
         swift_macosx_dir=swift_macosx.resolve() if swift_macosx else None,
+        runtime_swift_root=runtime_swift_root.resolve() if runtime_swift_root else None,
         cxx_include_dir=cxx_inc.resolve() if cxx_inc else None,
         clang_include_dir=clang_inc.resolve() if clang_inc else None,
         iphoneos_sdk_path=iphoneos_sdk.resolve() if iphoneos_sdk else None,
@@ -1645,6 +1677,7 @@ def _heal_cached_ios_runtime(
             clang_rt_ios_path=info.get("clang_rt_ios_path") or cached.clang_rt_ios_path,
             clang_rt_iossim_path=info.get("clang_rt_iossim_path") or cached.clang_rt_iossim_path,
             swift_macosx_dir=info.get("swift_macosx_dir") or cached.swift_macosx_dir,
+            runtime_swift_root=info.get("runtime_swift_root") or cached.runtime_swift_root,
             cxx_include_dir=info.get("cxx_include_dir") or cached.cxx_include_dir,
             clang_include_dir=info.get("clang_include_dir") or cached.clang_include_dir,
         )
@@ -1672,6 +1705,7 @@ def _maybe_synthesize_ios(
         result.sdk_path,
         synth_root,
         ios_deployment_target=ios_deployment_target,
+        runtime_swift_root=result.runtime_swift_root,
     )
     return dataclasses.replace(
         result,
@@ -1900,6 +1934,7 @@ def stage_sdk(
         clang_rt_ios_path=runtime_info.get("clang_rt_ios_path"),
         clang_rt_iossim_path=runtime_info.get("clang_rt_iossim_path"),
         swift_macosx_dir=runtime_info["swift_macosx_dir"],
+        runtime_swift_root=runtime_info.get("runtime_swift_root"),
         cxx_include_dir=runtime_info["cxx_include_dir"],
         clang_include_dir=runtime_info["clang_include_dir"],
     )

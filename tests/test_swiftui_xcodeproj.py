@@ -1,0 +1,288 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Unit tests for v1.3.0 zero-secret pure SwiftUI & .xcodeproj direct build engine."""
+
+from __future__ import annotations
+
+import io
+import json
+import plistlib
+import struct
+import sys
+import tarfile
+import zlib
+from pathlib import Path
+
+import pytest
+
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from src import icns_gen, setup_tools, synthesize_ios_sdk as synth
+from src import xcassets_compiler as xca
+from src import xcodeproj_builder as xcb
+
+
+def _make_png_bytes(w: int, h: int, rgb: bytes = b"\x20\x60\xd0") -> bytes:
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+    raw = (b"\x00" + (rgb * w)) * h
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+
+
+def test_rewrite_swiftinterface_macabi_and_macos_targets() -> None:
+    macabi_iface = (
+        "// swift-interface-format-version: 1.0\n"
+        "// swift-module-flags: -target arm64e-apple-ios18.0-macabi -target-variant arm64e-apple-macos15.0 -target-arch-variant x1 -O\n"
+        "// swift-module-flags-ignorable: -I /System/Cryptexes/OS/System/iOSSupport/System/Library/Frameworks/WebKit.framework/Versions/A/Headers\n"
+        "import Foundation\n"
+    )
+    out_ios = synth.rewrite_swiftinterface_for_ios(macabi_iface, out_arch="arm64", ios_version="18.2", simulator=False)
+    assert "-target arm64-apple-ios18.0" in out_ios
+    assert "-macabi" not in out_ios
+    assert "-target-variant" not in out_ios
+    assert "-target-arch-variant" not in out_ios
+    assert "/System/Cryptexes/OS/" not in out_ios
+    assert "/System/iOSSupport/" not in out_ios
+    assert "/Versions/A/" not in out_ios
+
+    out_sim = synth.rewrite_swiftinterface_for_ios(macabi_iface, out_arch="arm64", ios_version="18.2", simulator=True)
+    assert "-target arm64-apple-ios18.0-simulator" in out_sim
+
+    macos_iface = "// swift-module-flags: -target arm64e-apple-macos15.0 -O\nimport Swift\n"
+    out_fallback = synth.rewrite_swiftinterface_for_ios(macos_iface, out_arch="arm64e", ios_version="18.2", simulator=False)
+    assert "-target arm64e-apple-ios18.2" in out_fallback
+
+
+def test_synthesize_ios_swiftinterfaces_and_shims_schema4(tmp_path: Path) -> None:
+    mac_sdk = tmp_path / "MacOSX15.2.sdk"
+    mac_sdk.mkdir(parents=True, exist_ok=True)
+    (mac_sdk / "SDKSettings.json").write_text('{"Version":"15.2"}', encoding="utf-8")
+
+    # Shared SwiftUI framework under iOSSupport with macabi swiftinterface
+    su_mod = (
+        mac_sdk
+        / "System/iOSSupport/System/Library/Frameworks/SwiftUI.framework/Modules/SwiftUI.swiftmodule"
+    )
+    su_mod.mkdir(parents=True)
+    (su_mod / "arm64e-apple-ios-macabi.swiftinterface").write_text(
+        "// swift-module-flags: -target arm64e-apple-ios18.2-macabi -O\nimport Foundation\n",
+        encoding="utf-8",
+    )
+
+    # macOS-only AppKit must NOT get synthesized into iOS
+    ak_mod = mac_sdk / "System/Library/Frameworks/AppKit.framework/Modules/AppKit.swiftmodule"
+    ak_mod.mkdir(parents=True)
+    (ak_mod / "arm64e-apple-macos.swiftinterface").write_text(
+        "// swift-module-flags: -target arm64e-apple-macos15.2 -O\n",
+        encoding="utf-8",
+    )
+
+    # CLT runtime shims + usr/lib/swift/Swift.swiftmodule
+    rt_swift = tmp_path / "clt-runtime/usr/lib/swift"
+    (rt_swift / "shims").mkdir(parents=True)
+    (rt_swift / "shims/SwiftStddef.h").write_text("// shim\n", encoding="utf-8")
+    (rt_swift / "Swift.swiftmodule").mkdir(parents=True)
+    (rt_swift / "Swift.swiftmodule/arm64e-apple-macos.swiftinterface").write_text(
+        "// swift-module-flags: -target arm64e-apple-macos15.2 -O\n",
+        encoding="utf-8",
+    )
+
+    ios_sdk, sim_sdk = synth.synthesize_ios_sdks(
+        mac_sdk,
+        tmp_path / "synthesized",
+        ios_deployment_target="17.0",
+        runtime_swift_root=rt_swift,
+    )
+    assert (ios_sdk / "usr/lib/swift/shims/SwiftStddef.h").exists()
+    su_arm64 = ios_sdk / "System/Library/Frameworks/SwiftUI.framework/Modules/SwiftUI.swiftmodule/arm64-apple-ios.swiftinterface"
+    assert su_arm64.is_file()
+    assert "-target arm64-apple-ios18.2" in su_arm64.read_text(encoding="utf-8")
+    assert not (ios_sdk / "System/Library/Frameworks/AppKit.framework/Modules/AppKit.swiftmodule/arm64-apple-ios.swiftinterface").exists()
+    assert (ios_sdk / "usr/lib/swift/Swift.swiftmodule/arm64-apple-ios.swiftinterface").is_file()
+    assert (sim_sdk / "usr/lib/swift/Swift.swiftmodule/arm64-apple-ios-simulator.swiftinterface").is_file()
+    assert "schema=4" in (ios_sdk / synth._SYNTH_MARKER).read_text(encoding="utf-8")
+
+
+def test_swift_default_patch_versions_include_63_and_64() -> None:
+    assert setup_tools.SWIFT_DEFAULT_PATCH_VERSIONS["6.3"] == "6.3.3"
+    assert setup_tools.SWIFT_DEFAULT_PATCH_VERSIONS["6.4"] == "6.4.4"
+    ver, url = setup_tools.resolve_swift_download_url("6.4", "x86_64")
+    assert ver == "6.4.4"
+    assert "swift-6.4.4-RELEASE" in url
+
+
+def test_install_swift_toolchain_bridges_ios_resources_and_wrappers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=tar_buf, mode="w:gz") as tf:
+        for rel, data, mode in (
+            ("usr/bin/swift", b"#!/bin/sh\necho swift\n", 0o755),
+            ("usr/bin/swiftc", b"#!/bin/sh\necho swiftc\n", 0o755),
+            ("usr/lib/swift/shims/SwiftStddef.h", b"// shims\n", 0o644),
+            ("usr/lib/clang/17/include/stddef.h", b"// c\n", 0o644),
+        ):
+            info = tarfile.TarInfo(f"swift-6.4.4-RELEASE-ubuntu24.04/{rel}")
+            info.mode = mode
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+    tar_bytes = tar_buf.getvalue()
+
+    monkeypatch.setattr("src.setup_tools.download_file", lambda _u, dest, **_k: (dest.write_bytes(tar_bytes), dest)[1])
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path / "rt"))
+    gh_env = tmp_path / "github_env"
+    gh_path = tmp_path / "github_path"
+    gh_env.write_text("", encoding="utf-8")
+    gh_path.write_text("", encoding="utf-8")
+    monkeypatch.setenv("GITHUB_ENV", str(gh_env))
+    monkeypatch.setenv("GITHUB_PATH", str(gh_path))
+
+    mac_sdk = tmp_path / "MacOSX.sdk"
+    ios_sdk = tmp_path / "iPhoneOS.sdk"
+    sim_sdk = tmp_path / "iPhoneSimulator.sdk"
+    for s in (mac_sdk, ios_sdk, sim_sdk):
+        s.mkdir(parents=True)
+    rt_osx = tmp_path / "libclang_rt.osx.a"
+    rt_ios = tmp_path / "libclang_rt.ios.a"
+    rt_sim = tmp_path / "libclang_rt.iossim.a"
+    for r in (rt_osx, rt_ios, rt_sim):
+        r.write_bytes(b"!<arch>\n")
+
+    work_dir = tmp_path / "work"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    bin_dir = work_dir / "bin"
+    tool_cache = tmp_path / "tool-cache"
+    result = setup_tools.install_swift_toolchain(
+        work_dir=work_dir,
+        sdk_path=mac_sdk,
+        bin_dir=bin_dir,
+        deployment_target="14.0",
+        swift_version="6.4.4",
+        clang_rt_path=rt_osx,
+        ios_sdk_path=ios_sdk,
+        ios_sim_sdk_path=sim_sdk,
+        ios_deployment_target="17.0",
+        clang_rt_ios_path=rt_ios,
+        clang_rt_iossim_path=rt_sim,
+        arch="x86_64",
+        tool_cache_dir=tool_cache,
+    )
+    inst = tool_cache / "swift/6.4.4/x86_64"
+    assert (ios_sdk / "usr/lib/swift/shims/SwiftStddef.h").exists()
+    assert (inst / "usr/lib/clang/17/lib/darwin/libclang_rt.ios.a").exists()
+    assert (inst / "usr/lib/clang/17/lib/darwin/libclang_rt.osx.a").exists()
+    assert (inst / "usr/lib/swift/iphoneos/libswiftCompatibility56.a").read_bytes() == b"!<arch>\n"
+    assert (inst / "usr/lib/swift/iphonesimulator/libswiftCompatibilityConcurrency.a").read_bytes() == b"!<arch>\n"
+    assert (work_dir / "swift-darwin-tools/ld").is_file()
+    assert (bin_dir / "ios-arm64-swiftc").is_file()
+    assert (bin_dir / "macos-arm64-swiftc").is_file()
+    assert result["ios_arm64"] == "arm64-apple-ios"
+    assert Path(result["ios_bundle_path"]).is_dir()
+
+
+def test_xcassets_and_xcstrings_compiler(tmp_path: Path) -> None:
+    assets = tmp_path / "Assets.xcassets"
+    icon_dir = assets / "AppIcon.appiconset"
+    img_dir = assets / "Hero.imageset"
+    data_dir = assets / "Config.dataset"
+    icon_dir.mkdir(parents=True)
+    img_dir.mkdir(parents=True)
+    data_dir.mkdir(parents=True)
+
+    (icon_dir / "Icon.png").write_bytes(_make_png_bytes(1024, 1024))
+    (icon_dir / "Contents.json").write_text(
+        json.dumps({"images": [{"filename": "Icon.png", "size": "1024x1024"}]}), encoding="utf-8"
+    )
+    (img_dir / "Hero@2x.png").write_bytes(_make_png_bytes(64, 64))
+    (img_dir / "Contents.json").write_text(
+        json.dumps({"images": [{"filename": "Hero@2x.png", "scale": "2x"}]}), encoding="utf-8"
+    )
+    (data_dir / "blob.json").write_text('{"ok":true}\n', encoding="utf-8")
+    (data_dir / "Contents.json").write_text(
+        json.dumps({"data": [{"filename": "blob.json"}]}), encoding="utf-8"
+    )
+
+    out_ios = tmp_path / "out-ios"
+    res = xca.compile_xcassets(assets, out_ios, platform="ios")
+    assert Path(res["icon_path"]).name == "AppIcon.png"
+    assert (out_ios / "AppIcon60x60@2x.png").is_file()
+    assert (out_ios / "Hero@2x.png").is_file()
+    assert (out_ios / "Hero.png").is_file()
+    assert (out_ios / "blob.json").is_file()
+
+    # macOS icns output
+    out_mac = tmp_path / "out-mac"
+    res_mac = xca.compile_xcassets(assets, out_mac, platform="macos")
+    icns_file = Path(res_mac["icon_path"])
+    assert icns_file.is_file() and icns_file.suffix == ".icns"
+    chunks = icns_gen.parse_icns_chunks(icns_file)
+    assert b"ic10" in chunks
+
+    # .xcstrings
+    cat = tmp_path / "Localizable.xcstrings"
+    cat.write_text(
+        json.dumps(
+            {
+                "sourceLanguage": "en",
+                "strings": {
+                    "greeting": {
+                        "localizations": {
+                            "en": {"stringUnit": {"value": "Hello \"World\""}},
+                            "zh-Hans": {"stringUnit": {"value": "你好，世界"}},
+                        }
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    written = xca.compile_xcstrings(cat, out_ios)
+    assert len(written) == 2
+    zh = (out_ios / "zh-Hans.lproj/Localizable.strings").read_text(encoding="utf-8")
+    assert '"greeting" = "你好，世界";' in zh
+    en = (out_ios / "en.lproj/Localizable.strings").read_text(encoding="utf-8")
+    assert r'"greeting" = "Hello \"World\"";' in en
+
+
+def test_pbxproj_parser_info_plist_and_proprietary_signpost(tmp_path: Path) -> None:
+    fixture_pbx = Path(_REPO_ROOT) / "tests/fixtures/swiftui-xcodeproj-app/SwiftUISmoke.xcodeproj/project.pbxproj"
+    parsed = xcb.parse_pbxproj(fixture_pbx.read_bytes())
+    assert parsed["archiveVersion"] == "1"
+    assert parsed["rootObject"] in parsed["objects"]
+
+    # Variable expansion & Info.plist synthesis
+    settings = {
+        "TARGET_NAME": "MyApp",
+        "PRODUCT_NAME": "$(TARGET_NAME)",
+        "INFOPLIST_KEY_UIApplicationSceneManifest_Generation": "YES",
+        "INFOPLIST_KEY_UILaunchScreen_Generation": "YES",
+        "INFOPLIST_KEY_NSCameraUsageDescription": "Scan QR codes",
+    }
+    assert xcb.expand_build_setting("$(PRODUCT_NAME)", settings) == "MyApp"
+    plist = xcb.synthesize_info_plist(
+        settings=settings,
+        platform="ios",
+        app_name="MyApp",
+        bundle_id="org.example.myapp",
+        version="2",
+        short_version="1.3.0",
+        deployment_target="17.0",
+        project_root=tmp_path,
+    )
+    assert plist["NSCameraUsageDescription"] == "Scan QR codes"
+    assert plist["UILaunchScreen"] == {}
+    assert plist["UIApplicationSceneManifest"] == {
+        "UIApplicationSupportsMultipleScenes": False,
+        "UISceneConfigurations": {},
+    }
+
+    # Proprietary Xcode-only asset boundary check
+    with pytest.raises(xcb.XcodeprojBuildError, match="xcode-linux-arm-action"):
+        xcb._check_proprietary_assets([tmp_path / "Main.storyboard"])
+    with pytest.raises(xcb.XcodeprojBuildError, match="momc"):
+        xcb._check_proprietary_assets([tmp_path / "Model.xcdatamodeld"])
+    kept = xcb._check_proprietary_assets([tmp_path / "Main.storyboard", tmp_path / "ok.png"], allow_skip=True)
+    assert [p.name for p in kept] == ["ok.png"]

@@ -2,6 +2,30 @@
 
 All notable changes to `apple-cross-action` (formerly `macos-cross-action`) are documented in this file.
 
+## [v1.3.0] - 2026-12-28
+
+### English
+
+Adds the **Zero-Secret Pure SwiftUI & `.xcodeproj` Direct Build Engine** (`actions/build-xcodeproj@v1` & `apple-cross xcodebuild`) — compiling modern pure-SwiftUI iOS `.ipa`/`.tipa` and macOS `.dmg` apps directly from `.xcodeproj`, `.xcworkspace`, or `Package.swift` on Linux/WSL2 using Apple's public no-login CLT `.swiftinterface` modules + official `swift.org` toolchains with **zero `Xcode.xip` and zero Apple ID secrets**.
+
+#### Added
+- **iOS & Simulator `.swiftinterface` Synthesizer (`src/synthesize_ios_sdk.py`, `src/fetch_apple_clt.py`)**: Bumped synthesis marker to `schema=4`, extracts CLT `usr/lib/swift/{iphoneos,iphonesimulator,shims,clang,bridging,swiftToCxx,*.swiftmodule}`, and rewrites MacCatalyst/macOS `.swiftinterface` flags into native `arm64-apple-ios` / `arm64e-apple-ios` / `arm64-apple-ios-simulator` / `x86_64-apple-ios-simulator` modules while excluding macOS-only GUI frameworks (`AppKit`, `Cocoa`, etc.).
+- **Swift 6.x Darwin Driver Bridge & Wrappers (`src/setup_tools.py`, `src/cli.py`, `src/local_cli.py`)**: Added Swift `6.3.3` & `6.4.4` release mappings, linked `SwiftShims` & `libclang_rt.{osx,ios,iossim}.a` into Swift's resource directories, created minimal `libswiftCompatibility*.a` stubs for iOS 16+/17+, emitted `<work_dir>/swift-darwin-tools/ld` -> `ld64_wrapper.py`, emitted `ios-arm64-swiftc` / `ios-sim-arm64-swiftc` / `macos-arm64-swiftc` / `macos-x64-swiftc`, and added `ios-cross.artifactbundle` for SwiftPM.
+- **Pure-Python `Assets.xcassets` & `.xcstrings` Compiler (`src/xcassets_compiler.py`, `src/icns_gen.py`)**: Compiles `.appiconset` (iOS `AppIcon*.png` & macOS `.icns` with Pillow-less stdlib fallback), `.imageset`, `.dataset`, and Xcode 15+ `.xcstrings` String Catalogs into `<lang>.lproj/<Table>.strings`.
+- **Direct `.xcodeproj` / `.xcworkspace` / `Package.swift` Builder (`src/xcodeproj_builder.py`, `actions/build-xcodeproj`, `dist/build-xcodeproj-main.mjs`)**: Clean-Room OpenStep `project.pbxproj` & `.xcconfig` parser, `GENERATE_INFOPLIST_FILE = YES` + `INFOPLIST_KEY_*` + iOS 27 `UIApplicationSceneManifest` synthesis, internal target dependencies, `.xcframework` slice linking, and clear boundary diagnostics routing `.storyboard`/`.xib`/`.xcdatamodeld`/`.mlmodel`/`.metal` to `ShintoKosei/xcode-linux-arm-action@v1`.
+- **CI Smoke Lane 10 (`smoke-swiftui-xcodeproj`)**: Builds the same pure-SwiftUI `SwiftUISmoke.xcodeproj` fixture into both signed iOS `.ipa`/`.tipa` and macOS `.dmg`, verifying `SwiftUI.framework` linkage, zero `/System/iOSSupport/` paths, compiled `zh-Hans.lproj/Localizable.strings`, `AppIcon.png`, and `AccentBadge.png`.
+
+### 简体中文
+
+新增**零密钥纯 SwiftUI 与 `.xcodeproj` 直编引擎**（`actions/build-xcodeproj@v1` 与 `apple-cross xcodebuild`）：在 Linux/WSL2 上直接基于 Apple 公开免密 CLT `.swiftinterface` 与官方 `swift.org` 工具链，从 `.xcodeproj`、`.xcworkspace` 或 `Package.swift` 编译签名 iOS `.ipa`/`.tipa` 与 macOS `.dmg`——**零 `Xcode.xip`、零 Apple ID 密钥**。
+
+#### 新增
+- **iOS 与模拟器 `.swiftinterface` 合成（`schema=4`）**：扩展 CLT 提取范围，补齐 `SwiftShims`/`bridging`/`swiftToCxx`，将 `macabi`/跨平台 `.swiftinterface` 重写为原生 `arm64-apple-ios` 与模拟器模块（排除 `AppKit`/`Cocoa` 等纯 macOS 框架）。
+- **Swift 6.x Darwin 驱动桥接与包装器**：新增 Swift `6.3.3` / `6.4.4` 映射，桥接 `libclang_rt.{osx,ios,iossim}.a` 与最小 `libswiftCompatibility*.a` 空归档，提供 `ios-arm64-swiftc` / `macos-arm64-swiftc` 包装器、`swift-darwin-tools/ld -> ld64_wrapper.py` 及 `ios-cross.artifactbundle`。
+- **纯 Python `Assets.xcassets` 与 `.xcstrings` 编译器**：支持 `.appiconset`（含无 Pillow 纯标准库 `.icns` 兜底）、`.imageset`、`.dataset` 与 `.xcstrings` 多语言词条编译。
+- **纯 Python `.xcodeproj` / `.xcworkspace` / `Package.swift` 直编器**：完整 OpenStep `pbxproj` 与 `.xcconfig` 解析、`GENERATE_INFOPLIST_FILE` 与 iOS 27 `UIApplicationSceneManifest` 合成，并对 `.storyboard`/`.xib`/`.xcdatamodeld`/`.mlmodel`/`.metal` 给出清晰指路至 `ShintoKosei/xcode-linux-arm-action@v1`。
+- **CI Smoke Lane 10**：同一份 `SwiftUISmoke.xcodeproj` 夹具双端直出已签名 iOS `.ipa`/`.tipa` 与 macOS `.dmg`，深度校验 `SwiftUI` 链接、零 `/System/iOSSupport/`、图标与中文多语言资源。
+
 ## [v1.2.5] - 2026-12-27
 
 ### English

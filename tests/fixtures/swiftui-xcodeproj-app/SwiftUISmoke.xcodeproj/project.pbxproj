@@ -1,0 +1,222 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		111111111111111111111101 /* SwiftUISmokeApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 222222222222222222222201 /* SwiftUISmokeApp.swift */; };
+		111111111111111111111102 /* ContentModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 222222222222222222222202 /* ContentModel.swift */; };
+		111111111111111111111103 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 222222222222222222222203 /* Assets.xcassets */; };
+		111111111111111111111104 /* Localizable.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = 222222222222222222222204 /* Localizable.xcstrings */; };
+		111111111111111111111105 /* SwiftUI.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 222222222222222222222205 /* SwiftUI.framework */; };
+		111111111111111111111106 /* Foundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 222222222222222222222206 /* Foundation.framework */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		222222222222222222222201 /* SwiftUISmokeApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SwiftUISmokeApp.swift; sourceTree = "<group>"; };
+		222222222222222222222202 /* ContentModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentModel.swift; sourceTree = "<group>"; };
+		222222222222222222222203 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		222222222222222222222204 /* Localizable.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = Localizable.xcstrings; sourceTree = "<group>"; };
+		222222222222222222222205 /* SwiftUI.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = SwiftUI.framework; path = System/Library/Frameworks/SwiftUI.framework; sourceTree = SDKROOT; };
+		222222222222222222222206 /* Foundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Foundation.framework; path = System/Library/Frameworks/Foundation.framework; sourceTree = SDKROOT; };
+		222222222222222222222207 /* SwiftUISmoke.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = SwiftUISmoke.app; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		333333333333333333333301 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				111111111111111111111105 /* SwiftUI.framework in Frameworks */,
+				111111111111111111111106 /* Foundation.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		444444444444444444444401 = {
+			isa = PBXGroup;
+			children = (
+				444444444444444444444402 /* Sources */,
+				222222222222222222222203 /* Assets.xcassets */,
+				222222222222222222222204 /* Localizable.xcstrings */,
+				444444444444444444444403 /* Frameworks */,
+				444444444444444444444404 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		444444444444444444444402 /* Sources */ = {
+			isa = PBXGroup;
+			children = (
+				222222222222222222222201 /* SwiftUISmokeApp.swift */,
+				222222222222222222222202 /* ContentModel.swift */,
+			);
+			path = Sources;
+			sourceTree = "<group>";
+		};
+		444444444444444444444403 /* Frameworks */ = {
+			isa = PBXGroup;
+			children = (
+				222222222222222222222205 /* SwiftUI.framework */,
+				222222222222222222222206 /* Foundation.framework */,
+			);
+			name = Frameworks;
+			sourceTree = "<group>";
+		};
+		444444444444444444444404 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				222222222222222222222207 /* SwiftUISmoke.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		555555555555555555555501 /* SwiftUISmoke */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 666666666666666666666602 /* Build configuration list for PBXNativeTarget "SwiftUISmoke" */;
+			buildPhases = (
+				777777777777777777777701 /* Sources */,
+				333333333333333333333301 /* Frameworks */,
+				888888888888888888888801 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = SwiftUISmoke;
+			productName = SwiftUISmoke;
+			productReference = 222222222222222222222207 /* SwiftUISmoke.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		999999999999999999999901 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+			};
+			buildConfigurationList = 666666666666666666666601 /* Build configuration list for PBXProject "SwiftUISmoke" */;
+			compatibilityVersion = "Xcode 15.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				"zh-Hans",
+				Base,
+			);
+			mainGroup = 444444444444444444444401;
+			productRefGroup = 444444444444444444444404 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				555555555555555555555501 /* SwiftUISmoke */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		888888888888888888888801 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				111111111111111111111103 /* Assets.xcassets in Resources */,
+				111111111111111111111104 /* Localizable.xcstrings in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		777777777777777777777701 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				111111111111111111111101 /* SwiftUISmokeApp.swift in Sources */,
+				111111111111111111111102 /* ContentModel.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		AAAAAAAAAAAAAAA000000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		AAAAAAAAAAAAAAA000000002 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+		AAAAAAAAAAAAAAA000000003 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				MARKETING_VERSION = 1.3.0;
+				CURRENT_PROJECT_VERSION = 1;
+				PRODUCT_BUNDLE_IDENTIFIER = org.example.swiftuismoke;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
+			};
+			name = Debug;
+		};
+		AAAAAAAAAAAAAAA000000004 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_CFBundleDisplayName = "SwiftUI Smoke";
+				MARKETING_VERSION = 1.3.0;
+				CURRENT_PROJECT_VERSION = 1;
+				PRODUCT_BUNDLE_IDENTIFIER = org.example.swiftuismoke;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "RELEASE $(inherited)";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		666666666666666666666601 /* Build configuration list for PBXProject "SwiftUISmoke" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				AAAAAAAAAAAAAAA000000001 /* Debug */,
+				AAAAAAAAAAAAAAA000000002 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		666666666666666666666602 /* Build configuration list for PBXNativeTarget "SwiftUISmoke" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				AAAAAAAAAAAAAAA000000003 /* Debug */,
+				AAAAAAAAAAAAAAA000000004 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+
+	};
+	rootObject = 999999999999999999999901 /* Project object */;
+}
