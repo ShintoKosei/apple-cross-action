@@ -2,6 +2,34 @@
 
 All notable changes to `apple-cross-action` (formerly `macos-cross-action`) are documented in this file.
 
+## [v1.4.0] - 2026-12-28
+
+### English
+
+Evolves `apple-cross-action` into a **cross-host Apple Toolchain Alternative** supporting Linux, WSL2, **Pure Native Windows (no WSL/Cygwin)**, and **Native Android Termux (`aarch64`)** — delivering a **Pure-Python UDIF `UDZO` `.dmg` writer** alongside cumulative `v1.3.0`+`v1.4.0` zero-Xcode macOS (`.app`, `.dmg`, `.pkg`, `.xcframework`) & iOS (`.ipa`, `.tipa`, pure SwiftUI `.xcodeproj`) packaging.
+
+#### Added
+- **Pure-Python UDIF `UDZO` `.dmg` Engine (`src/udif_dmg_writer.py`, `src/package_macos.py`)**: Replaces external `genisoimage` / `libdmg-hfsplus` / CMake dependencies with a self-contained, zero-dependency Python HFS+ / UDIF `UDZO` (zlib-compressed `koly` trailer + `blkx` XML plist) `.dmg` writer used natively across Linux, Windows, and Android Termux — including `smoke-swiftui-xcodeproj` macOS `.dmg` packaging.
+- **Pure Native Windows Support (`--native`, `src/host_adapter.py`, `bin/apple-cross.ps1`, `bin/macos-cross.ps1`)**:
+  - Deterministic Win64 PE32+ `.exe` toolchain shims (`macos-arm64-clang.exe`, `ios-arm64-clang.exe`, `ld64.lld.exe` multicall fallback, etc.) with automatic `@response.rsp` spilling past Windows command-line limits.
+  - Non-admin zero-symlink flattened `MacOSX.sdk` / `iPhoneOS.sdk` extraction on NTFS.
+  - Native Windows `rcodesign.exe` zip installation and Windows Certificate Store thumbprint signing support.
+- **Native Android Termux (`aarch64`) Support (`src/host_adapter.py`, `src/common.py`)**: Bionic host Swift overlay detection, FUSE/sdcardfs cache safety guard (auto-redirecting caches and `APPLE_CROSS_SWIFT_MODULE_CACHE` to app-private Termux storage), and `deploy-idroid` workflow support.
+- **CI Smoke Lane 11 (`smoke-windows-native` on `windows-latest`)**: Compiles real macOS & iOS `arm64` Mach-O binaries via Win64 PE32+ `.exe` shims + `@response.rsp`, packages ad-hoc signed `UDZO` `.dmg` and `.ipa` natively on Windows NTFS with zero `genisoimage` and zero CMake, and deep-verifies both via `actions/verify`.
+
+### 简体中文
+
+将 `apple-cross-action` 升级为**跨宿主 Apple 工具链替代方案**，全面覆盖 Linux、WSL2、**纯原生 Windows（无需 WSL/Cygwin）**与 **原生 Android Termux（`aarch64`）**——内置**纯 Python UDIF `UDZO` `.dmg` 写入引擎**，并延续 `v1.3.0`+`v1.4.0` 零 Xcode 直出 macOS（`.app`、`.dmg`、`.pkg`、`.xcframework`）与 iOS（`.ipa`、`.tipa`、纯 SwiftUI `.xcodeproj`）全链路能力。
+
+#### 新增
+- **纯 Python UDIF `UDZO` `.dmg` 引擎（`src/udif_dmg_writer.py`、`src/package_macos.py`）**：彻底摆脱外部 `genisoimage` / `libdmg-hfsplus` / CMake 依赖，使用零依赖纯 Python 生成 HFS+ / UDIF `UDZO` 压缩 `.dmg`（含 `koly` 尾标与 `blkx` XML plist），已在 Linux、Windows 与 Android Termux 统一启用（`smoke-swiftui-xcodeproj` 的 macOS `.dmg` 同步切换至此引擎）。
+- **纯原生 Windows 支持（`--native`、`src/host_adapter.py`、`bin/apple-cross.ps1`、`bin/macos-cross.ps1`）**：
+  - 生成确定性 Win64 PE32+ `.exe` 工具链包装器（支持 `lld.exe` multicall 回退与超长命令行自动 `@response.rsp` 溢出）。
+  - 免管理员、零软链（zero-symlink）扁平化提取 NTFS `MacOSX.sdk` / `iPhoneOS.sdk`。
+  - 原生安装 `rcodesign.exe` 并支持 Windows 证书存储（Certificate Store）指纹签名。
+- **原生 Android Termux（`aarch64`）支持（`src/host_adapter.py`、`src/common.py`）**：提供 Bionic 宿主 Swift 覆盖检测、FUSE/sdcardfs 存储安全守卫（自动重定向缓存与 `APPLE_CROSS_SWIFT_MODULE_CACHE` 至应用私有目录）及 `deploy-idroid` 部署能力。
+- **CI Smoke Lane 11（`windows-latest` 上的 `smoke-windows-native`）**：在真实 Windows runner 上通过 Win64 PE32+ `.exe` 包装器 + `@response.rsp` 编译 macOS/iOS `arm64` Mach-O，零 `genisoimage` 零 CMake 打包签名 `UDZO` `.dmg` 与 `.ipa` 并经 `actions/verify` 深度校验。
+
 ## [v1.3.0] - 2026-12-28
 
 ### English
