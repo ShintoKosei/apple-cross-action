@@ -913,12 +913,21 @@ def _compile_mixed_and_swift(
         f"module-cache={mod_cache})..."
     )
     output_lines: list[str] = []
+    child_env = dict(os.environ)
+    target_sdk = (
+        os.environ.get("IPHONEOS_SDKROOT", "")
+        if is_ios
+        else (os.environ.get("MACOSX_SDKROOT") or os.environ.get("SDKROOT", ""))
+    )
+    if target_sdk:
+        child_env["SDKROOT"] = target_sdk
     proc = subprocess.Popen(
         cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
         bufsize=1,
+        env=child_env,
     )
     import threading
 

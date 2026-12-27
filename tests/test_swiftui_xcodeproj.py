@@ -430,6 +430,12 @@ def test_install_swift_toolchain_bridges_ios_resources_and_wrappers(
     assert "shims" in ios_wrapper
     assert f"-I {ios_sdk / 'usr/lib/swift'}" not in ios_wrapper
     assert str(inst / "usr/bin/swiftc") in ios_wrapper
+    for wrapper_text in (ios_wrapper, mac_wrapper):
+        assert "-Xclang-linker" in wrapper_text
+        assert "--ld-path=" in wrapper_text
+        assert f"-B{work_dir / 'swift-darwin-tools'}" in wrapper_text
+        assert 'export SDKROOT="$EFF_SDK"' in wrapper_text
+        assert "-isysroot" in wrapper_text
 
     ios_toolset = json.loads(
         (work_dir / "swift-sdks/ios-cross.artifactbundle/ios-cross-sdk/toolset-ios-arm64.json").read_text(
@@ -441,10 +447,13 @@ def test_install_swift_toolchain_bridges_ios_resources_and_wrappers(
             encoding="utf-8"
         )
     )
+    expected_ld_flag = f"--ld-path={work_dir / 'swift-darwin-tools' / 'ld64.lld'}"
     assert "-resource-dir" in ios_toolset["swiftCompiler"]["extraCLIOptions"]
     assert str(res_dir) in ios_toolset["swiftCompiler"]["extraCLIOptions"]
+    assert expected_ld_flag in ios_toolset["swiftCompiler"]["extraCLIOptions"]
     assert "-resource-dir" in mac_toolset["swiftCompiler"]["extraCLIOptions"]
     assert str(res_dir) in mac_toolset["swiftCompiler"]["extraCLIOptions"]
+    assert expected_ld_flag in mac_toolset["swiftCompiler"]["extraCLIOptions"]
     tools_entries = sorted(p.name for p in (work_dir / "swift-darwin-tools").iterdir())
     assert tools_entries == ["ld", "ld64.lld"]
     for tname in tools_entries:

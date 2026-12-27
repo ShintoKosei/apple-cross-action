@@ -750,6 +750,10 @@ def _render_swiftc_wrapper(
         str(sdk_path / "usr" / "lib"),
         "-tools-directory",
         str(tools_dir),
+        "-Xclang-linker",
+        f"-B{tools_dir}",
+        "-Xclang-linker",
+        f"--ld-path={tools_dir / 'ld64.lld'}",
     ]
     if resource_dir is not None and resource_dir.is_dir():
         base_flags.extend(["-resource-dir", str(resource_dir)])
@@ -765,10 +769,18 @@ def _render_swiftc_wrapper(
         "set -euo pipefail",
         "HAS_TARGET=0",
         "HAS_SDK=0",
+        f"EFF_SDK={q(str(sdk_path))}",
+        "PREV_IS_SDK=0",
         'for arg in "$@"; do',
+        '  if [ "$PREV_IS_SDK" -eq 1 ]; then',
+        '    EFF_SDK="$arg"',
+        "    PREV_IS_SDK=0",
+        "    continue",
+        "  fi",
         '  case "$arg" in',
         "    -target|--target|-target=*) HAS_TARGET=1 ;;",
-        "    -sdk|--sdk|-sdk=*) HAS_SDK=1 ;;",
+        "    -sdk|--sdk) HAS_SDK=1; PREV_IS_SDK=1 ;;",
+        '    -sdk=*|--sdk=*) HAS_SDK=1; EFF_SDK="${arg#*=}" ;;',
         "  esac",
         "done",
         "DEFAULT_ARGS=()",
@@ -778,8 +790,11 @@ def _render_swiftc_wrapper(
         'if [ "$HAS_SDK" -eq 0 ]; then',
         f"  DEFAULT_ARGS+=(-sdk {q(str(sdk_path))})",
         "fi",
+        'export SDKROOT="$EFF_SDK"',
         f"EXTRA_ARGS=({' '.join(q(x) for x in base_flags)})",
-        f'exec {q(str(swiftc_exe))} "${{DEFAULT_ARGS[@]}}" "${{EXTRA_ARGS[@]}}" "$@"',
+        'exec '
+        f'{q(str(swiftc_exe))} "${{DEFAULT_ARGS[@]}}" "${{EXTRA_ARGS[@]}}" '
+        '-Xclang-linker -isysroot -Xclang-linker "$EFF_SDK" "$@"',
         "",
     ]
     return "\n".join(lines)
@@ -890,7 +905,16 @@ def generate_swift_sdk_bundle(
             f"{triple}{deployment_target}",
         ]
         if darwin_tools_dir is not None:
-            swift_flags.extend(["-tools-directory", str(darwin_tools_dir)])
+            swift_flags.extend(
+                [
+                    "-tools-directory",
+                    str(darwin_tools_dir),
+                    "-Xclang-linker",
+                    f"-B{darwin_tools_dir}",
+                    "-Xclang-linker",
+                    f"--ld-path={darwin_tools_dir / 'ld64.lld'}",
+                ]
+            )
         if resource_dir is not None and resource_dir.is_dir():
             swift_flags.extend(["-resource-dir", str(resource_dir)])
         if swift_macosx_dir and swift_macosx_dir.is_dir():
@@ -974,7 +998,16 @@ def generate_swift_sdk_bundle(
                 str(target_sdk / "usr" / "lib" / "swift"),
             ]
             if darwin_tools_dir is not None:
-                swift_flags.extend(["-tools-directory", str(darwin_tools_dir)])
+                swift_flags.extend(
+                    [
+                        "-tools-directory",
+                        str(darwin_tools_dir),
+                        "-Xclang-linker",
+                        f"-B{darwin_tools_dir}",
+                        "-Xclang-linker",
+                        f"--ld-path={darwin_tools_dir / 'ld64.lld'}",
+                    ]
+                )
             if resource_dir is not None and resource_dir.is_dir():
                 swift_flags.extend(["-resource-dir", str(resource_dir)])
             if shims_dir is not None and _has_swiftshims_modulemap(shims_dir) is not None:
