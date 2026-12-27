@@ -70,13 +70,13 @@ _SWIFT_TARGET_ANY_RE = re.compile(
     r"(-target(?:\s+|=))[A-Za-z0-9_.]+-apple-(ios|macos|macosx)([0-9]+(?:\.[0-9]+)*)?(-macabi|-simulator)?\b"
 )
 _SWIFT_TARGET_MACOS_ONLY_RE = re.compile(
-    r"(-target(?:\s+|=))[A-Za-z0-9_.]+-apple-macos(?:x)?(?:[0-9]+(?:\.[0-9]+)*)?\b"
+    r"(-target(?:\s+|=))[A-Za-z0-9_.]+-apple-macos(?:x)?([0-9]+(?:\.[0-9]+)*)?\b"
 )
 _SWIFT_TARGET_ARCH_VARIANT_RE = re.compile(r"\s+-target-arch-variant\s+\S+")
 _SWIFT_TARGET_VARIANT_RE = re.compile(r"\s+-target-variant\s+\S+")
 _SWIFT_UNSUPPORTED_EXP_FEATURE_RE = re.compile(
     r"\s*-enable-experimental-feature\s+"
-    r"(?:AllowUnsafeAttribute|VariadicGenerics|NestedProtocols|GlobalActorInferenceCutoff|ModuleInterfaceExportAs)\b"
+    r"(?:VariadicGenerics|NestedProtocols|GlobalActorInferenceCutoff|ModuleInterfaceExportAs)\b"
 )
 _SWIFT_NONESCAPABLE_RE = re.compile(
     r"(-enable-experimental-feature\s+)NonEscapableTypes\b"
@@ -599,7 +599,7 @@ def _write_ios_sdk_settings(
         "LLVMTargetTripleVendor": "apple",
         "LLVMTargetTripleSys": "ios",
         "LLVMTargetTripleEnvironment": "simulator" if is_sim else "",
-        "MinimumDeploymentTarget": "12.0",
+        "MinimumDeploymentTarget": "15.0",
         "MaximumDeploymentTarget": ios_version,
         "ValidDeploymentTargets": [ios_deployment_target, ios_version],
     }
@@ -622,6 +622,13 @@ def _write_ios_sdk_settings(
     )
 
 
+def _ver_tuple(ver_str: str) -> tuple[int, ...]:
+    parts = [int(p) for p in ver_str.split(".") if p.isdigit()]
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts[:3])
+
+
 def rewrite_swiftinterface_for_ios(
     content: str,
     *,
@@ -632,11 +639,16 @@ def rewrite_swiftinterface_for_ios(
 ) -> str:
     """Rewrite a MacCatalyst/macOS .swiftinterface header for iOS or iOS Simulator."""
     env_suffix = "-simulator" if simulator else ""
+    fallback_ver = ios_version or min_ios_version
     out_lines: list[str] = []
 
     def _replace_target(match: re.Match[str]) -> str:
-        prefix = match.group(1)
-        return f"{prefix}{out_arch}-apple-ios{min_ios_version}{env_suffix}"
+        prefix, os_name, ver = match.group(1), match.group(2), match.group(3)
+        if os_name.startswith("macos") or not ver or _ver_tuple(ver) < (13, 0, 0):
+            eff_ver = fallback_ver
+        else:
+            eff_ver = ver
+        return f"{prefix}{out_arch}-apple-ios{eff_ver}{env_suffix}"
 
     for line in content.splitlines():
         m = _SWIFT_FLAGS_LINE_RE.match(line)
@@ -644,13 +656,18 @@ def rewrite_swiftinterface_for_ios(
             prefix, flags = m.group(1), m.group(2)
             flags, count = _SWIFT_TARGET_ANY_RE.subn(_replace_target, flags)
             if count == 0 and "-ignorable" not in prefix:
-                flags = f" -target {out_arch}-apple-ios{min_ios_version}{env_suffix}{flags}"
+                flags = f" -target {out_arch}-apple-ios{fallback_ver}{env_suffix}{flags}"
             flags = _SWIFT_TARGET_ARCH_VARIANT_RE.sub("", flags)
             flags = _SWIFT_TARGET_VARIANT_RE.sub("", flags)
             flags = _sanitize_swift_module_flags(flags)
             flags = _strip_iossupport_and_flatten_versions(flags)
             out_lines.append(f"{prefix}{flags}")
         else:
+            if line.lstrip().startswith("open class AudioHardwareObject"):
+                prev_non_empty = next((ln.strip() for ln in reversed(out_lines) if ln.strip()), "")
+                if not prev_non_empty.startswith("@available("):
+                    indent = line[: len(line) - len(line.lstrip())]
+                    out_lines.append(f"{indent}@available(iOS 13.0, *)")
             out_lines.append(line)
     trailing_nl = "\n" if content.endswith("\n") else ""
     return "\n".join(out_lines) + trailing_nl
@@ -664,14 +681,17 @@ def rewrite_swiftinterface_for_macos(
 ) -> str:
     """Sanitize a macOS .swiftinterface header for OSS Swift 6.4.4 cross-compilation."""
     out_lines: list[str] = []
+
+    def _replace_mac_target(match: re.Match[str]) -> str:
+        prefix, ver = match.group(1), match.group(2)
+        eff_ver = ver if ver else min_macos_version
+        return f"{prefix}{out_arch}-apple-macos{eff_ver}"
+
     for line in content.splitlines():
         m = _SWIFT_FLAGS_LINE_RE.match(line)
         if m:
             prefix, flags = m.group(1), m.group(2)
-            flags = _SWIFT_TARGET_MACOS_ONLY_RE.sub(
-                rf"\1{out_arch}-apple-macos{min_macos_version}",
-                flags,
-            )
+            flags = _SWIFT_TARGET_MACOS_ONLY_RE.sub(_replace_mac_target, flags)
             flags = _SWIFT_TARGET_ARCH_VARIANT_RE.sub("", flags)
             flags = _SWIFT_TARGET_VARIANT_RE.sub("", flags)
             flags = _sanitize_swift_module_flags(flags)
@@ -856,7 +876,7 @@ def sanitize_macos_sdk_for_swift(
     if not sdk_root.is_dir():
         return 0
     marker = sdk_root / _MACOS_SWIFT_SANITIZE_MARKER
-    expected = f"schema=1\nmin_macos={min_macos_version}\n"
+    expected = f"schema=2\nmin_macos={min_macos_version}\n"
     if not force and marker.is_file():
         try:
             if marker.read_text(encoding="utf-8") == expected:
@@ -1100,7 +1120,7 @@ def synthesize_ios_sdk(
     ios_ver = _derive_ios_version(macos_ver)
     marker = sdk_dir / _SYNTH_MARKER
     expected_marker = (
-        f"schema=9\nplatform={plat}\nsource={macos_ver}\nios={ios_ver}\ndeploy={ios_deployment_target}\n"
+        f"schema=10\nplatform={plat}\nsource={macos_ver}\nios={ios_ver}\ndeploy={ios_deployment_target}\n"
     )
 
     if not force and marker.is_file() and (sdk_dir / "SDKSettings.json").is_file():

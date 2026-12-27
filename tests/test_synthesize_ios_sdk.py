@@ -115,6 +115,7 @@ def test_synthesize_ios_sdks_overlays_subframeworks_and_opengles(tmp_path: Path)
     assert ios_settings["DefaultProperties"]["IPHONEOS_DEPLOYMENT_TARGET"] == "16.0"
     assert ios_settings["Version"] == "18.2"
     assert ios_settings["MaximumDeploymentTarget"] == "18.2"
+    assert ios_settings["SupportedTargets"]["iphoneos"]["MinimumDeploymentTarget"] == "15.0"
 
     sim_settings = json.loads((sim_sdk / "SDKSettings.json").read_text(encoding="utf-8"))
     assert sim_settings["DefaultProperties"]["PLATFORM_NAME"] == "iphonesimulator"
@@ -206,7 +207,7 @@ def test_cryptex_symlinks_and_webkitlegacy_bridge(tmp_path: Path) -> None:
     assert "/System/Library/PrivateFrameworks/WebKitLegacy.framework/WebKitLegacy" in legacy_text
     assert "arm64-ios" in legacy_text
     marker_text = (out_sdk / synth._SYNTH_MARKER).read_text(encoding="utf-8")
-    assert "schema=9" in marker_text
+    assert "schema=10" in marker_text
 
 
 def test_prepare_clang_resource_dir_float_h_shim(tmp_path: Path, monkeypatch) -> None:
