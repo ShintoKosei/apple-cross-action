@@ -1111,6 +1111,10 @@ def install_swift_toolchain(
         finally:
             archive_path.unlink(missing_ok=True)
 
+    from src.synthesize_ios_sdk import sanitize_macos_sdk_for_swift
+
+    sanitize_macos_sdk_for_swift(sdk_path, min_macos_version="13.0")
+
     shims_dir = _bridge_swift_darwin_resources(
         install_dir=install_dir,
         sdk_path=sdk_path,

@@ -22,6 +22,7 @@ from src.common import (
     get_bool_input,
     get_input,
     get_work_dir,
+    log_error,
     log_info,
     log_warn,
     mask_secret,
@@ -945,6 +946,19 @@ def _compile_mixed_and_swift(
         )
     reader.join(timeout=5)
     if rc != 0:
+        err_lines: list[str] = []
+        for ln in output_lines:
+            stripped = ln.strip()
+            if "error:" in stripped and stripped not in err_lines:
+                err_lines.append(stripped)
+                if len(err_lines) >= 3:
+                    break
+        if not err_lines:
+            tail = [ln.strip() for ln in output_lines if ln.strip()]
+            if tail:
+                err_lines.append(tail[-1])
+        if err_lines:
+            log_error(f"Swift compilation failed for {module_name} ({platform}): {' | '.join(err_lines)}")
         header_notes: list[str] = []
         seen_ifaces: list[Path] = []
         for ln in output_lines:

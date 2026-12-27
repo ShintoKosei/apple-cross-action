@@ -1265,7 +1265,7 @@ jobs:
                   bin_out = Path(td) / "SwiftUISmoke"
                   bin_out.write_bytes(zf.read("Payload/SwiftUISmoke.app/SwiftUISmoke"))
               res = verify_macho(bin_out, expected_archs=["arm64"], require_code_signature=True)
-              dylibs = [d.path for d in res.slices[0].dylib_deps]
+              dylibs = [d.path for d in res.slices[0].dylibs]
               print("SwiftUISmoke LC_LOAD_DYLIB:", dylibs)
               assert any("SwiftUI.framework/SwiftUI" in d for d in dylibs), f"SwiftUI not linked: {dylibs}"
               assert not any("/System/iOSSupport/" in d for d in dylibs), f"Forbidden iOSSupport path: {dylibs}"

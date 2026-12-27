@@ -69,19 +69,25 @@ _SWIFT_FLAGS_LINE_RE = re.compile(r"^(\s*//\s*swift-module-flags(?:-ignorable)?:
 _SWIFT_TARGET_ANY_RE = re.compile(
     r"(-target(?:\s+|=))[A-Za-z0-9_.]+-apple-(ios|macos|macosx)([0-9]+(?:\.[0-9]+)*)?(-macabi|-simulator)?\b"
 )
+_SWIFT_TARGET_MACOS_ONLY_RE = re.compile(
+    r"(-target(?:\s+|=))[A-Za-z0-9_.]+-apple-macos(?:x)?(?:[0-9]+(?:\.[0-9]+)*)?\b"
+)
 _SWIFT_TARGET_ARCH_VARIANT_RE = re.compile(r"\s+-target-arch-variant\s+\S+")
 _SWIFT_TARGET_VARIANT_RE = re.compile(r"\s+-target-variant\s+\S+")
+_SWIFT_UNSUPPORTED_EXP_FEATURE_RE = re.compile(
+    r"\s*-enable-experimental-feature\s+"
+    r"(?:AllowUnsafeAttribute|VariadicGenerics|NestedProtocols|GlobalActorInferenceCutoff|ModuleInterfaceExportAs)\b"
+)
+_SWIFT_NONESCAPABLE_RE = re.compile(
+    r"(-enable-experimental-feature\s+)NonEscapableTypes\b"
+)
+_MACOS_SWIFT_SANITIZE_MARKER = ".apple-cross-macos-swift-v1"
 
 
-def _clamp_ios_min_version(ver_str: str | None, floor: str = "13.1") -> str:
-    if not ver_str:
-        return floor
-    def _parse(v: str) -> tuple[int, ...]:
-        parts = [int(p) for p in v.split(".") if p.isdigit()]
-        while len(parts) < 3:
-            parts.append(0)
-        return tuple(parts[:3])
-    return floor if _parse(ver_str) < _parse(floor) else ver_str
+def _sanitize_swift_module_flags(flags: str) -> str:
+    flags = _SWIFT_UNSUPPORTED_EXP_FEATURE_RE.sub("", flags)
+    flags = _SWIFT_NONESCAPABLE_RE.sub(r"\1NonescapableTypes", flags)
+    return flags
 
 _CLEAN_EAGL_H = """\
 #ifndef __OPENGLES_EAGL_H__
@@ -622,19 +628,15 @@ def rewrite_swiftinterface_for_ios(
     out_arch: str,
     ios_version: str,
     simulator: bool = False,
-    min_ios_version: str = "13.1",
+    min_ios_version: str = "13.0",
 ) -> str:
     """Rewrite a MacCatalyst/macOS .swiftinterface header for iOS or iOS Simulator."""
     env_suffix = "-simulator" if simulator else ""
     out_lines: list[str] = []
 
     def _replace_target(match: re.Match[str]) -> str:
-        prefix, os_name, ver, _old_env = match.group(1), match.group(2), match.group(3), match.group(4)
-        if os_name.startswith("macos"):
-            eff_ver = min_ios_version
-        else:
-            eff_ver = _clamp_ios_min_version(ver, min_ios_version)
-        return f"{prefix}{out_arch}-apple-ios{eff_ver}{env_suffix}"
+        prefix = match.group(1)
+        return f"{prefix}{out_arch}-apple-ios{min_ios_version}{env_suffix}"
 
     for line in content.splitlines():
         m = _SWIFT_FLAGS_LINE_RE.match(line)
@@ -645,7 +647,34 @@ def rewrite_swiftinterface_for_ios(
                 flags = f" -target {out_arch}-apple-ios{min_ios_version}{env_suffix}{flags}"
             flags = _SWIFT_TARGET_ARCH_VARIANT_RE.sub("", flags)
             flags = _SWIFT_TARGET_VARIANT_RE.sub("", flags)
+            flags = _sanitize_swift_module_flags(flags)
             flags = _strip_iossupport_and_flatten_versions(flags)
+            out_lines.append(f"{prefix}{flags}")
+        else:
+            out_lines.append(line)
+    trailing_nl = "\n" if content.endswith("\n") else ""
+    return "\n".join(out_lines) + trailing_nl
+
+
+def rewrite_swiftinterface_for_macos(
+    content: str,
+    *,
+    out_arch: str,
+    min_macos_version: str = "13.0",
+) -> str:
+    """Sanitize a macOS .swiftinterface header for OSS Swift 6.4.4 cross-compilation."""
+    out_lines: list[str] = []
+    for line in content.splitlines():
+        m = _SWIFT_FLAGS_LINE_RE.match(line)
+        if m:
+            prefix, flags = m.group(1), m.group(2)
+            flags = _SWIFT_TARGET_MACOS_ONLY_RE.sub(
+                rf"\1{out_arch}-apple-macos{min_macos_version}",
+                flags,
+            )
+            flags = _SWIFT_TARGET_ARCH_VARIANT_RE.sub("", flags)
+            flags = _SWIFT_TARGET_VARIANT_RE.sub("", flags)
+            flags = _sanitize_swift_module_flags(flags)
             out_lines.append(f"{prefix}{flags}")
         else:
             out_lines.append(line)
@@ -746,6 +775,8 @@ def synthesize_ios_swiftinterfaces(
     )
 
     written = 0
+    sdk_root = sdk_dir.resolve()
+    keep_names = {out_name for _arch, out_name in targets}
     visited_swiftmods: set[Path] = set()
     for root, in_usr_lib_swift in roots:
         if not root.is_dir():
@@ -760,7 +791,11 @@ def synthesize_ios_swiftinterfaces(
                         resolved_mod = cand_dir.resolve()
                     except OSError:
                         continue
-                    if not resolved_mod.is_dir() or resolved_mod in visited_swiftmods:
+                    if (
+                        not resolved_mod.is_dir()
+                        or resolved_mod in visited_swiftmods
+                        or not resolved_mod.is_relative_to(sdk_root)
+                    ):
                         continue
                     visited_swiftmods.add(resolved_mod)
                     fw_stem = "" if in_usr_lib_swift else _framework_stem_for_path(cand_dir)
@@ -791,10 +826,153 @@ def synthesize_ios_swiftinterfaces(
                             dst.unlink()
                         dst.write_text(rewritten, encoding="utf-8", errors="surrogateescape", newline="\n")
                         written += 1
+                    for leftover in list(resolved_mod.iterdir()):
+                        lname = leftover.name
+                        if lname in keep_names:
+                            continue
+                        if lname.endswith(
+                            (
+                                "-macabi.swiftinterface",
+                                "-macabi.private.swiftinterface",
+                                "-macos.swiftinterface",
+                                "-macos.private.swiftinterface",
+                            )
+                        ) or lname.startswith("arm64e.x1-"):
+                            _remove_path(leftover)
                 elif not cand_dir.is_symlink():
                     next_dirs.append(dname)
             dirnames[:] = next_dirs
     return written
+
+
+def sanitize_macos_sdk_for_swift(
+    sdk_path: Path,
+    *,
+    min_macos_version: str = "13.0",
+    force: bool = False,
+) -> int:
+    """Sanitize a staged MacOSX.sdk for OSS Swift 6.4.4 cross-compilation (idempotent)."""
+    sdk_root = Path(sdk_path).resolve()
+    if not sdk_root.is_dir():
+        return 0
+    marker = sdk_root / _MACOS_SWIFT_SANITIZE_MARKER
+    expected = f"schema=1\nmin_macos={min_macos_version}\n"
+    if not force and marker.is_file():
+        try:
+            if marker.read_text(encoding="utf-8") == expected:
+                return 0
+        except OSError:
+            pass
+
+    _prune_duplicate_usr_swiftmodules(sdk_root)
+
+    roots = (
+        sdk_root / "System" / "Library" / "Frameworks",
+        sdk_root / "System" / "Library" / "PrivateFrameworks",
+        sdk_root / "System" / "Library" / "SubFrameworks",
+        sdk_root / "usr" / "lib" / "swift",
+    )
+    visited_swiftmods: set[Path] = set()
+    rewritten = 0
+
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for cur_str, dirnames, _filenames in os.walk(root, followlinks=False):
+            cur = Path(cur_str)
+            next_dirs: list[str] = []
+            for dname in sorted(dirnames):
+                cand_dir = cur / dname
+                if dname.endswith(".swiftmodule"):
+                    try:
+                        resolved_mod = cand_dir.resolve()
+                    except OSError:
+                        continue
+                    if (
+                        not resolved_mod.is_dir()
+                        or resolved_mod in visited_swiftmods
+                        or not resolved_mod.is_relative_to(sdk_root)
+                    ):
+                        continue
+                    visited_swiftmods.add(resolved_mod)
+
+                    # Read arm64 source before modifying/removing anything
+                    arm64_src: Path | None = None
+                    for cand_name in (
+                        "arm64-apple-macos.swiftinterface",
+                        "arm64e-apple-macos.swiftinterface",
+                        "arm64e.x1-apple-macos.swiftinterface",
+                    ):
+                        c = resolved_mod / cand_name
+                        if c.is_file() or c.is_symlink():
+                            arm64_src = c
+                            break
+                    arm64_raw = ""
+                    if arm64_src is not None:
+                        try:
+                            rs = arm64_src.resolve()
+                            if rs.is_file():
+                                arm64_raw = rs.read_text(encoding="utf-8", errors="surrogateescape")
+                        except OSError:
+                            arm64_raw = ""
+
+                    # Sanitize arm64e and x86_64 in-place
+                    for out_arch, fname in (
+                        ("arm64e", "arm64e-apple-macos.swiftinterface"),
+                        ("x86_64", "x86_64-apple-macos.swiftinterface"),
+                    ):
+                        target_file = resolved_mod / fname
+                        if target_file.is_file() or target_file.is_symlink():
+                            try:
+                                rt = target_file.resolve()
+                                if not rt.is_file():
+                                    continue
+                                raw = rt.read_text(encoding="utf-8", errors="surrogateescape")
+                                cleaned = rewrite_swiftinterface_for_macos(
+                                    raw, out_arch=out_arch, min_macos_version=min_macos_version
+                                )
+                                if target_file.is_symlink():
+                                    target_file.unlink()
+                                target_file.write_text(
+                                    cleaned, encoding="utf-8", errors="surrogateescape", newline="\n"
+                                )
+                                rewritten += 1
+                            except OSError:
+                                continue
+
+                    # Write arm64-apple-macos.swiftinterface
+                    if arm64_raw:
+                        try:
+                            cleaned_arm64 = rewrite_swiftinterface_for_macos(
+                                arm64_raw, out_arch="arm64", min_macos_version=min_macos_version
+                            )
+                            dst_arm64 = resolved_mod / "arm64-apple-macos.swiftinterface"
+                            if dst_arm64.exists() or dst_arm64.is_symlink():
+                                dst_arm64.unlink()
+                            dst_arm64.write_text(
+                                cleaned_arm64, encoding="utf-8", errors="surrogateescape", newline="\n"
+                            )
+                            rewritten += 1
+                        except OSError:
+                            pass
+
+                    # Remove arm64e.x1-* after reading
+                    for entry in list(resolved_mod.iterdir()):
+                        if entry.name.startswith("arm64e.x1-"):
+                            _remove_path(entry)
+                elif not cand_dir.is_symlink():
+                    next_dirs.append(dname)
+            dirnames[:] = next_dirs
+
+    try:
+        marker.write_text(expected, encoding="utf-8", newline="\n")
+    except OSError:
+        pass
+    log_info(
+        f"Sanitized {sdk_root.name} for Swift 6.4.4 (min_macos={min_macos_version}, "
+        f"swiftinterfaces={rewritten})"
+    )
+    return rewritten
 
 
 def _mirror_runtime_swift_support(
@@ -922,7 +1100,7 @@ def synthesize_ios_sdk(
     ios_ver = _derive_ios_version(macos_ver)
     marker = sdk_dir / _SYNTH_MARKER
     expected_marker = (
-        f"schema=8\nplatform={plat}\nsource={macos_ver}\nios={ios_ver}\ndeploy={ios_deployment_target}\n"
+        f"schema=9\nplatform={plat}\nsource={macos_ver}\nios={ios_ver}\ndeploy={ios_deployment_target}\n"
     )
 
     if not force and marker.is_file() and (sdk_dir / "SDKSettings.json").is_file():

@@ -35,39 +35,56 @@ def _make_png_bytes(w: int, h: int, rgb: bytes = b"\x20\x60\xd0") -> bytes:
 def test_rewrite_swiftinterface_macabi_and_macos_targets() -> None:
     macabi_iface = (
         "// swift-interface-format-version: 1.0\n"
-        "// swift-module-flags: -target arm64e-apple-ios18.0-macabi -target-variant arm64e-apple-macos15.0 -target-arch-variant x1 -O\n"
-        "// swift-module-flags-ignorable: -I /System/Cryptexes/OS/System/iOSSupport/System/Library/Frameworks/WebKit.framework/Versions/A/Headers\n"
+        "// swift-module-flags: -target arm64e-apple-ios18.0-macabi -target-variant arm64e-apple-macos15.0 "
+        "-target-arch-variant x1 -enable-experimental-feature AllowUnsafeAttribute "
+        "-enable-experimental-feature VariadicGenerics -enable-experimental-feature NestedProtocols "
+        "-enable-experimental-feature GlobalActorInferenceCutoff "
+        "-enable-experimental-feature ModuleInterfaceExportAs "
+        "-enable-experimental-feature NonEscapableTypes -O\n"
+        "// swift-module-flags-ignorable: -enable-experimental-feature AllowUnsafeAttribute "
+        "-I /System/Cryptexes/OS/System/iOSSupport/System/Library/Frameworks/WebKit.framework/Versions/A/Headers\n"
         "import Foundation\n"
     )
     out_ios = synth.rewrite_swiftinterface_for_ios(macabi_iface, out_arch="arm64", ios_version="18.2", simulator=False)
-    assert "-target arm64-apple-ios18.0" in out_ios
+    assert "-target arm64-apple-ios13.0" in out_ios
+    assert "ios18.0" not in out_ios
     assert "-macabi" not in out_ios
     assert "-target-variant" not in out_ios
     assert "-target-arch-variant" not in out_ios
     assert "/System/Cryptexes/OS/" not in out_ios
     assert "/System/iOSSupport/" not in out_ios
     assert "/Versions/A/" not in out_ios
+    for unsupported in (
+        "AllowUnsafeAttribute",
+        "VariadicGenerics",
+        "NestedProtocols",
+        "GlobalActorInferenceCutoff",
+        "ModuleInterfaceExportAs",
+        "NonEscapableTypes",
+    ):
+        assert unsupported not in out_ios
+    assert "-enable-experimental-feature NonescapableTypes" in out_ios
 
     out_sim = synth.rewrite_swiftinterface_for_ios(macabi_iface, out_arch="arm64", ios_version="18.2", simulator=True)
-    assert "-target arm64-apple-ios18.0-simulator" in out_sim
+    assert "-target arm64-apple-ios13.0-simulator" in out_sim
 
     macos_iface = "// swift-module-flags: -target arm64e-apple-macos15.0 -O\nimport Swift\n"
     out_fallback = synth.rewrite_swiftinterface_for_ios(macos_iface, out_arch="arm64e", ios_version="18.2", simulator=False)
-    assert "-target arm64e-apple-ios13.1" in out_fallback
+    assert "-target arm64e-apple-ios13.0" in out_fallback
     assert "ios18.2" not in out_fallback
 
     versionless_mac = "// swift-module-flags: -target arm64-apple-macos -O\nimport Swift\n"
-    assert "-target arm64-apple-ios13.1" in synth.rewrite_swiftinterface_for_ios(
+    assert "-target arm64-apple-ios13.0" in synth.rewrite_swiftinterface_for_ios(
         versionless_mac, out_arch="arm64", ios_version="18.2", simulator=False
     )
 
     low_ios = "// swift-module-flags: -target arm64-apple-ios9.0 -O\nimport Swift\n"
-    assert "-target arm64-apple-ios13.1" in synth.rewrite_swiftinterface_for_ios(
+    assert "-target arm64-apple-ios13.0" in synth.rewrite_swiftinterface_for_ios(
         low_ios, out_arch="arm64", ios_version="18.2", simulator=False
     )
 
     versionless_ios = "// swift-module-flags: -target arm64-apple-ios -O\nimport Swift\n"
-    assert "-target arm64-apple-ios13.1" in synth.rewrite_swiftinterface_for_ios(
+    assert "-target arm64-apple-ios13.0" in synth.rewrite_swiftinterface_for_ios(
         versionless_ios, out_arch="arm64", ios_version="18.2", simulator=False
     )
 
@@ -118,16 +135,69 @@ def test_synthesize_ios_swiftinterfaces_and_shims_schema4(tmp_path: Path) -> Non
         runtime_swift_root=rt_swift,
     )
     assert (ios_sdk / "usr/lib/swift/shims/SwiftStddef.h").exists()
-    su_arm64 = ios_sdk / "System/Library/Frameworks/SwiftUI.framework/Modules/SwiftUI.swiftmodule/arm64-apple-ios.swiftinterface"
+    su_mod_out = ios_sdk / "System/Library/Frameworks/SwiftUI.framework/Modules/SwiftUI.swiftmodule"
+    su_arm64 = su_mod_out / "arm64-apple-ios.swiftinterface"
     assert su_arm64.is_file()
-    assert "-target arm64-apple-ios18.2" in su_arm64.read_text(encoding="utf-8")
+    assert "-target arm64-apple-ios13.0" in su_arm64.read_text(encoding="utf-8")
+    assert not (su_mod_out / "arm64e-apple-ios-macabi.swiftinterface").exists()
     assert not (ios_sdk / "System/Library/Frameworks/AppKit.framework/Modules/AppKit.swiftmodule/arm64-apple-ios.swiftinterface").exists()
     assert (ios_sdk / "usr/lib/swift/Swift.swiftmodule/arm64-apple-ios.swiftinterface").is_file()
+    assert not (ios_sdk / "usr/lib/swift/Swift.swiftmodule/arm64e-apple-macos.swiftinterface").exists()
     assert (sim_sdk / "usr/lib/swift/Swift.swiftmodule/arm64-apple-ios-simulator.swiftinterface").is_file()
     ca_iface = (ios_sdk / "usr/lib/swift/CoreAudio.swiftmodule/arm64-apple-ios.swiftinterface").read_text(encoding="utf-8")
-    assert "-target arm64-apple-ios13.1" in ca_iface
+    assert "-target arm64-apple-ios13.0" in ca_iface
     assert "ios9.0" not in ca_iface
-    assert "schema=8" in (ios_sdk / synth._SYNTH_MARKER).read_text(encoding="utf-8")
+    assert "schema=9" in (ios_sdk / synth._SYNTH_MARKER).read_text(encoding="utf-8")
+
+
+def test_sanitize_macos_sdk_for_swift(tmp_path: Path) -> None:
+    mac_sdk = tmp_path / "MacOSX27.3.sdk"
+    sw_mod = mac_sdk / "System/Library/Frameworks/SwiftUI.framework/Modules/SwiftUI.swiftmodule"
+    sw_mod.mkdir(parents=True)
+    raw = (
+        "// swift-module-flags: -target arm64e-apple-macos27.3 -target-arch-variant arm64e.x1 "
+        "-target-variant arm64e-apple-ios27.3-macabi "
+        "-enable-experimental-feature AllowUnsafeAttribute "
+        "-enable-experimental-feature NonEscapableTypes -O\nimport Swift\n"
+    )
+    (sw_mod / "arm64e-apple-macos.swiftinterface").write_text(raw, encoding="utf-8")
+    (sw_mod / "arm64e.x1-apple-macos.swiftinterface").write_text(raw, encoding="utf-8")
+    (sw_mod / "x86_64-apple-macos.swiftinterface").write_text(
+        "// swift-module-flags: -target x86_64-apple-macos27.3 -enable-experimental-feature VariadicGenerics -O\n",
+        encoding="utf-8",
+    )
+
+    # System/iOSSupport must NOT be touched by macOS sanitizer
+    ios_sup = mac_sdk / "System/iOSSupport/System/Library/Frameworks/UIKit.framework/Modules/UIKit.swiftmodule"
+    ios_sup.mkdir(parents=True)
+    sup_orig = "// swift-module-flags: -target arm64e-apple-ios27.3-macabi -enable-experimental-feature AllowUnsafeAttribute\n"
+    (ios_sup / "arm64e-apple-ios-macabi.swiftinterface").write_text(sup_orig, encoding="utf-8")
+
+    # Duplicate usr/lib/swift and PrivateFrameworks overlays
+    (mac_sdk / "System/Library/Frameworks/DataDetection.framework/Modules/DataDetection.swiftmodule").mkdir(parents=True)
+    (mac_sdk / "usr/lib/swift/DataDetection.swiftmodule").mkdir(parents=True)
+    (mac_sdk / "System/Library/Frameworks/CoreGraphics.framework/Modules/CoreGraphics.swiftmodule").mkdir(parents=True)
+    (mac_sdk / "System/Library/PrivateFrameworks/CoreGraphics.framework/Modules/CoreGraphics.swiftmodule").mkdir(parents=True)
+
+    count = synth.sanitize_macos_sdk_for_swift(mac_sdk, min_macos_version="13.0")
+    assert count == 3
+    arm64_text = (sw_mod / "arm64-apple-macos.swiftinterface").read_text(encoding="utf-8")
+    assert "-target arm64-apple-macos13.0" in arm64_text
+    assert "macos27.3" not in arm64_text
+    assert "-target-arch-variant" not in arm64_text
+    assert "-target-variant" not in arm64_text
+    assert "AllowUnsafeAttribute" not in arm64_text
+    assert "-enable-experimental-feature NonescapableTypes" in arm64_text
+    x64_text = (sw_mod / "x86_64-apple-macos.swiftinterface").read_text(encoding="utf-8")
+    assert "-target x86_64-apple-macos13.0" in x64_text
+    assert "VariadicGenerics" not in x64_text
+    assert not (sw_mod / "arm64e.x1-apple-macos.swiftinterface").exists()
+    assert (ios_sup / "arm64e-apple-ios-macabi.swiftinterface").read_text(encoding="utf-8") == sup_orig
+    assert not (mac_sdk / "usr/lib/swift/DataDetection.swiftmodule").exists()
+    assert not (mac_sdk / "System/Library/PrivateFrameworks/CoreGraphics.framework/Modules/CoreGraphics.swiftmodule").exists()
+    assert (mac_sdk / synth._MACOS_SWIFT_SANITIZE_MARKER).is_file()
+    # Second call is idempotent no-op
+    assert synth.sanitize_macos_sdk_for_swift(mac_sdk, min_macos_version="13.0") == 0
 
 
 def test_swift_default_patch_versions_include_63_and_64() -> None:
