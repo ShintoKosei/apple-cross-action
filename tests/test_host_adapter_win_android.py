@@ -371,7 +371,15 @@ def test_response_file_spilling_and_windows_wrapper_bundle_execution(
     assert parse_pe32plus_shim_metadata(exe_p.read_bytes())["machine"] == 0x8664
 
     env = dict(os.environ)
-    env["MACOS_CROSS_CLANG"] = str(fake_clang)
+    if os.name == "nt":
+        fake_clang_cmd = tmp_path / "fake-clang.cmd"
+        fake_clang_cmd.write_text(
+            f'@echo off\r\n"{sys.executable}" "{fake_clang}" %*\r\n',
+            encoding="utf-8",
+        )
+        env["MACOS_CROSS_CLANG"] = str(fake_clang_cmd)
+    else:
+        env["MACOS_CROSS_CLANG"] = str(fake_clang)
     env["APPLE_CROSS_RSP_THRESHOLD"] = "120"
     res = subprocess.run(
         [sys.executable, str(py_p), "-c", "main.m", "-o", "main.o"],
@@ -425,8 +433,10 @@ def test_android_termux_tls_fuse_guard_host_swift_overlay_and_idroid_deploy(
         tp.chmod(0o755)
 
     monkeypatch.setenv("TERMUX_VERSION", "0.119.1")
+    monkeypatch.setenv("APPLE_CROSS_HOST_OVERRIDE", "android-termux")
     monkeypatch.setenv("PREFIX", str(prefix))
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
     monkeypatch.delenv("SSL_CERT_FILE", raising=False)
     monkeypatch.delenv("CURL_CA_BUNDLE", raising=False)
 
@@ -566,6 +576,27 @@ def test_readme_bilingual_marketplace_url_details_and_clean_room_hygiene() -> No
     assert root_action["author"] == "ShintoKosei"
     assert 1 <= len(root_action["description"]) <= 125
 
+    # Strict duplicate-YAML-key guard across all action.yml manifests
+    class _StrictSafeLoader(yaml.SafeLoader):
+        pass
+
+    def _no_duplicate_keys(loader: yaml.SafeLoader, node: yaml.MappingNode, deep: bool = False) -> dict[object, object]:
+        mapping: dict[object, object] = {}
+        for key_node, value_node in node.value:
+            key = loader.construct_object(key_node, deep=deep)
+            assert key not in mapping, (
+                f"Duplicate YAML key {key!r} at line {key_node.start_mark.line + 1}"
+            )
+            mapping[key] = loader.construct_object(value_node, deep=deep)
+        return mapping
+
+    _StrictSafeLoader.add_constructor(
+        yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
+        _no_duplicate_keys,
+    )
+    for manifest in sorted(REPO_ROOT.glob("**/action.yml")):
+        yaml.load(manifest.read_text(encoding="utf-8"), Loader=_StrictSafeLoader)
+
     # Clean-Room token scan across tracked source, script, workflow, and doc files
     comp_1 = "osx" + "cross"
     comp_2 = "dar" + "ling"
@@ -609,21 +640,29 @@ def test_ld64_wrapper_multicall_lld_fallback_and_recursion_guard(
     shim_dir_2.mkdir(parents=True)
     real_llvm_dir.mkdir(parents=True)
 
+    exe_ext = ".exe" if os.name == "nt" else ""
     for d in (shim_dir_1, shim_dir_2):
-        fake_ld = d / "ld64.lld"
-        fake_ld.write_text("#!/bin/sh\nexit 99\n", encoding="utf-8")
-        fake_ld.chmod(0o755)
+        fake_ld = d / f"ld64.lld{exe_ext}"
+        if os.name == "nt":
+            fake_ld.write_bytes(b"MZ")
+        else:
+            fake_ld.write_text("#!/bin/sh\nexit 99\n", encoding="utf-8")
+            fake_ld.chmod(0o755)
     (shim_dir_2 / ".ld64.lld-driver.py").write_text("# wrapper marker\n", encoding="utf-8")
 
-    multicall_lld = real_llvm_dir / "lld"
-    multicall_lld.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-    multicall_lld.chmod(0o755)
+    multicall_lld = real_llvm_dir / f"lld{exe_ext}"
+    if os.name == "nt":
+        multicall_lld.write_bytes(b"MZ")
+    else:
+        multicall_lld.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        multicall_lld.chmod(0o755)
 
     test_env = {
         "PATH": os.pathsep.join([str(shim_dir_1), str(shim_dir_2), str(real_llvm_dir)]),
     }
     cmd = find_ld64_lld_command(test_env, include_system_dirs=False)
-    assert cmd == [str(multicall_lld), "-flavor", "darwin"]
+    assert cmd[0].lower() == str(multicall_lld).lower()
+    assert cmd[1:] == ["-flavor", "darwin"]
 
     # 2. Windows backslash trailing separator in SDK paths must normalize cleanly without double slashes
     ctx = LinkerContext(platform="macos", macosx_sdk="C:\\apple-cross\\MacOSX.sdk\\")

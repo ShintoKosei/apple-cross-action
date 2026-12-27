@@ -426,6 +426,8 @@ function Find-NativeWindowsPython {
     return $null
 }
 
+$script:LastBridgeExitCode = 0
+
 function Invoke-NativeWindowsCross {
     param(
         [AllowEmptyCollection()]
@@ -435,7 +437,8 @@ function Invoke-NativeWindowsCross {
     $pySpec = Find-NativeWindowsPython
     if ($null -eq $pySpec) {
         Write-Error "[apple-cross.ps1] Native Windows mode requires Python 3.11+ (`winget install Python.Python.3.12`)."
-        return 1
+        $script:LastBridgeExitCode = 1
+        return
     }
     $filtered = New-Object System.Collections.Generic.List[string]
     foreach ($item in $NativeArgs) {
@@ -457,7 +460,8 @@ function Invoke-NativeWindowsCross {
             $pyExtra = $pySpec[1..($pySpec.Count - 1)]
         }
         & $pyExe @pyExtra -m src.local_cli @($filtered.ToArray())
-        return $LASTEXITCODE
+        $script:LastBridgeExitCode = [int]$LASTEXITCODE
+        return
     }
     finally {
         $env:PYTHONPATH = $prevPyPath
@@ -484,7 +488,8 @@ function Invoke-MacosCrossBridge {
         }
     }
     if ($wantNative) {
-        return (Invoke-NativeWindowsCross -NativeArgs $RawArgs)
+        Invoke-NativeWindowsCross -NativeArgs $RawArgs
+        return
     }
 
     $wslCmd = Get-Command wsl.exe -ErrorAction SilentlyContinue
@@ -492,13 +497,15 @@ function Invoke-MacosCrossBridge {
         $fallbackPy = Find-NativeWindowsPython
         if ($null -ne $fallbackPy) {
             Write-Warning "[apple-cross.ps1] wsl.exe not found; running in pure Native Windows mode (--native)."
-            return (Invoke-NativeWindowsCross -NativeArgs $RawArgs)
+            Invoke-NativeWindowsCross -NativeArgs $RawArgs
+            return
         }
         Write-Error (
             "[macos-cross.ps1] wsl.exe was not found on PATH. " +
             "Install WSL2 with Ubuntu 24.04 via 'wsl --install -d Ubuntu-24.04' and retry."
         )
-        return 1
+        $script:LastBridgeExitCode = 1
+        return
     }
 
     # Resolve optional WSL distro name from --distro or MACOS_CROSS_WSL_DISTRO
@@ -542,11 +549,12 @@ function Invoke-MacosCrossBridge {
     $wslInvokeArgs += @("--", "bash", "-c", "source <(base64 -d <<<$b64)")
 
     & wsl.exe @wslInvokeArgs
-    return $LASTEXITCODE
+    $script:LastBridgeExitCode = [int]$LASTEXITCODE
+    return
 }
 
 # Execute directly unless dot-sourced for unit testing
 if ($MyInvocation.InvocationName -ne ".") {
-    $exitCode = Invoke-MacosCrossBridge -RawArgs $CliArgs
-    exit $exitCode
+    Invoke-MacosCrossBridge -RawArgs $CliArgs
+    exit $script:LastBridgeExitCode
 }
