@@ -633,7 +633,12 @@ def test_readme_bilingual_marketplace_url_details_and_clean_room_hygiene() -> No
         _no_duplicate_keys,
     )
     for manifest in sorted(REPO_ROOT.glob("**/action.yml")):
-        yaml.load(manifest.read_text(encoding="utf-8"), Loader=_StrictSafeLoader)
+        data = yaml.load(manifest.read_text(encoding="utf-8"), Loader=_StrictSafeLoader)
+        for inp_name, inp_cfg in (data.get("inputs") or {}).items():
+            if isinstance(inp_cfg, dict) and isinstance(inp_cfg.get("default"), str):
+                assert inp_cfg["default"] != '\\"\\"', (
+                    f"{manifest}: input {inp_name!r} has escaped empty-string default"
+                )
 
     # Clean-Room token scan across tracked source, script, workflow, and doc files
     comp_1 = "osx" + "cross"

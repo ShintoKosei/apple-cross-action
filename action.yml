@@ -227,11 +227,11 @@ inputs:
   p12-password:
     description: "Password for the PKCS#12 certificate."
     required: false
-    default: \"\"
+    default: ""
   windows-cert-thumbprint:
     description: "Optional SHA-1 certificate thumbprint in Windows CurrentUser\\My certificate store for native Windows rcodesign.exe signing."
     required: false
-    default: \"\"
+    default: ""
   entitlements-path:
     description: "Optional entitlements plist path for code signing."
     required: false
