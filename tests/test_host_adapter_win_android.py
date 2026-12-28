@@ -737,3 +737,42 @@ def test_ld64_wrapper_multicall_lld_fallback_and_recursion_guard(
     assert "lld" in report["discovered_tools"]
     assert "llvm-objcopy" in report["discovered_tools"]
     assert report["recommendations"] == []
+
+
+def test_termux_static_et_exec_trampoline_and_idroid_beta_layout(tmp_path: Path) -> None:
+    import plistlib
+    import struct
+    import zipfile
+    from src.host_adapter import is_elf_static_et_exec, stage_ipa_for_local_idroid, wrap_termux_static_et_exec
+
+    # 1. Synthetic ELF64 ET_EXEC with PT_LOAD only (no PT_INTERP) -> wrapped
+    et_exec = tmp_path / "rcodesign"
+    ph_load = struct.pack("<IIQQQQQQ", 1, 5, 0, 0x400000, 0x400000, 0x100, 0x100, 0x1000)
+    hdr_exec = bytearray(64)
+    hdr_exec[:16] = b"\x7fELF\x02\x01\x01" + b"\x00" * 9
+    struct.pack_into("<HHIQQQIHHHHHH", hdr_exec, 16, 2, 183, 1, 0x400000, 64, 0, 0, 64, 56, 1, 0, 0, 0)
+    et_exec.write_bytes(bytes(hdr_exec) + ph_load)
+    assert is_elf_static_et_exec(et_exec) is True
+    assert wrap_termux_static_et_exec(et_exec, force_termux=True) is True
+    assert (tmp_path / "rcodesign.real").is_file()
+    wrapper_txt = et_exec.read_text(encoding="utf-8")
+    assert "LD_PRELOAD" in wrapper_txt and "TERMUX_EXEC__" in wrapper_txt and "/system/bin/sh" in wrapper_txt
+
+    # 2. Synthetic ELF64 ET_DYN PIE -> untouched
+    et_dyn = tmp_path / "pie_bin"
+    hdr_dyn = bytearray(64)
+    hdr_dyn[:16] = b"\x7fELF\x02\x01\x01" + b"\x00" * 9
+    struct.pack_into("<HHIQQQIHHHHHH", hdr_dyn, 16, 3, 183, 1, 0, 64, 0, 0, 64, 56, 1, 0, 0, 0)
+    et_dyn.write_bytes(bytes(hdr_dyn) + ph_load)
+    assert is_elf_static_et_exec(et_dyn) is False
+    assert wrap_termux_static_et_exec(et_dyn, force_termux=True) is False
+
+    # 3. stage_ipa_for_local_idroid auto-detects real dev.idroid.panel container path
+    ipa = tmp_path / "Demo.ipa"
+    with zipfile.ZipFile(ipa, "w") as zf:
+        zf.writestr("Payload/Demo.app/Info.plist", plistlib.dumps({"CFBundleIdentifier": "dev.example.demo", "CFBundleExecutable": "Demo"}))
+        zf.writestr("Payload/Demo.app/Demo", b"\xcf\xfa\xed\xfe" + b"\x00" * 28)
+    idroid_root = tmp_path / "idroid-root"
+    (idroid_root / "private" / "var" / "containers").mkdir(parents=True)
+    res = stage_ipa_for_local_idroid(ipa, idroid_root=idroid_root, app_uuid="11111111-2222-3333-4444-555555555555", dry_run=True)
+    assert "private/var/containers/Bundle/Application/11111111-2222-3333-4444-555555555555/Demo.app" in res["app_path"].replace("\\", "/")

@@ -505,6 +505,12 @@ def _parse_thin_macho64(
             build_platform = platform
             minos = _decode_packed_version(minos_raw)
             sdk = _decode_packed_version(sdk_raw)
+        elif cmd in (0x24, 0x25, 0x2F, 0x30) and build_platform is None:
+            if cmdsize >= 16:
+                minos_raw, sdk_raw = struct.unpack_from(f"{endian}II", data, pos + 8)
+                build_platform = {0x24: 1, 0x25: 2, 0x2F: 3, 0x30: 4}[cmd]
+                minos = _decode_packed_version(minos_raw)
+                sdk = _decode_packed_version(sdk_raw)
         elif cmd == LC_CODE_SIGNATURE:
             if cmdsize < 16:
                 raise VerificationError(

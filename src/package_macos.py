@@ -703,7 +703,19 @@ def _apply_optional_bundle_assets(
         src_fw = Path(frameworks_dir)
         if not src_fw.is_dir():
             raise FileNotFoundError(f"frameworks-dir not found: {src_fw}")
-        _copy_tree_contents(src_fw, fw_dst)
+        if src_fw.suffix.lower() == ".framework":
+            fw_dst.mkdir(parents=True, exist_ok=True)
+            _copy_tree_contents(src_fw, fw_dst / src_fw.name)
+        else:
+            _copy_tree_contents(src_fw, fw_dst)
+        if fw_dst.is_dir():
+            for emb_fw in list(fw_dst.glob("*.framework")):
+                for hdr_rel in ("Headers", "PrivateHeaders", "Modules"):
+                    for hp in [emb_fw / hdr_rel, *emb_fw.glob(f"Versions/*/{hdr_rel}")]:
+                        if hp.is_symlink() or hp.is_file():
+                            hp.unlink()
+                        elif hp.is_dir():
+                            shutil.rmtree(hp)
 
     return has_icon
 
@@ -898,6 +910,7 @@ def collect_sign_targets(app_bundle: Path) -> list[Path]:
 
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         current_dir = Path(dirpath)
+        dirnames[:] = [d for d in dirnames if not d.lower().endswith('.dsym')]
         dirnames.sort()
         for dname in dirnames:
             dpath = current_dir / dname

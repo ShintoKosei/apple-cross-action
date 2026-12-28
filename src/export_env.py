@@ -90,6 +90,224 @@ class ExportedToolchain:
     meson_cross_ios_arm64: Path | None = None
 
 
+
+_CLEAN_OSX_AVAIL_RT_C = """\
+typedef unsigned int uint32_t;
+typedef int int32_t;
+
+int32_t __isOSVersionAtLeast(int32_t major, int32_t minor, int32_t subminor) {
+    (void)major;
+    (void)minor;
+    (void)subminor;
+    return 1;
+}
+
+int32_t __isPlatformVersionAtLeast(uint32_t platform, uint32_t major, uint32_t minor, uint32_t subminor) {
+    (void)platform;
+    (void)major;
+    (void)minor;
+    (void)subminor;
+    return 1;
+}
+"""
+
+
+def _ensure_universal_osx_clang_rt(clang_rt_path: Path | None, work_dir: Path) -> Path | None:
+    """Upgrade an `arm64`-only `libclang_rt.osx.a` (as shipped in macOS 27+ CLT) into a
+    Universal `x86_64 + arm64` fat archive (`0xCAFEBABE`) so Intel & Universal macOS builds link cleanly."""
+    if clang_rt_path is None or not clang_rt_path.is_file():
+        return clang_rt_path
+    raw = clang_rt_path.read_bytes()
+    if raw[:4] in (b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca"):
+        return clang_rt_path
+    if raw[:8] != b"!<arch>\n" or b"\xcf\xfa\xed\xfe" not in raw:
+        return clang_rt_path
+
+    out_dir = work_dir / "universal-clang-rt"
+    fat_out = out_dir / "libclang_rt.osx.a"
+    if fat_out.is_file() and fat_out.stat().st_size > len(raw):
+        return fat_out
+
+    clang_bin = find_llvm_tool("clang")
+    ar_bin = find_llvm_tool("llvm-ar") or which_linux_tool("ar")
+    if not clang_bin or not ar_bin:
+        return clang_rt_path
+
+    import struct
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    c_src = out_dir / "osx_avail_x86_64.c"
+    o_x64 = out_dir / "osx_avail_x86_64.o"
+    a_x64 = out_dir / "libclang_rt_x86_64.a"
+    c_src.write_text(_CLEAN_OSX_AVAIL_RT_C, encoding="utf-8", newline="\n")
+    res_cc = run_cmd(
+        [clang_bin, "-target", "x86_64-apple-macos13.0", "-O2", "-ffreestanding", "-fno-builtin", "-c", str(c_src), "-o", str(o_x64)],
+        check=False,
+        capture_output=True,
+    )
+    if res_cc.returncode != 0 or not o_x64.is_file():
+        return clang_rt_path
+    a_x64.unlink(missing_ok=True)
+    res_ar = run_cmd([ar_bin, "rcs", str(a_x64), str(o_x64)], check=False, capture_output=True)
+    if res_ar.returncode != 0 or not a_x64.is_file():
+        return clang_rt_path
+
+    x64_bytes = a_x64.read_bytes()
+    arm_bytes = raw
+    align_bits = 3  # 8-byte alignment for static archives inside fat container
+    align = 1 << align_bits
+    hdr_len = 8 + 2 * 20
+    off_x64 = (hdr_len + align - 1) & ~(align - 1)
+    off_arm = (off_x64 + len(x64_bytes) + align - 1) & ~(align - 1)
+
+    buf = bytearray()
+    buf.extend(struct.pack(">II", 0xCAFEBABE, 2))
+    # CPU_TYPE_X86_64 = 0x01000007, CPU_SUBTYPE_X86_64_ALL = 3
+    buf.extend(struct.pack(">IIIII", 0x01000007, 3, off_x64, len(x64_bytes), align_bits))
+    # CPU_TYPE_ARM64 = 0x0100000C, CPU_SUBTYPE_ARM64_ALL = 0
+    buf.extend(struct.pack(">IIIII", 0x0100000C, 0, off_arm, len(arm_bytes), align_bits))
+    buf.extend(b"\x00" * (off_x64 - len(buf)))
+    buf.extend(x64_bytes)
+    buf.extend(b"\x00" * (off_arm - len(buf)))
+    buf.extend(arm_bytes)
+    fat_out.write_bytes(bytes(buf))
+    return fat_out
+
+
+
+
+_SWIFT_COMPAT_SUFFIXES: tuple[str, ...] = (
+    "50",
+    "51",
+    "56",
+    "Concurrency",
+    "Packs",
+    "DynamicReplacements",
+    "Span",
+)
+
+_SWIFT_COMPAT_TRIPLES: dict[str, tuple[str, ...]] = {
+    "macosx": ("x86_64-apple-macosx10.15", "arm64-apple-macosx11.0"),
+    "iphoneos": ("arm64-apple-ios12.0",),
+    "iphonesimulator": ("x86_64-apple-ios12.0-simulator", "arm64-apple-ios14.0-simulator"),
+    "watchos": ("arm64-apple-watchos6.0",),
+    "watchsimulator": ("x86_64-apple-watchos6.0-simulator", "arm64-apple-watchos7.0-simulator"),
+    "appletvos": ("arm64-apple-tvos12.0",),
+    "appletvsimulator": ("x86_64-apple-tvos12.0-simulator", "arm64-apple-tvos14.0-simulator"),
+    "xros": ("arm64-apple-xros1.0",),
+    "xrsimulator": ("x86_64-apple-xros1.0-simulator", "arm64-apple-xros1.0-simulator"),
+}
+
+
+def _pack_fat_archive_pair(x64_bytes: bytes, arm_bytes: bytes) -> bytes:
+    import struct
+
+    align_bits = 3
+    align = 1 << align_bits
+    hdr_len = 8 + 2 * 20
+    off_x64 = (hdr_len + align - 1) & ~(align - 1)
+    off_arm = (off_x64 + len(x64_bytes) + align - 1) & ~(align - 1)
+    buf = bytearray()
+    buf.extend(struct.pack(">II", 0xCAFEBABE, 2))
+    buf.extend(struct.pack(">IIIII", 0x01000007, 3, off_x64, len(x64_bytes), align_bits))
+    buf.extend(struct.pack(">IIIII", 0x0100000C, 0, off_arm, len(arm_bytes), align_bits))
+    buf.extend(b"\x00" * (off_x64 - len(buf)))
+    buf.extend(x64_bytes)
+    buf.extend(b"\x00" * (off_arm - len(buf)))
+    buf.extend(arm_bytes)
+    return bytes(buf)
+
+
+def _ensure_swift_compat_archives(swift_root_dirs: tuple[Path, ...], work_dir: Path) -> None:
+    """Populate `libswiftCompatibility*.a` archives with `__swift_FORCE_LOAD_$_swiftCompatibility*`
+    anchor symbols whenever CLT or stub archives are empty (`<= 8` bytes), enabling legacy
+    deployment targets (e.g. `IPHONEOS_DEPLOYMENT_TARGET = 13.0` / `MACOSX_DEPLOYMENT_TARGET = 11.0`)."""
+    existing_roots = [r for r in swift_root_dirs if r is not None and r.is_dir()]
+    if not existing_roots:
+        return
+
+    needs_any = False
+    for root in existing_roots:
+        for pleaf in _SWIFT_COMPAT_TRIPLES:
+            pdir = root / pleaf
+            if not pdir.is_dir():
+                continue
+            for suf in _SWIFT_COMPAT_SUFFIXES:
+                ap = pdir / f"libswiftCompatibility{suf}.a"
+                if not ap.is_file() or ap.stat().st_size <= 8:
+                    needs_any = True
+                    break
+            if needs_any:
+                break
+        if needs_any:
+            break
+
+    if not needs_any:
+        return
+
+    clang_bin = find_llvm_tool("clang")
+    ar_bin = find_llvm_tool("llvm-ar") or which_linux_tool("ar")
+    if not clang_bin or not ar_bin:
+        return
+
+    build_dir = work_dir / "swift-compat-stubs"
+    build_dir.mkdir(parents=True, exist_ok=True)
+
+    built_blobs: dict[tuple[str, str], bytes] = {}
+    for pleaf, triples in _SWIFT_COMPAT_TRIPLES.items():
+        for suf in _SWIFT_COMPAT_SUFFIXES:
+            sym = f"__swift_FORCE_LOAD_$_swiftCompatibility{suf}"
+            c_file = build_dir / f"compat_{suf}.c"
+            if not c_file.is_file():
+                c_file.write_text(
+                    f'__attribute__((visibility("hidden"), used)) char _s_{suf} __asm__("{sym}") = 0;\n',
+                    encoding="utf-8",
+                    newline="\n",
+                )
+            slice_archives: list[bytes] = []
+            ok = True
+            for idx, triple in enumerate(triples):
+                o_file = build_dir / f"{pleaf}_{suf}_{idx}.o"
+                a_file = build_dir / f"{pleaf}_{suf}_{idx}.a"
+                if not a_file.is_file() or a_file.stat().st_size <= 8:
+                    rc = run_cmd(
+                        [clang_bin, "-target", triple, "-O2", "-ffreestanding", "-fno-builtin", "-c", str(c_file), "-o", str(o_file)],
+                        check=False,
+                        capture_output=True,
+                    )
+                    if rc.returncode != 0 or not o_file.is_file():
+                        ok = False
+                        break
+                    a_file.unlink(missing_ok=True)
+                    ra = run_cmd([ar_bin, "rcs", str(a_file), str(o_file)], check=False, capture_output=True)
+                    if ra.returncode != 0 or not a_file.is_file():
+                        ok = False
+                        break
+                slice_archives.append(a_file.read_bytes())
+            if ok and slice_archives:
+                built_blobs[(pleaf, suf)] = (
+                    _pack_fat_archive_pair(slice_archives[0], slice_archives[1])
+                    if len(slice_archives) == 2
+                    else slice_archives[0]
+                )
+
+    for root in existing_roots:
+        for pleaf in _SWIFT_COMPAT_TRIPLES:
+            pdir = root / pleaf
+            if not pdir.is_dir():
+                continue
+            for suf in _SWIFT_COMPAT_SUFFIXES:
+                blob = built_blobs.get((pleaf, suf))
+                if not blob:
+                    continue
+                ap = pdir / f"libswiftCompatibility{suf}.a"
+                if not ap.is_file() or ap.stat().st_size <= 8:
+                    try:
+                        ap.write_bytes(blob)
+                    except OSError:
+                        pass
+
+
 def _prepare_clang_resource_dir(
     work_dir: Path,
     clang_rt_path: Path | None,
@@ -958,10 +1176,19 @@ def _render_ios_clang_wrapper(
         'if [ "$#" -eq 1 ] && [ "$1" = "-v" ]; then IS_INFO=1; fi',
         "EXPANDED_ARGS=()",
         "EXPECT_XCFW=0",
+        "EXPECT_ISYSROOT=0",
         'for arg in "$@"; do',
+        '  if [ "$EXPECT_ISYSROOT" -eq 1 ]; then',
+        "    EXPECT_ISYSROOT=0",
+        '    case "$arg" in',
+        '      *MacOSX*.sdk|*MacOSX*.sdk/) EXPANDED_ARGS+=("$SDK") ;;',
+        '      *) EXPANDED_ARGS+=("$arg") ;;',
+        "    esac",
+        "    continue",
+        "  fi",
         '  if [ "$EXPECT_XCFW" -eq 1 ]; then',
         "    EXPECT_XCFW=0",
-        f'    while IFS= read -r _xf_line; do if [ -n "$_xf_line" ]; then EXPANDED_ARGS+=("$_xf_line"); fi; done < <("$PYTHON_BIN" "$XCFW_RESOLVER_PY" "$arg" --platform ios --arch arm64 {"--simulator" if is_sim else ""} --clang-flags)',
+        f'    while IFS= read -r _xf_line; do if [ -n "$_xf_line" ]; then EXPANDED_ARGS+=("$_xf_line"); fi; done < <("$PYTHON_BIN" "$XCFW_RESOLVER_PY" "$arg" --platform {llvm_sys} --arch arm64 {"--simulator" if is_sim else ""} --clang-flags)',
         "    continue",
         "  fi",
         '  case "$arg" in',
@@ -973,7 +1200,9 @@ def _render_ios_clang_wrapper(
         "      IS_COMPILE_ONLY=1 ;;",
         "    -target|--target|--target=*)",
         "      HAS_TARGET=1 ;;",
-        "    -isysroot|--sysroot|--sysroot=*)",
+        "    -isysroot)",
+        '      HAS_SYSROOT=1 ; EXPECT_ISYSROOT=1 ; EXPANDED_ARGS+=("$arg") ; continue ;;',
+        "    --sysroot|--sysroot=*)",
         "      HAS_SYSROOT=1 ;;",
         "    *libclang_rt.*.a)",
         "      HAS_CLANG_RT=1 ;;",
@@ -1187,6 +1416,22 @@ def export_toolchain_env(
     toolchains_dir.mkdir(parents=True, exist_ok=True)
 
     _create_llvm_tool_symlinks(bin_dir)
+    univ_osx_rt = _ensure_universal_osx_clang_rt(staged.clang_rt_path, work_dir)
+    if univ_osx_rt is not None and univ_osx_rt != staged.clang_rt_path:
+        staged = dataclasses.replace(staged, clang_rt_path=univ_osx_rt)
+        swift_res_rt = work_dir / "swift-darwin-resource-dir" / "clang" / "lib" / "darwin" / "libclang_rt.osx.a"
+        if swift_res_rt.parent.is_dir():
+            try:
+                if swift_res_rt.is_symlink():
+                    swift_res_rt.unlink()
+                import shutil as _shutil
+                _shutil.copy2(univ_osx_rt, swift_res_rt)
+            except OSError:
+                pass
+    _swift_roots: list[Path] = [work_dir / "swift-darwin-resource-dir"]
+    if staged.swift_macosx_dir is not None and staged.swift_macosx_dir.parent.is_dir():
+        _swift_roots.append(staged.swift_macosx_dir.parent)
+    _ensure_swift_compat_archives(tuple(_swift_roots), work_dir)
     clang_res_dir = _prepare_clang_resource_dir(
         work_dir,
         staged.clang_rt_path,

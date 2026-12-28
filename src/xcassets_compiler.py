@@ -25,7 +25,13 @@ def _png_dimensions(path: Path) -> tuple[int, int]:
         return (0, 0)
     if len(header) >= 24 and header[:8] == _PNG_MAGIC:
         return struct.unpack_from(">II", header, 16)
-    return (0, 0)
+    try:
+        from PIL import Image
+
+        with Image.open(path) as img:
+            return int(img.size[0]), int(img.size[1])
+    except Exception:
+        return (0, 0)
 
 
 def _resize_or_copy_png(src: Path, dst: Path, size: int) -> None:
@@ -98,7 +104,10 @@ def _compile_appiconset(
     # iOS app icon variants
     resources_out.mkdir(parents=True, exist_ok=True)
     main_icon = resources_out / "AppIcon.png"
-    shutil.copy2(best_path, main_icon)
+    if best_path.read_bytes()[:8] == _PNG_MAGIC:
+        shutil.copy2(best_path, main_icon)
+    else:
+        _resize_or_copy_png(best_path, main_icon, max(best_score[1], 120))
     for fname, px in (
         ("AppIcon60x60@2x.png", 120),
         ("AppIcon60x60@3x.png", 180),

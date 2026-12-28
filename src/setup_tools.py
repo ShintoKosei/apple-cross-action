@@ -394,6 +394,9 @@ def install_rcodesign(
     if rcodesign_bin.is_file():
         log_info(f"Using cached rcodesign: {rcodesign_bin}")
         ensure_executable([rcodesign_bin])
+        from src.host_adapter import wrap_termux_static_et_exec
+
+        wrap_termux_static_et_exec(rcodesign_bin)
         return rcodesign_bin
 
     bin_dir.mkdir(parents=True, exist_ok=True)
@@ -428,6 +431,10 @@ def install_rcodesign(
         )
 
     ensure_executable([rcodesign_bin])
+    from src.host_adapter import wrap_termux_static_et_exec
+
+    if wrap_termux_static_et_exec(rcodesign_bin):
+        log_info(f"Installed Android Termux clean-env trampoline for static ET_EXEC: {rcodesign_bin}")
     log_info(f"Installed verified rcodesign to {rcodesign_bin}")
     return rcodesign_bin
 
@@ -928,6 +935,47 @@ def _create_swift_macro_plugin_launcher(
 
     return launcher
 
+
+
+
+def ensure_builtin_macro_plugin_flags(work_dir: Path, swiftc_bin: str | Path) -> list[str]:
+    """Ensure the built-in SwiftCompilerPlugin launcher exists and return `-load-resolved-plugin` flags if needed."""
+    which_hit = shutil.which(str(swiftc_bin)) if not Path(swiftc_bin).is_file() else str(swiftc_bin)
+    swiftc_path = Path(which_hit) if which_hit else Path(swiftc_bin)
+    wrapper_plugin_target: Path | None = None
+    real_swiftc_from_wrapper: Path | None = None
+    try:
+        if swiftc_path.is_file() and swiftc_path.stat().st_size < 65536:
+            head = swiftc_path.read_text(encoding="utf-8", errors="ignore")
+            m_plug = re.search(r"#([^#\s'\"]+[\\/]apple-cross-macro-plugin(?:\.exe)?)#", head)
+            m_exec = re.search(r"exec\s+['\"]?([^'\"\s]+[\\/]swiftc(?:\.exe)?)", head)
+            if m_exec:
+                real_swiftc_from_wrapper = Path(m_exec.group(1))
+            if m_plug:
+                wrapper_plugin_target = Path(m_plug.group(1))
+                if wrapper_plugin_target.is_file():
+                    return []
+    except OSError:
+        pass
+
+    base_bin = real_swiftc_from_wrapper or (swiftc_path.resolve() if swiftc_path.exists() else swiftc_path)
+    if base_bin.parent.name == "bin" and base_bin.parent.parent.name == "usr":
+        install_dir = base_bin.parent.parent.parent
+    elif base_bin.parent.name == "bin":
+        install_dir = base_bin.parent.parent
+    else:
+        install_dir = base_bin.parent
+    try:
+        if wrapper_plugin_target is not None:
+            _create_swift_macro_plugin_launcher(wrapper_plugin_target.parent.parent, install_dir)
+            return []
+        launcher = _create_swift_macro_plugin_launcher(work_dir, install_dir)
+        from src.swift_macro_plugin_server import INTERCEPTED_MACRO_MODULES
+
+        mod_csv = ",".join(INTERCEPTED_MACRO_MODULES)
+        return ["-Xfrontend", "-load-resolved-plugin", "-Xfrontend", f"#{launcher}#{mod_csv}"]
+    except Exception:
+        return []
 
 def _has_swiftshims_modulemap(shims_dir: Path) -> Path | None:
     if not shims_dir.is_dir():

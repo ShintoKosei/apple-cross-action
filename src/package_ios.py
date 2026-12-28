@@ -80,6 +80,17 @@ def extract_icon_png(icon_path: str | Path, dst_png: Path) -> tuple[int, int]:
         png_bytes = best_bytes
     else:
         png_bytes = src.read_bytes()
+        if not png_bytes.startswith(_PNG_MAGIC):
+            try:
+                import io
+                from PIL import Image
+
+                with Image.open(io.BytesIO(png_bytes)) as img:
+                    buf = io.BytesIO()
+                    img.convert("RGBA").save(buf, format="PNG")
+                    png_bytes = buf.getvalue()
+            except Exception:
+                pass
 
     width, height = _read_png_dimensions(png_bytes)
     if width < _MIN_IOS_ICON_SIZE or height < _MIN_IOS_ICON_SIZE:

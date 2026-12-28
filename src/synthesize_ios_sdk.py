@@ -21,6 +21,9 @@ from src.common import log_info
 from src.fetch_apple_clt import sanitize_tbd_content
 
 _SYNTH_MARKER = ".macos-cross-ios-synth-v1"
+_SYNTHESIS_SCHEMA_VERSION = 37
+_VISIONOS_SWIFTUI_TBD_SYMBOLS: tuple[str, ...] = ("_$s7SwiftUI11UnitPoint3DV2eeoiySbAC_ACtFZ", "_$s7SwiftUI11UnitPoint3DV4hash4intoys6HasherVz_tF", "_$s7SwiftUI11UnitPoint3DV9hashValueSivg", "_$s7SwiftUI11UnitPoint3DV9hashValueSivpMV", "_$s7SwiftUI11UnitPoint3DVMa", "_$s7SwiftUI11UnitPoint3DVMn", "_$s7SwiftUI11UnitPoint3DVN", "_$s7SwiftUI11UnitPoint3DVSHAAMc", "_$s7SwiftUI11UnitPoint3DVSHAAWP", "_$s7SwiftUI11UnitPoint3DVSQAAMc", "_$s7SwiftUI11UnitPoint3DVSQAAWP", "_$s7SwiftUI18PreviewWindowStyleV2eeoiySbAC_ACtFZ", "_$s7SwiftUI18PreviewWindowStyleVMa", "_$s7SwiftUI18PreviewWindowStyleVMn", "_$s7SwiftUI18PreviewWindowStyleVN", "_$s7SwiftUI18PreviewWindowStyleVSQAAMc", "_$s7SwiftUI18PreviewWindowStyleVSQAAWP", "_$s7SwiftUI21VolumetricWindowStyleVAA0dE0AAMc", "_$s7SwiftUI21VolumetricWindowStyleVAA0dE0AAWP", "_$s7SwiftUI21VolumetricWindowStyleVMa", "_$s7SwiftUI21VolumetricWindowStyleVMn", "_$s7SwiftUI21VolumetricWindowStyleVN", "_$s7SwiftUI26GlassBackgroundDisplayModeV2eeoiySbAC_ACtFZ", "_$s7SwiftUI26GlassBackgroundDisplayModeVMa", "_$s7SwiftUI26GlassBackgroundDisplayModeVMn", "_$s7SwiftUI26GlassBackgroundDisplayModeVN", "_$s7SwiftUI26GlassBackgroundDisplayModeVSQAAMc", "_$s7SwiftUI26GlassBackgroundDisplayModeVSQAAWP", "_$s7SwiftUI24PhysicalMetricsConverterVMa", "_$s7SwiftUI24PhysicalMetricsConverterVMn", "_$s7SwiftUI24PhysicalMetricsConverterVN", "_$s7SwiftUI15RotateGesture3DV5ValueV2eeoiySbAE_AEtFZ", "_$s7SwiftUI15RotateGesture3DV5ValueVMa", "_$s7SwiftUI15RotateGesture3DV5ValueVMn", "_$s7SwiftUI15RotateGesture3DV5ValueVN", "_$s7SwiftUI15RotateGesture3DV5ValueVSQAAMc", "_$s7SwiftUI15RotateGesture3DV5ValueVSQAAWP", "_$s7SwiftUI15RotateGesture3DVAA7GestureAAMc", "_$s7SwiftUI15RotateGesture3DVAA7GestureAAWP", "_$s7SwiftUI15RotateGesture3DVMa", "_$s7SwiftUI15RotateGesture3DVMn", "_$s7SwiftUI15RotateGesture3DVN", "_$s7SwiftUI16MagnifyGesture3DV5ValueV2eeoiySbAE_AEtFZ", "_$s7SwiftUI16MagnifyGesture3DV5ValueVMa", "_$s7SwiftUI16MagnifyGesture3DV5ValueVMn", "_$s7SwiftUI16MagnifyGesture3DV5ValueVN", "_$s7SwiftUI16MagnifyGesture3DV5ValueVSQAAMc", "_$s7SwiftUI16MagnifyGesture3DV5ValueVSQAAWP", "_$s7SwiftUI16MagnifyGesture3DVAA7GestureAAMc", "_$s7SwiftUI16MagnifyGesture3DVAA7GestureAAWP", "_$s7SwiftUI16MagnifyGesture3DVMa", "_$s7SwiftUI16MagnifyGesture3DVMn", "_$s7SwiftUI16MagnifyGesture3DVN",)
+_VISIONOS_REALITYVIEW_TBD_SYMBOLS: tuple[str, ...] = ("_$s19_RealityKit_SwiftUI0A11ViewContentV02arE12DebugOptions0aB06ARViewC0iJ0VvM", "_$s19_RealityKit_SwiftUI0A11ViewContentV02arE12DebugOptions0aB06ARViewC0iJ0Vvg", "_$s19_RealityKit_SwiftUI0A11ViewContentV02arE12DebugOptions0aB06ARViewC0iJ0VvpMV", "_$s19_RealityKit_SwiftUI0A11ViewContentV02arE12DebugOptions0aB06ARViewC0iJ0Vvs", "_$s19_RealityKit_SwiftUI0A11ViewContentV11environmentAA0aE11EnvironmentVvM", "_$s19_RealityKit_SwiftUI0A11ViewContentV11environmentAA0aE11EnvironmentVvg", "_$s19_RealityKit_SwiftUI0A11ViewContentV11environmentAA0aE11EnvironmentVvpMV", "_$s19_RealityKit_SwiftUI0A11ViewContentV11environmentAA0aE11EnvironmentVvs", "_$s19_RealityKit_SwiftUI0A11ViewContentV12cameraTarget0aB06EntityCSgvM", "_$s19_RealityKit_SwiftUI0A11ViewContentV12cameraTarget0aB06EntityCSgvg", "_$s19_RealityKit_SwiftUI0A11ViewContentV12cameraTarget0aB06EntityCSgvpMV", "_$s19_RealityKit_SwiftUI0A11ViewContentV12cameraTarget0aB06EntityCSgvs", "_$s19_RealityKit_SwiftUI0A11ViewContentV13audioListener0aB06EntityCSgvM", "_$s19_RealityKit_SwiftUI0A11ViewContentV13audioListener0aB06EntityCSgvg", "_$s19_RealityKit_SwiftUI0A11ViewContentV13audioListener0aB06EntityCSgvpMV", "_$s19_RealityKit_SwiftUI0A11ViewContentV13audioListener0aB06EntityCSgvs", "_$s19_RealityKit_SwiftUI0A11ViewContentV14getLayerHandles6UInt32VyF", "_$s19_RealityKit_SwiftUI0A11ViewContentV16renderingEffectsAA0ae9RenderingI0VvM", "_$s19_RealityKit_SwiftUI0A11ViewContentV16renderingEffectsAA0ae9RenderingI0Vvg", "_$s19_RealityKit_SwiftUI0A11ViewContentV16renderingEffectsAA0ae9RenderingI0VvpMV", "_$s19_RealityKit_SwiftUI0A11ViewContentV16renderingEffectsAA0ae9RenderingI0Vvs", "_$s19_RealityKit_SwiftUI0A11ViewContentV17displayTargetCubeSbvM", "_$s19_RealityKit_SwiftUI0A11ViewContentV17displayTargetCubeSbvg", "_$s19_RealityKit_SwiftUI0A11ViewContentV17displayTargetCubeSbvpMV", "_$s19_RealityKit_SwiftUI0A11ViewContentV17displayTargetCubeSbvs", "_$s19_RealityKit_SwiftUI0A11ViewContentV22_proto_debugOptions_v10aB06ARViewC05DebugJ0VvM", "_$s19_RealityKit_SwiftUI0A11ViewContentV22_proto_debugOptions_v10aB06ARViewC05DebugJ0Vvg", "_$s19_RealityKit_SwiftUI0A11ViewContentV22_proto_debugOptions_v10aB06ARViewC05DebugJ0VvpMV", "_$s19_RealityKit_SwiftUI0A11ViewContentV22_proto_debugOptions_v10aB06ARViewC05DebugJ0Vvs", "_$s19_RealityKit_SwiftUI0A11ViewContentV3ray7through2in2tos5SIMD3VySfG6origin_AJ9directiontSgSo7CGPointV_xq_t0cD023CoordinateSpaceProtocolRz0A10Foundation0apQ0R_r0_lF", "_$s19_RealityKit_SwiftUI0A11ViewContentV4BodyV4bodyQrvg", "_$s19_RealityKit_SwiftUI0A11ViewContentV4BodyV4bodyQrvpMV", "_$s19_RealityKit_SwiftUI0A11ViewContentV4BodyV4bodyQrvpQOMQ", "_$s19_RealityKit_SwiftUI0A11ViewContentV4BodyVMa", "_$s19_RealityKit_SwiftUI0A11ViewContentV4BodyVMn", "_$s19_RealityKit_SwiftUI0A11ViewContentV4BodyVy_xG0cD00E0AAMc", "_$s19_RealityKit_SwiftUI0A11ViewContentV6cameraAA0aeF0VvM", "_$s19_RealityKit_SwiftUI0A11ViewContentV6cameraAA0aeF0Vvg", "_$s19_RealityKit_SwiftUI0A11ViewContentV6cameraAA0aeF0VvpMV", "_$s19_RealityKit_SwiftUI0A11ViewContentV6cameraAA0aeF0Vvs", "_$s19_RealityKit_SwiftUI0A11ViewContentV6entity2at2in0aB06EntityCSgSo7CGPointV_xt0cD023CoordinateSpaceProtocolRzlF", "_$s19_RealityKit_SwiftUI0A11ViewContentV7animate4body10completionyyyXE_yycSgtF", "_$s19_RealityKit_SwiftUI0A11ViewContentV7hitTest5point2in5query4maskSay0aB016CollisionCastHitVGSo7CGPointV_xAI0nO9QueryTypeOAI0N5GroupVt0cD023CoordinateSpaceProtocolRzlF", "_$s19_RealityKit_SwiftUI0A11ViewContentV7project5point2toSo7CGPointVSgs5SIMD3VySfG_xt0cD023CoordinateSpaceProtocolRzlF", "_$s19_RealityKit_SwiftUI0A11ViewContentV8entities2at2inSay0aB06EntityCGSo7CGPointV_xt0cD023CoordinateSpaceProtocolRzlF", "_$s19_RealityKit_SwiftUI0A11ViewContentV8entitiesAA0aE16EntityCollectionVvM", "_$s19_RealityKit_SwiftUI0A11ViewContentV8entitiesAA0aE16EntityCollectionVvg", "_$s19_RealityKit_SwiftUI0A11ViewContentV8entitiesAA0aE16EntityCollectionVvpMV", "_$s19_RealityKit_SwiftUI0A11ViewContentV8entitiesAA0aE16EntityCollectionVvs", "_$s19_RealityKit_SwiftUI0A11ViewContentV8snapshot9saveToHDR10completionySb_ySo7UIImageCSgctF", "_$s19_RealityKit_SwiftUI0A11ViewContentV9subscribe2to2on13componentType_0A10Foundation17EventSubscriptionVxm_0aB00N6Source_pSgAK9Component_pXpSgyxctAK0N0RzlF", "_$s19_RealityKit_SwiftUI0A11ViewContentV9unproject_4from2to9ontoPlanes5SIMD3VySfGSgSo7CGPointV_xq_So13simd_float4x4at0cD023CoordinateSpaceProtocolRz0A10Foundation0aqR0R_r0_lF", "_$s19_RealityKit_SwiftUI0A11ViewContentVAA0A25CoordinateSpaceProjectingAAMc", "_$s19_RealityKit_SwiftUI0A11ViewContentVAA0A25CoordinateSpaceProjectingAAWP", "_$s19_RealityKit_SwiftUI0A11ViewContentVAA0aeF8ProtocolAAMc", "_$s19_RealityKit_SwiftUI0A11ViewContentVAA0aeF8ProtocolAAWP", "_$s19_RealityKit_SwiftUI0A11ViewContentVAA0aeG8ProtocolAAMc", "_$s19_RealityKit_SwiftUI0A11ViewContentVAA0aeG8ProtocolAAWP", "_$s19_RealityKit_SwiftUI0A11ViewContentVMa", "_$s19_RealityKit_SwiftUI0A11ViewContentVMn", "_$s19_RealityKit_SwiftUI0A11ViewContentVN", "_$s19_RealityKit_SwiftUI0A19ViewContentProtocolPAAE3addyy0aB06EntityCF", "_$s19_RealityKit_SwiftUI0A22ViewDefaultPlaceholderVMn", "_$s19_RealityKit_SwiftUI0A4ViewV4make6update11placeholderACyAA0aE7ContentV4BodyVy_qd__GGyAHzYaYbScMYcc_yAHzScMYccSgqd__yXEtcAKRsz0cD00E0Rd__lufC", "_$s19_RealityKit_SwiftUI0A4ViewV4make6updateACyAA0aE7ContentV4BodyVy_AA0aE18DefaultPlaceholderVGGyAGzYaYbScMYcc_yAGzScMYccSgtcALRszrlufC", "_$s19_RealityKit_SwiftUI0A4ViewVMn", "_$s19_RealityKit_SwiftUI0A4ViewVyxG0cD00E0AAMc",)
 
 _FRAMEWORK_VERSIONS_RE = re.compile(r"(\.framework)/Versions/[^/\"',\s\]\}]+/")
 _CRYPTEX_IOSSUPPORT_SYS_RE = re.compile(r"/System/Cryptexes/OS/System/iOSSupport/System/Library/")
@@ -291,19 +294,170 @@ framework module OpenGLES [system] {
 }
 """
 
-_CLEAN_OPENGLES_TBD = """\
---- !tapi-tbd
-tbd-version:     4
-targets:         [ arm64-ios, arm64e-ios, arm64-ios-simulator, x86_64-ios-simulator, arm64-watchos, arm64e-watchos, arm64-watchos-simulator, x86_64-watchos-simulator, arm64-tvos, arm64-tvos-simulator, x86_64-tvos-simulator, arm64-xros, arm64-xros-simulator, x86_64-xros-simulator ]
-install-name:    '/System/Library/Frameworks/OpenGLES.framework/OpenGLES'
-exports:
-  - targets:     [ arm64-ios, arm64e-ios, arm64-ios-simulator, x86_64-ios-simulator, arm64-watchos, arm64e-watchos, arm64-watchos-simulator, x86_64-watchos-simulator, arm64-tvos, arm64-tvos-simulator, x86_64-tvos-simulator, arm64-xros, arm64-xros-simulator, x86_64-xros-simulator ]
-    symbols:     [ _kEAGLColorFormatRGB565, _kEAGLColorFormatRGBA8,
-                   _kEAGLColorFormatSRGBA8, _kEAGLDrawablePropertyColorFormat,
-                   _kEAGLDrawablePropertyRetainedBacking ]
-    objc-classes: [ EAGLContext, EAGLSharegroup ]
-...
-"""
+_CLEAN_OPENGLES_BASE_SYMBOLS: tuple[str, ...] = (
+    "_kEAGLColorFormatRGB565",
+    "_kEAGLColorFormatRGBA8",
+    "_kEAGLColorFormatSRGBA8",
+    "_kEAGLDrawablePropertyColorFormat",
+    "_kEAGLDrawablePropertyRetainedBacking",
+    # Khronos OpenGL ES 1.1 / 2.0 / 3.0 core + fixed/single-precision & iOS OES/EXT/APPLE entrypoints
+    "_glActiveShaderProgramEXT", "_glActiveTexture", "_glAlphaFunc", "_glAlphaFuncx",
+    "_glAttachShader", "_glBeginQuery", "_glBeginQueryEXT", "_glBeginTransformFeedback",
+    "_glBindAttribLocation", "_glBindBuffer", "_glBindBufferBase", "_glBindBufferRange",
+    "_glBindFramebuffer", "_glBindFramebufferOES", "_glBindProgramPipelineEXT",
+    "_glBindRenderbuffer", "_glBindRenderbufferOES", "_glBindSampler", "_glBindTexture",
+    "_glBindTransformFeedback", "_glBindVertexArray", "_glBindVertexArrayOES",
+    "_glBlendColor", "_glBlendEquation", "_glBlendEquationOES", "_glBlendEquationSeparate",
+    "_glBlendEquationSeparateOES", "_glBlendFunc", "_glBlendFuncSeparate",
+    "_glBlendFuncSeparateOES", "_glBlitFramebuffer", "_glBufferData", "_glBufferSubData",
+    "_glCheckFramebufferStatus", "_glCheckFramebufferStatusOES", "_glClear",
+    "_glClearBufferfi", "_glClearBufferfv", "_glClearBufferiv", "_glClearBufferuiv",
+    "_glClearColor", "_glClearColorx", "_glClearDepthf", "_glClearDepthx", "_glClearStencil",
+    "_glClientActiveTexture", "_glClientWaitSync", "_glClientWaitSyncAPPLE",
+    "_glClipPlanef", "_glClipPlanex", "_glColor4f", "_glColor4ub", "_glColor4x",
+    "_glColorMask", "_glColorPointer", "_glCompileShader", "_glCompressedTexImage2D",
+    "_glCompressedTexImage3D", "_glCompressedTexSubImage2D", "_glCompressedTexSubImage3D",
+    "_glCopyTexImage2D", "_glCopyTexSubImage2D", "_glCopyTexSubImage3D",
+    "_glCopyTextureLevelsAPPLE", "_glCreateProgram", "_glCreateShader",
+    "_glCreateShaderProgramvEXT", "_glCullFace", "_glCurrentPaletteMatrixOES",
+    "_glDeleteBuffers", "_glDeleteFramebuffers", "_glDeleteFramebuffersOES",
+    "_glDeleteProgram", "_glDeleteProgramPipelinesEXT", "_glDeleteQueries",
+    "_glDeleteQueriesEXT", "_glDeleteRenderbuffers", "_glDeleteRenderbuffersOES",
+    "_glDeleteSamplers", "_glDeleteShader", "_glDeleteSync", "_glDeleteSyncAPPLE",
+    "_glDeleteTextures", "_glDeleteTransformFeedbacks", "_glDeleteVertexArrays",
+    "_glDeleteVertexArraysOES", "_glDepthFunc", "_glDepthMask", "_glDepthRangef",
+    "_glDepthRangex", "_glDetachShader", "_glDisable", "_glDisableClientState",
+    "_glDisableVertexAttribArray", "_glDiscardFramebufferEXT", "_glDrawArrays",
+    "_glDrawArraysInstanced", "_glDrawArraysInstancedEXT", "_glDrawBuffers",
+    "_glDrawElements", "_glDrawElementsInstanced", "_glDrawElementsInstancedEXT",
+    "_glDrawRangeElements", "_glDrawTexfOES", "_glDrawTexfvOES", "_glDrawTexiOES",
+    "_glDrawTexivOES", "_glDrawTexsOES", "_glDrawTexsvOES", "_glDrawTexxOES",
+    "_glDrawTexxvOES", "_glEnable", "_glEnableClientState", "_glEnableVertexAttribArray",
+    "_glEndQuery", "_glEndQueryEXT", "_glEndTransformFeedback", "_glFenceSync",
+    "_glFenceSyncAPPLE", "_glFinish", "_glFlush", "_glFlushMappedBufferRange",
+    "_glFlushMappedBufferRangeEXT", "_glFogf", "_glFogfv", "_glFogx", "_glFogxv",
+    "_glFramebufferRenderbuffer", "_glFramebufferRenderbufferOES",
+    "_glFramebufferTexture2D", "_glFramebufferTexture2DOES", "_glFramebufferTextureLayer",
+    "_glFrontFace", "_glFrustumf", "_glFrustumx", "_glGenBuffers", "_glGenFramebuffers",
+    "_glGenFramebuffersOES", "_glGenProgramPipelinesEXT", "_glGenQueries",
+    "_glGenQueriesEXT", "_glGenRenderbuffers", "_glGenRenderbuffersOES", "_glGenSamplers",
+    "_glGenTextures", "_glGenTransformFeedbacks", "_glGenVertexArrays",
+    "_glGenVertexArraysOES", "_glGenerateMipmap", "_glGenerateMipmapOES",
+    "_glGetActiveAttrib", "_glGetActiveUniform", "_glGetActiveUniformBlockName",
+    "_glGetActiveUniformBlockiv", "_glGetActiveUniformsiv", "_glGetAttachedShaders",
+    "_glGetAttribLocation", "_glGetBooleanv", "_glGetBufferParameteri64v",
+    "_glGetBufferParameteriv", "_glGetBufferPointerv", "_glGetBufferPointervOES",
+    "_glGetClipPlanef", "_glGetClipPlanex", "_glGetError", "_glGetFixedv", "_glGetFloatv",
+    "_glGetFragDataLocation", "_glGetFramebufferAttachmentParameteriv",
+    "_glGetFramebufferAttachmentParameterivOES", "_glGetInteger64i_v", "_glGetInteger64v",
+    "_glGetInteger64vAPPLE", "_glGetIntegeri_v", "_glGetIntegerv", "_glGetInternalformativ",
+    "_glGetLightfv", "_glGetLightxv", "_glGetMaterialfv", "_glGetMaterialxv",
+    "_glGetObjectLabelEXT", "_glGetPointerv", "_glGetProgramBinary", "_glGetProgramInfoLog",
+    "_glGetProgramPipelineInfoLogEXT", "_glGetProgramPipelineivEXT", "_glGetProgramiv",
+    "_glGetQueryObjectuiv", "_glGetQueryObjectuivEXT", "_glGetQueryiv", "_glGetQueryivEXT",
+    "_glGetRenderbufferParameteriv", "_glGetRenderbufferParameterivOES",
+    "_glGetSamplerParameterfv", "_glGetSamplerParameteriv", "_glGetShaderInfoLog",
+    "_glGetShaderPrecisionFormat", "_glGetShaderSource", "_glGetShaderiv", "_glGetString",
+    "_glGetStringi", "_glGetSynciv", "_glGetSyncivAPPLE", "_glGetTexEnvfv", "_glGetTexEnviv",
+    "_glGetTexEnvxv", "_glGetTexParameterfv", "_glGetTexParameteriv", "_glGetTexParameterxv",
+    "_glGetTransformFeedbackVarying", "_glGetUniformBlockIndex", "_glGetUniformIndices",
+    "_glGetUniformLocation", "_glGetUniformfv", "_glGetUniformiv", "_glGetUniformuiv",
+    "_glGetVertexAttribIiv", "_glGetVertexAttribIuiv", "_glGetVertexAttribPointerv",
+    "_glGetVertexAttribfv", "_glGetVertexAttribiv", "_glHint", "_glInsertEventMarkerEXT",
+    "_glInvalidateFramebuffer", "_glInvalidateSubFramebuffer", "_glIsBuffer", "_glIsEnabled",
+    "_glIsFramebuffer", "_glIsFramebufferOES", "_glIsProgram", "_glIsProgramPipelineEXT",
+    "_glIsQuery", "_glIsQueryEXT", "_glIsRenderbuffer", "_glIsRenderbufferOES",
+    "_glIsSampler", "_glIsShader", "_glIsSync", "_glIsSyncAPPLE", "_glIsTexture",
+    "_glIsTransformFeedback", "_glIsVertexArray", "_glIsVertexArrayOES", "_glLabelObjectEXT",
+    "_glLightModelf", "_glLightModelfv", "_glLightModelx", "_glLightModelxv", "_glLightf",
+    "_glLightfv", "_glLightx", "_glLightxv", "_glLineWidth", "_glLineWidthx",
+    "_glLinkProgram", "_glLoadIdentity", "_glLoadMatrixf", "_glLoadMatrixx",
+    "_glLoadPaletteFromModelViewMatrixOES", "_glLogicOp", "_glMapBufferOES",
+    "_glMapBufferRange", "_glMapBufferRangeEXT", "_glMaterialf", "_glMaterialfv",
+    "_glMaterialx", "_glMaterialxv", "_glMatrixIndexPointerOES", "_glMatrixMode",
+    "_glMultMatrixf", "_glMultMatrixx", "_glMultiTexCoord4f", "_glMultiTexCoord4x",
+    "_glNormal3f", "_glNormal3x", "_glNormalPointer", "_glOrthof", "_glOrthox",
+    "_glPauseTransformFeedback", "_glPixelStorei", "_glPointParameterf",
+    "_glPointParameterfv", "_glPointParameterx", "_glPointParameterxv", "_glPointSize",
+    "_glPointSizePointerOES", "_glPointSizex", "_glPolygonOffset", "_glPolygonOffsetx",
+    "_glPopGroupMarkerEXT", "_glPopMatrix", "_glProgramBinary", "_glProgramParameteri",
+    "_glProgramParameteriEXT", "_glProgramUniform1fEXT", "_glProgramUniform1fvEXT",
+    "_glProgramUniform1iEXT", "_glProgramUniform1ivEXT", "_glProgramUniform2fEXT",
+    "_glProgramUniform2fvEXT", "_glProgramUniform2iEXT", "_glProgramUniform2ivEXT",
+    "_glProgramUniform3fEXT", "_glProgramUniform3fvEXT", "_glProgramUniform3iEXT",
+    "_glProgramUniform3ivEXT", "_glProgramUniform4fEXT", "_glProgramUniform4fvEXT",
+    "_glProgramUniform4iEXT", "_glProgramUniform4ivEXT", "_glProgramUniformMatrix2fvEXT",
+    "_glProgramUniformMatrix3fvEXT", "_glProgramUniformMatrix4fvEXT",
+    "_glPushGroupMarkerEXT", "_glPushMatrix", "_glQueryMatrixxOES", "_glReadBuffer",
+    "_glReadPixels", "_glReleaseShaderCompiler", "_glRenderbufferStorage",
+    "_glRenderbufferStorageMultisample", "_glRenderbufferStorageMultisampleAPPLE",
+    "_glRenderbufferStorageOES", "_glResolveMultisampleFramebufferAPPLE",
+    "_glResumeTransformFeedback", "_glRotatef", "_glRotatex", "_glSampleCoverage",
+    "_glSampleCoveragex", "_glSamplerParameterf", "_glSamplerParameterfv",
+    "_glSamplerParameteri", "_glSamplerParameteriv", "_glScalef", "_glScalex", "_glScissor",
+    "_glShadeModel", "_glShaderBinary", "_glShaderSource", "_glStencilFunc",
+    "_glStencilFuncSeparate", "_glStencilMask", "_glStencilMaskSeparate", "_glStencilOp",
+    "_glStencilOpSeparate", "_glTexCoordPointer", "_glTexEnvf", "_glTexEnvfv", "_glTexEnvi",
+    "_glTexEnviv", "_glTexEnvx", "_glTexEnvxv", "_glTexImage2D", "_glTexImage3D",
+    "_glTexParameterf", "_glTexParameterfv", "_glTexParameteri", "_glTexParameteriv",
+    "_glTexParameterx", "_glTexParameterxv", "_glTexStorage1DEXT", "_glTexStorage2D",
+    "_glTexStorage2DEXT", "_glTexStorage3D", "_glTexStorage3DEXT", "_glTexSubImage2D",
+    "_glTexSubImage3D", "_glTransformFeedbackVaryings", "_glTranslatef", "_glTranslatex",
+    "_glUniform1f", "_glUniform1fv", "_glUniform1i", "_glUniform1iv", "_glUniform1ui",
+    "_glUniform1uiv", "_glUniform2f", "_glUniform2fv", "_glUniform2i", "_glUniform2iv",
+    "_glUniform2ui", "_glUniform2uiv", "_glUniform3f", "_glUniform3fv", "_glUniform3i",
+    "_glUniform3iv", "_glUniform3ui", "_glUniform3uiv", "_glUniform4f", "_glUniform4fv",
+    "_glUniform4i", "_glUniform4iv", "_glUniform4ui", "_glUniform4uiv",
+    "_glUniformBlockBinding", "_glUniformMatrix2fv", "_glUniformMatrix2x3fv",
+    "_glUniformMatrix2x4fv", "_glUniformMatrix3fv", "_glUniformMatrix3x2fv",
+    "_glUniformMatrix3x4fv", "_glUniformMatrix4fv", "_glUniformMatrix4x2fv",
+    "_glUniformMatrix4x3fv", "_glUnmapBuffer", "_glUnmapBufferOES", "_glUseProgram",
+    "_glUseProgramStagesEXT", "_glValidateProgram", "_glValidateProgramPipelineEXT",
+    "_glVertexAttrib1f", "_glVertexAttrib1fv", "_glVertexAttrib2f", "_glVertexAttrib2fv",
+    "_glVertexAttrib3f", "_glVertexAttrib3fv", "_glVertexAttrib4f", "_glVertexAttrib4fv",
+    "_glVertexAttribDivisor", "_glVertexAttribDivisorEXT", "_glVertexAttribI4i",
+    "_glVertexAttribI4iv", "_glVertexAttribI4ui", "_glVertexAttribI4uiv",
+    "_glVertexAttribIPointer", "_glVertexAttribPointer", "_glVertexPointer", "_glViewport",
+    "_glWaitSync", "_glWaitSyncAPPLE", "_glWeightPointerOES",
+)
+
+
+def _render_clean_opengles_tbd(src_sdk: Path | None = None) -> str:
+    syms = set(_CLEAN_OPENGLES_BASE_SYMBOLS)
+    if src_sdk is not None:
+        for rel in (
+            "System/Library/Frameworks/OpenGL.framework/Versions/A/Libraries/libGL.tbd",
+            "System/Library/Frameworks/OpenGL.framework/Libraries/libGL.tbd",
+        ):
+            gl_tbd = src_sdk / rel
+            if gl_tbd.is_file():
+                try:
+                    for m in re.finditer(r"\b(_gl[A-Za-z0-9_]+)\b", gl_tbd.read_text(encoding="utf-8", errors="ignore")):
+                        syms.add(m.group(1))
+                except OSError:
+                    pass
+                break
+    sym_list = ", ".join(sorted(syms))
+    tgts = (
+        "arm64-ios, arm64e-ios, arm64-ios-simulator, x86_64-ios-simulator, "
+        "arm64-watchos, arm64e-watchos, arm64-watchos-simulator, x86_64-watchos-simulator, "
+        "arm64-tvos, arm64-tvos-simulator, x86_64-tvos-simulator, "
+        "arm64-xros, arm64-xros-simulator, x86_64-xros-simulator"
+    )
+    return (
+        "--- !tapi-tbd\n"
+        "tbd-version:     4\n"
+        f"targets:         [ {tgts} ]\n"
+        "install-name:    '/System/Library/Frameworks/OpenGLES.framework/OpenGLES'\n"
+        "exports:\n"
+        f"  - targets:     [ {tgts} ]\n"
+        f"    symbols:     [ {sym_list} ]\n"
+        "    objc-classes: [ EAGLContext, EAGLSharegroup ]\n"
+        "...\n"
+    )
+
+
+_CLEAN_OPENGLES_TBD = _render_clean_opengles_tbd()
 
 
 def _expand_target_tokens(tokens: list[str]) -> list[str]:
@@ -727,6 +881,54 @@ def _bridge_cryptex_nested_frameworks(src_sdk: Path, sdk_dir: Path) -> None:
                 _normalize_private_framework_tbd(dst_fw)
 
 
+
+def _bridge_umbrella_subframework_headers(sdk_dir: Path) -> None:
+    """Expose headers from `CoreServices.framework/Frameworks/*.framework/Headers/*.h` (such as
+    `CSIdentityBase.h` used by `MobileCoreServices` / `Alamofire` under `TARGET_OS_IPHONE=1`) inside
+    the parent umbrella framework's `Headers/` directory without mutating `MacOSX.sdk`."""
+    from src.host_adapter import is_flat_sdk_requested
+
+    allow_symlinks = os.name != "nt" and not is_flat_sdk_requested()
+    fdir = sdk_dir / "System" / "Library" / "Frameworks"
+    if not fdir.is_dir():
+        return
+    for umbrella_name in ("CoreServices", "ApplicationServices"):
+        umb = fdir / f"{umbrella_name}.framework"
+        sub_fws_dir = umb / "Frameworks"
+        umb_hdrs = umb / "Headers"
+        if not sub_fws_dir.is_dir() or not umb_hdrs.exists():
+            continue
+        if umb_hdrs.is_symlink():
+            target_h = umb_hdrs.resolve()
+            umb_hdrs.unlink()
+            umb_hdrs.mkdir(parents=True, exist_ok=True)
+            for ch in target_h.iterdir():
+                dst_ch = umb_hdrs / ch.name
+                if allow_symlinks:
+                    try:
+                        os.symlink(ch, dst_ch)
+                        continue
+                    except (OSError, NotImplementedError):
+                        pass
+                if ch.is_file():
+                    shutil.copy2(ch, dst_ch)
+        for sub_fw in sorted(sub_fws_dir.glob("*.framework")):
+            sh_dir = sub_fw / "Headers"
+            if not sh_dir.is_dir():
+                continue
+            for hf in sorted(sh_dir.glob("*.h")):
+                dst_hf = umb_hdrs / hf.name
+                if os.path.lexists(dst_hf):
+                    continue
+                if allow_symlinks:
+                    try:
+                        os.symlink(hf.resolve(), dst_hf)
+                        continue
+                    except (OSError, NotImplementedError):
+                        pass
+                shutil.copy2(hf.resolve(), dst_hf)
+
+
 def _link_subframeworks(sdk_dir: Path) -> None:
     """Symlink System/Library/SubFrameworks/*.framework into Frameworks/ if not present."""
     sub_dir = sdk_dir / "System" / "Library" / "SubFrameworks"
@@ -1027,7 +1229,7 @@ def _inject_watchkit_stub(sdk_dir: Path, *, llvm_sys: str) -> None:
     (fw / "WatchKit.tbd").write_text(_CLEAN_WATCHKIT_TBD, encoding="utf-8", newline="\n")
 
 
-def _inject_opengles_stub(sdk_dir: Path) -> None:
+def _inject_opengles_stub(sdk_dir: Path, *, src_sdk: Path | None = None) -> None:
     """Inject a Clean-Room OpenGLES.framework compatibility stub required under TARGET_OS_IOS=1."""
     fw = sdk_dir / "System" / "Library" / "Frameworks" / "OpenGLES.framework"
     hdrs = fw / "Headers"
@@ -1044,7 +1246,7 @@ def _inject_opengles_stub(sdk_dir: Path) -> None:
     (fw / "Modules" / "module.modulemap").write_text(
         _CLEAN_OPENGLES_MODULEMAP, encoding="utf-8", newline="\n"
     )
-    (fw / "OpenGLES.tbd").write_text(_CLEAN_OPENGLES_TBD, encoding="utf-8", newline="\n")
+    (fw / "OpenGLES.tbd").write_text(_render_clean_opengles_tbd(src_sdk), encoding="utf-8", newline="\n")
 
 
 _FW_ANGLE_INCLUDE_LINE_RE = re.compile(
@@ -1585,6 +1787,332 @@ def _normalize_ios_availability(lines: list[str], *, avail_os: str = "iOS") -> l
     return result
 
 
+
+def _ensure_originally_defined_in_for_os(lines: list[str], *, avail_os: str) -> list[str]:
+    if avail_os not in ("tvOS", "watchOS", "visionOS"):
+        return lines
+    move_ver_map = {
+        "tvOS": ("13.0", "18.0", (18, 0)),
+        "watchOS": ("6.0", "11.0", (11, 0)),
+        "visionOS": ("1.0", "2.0", (2, 0)),
+    }
+    default_intro, target_ver_str, target_ver_tup = move_ver_map[avail_os]
+    avail_ver_re = re.compile(rf"\b{re.escape(avail_os)}\s+([0-9]+(?:\.[0-9]+)*)")
+    orig_re = re.compile(
+        r'^(\s*)@_originallyDefinedIn\(\s*module:\s*"([^"]+)"\s*,\s*([A-Za-z]+)\s+([0-9]+(?:\.[0-9]+)*)\s*\)\s*$'
+    )
+    out: list[str] = []
+    brace_depth = 0
+    ext_avail_line_idx: int | None = None
+    i = 0
+    n = len(lines)
+    while i < n:
+        m = orig_re.match(lines[i])
+        if not m:
+            ln = lines[i]
+            if brace_depth == 0 and re.match(r"^\s*(?:public\s+)?extension\s+", ln):
+                ext_avail_line_idx = None
+                k = len(out) - 1
+                while k >= 0 and out[k].lstrip().startswith("@"):
+                    if "@available(" in out[k] and ", *)" in out[k] and "unavailable" not in out[k]:
+                        ext_avail_line_idx = k
+                        break
+                    k -= 1
+            brace_depth += ln.count("{") - ln.count("}")
+            if brace_depth <= 0:
+                brace_depth = 0
+                ext_avail_line_idx = None
+            out.append(ln)
+            i += 1
+            continue
+
+        indent = m.group(1)
+        mod_name = m.group(2)
+        block: list[str] = []
+        seen_oses: set[str] = set()
+        back_indices: list[int] = []
+        k = len(out) - 1
+        while k >= 0 and out[k].lstrip().startswith("@"):
+            back_indices.append(k)
+            k -= 1
+        back_indices.reverse()
+
+        while i < n:
+            s_strip = lines[i].lstrip()
+            m_cur = orig_re.match(lines[i])
+            if m_cur:
+                seen_oses.add(m_cur.group(3))
+                block.append(lines[i])
+                i += 1
+            elif s_strip.startswith("@"):
+                block.append(lines[i])
+                i += 1
+            else:
+                break
+
+        avail_only_lines = [
+            out[idx_o] for idx_o in back_indices
+            if "@available" in out[idx_o] and "@_originallyDefinedIn" not in out[idx_o]
+        ] + [
+            bln for bln in block
+            if "@available" in bln and "@_originallyDefinedIn" not in bln
+        ]
+        has_unavail = any(f"{avail_os}, unavailable" in aln for aln in avail_only_lines)
+        os_avail_matches = [
+            tuple(int(x) for x in vm.group(1).split("."))
+            for aln in avail_only_lines
+            if "unavailable" not in aln
+            for vm in avail_ver_re.finditer(aln)
+        ]
+
+        if has_unavail:
+            block = [
+                bln for bln in block
+                if not (orig_re.match(bln) and orig_re.match(bln).group(3) == avail_os)  # type: ignore[union-attr]
+            ]
+            out.extend(block)
+            continue
+
+        if not os_avail_matches:
+            patched_avail = False
+            for idx_o in back_indices:
+                if "@available(" in out[idx_o] and ", *)" in out[idx_o] and "unavailable" not in out[idx_o]:
+                    out[idx_o] = out[idx_o].replace(", *)", f", {avail_os} {default_intro}, *)", 1)
+                    patched_avail = True
+                    break
+            if not patched_avail:
+                for idx_b, bln in enumerate(block):
+                    if "@available(" in bln and ", *)" in bln and "unavailable" not in bln:
+                        block[idx_b] = bln.replace(", *)", f", {avail_os} {default_intro}, *)", 1)
+                        patched_avail = True
+                        break
+            if not patched_avail:
+                block.insert(0, f"{indent}@available({avail_os} {default_intro}, *)")
+            os_avail_matches = [tuple(int(x) for x in default_intro.split("."))]
+
+        if brace_depth > 0 and ext_avail_line_idx is not None:
+            ext_ln = out[ext_avail_line_idx]
+            if not avail_ver_re.search(ext_ln) and ", *)" in ext_ln:
+                out[ext_avail_line_idx] = ext_ln.replace(", *)", f", {avail_os} {default_intro}, *)", 1)
+
+        min_intro = min(os_avail_matches)
+        padded_intro = (min_intro + (0, 0))[:2]
+
+        # Drop any existing @_originallyDefinedIn(..., <avail_os> <orig_ver>) where orig_ver <= padded_intro
+        cleaned_block: list[str] = []
+        kept_avail_os = False
+        for bln in block:
+            mb = orig_re.match(bln)
+            if mb and mb.group(3) == avail_os:
+                orig_tup = (tuple(int(x) for x in mb.group(4).split(".")) + (0, 0))[:2]
+                if orig_tup <= padded_intro:
+                    continue
+                kept_avail_os = True
+            cleaned_block.append(bln)
+        block = cleaned_block
+
+        if not kept_avail_os and padded_intro < target_ver_tup and ("iOS" in seen_oses or "macOS" in seen_oses):
+            last_orig_idx = 0
+            for idx_b, bln in enumerate(block):
+                if orig_re.match(bln):
+                    last_orig_idx = idx_b
+            block.insert(
+                last_orig_idx + 1,
+                f'{indent}@_originallyDefinedIn(module: "{mod_name}", {avail_os} {target_ver_str})',
+            )
+
+        out.extend(block)
+    return out
+
+_VISIONOS_REALITYKIT_SWIFTUI_OVERLAY = """
+@available(visionOS 1.0, *)
+public struct RealityViewContent : _RealityKit_SwiftUI.RealityViewContentProtocol, Swift.Sendable {
+  public typealias Entities = _RealityKit_SwiftUI.RealityViewEntityCollection
+  public var entities: _RealityKit_SwiftUI.RealityViewEntityCollection {
+    get
+    nonmutating set
+  }
+  public func subscribe<E>(to event: E.Type, on sourceObject: (any RealityFoundation.EventSource)?, componentType: (any RealityFoundation.Component.Type)?, _ handler: @escaping (E) -> Swift.Void) -> RealityFoundation.EventSubscription where E : RealityFoundation.Event
+  @_Concurrency.MainActor @preconcurrency public struct Body<Placeholder> : SwiftUICore.View, Swift.Sendable where Placeholder : SwiftUICore.View {
+    @_Concurrency.MainActor @preconcurrency public var body: some SwiftUICore.View {
+      get
+    }
+    public typealias Body = SwiftUICore.EmptyView
+  }
+}
+
+@available(visionOS 1.0, *)
+extension _RealityKit_SwiftUI.RealityView {
+  nonisolated public init<P>(make: @escaping @_Concurrency.MainActor @Sendable (inout _RealityKit_SwiftUI.RealityViewContent) async -> Swift.Void, update: (@_Concurrency.MainActor (inout _RealityKit_SwiftUI.RealityViewContent) -> Swift.Void)? = nil, @SwiftUICore.ViewBuilder placeholder: () -> P) where Content == _RealityKit_SwiftUI.RealityViewContent.Body<P>, P : SwiftUICore.View
+  nonisolated public init(make: @escaping @_Concurrency.MainActor @Sendable (inout _RealityKit_SwiftUI.RealityViewContent) async -> Swift.Void, update: (@_Concurrency.MainActor (inout _RealityKit_SwiftUI.RealityViewContent) -> Swift.Void)? = nil) where Content == _RealityKit_SwiftUI.RealityViewContent.Body<_RealityKit_SwiftUI.RealityViewDefaultPlaceholder>
+}
+"""
+
+_VISIONOS_SWIFTUI_SPATIAL_OVERLAY = """
+@available(visionOS 1.0, *)
+@frozen public struct UnitPoint3D : Swift.Hashable, Swift.Sendable {
+  public var x: CoreFoundation.CGFloat
+  public var y: CoreFoundation.CGFloat
+  public var z: CoreFoundation.CGFloat
+  @_alwaysEmitIntoClient public init(x: CoreFoundation.CGFloat = 0, y: CoreFoundation.CGFloat = 0, z: CoreFoundation.CGFloat = 0) {
+    self.x = x
+    self.y = y
+    self.z = z
+  }
+  @_alwaysEmitIntoClient public static var zero: SwiftUI.UnitPoint3D { .init(x: 0, y: 0, z: 0) }
+  @_alwaysEmitIntoClient public static var center: SwiftUI.UnitPoint3D { .init(x: 0.5, y: 0.5, z: 0.5) }
+  @_alwaysEmitIntoClient public static var leading: SwiftUI.UnitPoint3D { .init(x: 0, y: 0.5, z: 0.5) }
+  @_alwaysEmitIntoClient public static var trailing: SwiftUI.UnitPoint3D { .init(x: 1, y: 0.5, z: 0.5) }
+  @_alwaysEmitIntoClient public static var top: SwiftUI.UnitPoint3D { .init(x: 0.5, y: 0, z: 0.5) }
+  @_alwaysEmitIntoClient public static var bottom: SwiftUI.UnitPoint3D { .init(x: 0.5, y: 1, z: 0.5) }
+  @_alwaysEmitIntoClient public static var front: SwiftUI.UnitPoint3D { .init(x: 0.5, y: 0.5, z: 0) }
+  @_alwaysEmitIntoClient public static var back: SwiftUI.UnitPoint3D { .init(x: 0.5, y: 0.5, z: 1) }
+}
+
+@available(visionOS 1.0, *)
+@frozen public struct PreviewWindowStyle : Swift.Sendable, Swift.Equatable {
+  public let rawValue: Swift.Int
+  @_alwaysEmitIntoClient public init(rawValue: Swift.Int = 0) { self.rawValue = rawValue }
+  @_alwaysEmitIntoClient public static var automatic: SwiftUI.PreviewWindowStyle { .init(rawValue: 0) }
+  @_alwaysEmitIntoClient public static var volumetric: SwiftUI.PreviewWindowStyle { .init(rawValue: 1) }
+  @_alwaysEmitIntoClient public static var plain: SwiftUI.PreviewWindowStyle { .init(rawValue: 2) }
+}
+
+@available(visionOS 1.0, *)
+@freestanding(declaration) public macro Preview(_ name: Swift.String? = nil, windowStyle: SwiftUI.PreviewWindowStyle, traits: DeveloperToolsSupport.PreviewTrait<DeveloperToolsSupport.Preview.ViewTraits>..., @SwiftUICore.ContentBuilder body: @escaping @_Concurrency.MainActor () -> any SwiftUICore.View) = #externalMacro(module: "PreviewsMacros", type: "SwiftUIView")
+
+@available(visionOS 1.0, *)
+@frozen public struct VolumetricWindowStyle : SwiftUI.WindowStyle, Swift.Sendable {
+  public typealias _Body = Swift.Never
+  @_alwaysEmitIntoClient public init() {}
+}
+
+@available(visionOS 1.0, *)
+extension SwiftUI.WindowStyle where Self == SwiftUI.VolumetricWindowStyle {
+  @_alwaysEmitIntoClient public static var volumetric: SwiftUI.VolumetricWindowStyle { .init() }
+}
+
+@available(visionOS 1.0, *)
+extension SwiftUI.Scene {
+  @_alwaysEmitIntoClient nonisolated public func defaultSize(width: CoreFoundation.CGFloat, height: CoreFoundation.CGFloat, depth: CoreFoundation.CGFloat, in unit: Foundation.UnitLength = .meters) -> some SwiftUI.Scene {
+    self.defaultSize(width: width, height: height)
+  }
+  @_alwaysEmitIntoClient nonisolated public func defaultSize(_ size: Spatial.Size3D, in unit: Foundation.UnitLength = .meters) -> some SwiftUI.Scene {
+    self.defaultSize(width: CoreFoundation.CGFloat(size.width), height: CoreFoundation.CGFloat(size.height))
+  }
+}
+
+@available(visionOS 1.0, *)
+@frozen public struct GlassBackgroundDisplayMode : Swift.Sendable, Swift.Equatable {
+  public let rawValue: Swift.Int
+  @_alwaysEmitIntoClient public init(rawValue: Swift.Int = 0) { self.rawValue = rawValue }
+  @_alwaysEmitIntoClient public static var always: SwiftUI.GlassBackgroundDisplayMode { .init(rawValue: 0) }
+  @_alwaysEmitIntoClient public static var never: SwiftUI.GlassBackgroundDisplayMode { .init(rawValue: 1) }
+  @_alwaysEmitIntoClient public static var implicit: SwiftUI.GlassBackgroundDisplayMode { .init(rawValue: 2) }
+}
+
+@available(visionOS 1.0, *)
+extension SwiftUICore.View {
+  @_alwaysEmitIntoClient nonisolated public func glassBackgroundEffect<S>(in shape: S, displayMode: SwiftUI.GlassBackgroundDisplayMode = .always) -> Self where S : SwiftUICore.Shape {
+    self
+  }
+  @_alwaysEmitIntoClient nonisolated public func glassBackgroundEffect(displayMode: SwiftUI.GlassBackgroundDisplayMode = .always) -> Self {
+    self
+  }
+  @_alwaysEmitIntoClient nonisolated public func offset(z: CoreFoundation.CGFloat) -> Self {
+    self
+  }
+  @_alwaysEmitIntoClient nonisolated public func scaleEffect(x: CoreFoundation.CGFloat = 1.0, y: CoreFoundation.CGFloat = 1.0, z: CoreFoundation.CGFloat = 1.0, anchor: SwiftUI.UnitPoint3D = .center) -> some SwiftUICore.View {
+    self.scaleEffect(x: x, y: y)
+  }
+  @_alwaysEmitIntoClient nonisolated public func scaleEffect(_ s: CoreFoundation.CGFloat, anchor: SwiftUI.UnitPoint3D) -> some SwiftUICore.View {
+    self.scaleEffect(s)
+  }
+  @_alwaysEmitIntoClient nonisolated public func rotation3DEffect(_ rotation: Spatial.Rotation3D, anchor: SwiftUI.UnitPoint3D = .center) -> Self {
+    self
+  }
+}
+
+@available(visionOS 1.0, *)
+@frozen public struct PhysicalMetricsConverter : Swift.Sendable {
+  @_alwaysEmitIntoClient public init() {}
+  @_alwaysEmitIntoClient public func convert(_ value: CoreFoundation.CGFloat, from unit: Foundation.UnitLength) -> CoreFoundation.CGFloat {
+    let meters = Foundation.Measurement(value: Swift.Double(value), unit: unit).converted(to: .meters).value
+    return CoreFoundation.CGFloat(meters * 1360.0)
+  }
+  @_alwaysEmitIntoClient public func convert(_ value: CoreFoundation.CGFloat, to unit: Foundation.UnitLength) -> CoreFoundation.CGFloat {
+    let converted = Foundation.Measurement(value: Swift.Double(value) / 1360.0, unit: Foundation.UnitLength.meters).converted(to: unit).value
+    return CoreFoundation.CGFloat(converted)
+  }
+}
+
+@available(visionOS 1.0, *)
+extension SwiftUICore.EnvironmentValues {
+  @_alwaysEmitIntoClient public var physicalMetrics: SwiftUI.PhysicalMetricsConverter {
+    get { .init() }
+  }
+}
+
+@available(visionOS 1.0, *)
+extension SwiftUI.DragGesture.Value {
+  @_alwaysEmitIntoClient public var translation3D: Spatial.Vector3D {
+    Spatial.Vector3D(x: Swift.Double(self.translation.width), y: Swift.Double(self.translation.height), z: 0.0)
+  }
+  @_alwaysEmitIntoClient public var location3D: Spatial.Point3D {
+    Spatial.Point3D(x: Swift.Double(self.location.x), y: Swift.Double(self.location.y), z: 0.0)
+  }
+  @_alwaysEmitIntoClient public var startLocation3D: Spatial.Point3D {
+    Spatial.Point3D(x: Swift.Double(self.startLocation.x), y: Swift.Double(self.startLocation.y), z: 0.0)
+  }
+}
+
+@available(visionOS 1.0, *)
+@frozen public struct RotateGesture3D : SwiftUICore.Gesture, Swift.Sendable {
+  @frozen public struct Value : Swift.Equatable, Swift.Sendable {
+    public var rotation: Spatial.Rotation3D
+    public var startAnchor3D: SwiftUI.UnitPoint3D
+    @_alwaysEmitIntoClient public init(rotation: Spatial.Rotation3D = .identity, startAnchor3D: SwiftUI.UnitPoint3D = .center) {
+      self.rotation = rotation
+      self.startAnchor3D = startAnchor3D
+    }
+  }
+  public var constrainedToAxis: Spatial.RotationAxis3D?
+  public var minimumAngleDelta: SwiftUICore.Angle
+  @_alwaysEmitIntoClient public init(constrainedToAxis: Spatial.RotationAxis3D? = nil, minimumAngleDelta: SwiftUICore.Angle = .degrees(1)) {
+    self.constrainedToAxis = constrainedToAxis
+    self.minimumAngleDelta = minimumAngleDelta
+  }
+  public typealias Body = SwiftUICore._MapGesture<SwiftUI.RotateGesture, SwiftUI.RotateGesture3D.Value>
+  @_alwaysEmitIntoClient @_Concurrency.MainActor @preconcurrency public var body: Self.Body {
+    let axis = self.constrainedToAxis ?? Spatial.RotationAxis3D.z
+    return SwiftUI.RotateGesture(minimumAngleDelta: self.minimumAngleDelta).map { val in
+      Value(rotation: Spatial.Rotation3D(angle: Spatial.Angle2D(radians: val.rotation.radians), axis: axis))
+    }
+  }
+}
+
+@available(visionOS 1.0, *)
+@frozen public struct MagnifyGesture3D : SwiftUICore.Gesture, Swift.Sendable {
+  @frozen public struct Value : Swift.Equatable, Swift.Sendable {
+    public var magnification: CoreFoundation.CGFloat
+    @_alwaysEmitIntoClient public init(magnification: CoreFoundation.CGFloat = 1.0) {
+      self.magnification = magnification
+    }
+  }
+  public var minimumScaleDelta: CoreFoundation.CGFloat
+  @_alwaysEmitIntoClient public init(minimumScaleDelta: CoreFoundation.CGFloat = 0.01) {
+    self.minimumScaleDelta = minimumScaleDelta
+  }
+  public typealias Body = SwiftUICore._MapGesture<SwiftUI.MagnifyGesture, SwiftUI.MagnifyGesture3D.Value>
+  @_alwaysEmitIntoClient @_Concurrency.MainActor @preconcurrency public var body: Self.Body {
+    SwiftUI.MagnifyGesture(minimumScaleDelta: self.minimumScaleDelta).map { val in
+      Value(magnification: val.magnification)
+    }
+  }
+}
+"""
+
+
 def rewrite_swiftinterface_for_ios(
     content: str,
     *,
@@ -1618,7 +2146,7 @@ def rewrite_swiftinterface_for_ios(
             if nscontrol_brace_depth <= 0:
                 skip_nscontrol_ext = False
             continue
-        if re.match(r"^\s*extension\s+(?:NSControl\.ControlSize|Foundation(?:::|\.)Process|XPC(?:::|\.)XPCPeerRequirement)\b", line) or (llvm_sys in ("watchos", "tvos", "xros") and ("AVCaption" in line or "AVMutableCaption" in line or (llvm_sys == "watchos" and "MKSelectionAccessory" in line) or (llvm_sys in ("watchos", "tvos") and ("LookAroundPreview" in line or "MKLookAround" in line or "lookAroundViewer" in line)))):
+        if re.match(r"^\s*extension\s+(?:NSControl\.ControlSize|Foundation(?:::|\.)Process|XPC(?:::|\.)XPCPeerRequirement)\b", line) or (llvm_sys == "xros" and ("ARMeshAnchor" in line or re.search(r"\b(?:__)?ARView(?:DelegatePrivate|Base)?\b", line) is not None)) or (re.search(r"\bGCInput(?:SteeringWheel|Shifter|PedalAccelerator|PedalBrake|PedalClutch|LeftPaddle|RightPaddle)\b", line) is not None) or (llvm_sys == "xros" and re.match(r"^\s*extension\s+ARKit(?:::|\.)AR[A-Z]", line) is not None) or (llvm_sys in ("watchos", "tvos", "xros") and ("AVCaption" in line or "AVMutableCaption" in line or "AVLegibleMediaOptionsMenuController" in line or "AVCaptureEvent" in line or (llvm_sys == "watchos" and "MKSelectionAccessory" in line) or (llvm_sys in ("watchos", "tvos") and ("LookAroundPreview" in line or "MKLookAround" in line or "lookAroundViewer" in line)))):
             _pop_preceding_attrs(out_lines)
             nscontrol_brace_depth = line.count("{") - line.count("}")
             if nscontrol_brace_depth > 0:
@@ -1685,7 +2213,26 @@ def rewrite_swiftinterface_for_ios(
             if ln.strip():
                 fixed_w.append(ln)
         out_lines = fixed_w
+    if llvm_sys == "tvos" and fw_stem == "UIKit":
+        fixed_tv: list[str] = []
+        recent_ios_unavail = False
+        for ln in out_lines:
+            s_ln = ln.strip()
+            if re.search(r"@available\(\s*iOS\s*,\s*unavailable", s_ln):
+                recent_ios_unavail = True
+            if not recent_ios_unavail:
+                ln = re.sub(r"@available\(\s*tvOS\s*,\s*unavailable[^)]*\)\s*", "", ln)
+            if s_ln and not s_ln.startswith("@"):
+                recent_ios_unavail = False
+            if ln.strip():
+                fixed_tv.append(ln)
+        out_lines = fixed_tv
     out_lines = _normalize_ios_availability(out_lines, avail_os=avail_os)
+    out_lines = _ensure_originally_defined_in_for_os(out_lines, avail_os=avail_os)
+    if llvm_sys == "xros" and fw_stem == "SwiftUI" and "struct PreviewWindowStyle" not in content:
+        out_lines.append(_VISIONOS_SWIFTUI_SPATIAL_OVERLAY.strip())
+    if llvm_sys == "xros" and fw_stem == "_RealityKit_SwiftUI" and "struct RealityViewContent " not in content:
+        out_lines.append(_VISIONOS_REALITYKIT_SWIFTUI_OVERLAY.strip())
     trailing_nl = "\n" if content.endswith("\n") else ""
     return "\n".join(out_lines) + trailing_nl
 
@@ -2115,9 +2662,14 @@ def _prune_macos_only_frameworks(sdk_dir: Path, *, llvm_sys: str = "ios") -> Non
                         _remove_path(sm)
 
 
-def _relax_watchos_c_unavailability(sdk_dir: Path) -> None:
-    """Allow MacCatalyst-derived SwiftUICore/SwiftUI/WidgetKit .swiftinterface files to compile on
-    synthesized watchOS SDKs where C headers mark CALayer/UIView `API_UNAVAILABLE(watchos)`."""
+def _relax_embedded_c_unavailability(sdk_dir: Path, *, llvm_sys: str) -> None:
+    """Allow MacCatalyst-derived UIKit/SwiftUICore/SwiftUI/WidgetKit .swiftinterface files to compile
+    on synthesized watchOS & tvOS SDKs where C headers mark Catalyst-exposed types `API_UNAVAILABLE`."""
+    if llvm_sys not in ("watchos", "tvos"):
+        return
+    from src.host_adapter import is_flat_sdk_requested
+
+    allow_symlinks = (os.name != "nt") and (not is_flat_sdk_requested())
     inc = sdk_dir / "usr" / "include"
     if not inc.exists():
         return
@@ -2127,16 +2679,26 @@ def _relax_watchos_c_unavailability(sdk_dir: Path) -> None:
         inc.mkdir(parents=True, exist_ok=True)
         for child in target.iterdir():
             dst_c = inc / child.name
-            try:
-                os.symlink(child, dst_c)
-            except OSError:
-                if child.is_dir():
-                    shutil.copytree(child, dst_c, symlinks=False, dirs_exist_ok=True)
-                else:
-                    shutil.copy2(child, dst_c)
+            if allow_symlinks:
+                try:
+                    os.symlink(child, dst_c)
+                    continue
+                except OSError:
+                    pass
+            if child.is_dir():
+                shutil.copytree(child, dst_c, symlinks=False, dirs_exist_ok=True)
+            else:
+                shutil.copy2(child, dst_c)
+    intro_ver = "2.0" if llvm_sys == "watchos" else "9.0"
     for rel_name, repls in (
-        ("AvailabilityInternal.h", (("watchos,unavailable", "watchos,introduced=2.0"),)),
-        ("Availability.h", (("__OS_AVAILABILITY(watchos,unavailable)", ""),)),
+        (
+            "AvailabilityInternal.h",
+            (
+                (f"{llvm_sys},unavailable", f"{llvm_sys},introduced={intro_ver}"),
+                (f"{llvm_sys},introduced=x,deprecated=y,obsoleted=z", f"{llvm_sys},introduced=x,deprecated=y"),
+            ),
+        ),
+        ("Availability.h", ((f"__OS_AVAILABILITY({llvm_sys},unavailable)", ""),)),
     ):
         hp = inc / rel_name
         if not hp.exists():
@@ -2152,6 +2714,70 @@ def _relax_watchos_c_unavailability(sdk_dir: Path) -> None:
             if hp.is_symlink():
                 hp.unlink()
             hp.write_text(updated, encoding="utf-8", errors="surrogateescape", newline="\n")
+    def _materialize_writable_dir(dir_path: Path) -> None:
+        cur_anc: list[Path] = []
+        p_c = dir_path
+        while p_c != sdk_dir and sdk_dir in p_c.parents:
+            cur_anc.append(p_c)
+            p_c = p_c.parent
+        for anc in reversed(cur_anc):
+            if anc.is_symlink():
+                t_dir = anc.resolve()
+                anc.unlink()
+                anc.mkdir(parents=True, exist_ok=True)
+                for ch in t_dir.iterdir():
+                    dst_ch = anc / ch.name
+                    if allow_symlinks:
+                        try:
+                            os.symlink(ch, dst_ch)
+                            continue
+                        except OSError:
+                            pass
+                    if ch.is_dir():
+                        shutil.copytree(ch, dst_ch, symlinks=False, dirs_exist_ok=True)
+                    else:
+                        shutil.copy2(ch, dst_ch)
+
+    if llvm_sys == "tvos":
+        utp_h = sdk_dir / "System/Library/Frameworks/UIKit.framework/Headers/UITargetedPreview.h"
+        if utp_h.exists():
+            try:
+                raw_u = utp_h.resolve().read_text(encoding="utf-8", errors="surrogateescape")
+                upd_u = raw_u.replace("tvos(17.0)", "tvos(13.0)")
+                if upd_u != raw_u:
+                    _materialize_writable_dir(utp_h.parent)
+                    if utp_h.is_symlink():
+                        utp_h.unlink()
+                    utp_h.write_text(upd_u, encoding="utf-8", errors="surrogateescape", newline="\n")
+            except OSError:
+                pass
+        avp_add_h = sdk_dir / "System/Library/Frameworks/AVKit.framework/Headers/AVPlayerItem+AVKitAdditions.h"
+        if avp_add_h.exists():
+            try:
+                raw_avp = avp_add_h.resolve().read_text(encoding="utf-8", errors="surrogateescape")
+                upd_avp = (
+                    raw_avp.replace(
+                        "API_AVAILABLE(ios(12.2), visionos(1.0))",
+                        "API_AVAILABLE(ios(12.2), tvos(9.0), visionos(1.0))",
+                    ).replace(
+                        "API_AVAILABLE(ios(16.0), visionos(1.0))",
+                        "API_AVAILABLE(ios(16.0), tvos(9.0), visionos(1.0))",
+                    )
+                )
+                _materialize_writable_dir(avp_add_h.parent)
+                if upd_avp != raw_avp:
+                    if avp_add_h.is_symlink():
+                        avp_add_h.unlink()
+                    avp_add_h.write_text(upd_avp, encoding="utf-8", errors="surrogateescape", newline="\n")
+                avp_tv_h = avp_add_h.parent / "AVPlayerItem.h"
+                if not avp_tv_h.exists():
+                    avp_tv_h.write_text(
+                        "#import <AVKit/AVPlayerItem+AVKitAdditions.h>\n",
+                        encoding="utf-8",
+                        newline="\n",
+                    )
+            except OSError:
+                pass
     wcs_hdr = sdk_dir / "System/Library/Frameworks/WatchConnectivity.framework/Headers/WCSession.h"
     if wcs_hdr.exists():
         try:
@@ -2160,24 +2786,7 @@ def _relax_watchos_c_unavailability(sdk_dir: Path) -> None:
             wcs_raw = ""
         target_wcs = "- (void)sessionDidBecomeInactive:(WCSession *)session"
         if target_wcs in wcs_raw and "@optional\n- (void)sessionDidBecomeInactive:" not in wcs_raw:
-            cur_anc: list[Path] = []
-            p_c = wcs_hdr.parent
-            while p_c != sdk_dir and sdk_dir in p_c.parents:
-                cur_anc.append(p_c)
-                p_c = p_c.parent
-            for anc in reversed(cur_anc):
-                if anc.is_symlink():
-                    t_dir = anc.resolve()
-                    anc.unlink()
-                    anc.mkdir(parents=True, exist_ok=True)
-                    for ch in t_dir.iterdir():
-                        try:
-                            os.symlink(ch, anc / ch.name)
-                        except OSError:
-                            if ch.is_dir():
-                                shutil.copytree(ch, anc / ch.name, symlinks=False, dirs_exist_ok=True)
-                            else:
-                                shutil.copy2(ch, anc / ch.name)
+            _materialize_writable_dir(wcs_hdr.parent)
             if wcs_hdr.is_symlink():
                 wcs_hdr.unlink()
             wcs_hdr.write_text(
@@ -2187,6 +2796,11 @@ def _relax_watchos_c_unavailability(sdk_dir: Path) -> None:
                 newline="\n",
             )
 
+
+
+
+def _relax_watchos_c_unavailability(sdk_dir: Path) -> None:
+    _relax_embedded_c_unavailability(sdk_dir, llvm_sys="watchos")
 
 def _prune_duplicate_usr_swiftmodules(sdk_dir: Path) -> list[str]:
     """Remove usr/lib/swift and PrivateFrameworks *.swiftmodule shadowed by Frameworks/SubFrameworks.
@@ -2271,13 +2885,34 @@ def synthesize_ios_sdk(
     )
     flat_suffix = "" if symlinks_ok else "flat=1\n"
     marker = sdk_dir / _SYNTH_MARKER
+    if plat in ("xros", "xrsimulator"):
+        sui_tbd = sdk_dir / "System" / "Library" / "Frameworks" / "SwiftUI.framework" / "SwiftUI.tbd"
+        if sui_tbd.is_file():
+            sui_txt = sui_tbd.read_text(encoding="utf-8")
+            missing_sui = [s for s in _VISIONOS_SWIFTUI_TBD_SYMBOLS if s not in sui_txt]
+            if missing_sui:
+                inj_sui = ", ".join(f"'{s}'" for s in missing_sui) + ", "
+                sui_txt = sui_txt.replace("symbols:         [ ", "symbols:         [ " + inj_sui, 1)
+                sui_tbd.write_text(sui_txt, encoding="utf-8", newline="\n")
+        rk_tbd = sdk_dir / "System" / "Library" / "Frameworks" / "_RealityKit_SwiftUI.framework" / "_RealityKit_SwiftUI.tbd"
+        if rk_tbd.is_file():
+            rk_txt = rk_tbd.read_text(encoding="utf-8")
+            missing_syms = [s for s in _VISIONOS_REALITYVIEW_TBD_SYMBOLS if s not in rk_txt]
+            if missing_syms:
+                inject = ", ".join(f"'{s}'" for s in missing_syms) + ", "
+                rk_txt = rk_txt.replace("symbols:         [ ", "symbols:         [ " + inject, 1)
+                rk_tbd.write_text(rk_txt, encoding="utf-8", newline="\n")
+
     expected_marker = (
-        f"schema=36\nplatform={plat}\nsource={macos_ver}\nos_ver={ios_ver}\ndeploy={ios_deployment_target}\n{flat_suffix}"
+        f"schema={_SYNTHESIS_SCHEMA_VERSION}\nplatform={plat}\nsource={macos_ver}\nos_ver={ios_ver}\ndeploy={ios_deployment_target}\n{flat_suffix}"
     )
 
     if not force and marker.is_file() and (sdk_dir / "SDKSettings.json").is_file():
         try:
             if marker.read_text(encoding="utf-8") == expected_marker:
+                ogles_tbd = sdk_dir / "System" / "Library" / "Frameworks" / "OpenGLES.framework" / "OpenGLES.tbd"
+                if not ogles_tbd.is_file() or "_glBindVertexArrayOES" not in ogles_tbd.read_text(encoding="utf-8", errors="ignore"):
+                    _inject_opengles_stub(sdk_dir, src_sdk=src_sdk)
                 return sdk_dir.resolve()
         except OSError:
             pass
@@ -2328,17 +2963,18 @@ def synthesize_ios_sdk(
 
     # 4. Complete SubFrameworks -> Frameworks symlinks (e.g. UIUtilities.framework)
     _link_subframeworks(sdk_dir)
+    _bridge_umbrella_subframework_headers(sdk_dir)
 
     # 5. Inject Clean-Room OpenGLES.framework stub & guard CLT-stripped framework includes
-    _inject_opengles_stub(sdk_dir)
+    _inject_opengles_stub(sdk_dir, src_sdk=src_sdk)
     _inject_devicediscoveryui_stub(sdk_dir, llvm_sys=llvm_sys, ios_version=ios_ver, is_sim=bool(spec["is_sim"]))
     _inject_watchkit_stub(sdk_dir, llvm_sys=llvm_sys)
     _guard_missing_clt_framework_includes(sdk_dir)
 
     # 5b. Prune macOS-only AppKit/Cocoa frameworks & duplicate usr/lib/swift overlays
     _prune_macos_only_frameworks(sdk_dir, llvm_sys=llvm_sys)
-    if llvm_sys == "watchos":
-        _relax_watchos_c_unavailability(sdk_dir)
+    if llvm_sys in ("watchos", "tvos"):
+        _relax_embedded_c_unavailability(sdk_dir, llvm_sys=llvm_sys)
     _prune_duplicate_usr_swiftmodules(sdk_dir)
 
     # 6. Synthesize iOS / Simulator .swiftinterface files & normalize libswift*.tbd

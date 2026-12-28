@@ -671,3 +671,42 @@ def test_http_request_with_retry_handles_transient_503() -> None:
             assert resp.read() == b"ok"
     assert calls["count"] == 3
     assert sleep_mock.call_count == 2
+
+
+def test_maybe_synthesize_ios_populates_all_families_with_worker_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from src.fetch_apple_clt import SDKStageResult, _maybe_synthesize_ios
+
+    mac_sdk = tmp_path / "MacOSX.sdk"
+    mac_sdk.mkdir()
+    base = SDKStageResult(
+        sdk_path=mac_sdk,
+        sdk_version="27.3",
+        runtime_swift_root=None,
+    )
+    seen: list[str] = []
+
+    def fake_worker(args: tuple[str, str, str, str, str | None]) -> tuple[str, str, str]:
+        fam = args[0]
+        seen.append(fam)
+        return fam, str(tmp_path / f"{fam}-dev.sdk"), str(tmp_path / f"{fam}-sim.sdk")
+
+    monkeypatch.setenv("APPLE_CROSS_SYNTH_WORKERS", "1")
+    monkeypatch.setattr("src.fetch_apple_clt._run_synth_pair_worker", fake_worker)
+
+    out = _maybe_synthesize_ios(
+        base,
+        tmp_path / "synth",
+        enable_ios=True,
+        ios_deployment_target="16.0",
+        should_scrub=False,
+        enable_watchos=True,
+        enable_tvos=True,
+        enable_visionos=True,
+    )
+    assert seen == ["ios", "watchos", "tvos", "visionos"]
+    assert out.iphoneos_sdk_path == tmp_path / "ios-dev.sdk"
+    assert out.watchos_sdk_path == tmp_path / "watchos-dev.sdk"
+    assert out.appletvos_sdk_path == tmp_path / "tvos-dev.sdk"
+    assert out.xros_sdk_path == tmp_path / "visionos-dev.sdk"

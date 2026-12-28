@@ -9,12 +9,15 @@ artifacts) directly for all 5 Apple OS families (`ios`, `macos`, `watchos`, `tvo
 
 from __future__ import annotations
 
+from src import setup_tools
+
 import concurrent.futures
 import hashlib
 import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import urllib.request
 import zipfile
@@ -23,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from src.common import log_info, log_warn, run_cmd, which_linux_tool
+from src.host_adapter import is_flat_sdk_requested
 from src.xcframework_resolver import resolve_xcframework_slice
 
 _SWIFT_EXTS = frozenset({".swift"})
@@ -47,6 +51,9 @@ class SpmBuildArtifacts:
     linked_frameworks: list[str] = field(default_factory=list)
     linked_libraries: list[str] = field(default_factory=list)
     resource_bundles: list[Path] = field(default_factory=list)
+    swift_objc_include_dirs: list[Path] = field(default_factory=list)
+    swift_objc_modulemaps: list[Path] = field(default_factory=list)
+    macro_plugin_executables: list[str] = field(default_factory=list)
 
 
 def _norm_repo_key(url_or_ident: str) -> str:
@@ -153,6 +160,74 @@ def _condition_matches(cond: Any, *, platform: str, configuration: str) -> bool:
     return True
 
 
+def _extract_zip_preserving_symlinks(zip_path: Path, extract_root: Path) -> None:
+    """Extract a ZIP archive while preserving POSIX symlinks or materializing flat copies on Windows/flat-SDK mode."""
+    from src.host_adapter import is_flat_sdk_requested
+
+    extract_root.mkdir(parents=True, exist_ok=True)
+    deferred_symlinks: list[tuple[Path, str]] = []
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for member in zf.infolist():
+            if ".." in Path(member.filename).parts or member.filename.startswith("/"):
+                continue
+            mode = (member.external_attr >> 16) & 0xFFFF
+            if stat.S_ISLNK(mode):
+                link_target = zf.read(member).decode("utf-8", errors="surrogateescape").strip()
+                dst_link = extract_root / member.filename.rstrip("/")
+                dst_link.parent.mkdir(parents=True, exist_ok=True)
+                deferred_symlinks.append((dst_link, link_target))
+            else:
+                zf.extract(member, extract_root)
+                if mode & 0o111:
+                    extracted_p = extract_root / member.filename
+                    if extracted_p.is_file():
+                        try:
+                            extracted_p.chmod(extracted_p.stat().st_mode | 0o111)
+                        except OSError:
+                            pass
+    allow_symlinks = os.name != "nt" and not is_flat_sdk_requested()
+    if allow_symlinks:
+        for dst_link, link_target in deferred_symlinks:
+            if os.path.lexists(dst_link):
+                if dst_link.is_dir() and not dst_link.is_symlink():
+                    shutil.rmtree(dst_link)
+                else:
+                    dst_link.unlink()
+            try:
+                os.symlink(link_target, dst_link)
+                continue
+            except (OSError, NotImplementedError):
+                pass
+            resolved_src = (dst_link.parent / link_target).resolve()
+            if resolved_src.is_dir():
+                shutil.copytree(resolved_src, dst_link, symlinks=False, dirs_exist_ok=True)
+            elif resolved_src.is_file():
+                shutil.copy2(resolved_src, dst_link)
+    else:
+        link_map = {dst.resolve(strict=False): tgt for dst, tgt in deferred_symlinks}
+        pending = list(deferred_symlinks)
+        for _ in range(4):
+            still_pending: list[tuple[Path, str]] = []
+            for dst_link, link_target in pending:
+                cand = dst_link.parent / link_target
+                for _hop in range(6):
+                    key = cand.resolve(strict=False)
+                    if key in link_map:
+                        cand = cand.parent / link_map[key]
+                    else:
+                        break
+                if cand.is_dir():
+                    shutil.copytree(cand, dst_link, symlinks=False, dirs_exist_ok=True)
+                elif cand.is_file():
+                    dst_link.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(cand, dst_link)
+                else:
+                    still_pending.append((dst_link, link_target))
+            pending = still_pending
+            if not pending:
+                break
+
+
 def _download_binary_xcframework_zip(url: str, expected_sha256: str, cache_dir: Path, name: str) -> Path:
     cache_dir.mkdir(parents=True, exist_ok=True)
     url_basename = Path(url.split("?")[0]).name
@@ -193,12 +268,7 @@ def _download_binary_xcframework_zip(url: str, expected_sha256: str, cache_dir: 
         return existing_xcf[0]
     if extract_root.exists():
         shutil.rmtree(extract_root)
-    extract_root.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(zip_path, "r") as zf:
-        for member in zf.infolist():
-            if ".." in Path(member.filename).parts or member.filename.startswith("/"):
-                continue
-            zf.extract(member, extract_root)
+    _extract_zip_preserving_symlinks(zip_path, extract_root)
     found = [p for p in extract_root.rglob("*.xcframework") if p.is_dir() and "__MACOSX" not in p.parts]
     if not found:
         raise RuntimeError(f"No .xcframework directory found inside downloaded archive {zip_path}")
@@ -228,6 +298,177 @@ def _synthesize_bundle_module_swift(pkg_name: str, target_name: str) -> str:
         "    }()\n"
         "}\n"
     )
+
+
+_CLEAN_COMPILER_PLUGIN_SWIFT = """@_spi(PluginMessage) private import SwiftCompilerPluginMessageHandling
+public import SwiftSyntaxMacros
+
+public protocol CompilerPlugin {
+    init()
+    var providingMacros: [Macro.Type] { get }
+}
+
+struct _AppleCrossPluginErr: Error, CustomStringConvertible {
+    var description: String
+}
+
+struct _AppleCrossMacroAdapter<P: CompilerPlugin>: PluginProvider {
+    let plugin: P
+    func resolveMacro(moduleName: String, typeName: String) throws -> Macro.Type {
+        let wanted = "\(moduleName).\(typeName)"
+        for m in plugin.providingMacros {
+            if String(reflecting: m) == wanted {
+                return m
+            }
+        }
+        throw _AppleCrossPluginErr(description: "Macro '\(wanted)' not found in compiler plugin")
+    }
+}
+
+extension CompilerPlugin {
+    public static func main() throws {
+        let conn = try StandardIOMessageConnection()
+        let listener = CompilerPluginMessageListener(
+            connection: conn,
+            provider: _AppleCrossMacroAdapter(plugin: Self())
+        )
+        try listener.main()
+    }
+}
+"""
+
+
+def _find_host_swiftc_and_lib_dir() -> tuple[Path, Path] | None:
+    """Locate host native `swiftc` (preserving `swiftc` symlink name for driver dispatch)
+    and `<usr>/lib/swift/host` directory containing prebuilt `SwiftSyntax`."""
+    candidates: list[Path] = []
+    hit = which_linux_tool("swiftc") or shutil.which("swiftc")
+    if hit:
+        candidates.append(Path(os.path.abspath(hit)))
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        if not entry:
+            continue
+        cand = Path(os.path.abspath(os.path.join(entry, "swiftc.exe" if os.name == "nt" else "swiftc")))
+        if cand.is_file() and cand not in candidates:
+            candidates.append(cand)
+    for sc in candidates:
+        try:
+            real_sc = sc.resolve()
+            head = real_sc.read_bytes()[:4]
+        except OSError:
+            continue
+        if head[:2] == b"#!":
+            continue
+        host_lib = real_sc.parent.parent / "lib" / "swift" / "host"
+        if (host_lib / "SwiftSyntax.swiftmodule").exists():
+            return sc, host_lib
+    return None
+
+
+def _build_host_macro_executable(
+    *,
+    pkg_dir: Path,
+    target_name: str,
+    tobj: dict[str, Any],
+    work_dir: Path,
+) -> Path | None:
+    found = _find_host_swiftc_and_lib_dir()
+    if not found:
+        log_warn(f"Host swiftc with prebuilt SwiftSyntax not found; skipping macro plugin {target_name!r}")
+        return None
+    host_swiftc, host_lib = found
+    rel_path = str(tobj.get("path") or f"Sources/{target_name}")
+    t_dir = (pkg_dir / rel_path).resolve()
+    if not t_dir.is_dir():
+        return None
+    srcs = sorted(str(p) for p in t_dir.rglob("*.swift") if p.is_file())
+    if not srcs:
+        return None
+
+    host_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in (
+            "SDKROOT",
+            "CPATH",
+            "C_INCLUDE_PATH",
+            "CPLUS_INCLUDE_PATH",
+            "OBJC_INCLUDE_PATH",
+            "CC",
+            "CXX",
+            "LD",
+            "AR",
+            "RANLIB",
+            "CFLAGS",
+            "CXXFLAGS",
+            "LDFLAGS",
+        )
+        and not k.endswith("_DEPLOYMENT_TARGET")
+        and not k.endswith("_SDKROOT")
+    }
+    macro_stage = work_dir / "spm-host-macros"
+    macro_stage.mkdir(parents=True, exist_ok=True)
+    host_mod_cache = macro_stage / "host-module-cache"
+    host_mod_cache.mkdir(parents=True, exist_ok=True)
+    cp_mod = macro_stage / "SwiftCompilerPlugin.swiftmodule"
+    cp_lib = macro_stage / "libSwiftCompilerPlugin.a"
+    if not (cp_mod.is_file() and cp_lib.is_file()):
+        cp_src = macro_stage / "CompilerPlugin.swift"
+        cp_src.write_text(_CLEAN_COMPILER_PLUGIN_SWIFT, encoding="utf-8", newline="\n")
+        run_cmd(
+            [
+                str(host_swiftc),
+                "-module-cache-path", str(host_mod_cache),
+                "-I", str(host_lib),
+                "-L", str(host_lib),
+                "-module-name", "SwiftCompilerPlugin",
+                "-parse-as-library",
+                "-emit-module", "-emit-module-path", str(cp_mod),
+                "-emit-library", "-static", "-o", str(cp_lib),
+                str(cp_src),
+            ],
+            env=host_env,
+        )
+
+    safe_mod = re.sub(r"[^A-Za-z0-9_]", "_", target_name)
+    exe_suffix = ".exe" if os.name == "nt" else ""
+    exe_out = macro_stage / f"{safe_mod}-macro-plugin{exe_suffix}"
+    if exe_out.is_file():
+        return exe_out
+
+    link_flags: list[str] = []
+    if os.name != "nt":
+        link_flags.extend(["-Xlinker", "-rpath", "-Xlinker", str(host_lib)])
+
+    host_libs = [
+        "SwiftCompilerPlugin",
+        "SwiftCompilerPluginMessageHandling",
+        "SwiftSyntaxMacroExpansion",
+        "SwiftSyntaxMacros",
+        "SwiftSyntaxBuilder",
+        "SwiftParserDiagnostics",
+        "SwiftParser",
+        "SwiftOperators",
+        "SwiftDiagnostics",
+        "SwiftBasicFormat",
+        "SwiftSyntax",
+    ]
+    cmd = [
+        str(host_swiftc),
+        "-module-cache-path", str(host_mod_cache),
+        "-I", str(host_lib),
+        "-I", str(macro_stage),
+        "-L", str(host_lib),
+        "-L", str(macro_stage),
+        *[f"-l{lb}" for lb in host_libs],
+        *link_flags,
+        "-module-name", safe_mod,
+        "-parse-as-library",
+        *srcs,
+        "-o", str(exe_out),
+    ]
+    run_cmd(cmd, env=host_env)
+    return exe_out
 
 
 class _SpmWorkspaceBuilder:
@@ -339,20 +580,26 @@ class _SpmWorkspaceBuilder:
             if isinstance(sc_list, list) and sc_list:
                 sc = sc_list[0]
                 sc_id = str(sc.get("identity") or "").lower()
+                sc_legacy_name = str(
+                    sc.get("nameForTargetDependencyResolutionOnly") or sc.get("name") or ""
+                ).lower()
                 loc = sc.get("location") or {}
                 remote_list = loc.get("remote") if isinstance(loc, dict) else None
                 remote_url = ""
                 if isinstance(remote_list, list) and remote_list:
                     r0 = remote_list[0]
                     remote_url = str(r0.get("urlString") if isinstance(r0, dict) else r0)
-                if sc_id == want or _repo_identity(remote_url) == want:
+                if want in (sc_id, sc_legacy_name, _repo_identity(remote_url)):
                     return self.resolve_package_dir(remote_url or want)
             fs_list = dep_entry.get("fileSystem")
             if isinstance(fs_list, list) and fs_list:
                 fs = fs_list[0]
                 fs_id = str(fs.get("identity") or "").lower()
+                fs_legacy_name = str(
+                    fs.get("nameForTargetDependencyResolutionOnly") or fs.get("name") or ""
+                ).lower()
                 fs_path = str(fs.get("path") or "")
-                if fs_id == want and fs_path:
+                if want in (fs_id, fs_legacy_name) and fs_path:
                     return Path(fs_path).resolve()
         return self.resolve_package_dir(want)
 
@@ -420,6 +667,19 @@ class _SpmWorkspaceBuilder:
 
         ttype = str(tobj.get("type") or "regular")
         out = SpmBuildArtifacts()
+
+        if ttype == "macro":
+            exe_p = _build_host_macro_executable(
+                pkg_dir=pkg_dir,
+                target_name=target_name,
+                tobj=tobj,
+                work_dir=self.work_dir,
+            )
+            if exe_p is not None and exe_p.is_file():
+                safe_mod = re.sub(r"[^A-Za-z0-9_]", "_", target_name)
+                _add_unique(out.macro_plugin_executables, f"{exe_p}#{safe_mod}")
+            self._built_targets[cache_key] = out
+            return out
 
         # 1. Build direct dependencies first (topological bottom-up)
         for dep in tobj.get("dependencies") or []:
@@ -510,7 +770,7 @@ class _SpmWorkspaceBuilder:
             elif sl.library_path.suffix.lower() == ".framework":
                 _add_unique(out.framework_search_dirs, sl.slice_dir)
                 _add_unique(out.linked_frameworks, sl.library_path.stem)
-                _add_unique(out.dynamic_frameworks, xcf_dir)
+                _add_unique(out.dynamic_frameworks, sl.library_path)
             else:
                 _add_unique(out.static_archives, sl.library_path)
             self._built_targets[cache_key] = out
@@ -658,32 +918,28 @@ class _SpmWorkspaceBuilder:
         if c_files or cxx_files or has_clang_headers:
             inc_stage_root = self.work_dir / "spm-include-stage" / f"{pkg_dir.name}_{target_name}"
             mod_inc_dir = inc_stage_root / target_name
-            mod_inc_dir.mkdir(parents=True, exist_ok=True)
-            hdr_sources = [pub_hdr_dir, *c_inc_dirs] if pub_hdr_dir.is_dir() else list(c_inc_dirs)
-            for hdir in hdr_sources:
-                for hfile in sorted(hdir.rglob("*.h")):
+            has_nested_mod_dir = pub_hdr_dir.is_dir() and (pub_hdr_dir / target_name).is_dir()
+            if has_nested_mod_dir and inc_stage_root.exists():
+                shutil.rmtree(inc_stage_root)
+            if pub_hdr_dir.is_dir() and not has_nested_mod_dir:
+                mod_inc_dir.mkdir(parents=True, exist_ok=True)
+                for hfile in sorted(pub_hdr_dir.rglob("*.h")):
                     if _is_excluded(hfile):
                         continue
                     dst_h = mod_inc_dir / hfile.name
-                    if not dst_h.exists():
-                        shutil.copy2(hfile, dst_h)
-                if hdir == pub_hdr_dir:
-                    for hfile in sorted(hdir.rglob("*.h")):
-                        if _is_excluded(hfile):
-                            continue
-                        rel_h = hfile.relative_to(hdir)
-                        if len(rel_h.parts) > 1:
-                            sub_dst = mod_inc_dir / rel_h
-                            sub_dst.parent.mkdir(parents=True, exist_ok=True)
-                            if not sub_dst.exists():
-                                shutil.copy2(hfile, sub_dst)
+                    if not os.path.lexists(dst_h):
+                        try:
+                            if os.name != "nt" and not is_flat_sdk_requested():
+                                os.symlink(hfile.resolve(), dst_h)
+                            else:
+                                shutil.copy2(hfile, dst_h)
+                        except OSError:
+                            shutil.copy2(hfile, dst_h)
+                sibling_umbrella = pub_hdr_dir.parent / f"{target_name}.h"
+                if sibling_umbrella.is_file() and not os.path.lexists(mod_inc_dir / f"{target_name}.h"):
+                    shutil.copy2(sibling_umbrella, mod_inc_dir / f"{target_name}.h")
+                _add_unique(out.include_dirs, inc_stage_root)
 
-            # Top-level umbrella header sibling (e.g., Sources/AppAuthCore.h in AppAuth-iOS)
-            sibling_umbrella = pub_hdr_dir.parent / f"{target_name}.h"
-            if sibling_umbrella.is_file() and not (mod_inc_dir / f"{target_name}.h").exists():
-                shutil.copy2(sibling_umbrella, mod_inc_dir / f"{target_name}.h")
-
-            _add_unique(out.include_dirs, inc_stage_root)
             if pub_hdr_dir.is_dir():
                 _add_unique(out.include_dirs, pub_hdr_dir)
             for cid in c_inc_dirs:
@@ -692,13 +948,20 @@ class _SpmWorkspaceBuilder:
             existing_mm = pub_hdr_dir / "module.modulemap"
             if existing_mm.is_file():
                 _add_unique(out.modulemap_files, existing_mm)
-            elif any(mod_inc_dir.rglob("*.h")):
+            elif (pub_hdr_dir.is_dir() and any(pub_hdr_dir.rglob("*.h"))) or any(mod_inc_dir.rglob("*.h")):
                 mm_dir = self.work_dir / "spm-modulemaps" / f"{pkg_dir.name}_{target_name}"
                 mm_dir.mkdir(parents=True, exist_ok=True)
                 mm_file = mm_dir / "module.modulemap"
                 safe_c_mod = re.sub(r"[^A-Za-z0-9_]", "_", target_name)
-                umbrella_hdr = mod_inc_dir / f"{target_name}.h"
-                if umbrella_hdr.is_file():
+                if has_nested_mod_dir and any((pub_hdr_dir / target_name).rglob("*.h")):
+                    canon_hdr_root = pub_hdr_dir / target_name
+                elif pub_hdr_dir.is_dir() and any(pub_hdr_dir.rglob("*.h")):
+                    canon_hdr_root = pub_hdr_dir
+                else:
+                    canon_hdr_root = mod_inc_dir
+                canon_hdrs = [h for h in sorted(canon_hdr_root.rglob("*.h")) if not _is_excluded(h)]
+                umbrella_hdr = canon_hdr_root / f"{target_name}.h"
+                if umbrella_hdr.is_file() and len(canon_hdrs) == 1:
                     mm_body = (
                         f"module {safe_c_mod} {{\n"
                         f'    umbrella header "{umbrella_hdr.as_posix()}"\n'
@@ -708,7 +971,7 @@ class _SpmWorkspaceBuilder:
                 else:
                     mm_body = (
                         f"module {safe_c_mod} {{\n"
-                        f'    umbrella "{mod_inc_dir.as_posix()}"\n'
+                        f'    umbrella "{canon_hdr_root.as_posix()}"\n'
                         f"    export *\n"
                         f"}}\n"
                     )
@@ -789,20 +1052,54 @@ class _SpmWorkspaceBuilder:
                         if (fw_dir / f"{cand_fw}.framework").is_dir():
                             _add_unique(out.linked_frameworks, cand_fw)
 
+        swift_objc_root = self.work_dir / "spm-swift-objc" / f"{platform}-{eff_arch}"
+        swift_objc_dir = swift_objc_root / safe_tgt
+        swift_objc_hdr = swift_objc_dir / f"{safe_tgt}-Swift.h"
+        swift_objc_mm = swift_objc_dir / "module.modulemap"
+
         done_marker = lib_out.with_suffix(".done")
-        swift_mod_ok = (not swift_files) or (module_dir / f"{safe_tgt}.swiftmodule").is_file()
+        swift_mod_ok = (not swift_files) or (
+            (module_dir / f"{safe_tgt}.swiftmodule").is_file() and swift_objc_mm.is_file()
+        )
         if done_marker.is_file() and lib_out.is_file() and swift_mod_ok:
+            if swift_files and swift_objc_mm.is_file():
+                _add_unique(out.swift_objc_include_dirs, swift_objc_root)
+                _add_unique(out.swift_objc_include_dirs, swift_objc_dir)
+                _add_unique(out.swift_objc_modulemaps, swift_objc_mm)
             _add_unique(out.static_archives, lib_out)
             self._built_targets[cache_key] = out
             return out
 
         obj_files: list[Path] = []
         if c_files or cxx_files:
-            all_inc = [t_dir, *c_inc_dirs, *out.include_dirs]
+            all_inc = [t_dir, *c_inc_dirs, *out.include_dirs, *out.swift_objc_include_dirs]
             if pub_hdr_dir.is_dir() and pub_hdr_dir not in all_inc:
                 all_inc.insert(0, pub_hdr_dir)
+            # Make sibling binaryTarget & upstream Swift-ObjC headers/modulemaps visible (e.g. GoogleMaps GMSEmpty.m, FirebaseCore FIRHeartbeatLogger.m)
+            sibling_mms = [*out.modulemap_files, *out.swift_objc_modulemaps]
+            for sib_t in manifest.get("targets") or []:
+                if str(sib_t.get("type") or "") == "binary" and str(sib_t.get("name") or "") != target_name:
+                    try:
+                        sib_art = self.build_target(
+                            pkg_dir,
+                            str(sib_t["name"]),
+                            platform=platform,
+                            deployment_target=deployment_target,
+                            arch=arch,
+                            module_dir=module_dir,
+                        )
+                        for sid in sib_art.include_dirs:
+                            if sid not in all_inc:
+                                all_inc.append(sid)
+                        for smm in sib_art.modulemap_files:
+                            if smm not in sibling_mms:
+                                sibling_mms.append(smm)
+                    except Exception:
+                        pass
+
             inc_args = [f"-I{d}" for d in all_inc if d.is_dir()]
             fw_args = [f"-F{fd}" for fd in out.framework_search_dirs if fd.is_dir()]
+            mm_args = [f"-fmodule-map-file={mm}" for mm in sibling_mms if mm.is_file()]
 
             def _compile_one_c(idx_src: tuple[int, Path]) -> Path:
                 idx, src = idx_src
@@ -811,9 +1108,9 @@ class _SpmWorkspaceBuilder:
                 if not comp:
                     raise RuntimeError(f"Missing {w_prefix}-clang cross-compiler for {src}")
                 obj_p = obj_dir / f"c_{idx}_{src.stem}.o"
-                cc_cmd = [comp, "-O2", *inc_args, *fw_args, f"-I{src.parent}", *c_flags]
+                cc_cmd = [comp, "-O2", "-DSWIFT_PACKAGE=1", *inc_args, *fw_args, f"-I{src.parent}", *c_flags]
                 if src.suffix.lower() in (".m", ".mm"):
-                    cc_cmd.append("-fobjc-arc")
+                    cc_cmd.extend(["-fobjc-arc", "-fmodules", *mm_args])
                 if is_cxx:
                     cc_cmd.append("-std=c++20")
                 cc_cmd.extend(["-c", str(src), "-o", str(obj_p)])
@@ -833,6 +1130,7 @@ class _SpmWorkspaceBuilder:
             llvm_sys = "xros" if platform == "visionos" else platform
             triple = f"{eff_arch}-apple-{llvm_sys}{deployment_target}"
             module_dir.mkdir(parents=True, exist_ok=True)
+            swift_objc_dir.mkdir(parents=True, exist_ok=True)
             swift_obj = obj_dir / f"{safe_tgt}_swift.o"
 
             scmd: list[str] = [
@@ -849,10 +1147,16 @@ class _SpmWorkspaceBuilder:
                 "-j",
                 str(min(os.cpu_count() or 4, 4)),
                 "-O",
+                "-DSWIFT_PACKAGE",
                 "-parse-as-library",
+                *setup_tools.ensure_builtin_macro_plugin_flags(work_dir, swiftc_bin),
+                *([arg for mp in out.macro_plugin_executables for arg in ("-Xfrontend", "-load-plugin-executable", "-Xfrontend", mp)]),
                 "-emit-module",
                 "-emit-module-path",
                 str(module_dir / f"{safe_tgt}.swiftmodule"),
+                "-emit-objc-header",
+                "-emit-objc-header-path",
+                str(swift_objc_hdr),
                 "-I",
                 str(module_dir),
             ]
@@ -889,6 +1193,18 @@ class _SpmWorkspaceBuilder:
             finally:
                 if rsp is not None:
                     rsp.unlink(missing_ok=True)
+            if not swift_objc_hdr.is_file():
+                swift_objc_hdr.write_text(f"// Empty generated ObjC header for {safe_tgt}\n", encoding="utf-8")
+            swift_objc_mm.write_text(
+                f"module {safe_tgt} {{\n"
+                f'    header "{swift_objc_hdr.as_posix()}"\n'
+                f"    export *\n"
+                f"}}\n",
+                encoding="utf-8",
+            )
+            _add_unique(out.swift_objc_include_dirs, swift_objc_root)
+            _add_unique(out.swift_objc_include_dirs, swift_objc_dir)
+            _add_unique(out.swift_objc_modulemaps, swift_objc_mm)
             obj_files.append(swift_obj)
 
         if obj_files:
@@ -924,6 +1240,12 @@ def _merge_artifacts(dst: SpmBuildArtifacts, src: SpmBuildArtifacts) -> None:
         _add_unique(dst.linked_libraries, s)
     for p in src.resource_bundles:
         _add_unique(dst.resource_bundles, p)
+    for p in src.swift_objc_include_dirs:
+        _add_unique(dst.swift_objc_include_dirs, p)
+    for p in src.swift_objc_modulemaps:
+        _add_unique(dst.swift_objc_modulemaps, p)
+    for s in src.macro_plugin_executables:
+        _add_unique(dst.macro_plugin_executables, s)
 
 
 def build_xcodeproj_swiftpm_dependencies(
@@ -951,14 +1273,35 @@ def build_xcodeproj_swiftpm_dependencies(
         configuration=configuration,
     )
 
-    # Pre-register any local packages declared on PBXProject
+    # Pre-register any local packages declared on PBXProject or conventional Packages/ directories
+    local_pkg_dirs: list[Path] = []
+    for base_d in (project_root, xproj.parent):
+        for conv_sub in ("Packages", "LocalPackages", "Macros"):
+            conv_dir = base_d / conv_sub
+            if conv_dir.is_dir():
+                for sub_pkg in sorted(conv_dir.glob("*/Package.swift")):
+                    cand_d = sub_pkg.parent.resolve()
+                    if cand_d not in local_pkg_dirs:
+                        local_pkg_dirs.append(cand_d)
+                        builder.register_local_package(cand_d.name.lower(), cand_d)
     for obj in objects.values():
         if isinstance(obj, dict) and obj.get("isa") == "XCLocalSwiftPackageReference":
             rel = str(obj.get("relativePath") or obj.get("path") or "").strip()
             if rel:
-                cand = (project_root / rel).resolve()
-                if cand.is_dir():
-                    builder.register_local_package(cand.name.lower(), cand)
+                for base_d in (project_root, xproj.parent):
+                    cand = (base_d / rel).resolve()
+                    if cand.is_dir() and (cand / "Package.swift").is_file():
+                        builder.register_local_package(cand.name.lower(), cand)
+                        if cand not in local_pkg_dirs:
+                            local_pkg_dirs.append(cand)
+                        try:
+                            m_loc = builder.get_manifest(cand)
+                            m_name = str(m_loc.get("name") or "").strip().lower()
+                            if m_name:
+                                builder.register_local_package(m_name, cand)
+                        except Exception:
+                            pass
+                        break
 
     total = SpmBuildArtifacts()
     seen: set[tuple[str, str]] = set()
@@ -977,8 +1320,12 @@ def build_xcodeproj_swiftpm_dependencies(
             isa = str(pkg_ref.get("isa") or "")
             if isa == "XCLocalSwiftPackageReference":
                 rel = str(pkg_ref.get("relativePath") or pkg_ref.get("path") or "").strip()
-                if rel and (project_root / rel).is_dir():
-                    pkg_dir = (project_root / rel).resolve()
+                if rel:
+                    for base_d in (project_root, xproj.parent):
+                        cand = (base_d / rel).resolve()
+                        if cand.is_dir():
+                            pkg_dir = cand
+                            break
             elif isa == "XCRemoteSwiftPackageReference":
                 repo_url = str(pkg_ref.get("repositoryURL") or "").strip()
                 if repo_url:
@@ -999,6 +1346,15 @@ def build_xcodeproj_swiftpm_dependencies(
                         break
             if pkg_dir is None and product_name.lower() in builder.pins:
                 pkg_dir = builder.resolve_package_dir(product_name.lower())
+            if pkg_dir is None:
+                for lcand in local_pkg_dirs:
+                    try:
+                        lm = builder.get_manifest(lcand)
+                        if any(str(p.get("name") or "") == product_name for p in (lm.get("products") or [])):
+                            pkg_dir = lcand
+                            break
+                    except Exception:
+                        pass
 
         if pkg_dir is None or not pkg_dir.is_dir():
             log_warn(f"Skipping unresolved SwiftPM product dependency {product_name!r}")

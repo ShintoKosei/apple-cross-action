@@ -1790,6 +1790,89 @@ def write_windows_native_wrapper_bundle(
 # ---------------------------------------------------------------------------
 
 
+def is_elf_static_et_exec(path: str | Path) -> bool:
+    """Return True for non-PIE static ELF binaries (`e_type == 2`, no `PT_INTERP`)."""
+    p = Path(path)
+    try:
+        with p.open("rb") as fh:
+            hdr = fh.read(64)
+            if len(hdr) < 52 or hdr[:4] != b"\x7fELF":
+                return False
+            ei_class = hdr[4]
+            endian = "<" if hdr[5] == 1 else (">" if hdr[5] == 2 else "")
+            if not endian:
+                return False
+            e_type = struct.unpack_from(f"{endian}H", hdr, 16)[0]
+            if e_type != 2:  # ET_EXEC
+                return False
+            if ei_class == 2:  # ELF64
+                if len(hdr) < 64:
+                    return False
+                e_phoff = struct.unpack_from(f"{endian}Q", hdr, 32)[0]
+                e_phentsize, e_phnum = struct.unpack_from(f"{endian}HH", hdr, 54)
+            elif ei_class == 1:  # ELF32
+                e_phoff = struct.unpack_from(f"{endian}I", hdr, 28)[0]
+                e_phentsize, e_phnum = struct.unpack_from(f"{endian}HH", hdr, 42)
+            else:
+                return False
+            if e_phoff == 0 or e_phentsize < 4 or e_phnum == 0 or e_phnum > 128:
+                return True
+            fh.seek(e_phoff)
+            for _ in range(e_phnum):
+                ph = fh.read(e_phentsize)
+                if len(ph) < 4:
+                    break
+                p_type = struct.unpack_from(f"{endian}I", ph, 0)[0]
+                if p_type == 3:  # PT_INTERP (dynamically linked)
+                    return False
+            return True
+    except OSError:
+        return False
+
+
+def wrap_termux_static_et_exec(
+    binary_path: str | Path,
+    *,
+    force_termux: bool | None = None,
+) -> bool:
+    """Wrap a static `ET_EXEC` ELF with a clean-env `/system/bin/sh` trampoline on Android Termux.
+
+    On Android 16 Termux, `LD_PRELOAD=libtermux-exec.so` intercepts `execve()` in-process and routes
+    static non-PIE `ET_EXEC` (`e_type=2`, no `PT_INTERP`) binaries such as `rcodesign` through
+    `/system/bin/linker64`, which rejects them with `unexpected e_type: 2`.
+    """
+    is_t = is_termux_environment() if force_termux is None else force_termux
+    if not is_t:
+        return False
+    bin_path = Path(binary_path)
+    real_path = bin_path.with_name(f"{bin_path.name}.real")
+    if real_path.is_file() or not bin_path.is_file():
+        return False
+    if not is_elf_static_et_exec(bin_path):
+        return False
+    bin_path.rename(real_path)
+    py_shebang = f"#!{Path(DEFAULT_TERMUX_PREFIX) / 'bin' / 'python3'}"
+    if sys.executable and "com.termux" in sys.executable.replace("\\", "/"):
+        py_shebang = f"#!{sys.executable}"
+    wrapper_src = (
+        f"{py_shebang}\n"
+        "import os, shlex, subprocess, sys\n"
+        f"REAL = {str(real_path)!r}\n"
+        "clean_env = {k: v for k, v in os.environ.items() "
+        "if k != 'LD_PRELOAD' and not k.startswith('TERMUX_EXEC__')}\n"
+        f"clean_env.setdefault('PATH', '/system/bin:{DEFAULT_TERMUX_PREFIX}/bin')\n"
+        "cmd = 'exec ' + ' '.join(shlex.quote(a) for a in [REAL, *sys.argv[1:]])\n"
+        "raise SystemExit(subprocess.call(['/system/bin/sh', '-c', cmd], env=clean_env))\n"
+    )
+    bin_path.write_text(wrapper_src, encoding="utf-8", newline="\n")
+    try:
+        os.chmod(real_path, 0o755)
+        os.chmod(bin_path, 0o755)
+    except OSError:
+        pass
+    return True
+
+
 def stage_ipa_for_local_idroid(
     ipa_path: str | Path,
     *,
@@ -1801,10 +1884,8 @@ def stage_ipa_for_local_idroid(
 ) -> dict[str, str]:
     """Unpack an `.ipa`/`.tipa` and stage `<App>.app` into an Android `iDroid` container layout.
 
-    Mirrors the `MCMAppContainer` + `IDROIDAPPS.<bundle_id>` convention from
-    `ShintoKosei/xcode-linux-arm-action` so developers building on Android Termux
-    (e.g., rooted Android 16 / ColorOS 16 `aarch64` devices) can deploy directly
-    into a local iDroid rootfs without uploading artifacts to cloud CI.
+    Auto-detects both `dev.idroid.panel` (`private/var/containers/Bundle/Application/<UUID>`) and
+    legacy (`data/Containers/Bundle/Application/<UUID>`) container layouts.
     """
     import plistlib
 
@@ -1814,9 +1895,14 @@ def stage_ipa_for_local_idroid(
 
     container_uuid = (app_uuid.strip() or str(uuid.uuid4())).upper()
     root_path = Path(idroid_root)
-    bundle_container = (
-        root_path / "data" / "Containers" / "Bundle" / "Application" / container_uuid
-    )
+    if (root_path / "private" / "var" / "containers").is_dir():
+        bundle_container = (
+            root_path / "private" / "var" / "containers" / "Bundle" / "Application" / container_uuid
+        )
+    else:
+        bundle_container = (
+            root_path / "data" / "Containers" / "Bundle" / "Application" / container_uuid
+        )
 
     with tempfile.TemporaryDirectory(prefix="apple-cross-idroid-") as tmp_str:
         tmp_dir = Path(tmp_str)

@@ -1764,6 +1764,31 @@ def _heal_cached_ios_runtime(
         shutil.rmtree(pkg_dir, ignore_errors=True)
 
 
+def _run_synth_pair_worker(
+    args: tuple[str, str, str, str, str | None],
+) -> tuple[str, str, str]:
+    family, macos_sdk_str, synth_root_str, deploy, rt_swift_str = args
+    from src.synthesize_ios_sdk import synthesize_apple_platform_sdks, synthesize_ios_sdks
+
+    rt_path = Path(rt_swift_str) if rt_swift_str else None
+    if family == "ios":
+        dev_sdk, sim_sdk = synthesize_ios_sdks(
+            Path(macos_sdk_str),
+            Path(synth_root_str),
+            ios_deployment_target=deploy,
+            runtime_swift_root=rt_path,
+        )
+    else:
+        dev_sdk, sim_sdk = synthesize_apple_platform_sdks(
+            Path(macos_sdk_str),
+            Path(synth_root_str),
+            platform_family=family,
+            deployment_target=deploy,
+            runtime_swift_root=rt_path,
+        )
+    return family, str(dev_sdk), str(sim_sdk)
+
+
 def _maybe_synthesize_ios(
     result: SDKStageResult,
     synth_root: Path,
@@ -1780,62 +1805,69 @@ def _maybe_synthesize_ios(
 ) -> SDKStageResult:
     if not (enable_ios or enable_watchos or enable_tvos or enable_visionos):
         return result
-    from src.synthesize_ios_sdk import synthesize_apple_platform_sdks, synthesize_ios_sdks
 
     if should_scrub:
         register_scrub_path(synth_root)
     updated = result
+    rt_str = str(updated.runtime_swift_root) if updated.runtime_swift_root else None
+    jobs: list[tuple[str, str, str, str, str | None]] = []
     if enable_ios and not (updated.iphoneos_sdk_path and updated.iphonesimulator_sdk_path):
-        ios_sdk, sim_sdk = synthesize_ios_sdks(
-            updated.sdk_path,
-            synth_root,
-            ios_deployment_target=ios_deployment_target,
-            runtime_swift_root=updated.runtime_swift_root,
-        )
-        updated = dataclasses.replace(
-            updated,
-            iphoneos_sdk_path=updated.iphoneos_sdk_path or ios_sdk,
-            iphonesimulator_sdk_path=updated.iphonesimulator_sdk_path or sim_sdk,
-        )
+        jobs.append(("ios", str(updated.sdk_path), str(synth_root), ios_deployment_target, rt_str))
     if enable_watchos and not (updated.watchos_sdk_path and updated.watchsimulator_sdk_path):
-        w_sdk, w_sim = synthesize_apple_platform_sdks(
-            updated.sdk_path,
-            synth_root,
-            platform_family="watchos",
-            deployment_target=watchos_deployment_target,
-            runtime_swift_root=updated.runtime_swift_root,
-        )
-        updated = dataclasses.replace(
-            updated,
-            watchos_sdk_path=updated.watchos_sdk_path or w_sdk,
-            watchsimulator_sdk_path=updated.watchsimulator_sdk_path or w_sim,
-        )
+        jobs.append(("watchos", str(updated.sdk_path), str(synth_root), watchos_deployment_target, rt_str))
     if enable_tvos and not (updated.appletvos_sdk_path and updated.appletvsimulator_sdk_path):
-        t_sdk, t_sim = synthesize_apple_platform_sdks(
-            updated.sdk_path,
-            synth_root,
-            platform_family="tvos",
-            deployment_target=tvos_deployment_target,
-            runtime_swift_root=updated.runtime_swift_root,
-        )
-        updated = dataclasses.replace(
-            updated,
-            appletvos_sdk_path=updated.appletvos_sdk_path or t_sdk,
-            appletvsimulator_sdk_path=updated.appletvsimulator_sdk_path or t_sim,
-        )
+        jobs.append(("tvos", str(updated.sdk_path), str(synth_root), tvos_deployment_target, rt_str))
     if enable_visionos and not (updated.xros_sdk_path and updated.xrsimulator_sdk_path):
-        x_sdk, x_sim = synthesize_apple_platform_sdks(
-            updated.sdk_path,
-            synth_root,
-            platform_family="visionos",
-            deployment_target=visionos_deployment_target,
-            runtime_swift_root=updated.runtime_swift_root,
-        )
-        updated = dataclasses.replace(
-            updated,
-            xros_sdk_path=updated.xros_sdk_path or x_sdk,
-            xrsimulator_sdk_path=updated.xrsimulator_sdk_path or x_sim,
-        )
+        jobs.append(("visionos", str(updated.sdk_path), str(synth_root), visionos_deployment_target, rt_str))
+    if not jobs:
+        return updated
+
+    worker_env = os.environ.get("APPLE_CROSS_SYNTH_WORKERS", "").strip()
+    max_workers = 1
+    if os.name != "nt" and len(jobs) > 1 and worker_env != "1":
+        if worker_env.isdigit() and int(worker_env) > 0:
+            max_workers = min(len(jobs), int(worker_env))
+        else:
+            max_workers = min(len(jobs), os.cpu_count() or 2)
+
+    completed: list[tuple[str, str, str]] = []
+    if max_workers > 1:
+        try:
+            from concurrent.futures import ProcessPoolExecutor
+
+            with ProcessPoolExecutor(max_workers=max_workers) as executor:
+                completed = list(executor.map(_run_synth_pair_worker, jobs))
+        except (PermissionError, OSError):
+            completed = [_run_synth_pair_worker(job) for job in jobs]
+    else:
+        completed = [_run_synth_pair_worker(job) for job in jobs]
+
+    for family, dev_str, sim_str in completed:
+        dev_sdk, sim_sdk = Path(dev_str), Path(sim_str)
+        if family == "ios":
+            updated = dataclasses.replace(
+                updated,
+                iphoneos_sdk_path=updated.iphoneos_sdk_path or dev_sdk,
+                iphonesimulator_sdk_path=updated.iphonesimulator_sdk_path or sim_sdk,
+            )
+        elif family == "watchos":
+            updated = dataclasses.replace(
+                updated,
+                watchos_sdk_path=updated.watchos_sdk_path or dev_sdk,
+                watchsimulator_sdk_path=updated.watchsimulator_sdk_path or sim_sdk,
+            )
+        elif family == "tvos":
+            updated = dataclasses.replace(
+                updated,
+                appletvos_sdk_path=updated.appletvos_sdk_path or dev_sdk,
+                appletvsimulator_sdk_path=updated.appletvsimulator_sdk_path or sim_sdk,
+            )
+        elif family == "visionos":
+            updated = dataclasses.replace(
+                updated,
+                xros_sdk_path=updated.xros_sdk_path or dev_sdk,
+                xrsimulator_sdk_path=updated.xrsimulator_sdk_path or sim_sdk,
+            )
     return updated
 
 

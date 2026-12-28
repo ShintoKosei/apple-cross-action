@@ -7,6 +7,8 @@ modules and official swift.org Linux toolchains — with zero Xcode.xip and zero
 
 from __future__ import annotations
 
+from src import setup_tools
+
 import os
 import plistlib
 import re
@@ -1163,6 +1165,7 @@ def _compile_mixed_and_swift(
     extra_system_frameworks: list[str] | None = None,
     extra_linked_libraries: list[str] | None = None,
     extra_link_inputs: list[Path] | None = None,
+    extra_macro_plugins: list[str] | None = None,
 ) -> Path:
     def _which_cross_wrapper(stem: str) -> str | None:
         hit = which_linux_tool(stem)
@@ -1275,6 +1278,8 @@ def _compile_mixed_and_swift(
         str(min(os.cpu_count() or 4, 4)),
         "-Xfrontend",
         "-Rmodule-interface-rebuild",
+        *setup_tools.ensure_builtin_macro_plugin_flags(work_dir, swiftc),
+        *([arg for mp in (extra_macro_plugins or []) for arg in ("-Xfrontend", "-load-plugin-executable", "-Xfrontend", mp)]),
         (expand_build_setting(settings.get("SWIFT_OPTIMIZATION_LEVEL", ""), settings).strip() or "-O"),
     ]
     if swift_ver_raw.startswith("6"):
@@ -1429,6 +1434,9 @@ def _compile_mixed_and_swift(
             proc.kill()
         reader.join(timeout=5)
         lock_files = sorted(p.name for p in mod_cache.glob("*.lock*")) if mod_cache.is_dir() else []
+        if mod_cache.is_dir():
+            for stale_lk in list(mod_cache.glob("*.lock*")):
+                stale_lk.unlink(missing_ok=True)
         built_mods = sorted(p.name for p in mod_cache.glob("*.swiftmodule")) if mod_cache.is_dir() else []
         tail = " | ".join(ln.strip() for ln in output_lines[-5:] if ln.strip())
         log_error(
@@ -1898,7 +1906,13 @@ def build_xcodeproj(
             or "1"
         )
         if not deployment_target.strip():
-            dep_key = "IPHONEOS_DEPLOYMENT_TARGET" if plat == "ios" else "MACOSX_DEPLOYMENT_TARGET"
+            dep_key = {
+                "ios": "IPHONEOS_DEPLOYMENT_TARGET",
+                "watchos": "WATCHOS_DEPLOYMENT_TARGET",
+                "tvos": "TVOS_DEPLOYMENT_TARGET",
+                "visionos": "XROS_DEPLOYMENT_TARGET",
+                "macos": "MACOSX_DEPLOYMENT_TARGET",
+            }.get(plat, "IPHONEOS_DEPLOYMENT_TARGET")
             raw_dep = expand_build_setting(t_settings.get(dep_key, ""), t_settings).strip()
             if raw_dep:
                 eff_deploy = raw_dep
@@ -2311,6 +2325,7 @@ def build_xcodeproj(
                 extra_system_frameworks=[*asset_out["extra_frameworks"], *m_spm.linked_frameworks],
                 extra_linked_libraries=m_spm.linked_libraries,
                 extra_link_inputs=[*m_spm.static_archives, *internal_static_libs_by_arch[sl_arch]],
+                extra_macro_plugins=m_spm.macro_plugin_executables,
             )
             built_slices.append(sl_bin)
 

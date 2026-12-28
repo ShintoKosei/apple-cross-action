@@ -207,7 +207,7 @@ def test_cryptex_symlinks_and_webkitlegacy_bridge(tmp_path: Path) -> None:
     assert "/System/Library/PrivateFrameworks/WebKitLegacy.framework/WebKitLegacy" in legacy_text
     assert "arm64-ios" in legacy_text
     marker_text = (out_sdk / synth._SYNTH_MARKER).read_text(encoding="utf-8")
-    assert "schema=36" in marker_text
+    assert "schema=37" in marker_text
 
 
 def test_prepare_clang_resource_dir_float_h_shim(tmp_path: Path, monkeypatch) -> None:
