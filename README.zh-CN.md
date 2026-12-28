@@ -6,7 +6,7 @@
 
 一套基于 `Apache-2.0` 开源、全程零密钥的 **Apple 工具链替代方案（Apple Toolchain Alternative）**——并非单一交叉编译脚本，而是覆盖 **SDK 免密获取与现场合成**、**SwiftUI / Kotlin Multiplatform / Rust / Go / C++ / Objective-C / 小程序多语言编译**、**Mach-O 自底向上代码签名与公证**、以及 **纯 Python 流式 `UDZO` `.dmg` / Flat `.pkg` / `.ipa` / `.tipa` / `.xcframework` 全格式封装与结构校验** 的完整 Apple 开发者基础设施。原生运行于 **四大宿主环境**（**Linux `x86_64`/`arm64`**、**Windows WSL2**、**纯原生 Windows `--native` 零 WSL2 / 免管理员模式**、**Android Termux `aarch64`**），**零苹果硬件**、**零苹果专有文件再分发**、**零 npm 依赖**（纯 `node24` 入口 + `post:` 无条件擦除临时 SDK 与签名密钥）。
 
-生产实证：[`ShintoKosei/Opuix`](https://github.com/ShintoKosei/Opuix) 迁移至本方案在免费 `ubuntu-24.04` Runner 构建后，已签名原生 macOS `.dmg` 体积从 **`67.41 MiB`** 降至 **`10.89 MiB`**，macOS CI 账单彻底归零。搭配姊妹仓 [`ShintoKosei/xcode-linux-arm-action`](https://github.com/ShintoKosei/xcode-linux-arm-action) 可实现**同样零密钥的无头真 iOS 27.2.1 / macOS 启动截屏验收**（`actions/boot-and-test@v1`、`actions/test-binary@v1`），以及 Storyboard/XIB 或 CocoaPods 工程的无头 `xcodebuild`。
+生产实证：[`ShintoKosei/Opuix`](https://github.com/ShintoKosei/Opuix) 迁移至本方案在免费 `ubuntu-24.04` Runner 构建后，已签名原生 macOS `.dmg` 体积从 **`67.41 MiB`** 降至 **`10.89 MiB`**，macOS CI 账单彻底归零。搭配姊妹仓 [`ShintoKosei/xcode-linux-arm-action`](https://github.com/ShintoKosei/xcode-linux-arm-action) 可实现**同样零密钥的无头真 iOS 27.2.1 / macOS 启动截屏验收**（`actions/boot-and-test@v1`、`actions/test-binary@v1`），以及 CocoaPods 工作区或依赖闭源构建插件工程的无头 `xcodebuild`。
 
 [![CI](https://img.shields.io/github/actions/workflow/status/ShintoKosei/apple-cross-action/ci.yml?branch=main&logo=githubactions&logoColor=white&label=CI)](https://github.com/ShintoKosei/apple-cross-action/actions/workflows/ci.yml)
 [![Marketplace](https://img.shields.io/badge/Marketplace-apple--cross--action-2563EB?logo=githubactions&logoColor=white)](https://github.com/marketplace/actions/macos-cross-compile-dmg-packager-linux)
@@ -25,10 +25,10 @@
 
 | 基础设施分层 | 净室核心引擎 | 零 Mac 关键技术突破 |
 | --- | --- | --- |
-| **1. 五大 Apple OS SDK 免密提取与合成** | `fetch_apple_clt.py` + `synthesize_ios_sdk.py`（`schema=19`）+ `dyld_tbd_extractor.py` | 流式解包 Apple 公开免密 CLT `MacOSX.sdk`，现场合成 **五大 Apple 系统 SDK**（`MacOSX`、`iPhoneOS`、`WatchOS`、`AppleTVOS`、`XROS`/`visionOS` 及模拟器），支持纯 Python 从 `dyld_shared_cache` / Mach-O 直提 `.tbd` v4 桩，并在免管理员 Windows 上自动扁平化展开符号链接 |
-| **2. Swift 100% 现代宏引擎与四端编译驱动** | `swift_macro_plugin_server.py` + `host_adapter.py` + `xcodeproj_builder.py` | 零 Xcode 原生展开 **Swift 100% 现代宏**（`@Observable`、`#Predicate`、`@Entry`、`@Animatable`、`#Preview`、`@Previewable`），支持 `.xcodeproj` 与 `build-swiftpm` 直编打包（`.xcassets`、`.xcstrings`、`.storyboard`/`.xib` LaunchScreen 自动桥接）、Windows 2 KB PE32+ `.exe` 垫片及 Android Termux Bionic 原地挂载 |
+| **1. 五大 Apple OS SDK 免密提取与合成** | `fetch_apple_clt.py` + `synthesize_ios_sdk.py`（`schema=20`）+ `dyld_tbd_extractor.py` | 流式解包 Apple 公开免密 CLT `MacOSX.sdk`，现场合成 **五大 Apple 系统 SDK**（`MacOSX`、`iPhoneOS`、`WatchOS`、`AppleTVOS`、`XROS`/`visionOS` 及模拟器），支持纯 Python 从 `dyld_shared_cache` / Mach-O 直提 `.tbd` v4 桩，并在免管理员 Windows 上自动扁平化展开符号链接 |
+| **2. Swift 100% 全栈宏、专属资产编译器与多 Target 引擎** | `swift_macro_plugin_server.py` + `apple_asset_compilers.py` + `bom_car_writer.py` + `xcodeproj_builder.py` | 零 Xcode 原生支持 **Swift 100% 官方宏与测试框架**（`@Observable`、`#Predicate`、**SwiftData `@Model`/`@ModelActor`/`@Query`**、`@Entry`、`@Animatable`、`#Preview`、Swift 6 **`import Testing`** `@Suite`/`@Test`/`#expect`、全 SDK `.swiftcrossimport` 自动覆盖层），纯 Python 原生编译 **Storyboard/XIB `NSKeyedArchiver` `.storyboardc`/`.nib`**、**CoreData `.mom`/`.momd` 与 `@NSManaged` 代码生成**、**Metal `#include` 展开与 `MTLDevice` 零改代码运行期桥接**、**CoreML `.mlmodel` Protobuf 强类型封装**、**Siri `.intentdefinition`**、**`Assets.car`（`BOMStore`）+ `GeneratedAssetSymbols.swift`**，并支持 **`.appex` 插件 / 动态框架 / SwiftPM `Package.resolved` / macOS Universal 双架构** |
 | **3. 纯 Python 流式 `UDZO` `.dmg` 与全格式封装** | `udif_dmg_writer.py` + `pkg_builder.py` + `package_ios.py` | 纯 Python 零外部工具流式生成 ISO9660 + Rock Ridge（虚拟注入 `SL` `/Applications` 软链、`PX` `0755` 权限与 `NM` 长文件名）+ zlib `mish`（`0x80000005`）+ `koly` v4 压缩 `.dmg`（彻底告别 `genisoimage` 与 CMake 编译 `libdmg-hfsplus`），同步支持 Flat `.pkg`、`.ipa`、`.tipa`、`.xcframework` 与 AltStore/SideStore 订阅源 |
-| **4. 代码签名、公证与免 SDK 深度审计** | `rcodesign 0.29.0` + `verify_artifacts.py` | 自底向上递归签名（Ad-hoc、`.p12`、Windows 证书存储 `--windows-cert-thumbprint`、App Store Connect 公证 API）+ 零 SDK 二进制深度校验（`__LINKEDIT`、`CS_SuperBlob`、`@rpath` 闭包、`0xFADE7171` Entitlements、`UDZO` zlib 块与 CRC-32 完整性） |
+| **4. 免钥匙串自动签发、侧载直推与免 SDK 深度审计** | `provision_and_sideload.py` + `rcodesign 0.29.0` + `verify_artifacts.py` | **`apple-cross provision`**（本地生成 RSA-2048 CSR + ES256 JWT 直连 App Store Connect API v1 签发 `.p12` 与 `.mobileprovision`）、**`apple-cross sideload`**（`LiveContainer` `MH_PIE` / `SideStore` `apps.json` 源生成与真机 USB/Wi-Fi 直推）、自底向上递归签名公证，以及嵌套 `.appex` `@executable_path` 深度校验 |
 
 | 原生运行宿主 | 工具链与缓存机制 | 权限要求 | 本地 CLI 入口 |
 | --- | --- | --- | --- |
@@ -50,9 +50,9 @@
 | 场景需求 | 推荐仓库 | 许可证 |
 | --- | --- | --- |
 | 零密钥 **macOS** 编译、签名、苹果公证与纯 Python `UDZO` `.dmg` / Flat `.pkg` / `.xcframework` / `.dSYM` / Homebrew Cask | [**`ShintoKosei/apple-cross-action`**](https://github.com/ShintoKosei/apple-cross-action)（本仓） | `Apache-2.0` |
-| 零 Xcode / 零密钥 **iOS** 编译与 `.ipa` / `.tipa` 签名直出（纯 SwiftUI `.xcodeproj`、KMP/Compose、Rust/`nsh`、Go CGO、C/C++/ObjC、Zig、小程序） | [**`ShintoKosei/apple-cross-action`**](https://github.com/ShintoKosei/apple-cross-action)（本仓） | `Apache-2.0` |
-| 零密钥无头真 **iOS 27.2.1 / macOS** 启动截屏/音频验收与多端 E2E（`actions/boot-and-test@v1`、`actions/test-binary@v1`） | [**`ShintoKosei/xcode-linux-arm-action`**](https://github.com/ShintoKosei/xcode-linux-arm-action) | `GPL-3.0-only` |
-| Storyboard/XIB / CoreData / Metal `.metallib` / CocoaPods `.xcodeproj` / Flutter / Unity / RN 的无头 `xcodebuild` | [**`ShintoKosei/xcode-linux-arm-action`**](https://github.com/ShintoKosei/xcode-linux-arm-action) | `GPL-3.0-only` |
+| 零 Xcode / 零密钥 **五端**编译与 `.ipa` / `.tipa` / `.dmg` 签名直出（SwiftUI + **SwiftData** + **UIKit Storyboard/XIB** + **CoreData** + **Metal** + **CoreML** + **Intents** + **`Assets.car`** + **`.appex` 小组件** + Swift 6 **`Testing`**、KMP/Compose、Rust/`nsh`、Go CGO、C/C++/ObjC、Zig、小程序） | [**`ShintoKosei/apple-cross-action`**](https://github.com/ShintoKosei/apple-cross-action)（本仓） | `Apache-2.0` |
+| 零密钥无头真 **iOS 27.2.1 / macOS** 启动、**成品 `.ipa`/`.tipa` 免改代码进程内 UI 树实时探测**（`wait-text`/`tap-text`）与视觉/音频 E2E（`actions/boot-and-test@v1`、`actions/test-binary@v1`） | [**`ShintoKosei/xcode-linux-arm-action`**](https://github.com/ShintoKosei/xcode-linux-arm-action) | `GPL-3.0-only` |
+| CocoaPods 工作区、Flutter/Unity/RN 原生构建脚本或离线二进制 `.metallib` 的无头 `xcodebuild` | [**`ShintoKosei/xcode-linux-arm-action`**](https://github.com/ShintoKosei/xcode-linux-arm-action) | `GPL-3.0-only` |
 
 ---
 

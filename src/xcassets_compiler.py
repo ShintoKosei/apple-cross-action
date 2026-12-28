@@ -211,8 +211,18 @@ def compile_xcassets(
     *,
     platform: str = "ios",
     icon_out_dir: str | Path | None = None,
+    codegen_dir: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Compile an Apple `.xcassets` catalog into a flat bundle resources directory."""
+    """Compile an Apple `.xcassets` catalog into `Assets.car` (`BOMStore`), fallback PNGs, and `GeneratedAssetSymbols.swift`."""
+    from src.bom_car_writer import (
+        ColorVariant,
+        DataVariant,
+        ImageVariant,
+        build_assets_car,
+        generate_asset_symbols_swift,
+        parse_colorset_dir,
+    )
+
     src_root = Path(xcassets_dir)
     out_root = Path(resources_out)
     icon_dir = Path(icon_out_dir) if icon_out_dir is not None else None
@@ -221,24 +231,132 @@ def compile_xcassets(
         "plist_keys": {},
         "images_copied": 0,
         "datasets_copied": 0,
+        "colors_compiled": 0,
+        "symbols_compiled": 0,
+        "assets_car_path": "",
+        "generated_swift_path": "",
     }
     if not src_root.is_dir():
         return result
 
-    out_root.mkdir(parents=True, exist_ok=True)
+    car_colors: dict[str, list[ColorVariant]] = {}
+    car_datasets: dict[str, list[DataVariant]] = {}
+    car_images: dict[str, list[ImageVariant]] = {}
+    car_symbols: dict[str, bytes] = {}
+    image_symbol_names: list[str] = []
+
     for entry in sorted(src_root.rglob("*")):
         if not entry.is_dir():
             continue
-        lower = entry.name.lower()
-        if lower.endswith(".appiconset") and not result["icon_path"]:
+        low = entry.name.lower()
+        if low.endswith(".appiconset") and not result["icon_path"]:
             icon_info = _compile_appiconset(entry, out_root, platform=platform, icon_out_dir=icon_dir)
             if icon_info:
                 result["icon_path"] = icon_info["icon_path"]
                 result["plist_keys"] = icon_info["plist_keys"]
-        elif lower.endswith(".imageset"):
+        elif low.endswith(".imageset"):
             result["images_copied"] += _compile_imageset(entry, out_root)
-        elif lower.endswith(".dataset"):
+            image_symbol_names.append(entry.stem)
+            cjson = entry / "Contents.json"
+            if cjson.is_file():
+                try:
+                    cdata = json.loads(cjson.read_text(encoding="utf-8"))
+                    ivariants: list[ImageVariant] = []
+                    for img_item in cdata.get("images") or []:
+                        if not isinstance(img_item, dict):
+                            continue
+                        fn = str(img_item.get("filename") or "").strip()
+                        if not fn or not (entry / fn).is_file():
+                            continue
+                        fbytes = (entry / fn).read_bytes()
+                        w, h = _png_dimensions(entry / fn)
+                        sc_str = str(img_item.get("scale") or "1x").lower().rstrip("x")
+                        sc = int(sc_str) if sc_str.isdigit() else 1
+                        app_mode = "any"
+                        for ap in img_item.get("appearances") or []:
+                            if isinstance(ap, dict) and str(ap.get("value") or "").lower() == "dark":
+                                app_mode = "dark"
+                        ivariants.append(
+                            ImageVariant(
+                                png_bytes=fbytes,
+                                width=w,
+                                height=h,
+                                scale=sc,
+                                idiom=str(img_item.get("idiom") or "universal").lower(),
+                                appearance=app_mode,
+                                is_vector_svg=fn.lower().endswith(".svg"),
+                            )
+                        )
+                    if ivariants:
+                        car_images[entry.stem] = ivariants
+                except Exception:
+                    pass
+        elif low.endswith(".colorset"):
+            cvariants = parse_colorset_dir(entry)
+            if cvariants:
+                car_colors[entry.stem] = cvariants
+                result["colors_compiled"] += len(cvariants)
+        elif low.endswith(".dataset"):
             result["datasets_copied"] += _compile_dataset(entry, out_root)
+            cjson = entry / "Contents.json"
+            if cjson.is_file():
+                try:
+                    cdata = json.loads(cjson.read_text(encoding="utf-8"))
+                    dvariants: list[DataVariant] = []
+                    for ditem in cdata.get("data") or []:
+                        if isinstance(ditem, dict):
+                            fn = str(ditem.get("filename") or "").strip()
+                            if fn and (entry / fn).is_file():
+                                dvariants.append(
+                                    DataVariant(
+                                        payload=(entry / fn).read_bytes(),
+                                        uti=str(ditem.get("universal-type-identifier") or "public.data"),
+                                        idiom=str(ditem.get("idiom") or "universal").lower(),
+                                    )
+                                )
+                    if dvariants:
+                        car_datasets[entry.stem] = dvariants
+                except Exception:
+                    pass
+        elif low.endswith(".symbolset"):
+            cjson = entry / "Contents.json"
+            if cjson.is_file():
+                try:
+                    cdata = json.loads(cjson.read_text(encoding="utf-8"))
+                    for sitem in cdata.get("symbols") or []:
+                        if isinstance(sitem, dict):
+                            fn = str(sitem.get("filename") or "").strip()
+                            if fn and (entry / fn).is_file():
+                                car_symbols[entry.stem] = (entry / fn).read_bytes()
+                                image_symbol_names.append(entry.stem)
+                                result["symbols_compiled"] += 1
+                                break
+                except Exception:
+                    pass
+
+    if car_colors or car_datasets or car_images or car_symbols:
+        out_root.mkdir(parents=True, exist_ok=True)
+        car_bytes, _rcount = build_assets_car(
+            colors=car_colors,
+            datasets=car_datasets,
+            images=car_images,
+            symbols=car_symbols,
+            platform=platform,
+        )
+        car_path = out_root / "Assets.car"
+        car_path.write_bytes(car_bytes)
+        result["assets_car_path"] = str(car_path)
+
+    if codegen_dir is not None and (car_colors or image_symbol_names):
+        cgen = Path(codegen_dir)
+        cgen.mkdir(parents=True, exist_ok=True)
+        swift_txt = generate_asset_symbols_swift(
+            color_variants=car_colors,
+            image_names=image_symbol_names,
+        )
+        gen_file = cgen / f"GeneratedAssetSymbols_{src_root.stem}.swift"
+        gen_file.write_text(swift_txt, encoding="utf-8")
+        result["generated_swift_path"] = str(gen_file)
 
     return result
 

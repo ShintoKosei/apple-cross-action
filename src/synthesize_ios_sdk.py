@@ -1237,13 +1237,16 @@ def rewrite_swiftinterface_for_ios(
             if nscontrol_brace_depth <= 0:
                 skip_nscontrol_ext = False
             continue
-        if re.match(r"^\s*extension\s+NSControl\.ControlSize\b", line):
+        if re.match(r"^\s*extension\s+(?:NSControl\.ControlSize|Foundation(?:::|\.)Process)\b", line):
             _pop_preceding_attrs(out_lines)
             nscontrol_brace_depth = line.count("{") - line.count("}")
             if nscontrol_brace_depth > 0:
                 skip_nscontrol_ext = True
             continue
         if "NSControl.ControlSize" in line and re.match(r"^\s*public\s+init\s*\(", line):
+            _pop_preceding_attrs(out_lines)
+            continue
+        if ("Security::SecTask" in line or "Security.SecTask" in line) and "{" not in line:
             _pop_preceding_attrs(out_lines)
             continue
         m = _SWIFT_FLAGS_LINE_RE.match(line)
@@ -1722,7 +1725,7 @@ def synthesize_ios_sdk(
     flat_suffix = "" if symlinks_ok else "flat=1\n"
     marker = sdk_dir / _SYNTH_MARKER
     expected_marker = (
-        f"schema=19\nplatform={plat}\nsource={macos_ver}\nos_ver={ios_ver}\ndeploy={ios_deployment_target}\n{flat_suffix}"
+        f"schema=20\nplatform={plat}\nsource={macos_ver}\nos_ver={ios_ver}\ndeploy={ios_deployment_target}\n{flat_suffix}"
     )
 
     if not force and marker.is_file() and (sdk_dir / "SDKSettings.json").is_file():

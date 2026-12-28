@@ -714,6 +714,47 @@ def _create_swift_darwin_tools_dir(work_dir: Path) -> Path:
                 stem=name,
                 driver_config={"mode": "ld64-wrapper"},
             )
+    if not host.is_windows:
+        libtool_shim = tools_dir / "libtool"
+        libtool_py = tools_dir / "_apple_cross_libtool.py"
+        libtool_py.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, shutil, subprocess, sys\n"
+            "for cand in ('llvm-libtool-darwin-20', 'llvm-libtool-darwin-19', 'llvm-libtool-darwin-18', 'llvm-libtool-darwin'):\n"
+            "    hit = shutil.which(cand)\n"
+            "    if hit:\n"
+            "        os.execv(hit, [hit, *sys.argv[1:]])\n"
+            "out = ''\n"
+            "objs = []\n"
+            "args = sys.argv[1:]\n"
+            "i = 0\n"
+            "while i < len(args):\n"
+            "    a = args[i]\n"
+            "    if a == '-o' and i + 1 < len(args):\n"
+            "        out = args[i + 1]; i += 2; continue\n"
+            "    if a == '-filelist' and i + 1 < len(args):\n"
+            "        with open(args[i + 1], 'r', encoding='utf-8') as fh:\n"
+            "            objs.extend(ln.strip() for ln in fh if ln.strip())\n"
+            "        i += 2; continue\n"
+            "    if a in ('-syslibroot', '-arch_only', '-L') and i + 1 < len(args):\n"
+            "        i += 2; continue\n"
+            "    if not a.startswith('-'):\n"
+            "        objs.append(a)\n"
+            "    i += 1\n"
+            "ar = shutil.which('llvm-ar-19') or shutil.which('llvm-ar') or shutil.which('ar')\n"
+            "if not ar or not out:\n"
+            "    sys.exit('apple-cross libtool shim: missing llvm-ar or -o output')\n"
+            "raise SystemExit(subprocess.call([ar, 'rcs', out, *objs]))\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        libtool_shim.write_text(
+            f"{posix_bash_shebang(host)}\nexec python3 \"{libtool_py}\" \"$@\"\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        ensure_executable([libtool_py, libtool_shim])
+
     return tools_dir
 
 
@@ -1064,6 +1105,8 @@ def _render_swiftc_wrapper(
         str(sdk_path / "System" / "Library" / "Frameworks"),
         "-L",
         str(sdk_path / "usr" / "lib"),
+        "-Xfrontend",
+        "-enable-cross-import-overlays",
         "-tools-directory",
         str(tools_dir),
         "-Xclang-linker",
@@ -1243,6 +1286,8 @@ def _create_swiftc_wrappers(
                 str(target_sdk / "System" / "Library" / "Frameworks"),
                 "-L",
                 str(target_sdk / "usr" / "lib"),
+                "-Xfrontend",
+                "-enable-cross-import-overlays",
                 "-tools-directory",
                 str(tools_dir),
                 "-Xclang-linker",
@@ -1328,6 +1373,8 @@ def generate_swift_sdk_bundle(
         if darwin_tools_dir is not None:
             swift_flags.extend(
                 [
+                    "-Xfrontend",
+                    "-enable-cross-import-overlays",
                     "-tools-directory",
                     str(darwin_tools_dir),
                     "-Xclang-linker",
@@ -1432,6 +1479,8 @@ def generate_swift_sdk_bundle(
             if darwin_tools_dir is not None:
                 swift_flags.extend(
                     [
+                        "-Xfrontend",
+                        "-enable-cross-import-overlays",
                         "-tools-directory",
                         str(darwin_tools_dir),
                         "-Xclang-linker",
@@ -1518,6 +1567,127 @@ def generate_swift_sdk_bundle(
         result["ios_sim_arm64"] = "arm64-apple-ios-simulator"
 
     return result
+
+
+def _extract_elf_exported_symbols(so_path: Path) -> list[str]:
+    """Pure-Python 64-bit little-endian ELF `.dynsym` defined global symbol reader for `libTesting.so`."""
+    raw = so_path.read_bytes()
+    if len(raw) < 64 or raw[:4] != b"\x7fELF" or raw[4] != 2 or raw[5] != 1:
+        return []
+    import struct as _st
+
+    e_shoff = _st.unpack_from("<Q", raw, 40)[0]
+    e_shentsize, e_shnum = _st.unpack_from("<HH", raw, 58)
+    if e_shoff == 0 or e_shnum == 0 or e_shoff + e_shentsize * e_shnum > len(raw):
+        return []
+
+    sections = []
+    for i in range(e_shnum):
+        off = e_shoff + i * e_shentsize
+        sh_name, sh_type, _fl, _addr, sh_offset, sh_size, sh_link, _info, _align, sh_entsize = _st.unpack_from(
+            "<IIQQQQIIQQ", raw, off
+        )
+        sections.append((sh_type, sh_offset, sh_size, sh_link, sh_entsize))
+
+    exports: set[str] = set()
+    for sh_type, sh_offset, sh_size, sh_link, sh_entsize in sections:
+        if sh_type != 11 or sh_entsize < 24 or sh_link >= len(sections):  # SHT_DYNSYM = 11
+            continue
+        _st_type, str_off, str_sz, _sl, _se = sections[sh_link]
+        if str_off + str_sz > len(raw):
+            continue
+        strtab = raw[str_off : str_off + str_sz]
+        count = sh_size // sh_entsize
+        for idx in range(count):
+            entry_off = sh_offset + idx * sh_entsize
+            if entry_off + 24 > len(raw):
+                break
+            st_name, st_info, _other, st_shndx, _val, _sz = _st.unpack_from("<IBBHQQ", raw, entry_off)
+            bind = st_info >> 4
+            if st_shndx != 0 and bind in (1, 2) and 0 < st_name < len(strtab):  # STB_GLOBAL=1, STB_WEAK=2, defined
+                end = strtab.find(b"\x00", st_name)
+                if end != -1:
+                    sym = strtab[st_name:end].decode("utf-8", errors="ignore")
+                    if sym.startswith(("$s", "swt_")):
+                        exports.add("_" + sym)
+    return sorted(exports)
+
+
+def _synthesize_darwin_testing_module(
+    *,
+    install_dir: Path,
+    sdks: list[Path | None],
+    deployment_target: str,
+    ios_deployment_target: str,
+    watchos_deployment_target: str = "10.0",
+    tvos_deployment_target: str = "17.0",
+    visionos_deployment_target: str = "2.0",
+) -> None:
+    """Synthesize Darwin `Testing.swiftmodule` + `libTesting.tbd` from host Swift 6.x `Testing.swiftinterface`."""
+    candidates = list((install_dir / "usr" / "lib" / "swift").glob("*/Testing.swiftmodule/*.swiftinterface"))
+    if not candidates:
+        return
+    raw_txt = candidates[0].read_text(encoding="utf-8", errors="replace")
+    import re as _re
+
+    target_triples = {
+        "arm64-apple-macos": f"arm64-apple-macos{deployment_target}",
+        "x86_64-apple-macos": f"x86_64-apple-macos{deployment_target}",
+        "arm64-apple-ios": f"arm64-apple-ios{ios_deployment_target}",
+        "arm64-apple-ios-simulator": f"arm64-apple-ios{ios_deployment_target}-simulator",
+        "arm64-apple-watchos": f"arm64-apple-watchos{watchos_deployment_target}",
+        "arm64-apple-watchos-simulator": f"arm64-apple-watchos{watchos_deployment_target}-simulator",
+        "arm64-apple-tvos": f"arm64-apple-tvos{tvos_deployment_target}",
+        "arm64-apple-tvos-simulator": f"arm64-apple-tvos{tvos_deployment_target}-simulator",
+        "arm64-apple-xros": f"arm64-apple-xros{visionos_deployment_target}",
+        "arm64-apple-xros-simulator": f"arm64-apple-xros{visionos_deployment_target}-simulator",
+    }
+
+    rendered_ifaces: dict[str, str] = {}
+    for stem, triple in target_triples.items():
+        patched_lines = []
+        for ln in raw_txt.splitlines():
+            if ln.startswith("// swift-module-flags:"):
+                ln = _re.sub(r"-target\s+\S+", f"-target {triple}", ln)
+                ln = ln.replace(" -disable-objc-interop", "")
+            patched_lines.append(ln)
+        rendered_ifaces[stem] = "\n".join(patched_lines) + "\n"
+
+    so_cands = list((install_dir / "usr" / "lib" / "swift").glob("*/libTesting.so"))
+    syms = _extract_elf_exported_symbols(so_cands[0]) if so_cands else ["_swt_abiv0_getEntryPoint"]
+    if "_swt_abiv0_getEntryPoint" not in syms:
+        syms.insert(0, "_swt_abiv0_getEntryPoint")
+
+    tbd_targets = [
+        "arm64-macos", "x86_64-macos",
+        "arm64-ios", "arm64-ios-simulator",
+        "arm64-watchos", "arm64-watchos-simulator",
+        "arm64-tvos", "arm64-tvos-simulator",
+        "arm64-xros", "arm64-xros-simulator",
+    ]
+    sym_csv = ", ".join(syms)
+    tbd_content = (
+        "--- !tapi-tbd\n"
+        "tbd-version:     4\n"
+        f"targets:         [ {', '.join(tbd_targets)} ]\n"
+        "install-name:    '@rpath/libTesting.dylib'\n"
+        "swift-abi-version: 7\n"
+        "exports:\n"
+        f"  - targets:         [ {', '.join(tbd_targets)} ]\n"
+        f"    symbols:         [ {sym_csv} ]\n"
+        "...\n"
+    )
+
+    for sdk in sdks:
+        if sdk is None or not sdk.is_dir():
+            continue
+        mod_dir = sdk / "usr" / "lib" / "swift" / "Testing.swiftmodule"
+        mod_dir.mkdir(parents=True, exist_ok=True)
+        for stem, body in rendered_ifaces.items():
+            (mod_dir / f"{stem}.swiftinterface").write_text(body, encoding="utf-8")
+        for lib_d in (sdk / "usr" / "lib", sdk / "usr" / "lib" / "swift"):
+            lib_d.mkdir(parents=True, exist_ok=True)
+            (lib_d / "libTesting.tbd").write_text(tbd_content, encoding="utf-8")
 
 
 def install_swift_toolchain(
@@ -1649,6 +1819,25 @@ def install_swift_toolchain(
         if (swift_resource_dir / "shims").is_dir()
         else shims_dir
     )
+    _synthesize_darwin_testing_module(
+        install_dir=install_dir,
+        sdks=[
+            sdk_path,
+            ios_sdk_path,
+            ios_sim_sdk_path,
+            watchos_sdk_path,
+            watchos_sim_sdk_path,
+            tvos_sdk_path,
+            tvos_sim_sdk_path,
+            visionos_sdk_path,
+            visionos_sim_sdk_path,
+        ],
+        deployment_target=deployment_target,
+        ios_deployment_target=ios_deployment_target,
+        watchos_deployment_target=watchos_deployment_target,
+        tvos_deployment_target=tvos_deployment_target,
+        visionos_deployment_target=visionos_deployment_target,
+    )
     macro_plugin_exe = _create_swift_macro_plugin_launcher(work_dir, install_dir)
     _create_swiftc_wrappers(
         bin_dir=bin_dir,
@@ -1675,6 +1864,16 @@ def install_swift_toolchain(
     )
 
     append_github_path(swift_bin_dir)
+    if (swift_bin_dir / "clang").is_file():
+        from src.export_env import _prepare_clang_resource_dir
+
+        _prepare_clang_resource_dir(
+            work_dir,
+            clang_rt_path,
+            clang_rt_ios_path=clang_rt_ios_path,
+            clang_rt_iossim_path=clang_rt_iossim_path,
+            clang_exe_override=swift_bin_dir / "clang",
+        )
 
     bundle_info = generate_swift_sdk_bundle(
         work_dir=work_dir,

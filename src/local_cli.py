@@ -1116,6 +1116,7 @@ def cmd_xcodebuild(args: argparse.Namespace) -> int:
         target=args.target,
         configuration=args.configuration,
         platform=args.platform,
+        arch=getattr(args, "arch", "arm64"),
         bundle_id=args.bundle_id,
         version=args.version,
         short_version=args.short_version,
@@ -1260,6 +1261,48 @@ def cmd_deploy_idroid(args: argparse.Namespace) -> int:
     )
     print(json.dumps(result, indent=2, sort_keys=True))
     return 0
+
+
+def _cmd_provision(args: argparse.Namespace) -> int:
+    from src.provision_and_sideload import provision_via_app_store_connect
+
+    out = provision_via_app_store_connect(
+        key_id=args.key_id,
+        issuer_id=args.issuer_id,
+        private_key_input=args.private_key,
+        bundle_id=args.bundle_id,
+        out_dir=args.out_dir,
+        profile_type=args.profile_type,
+        certificate_type=args.certificate_type,
+        device_udid=args.device_udid,
+        p12_password=args.p12_password,
+    )
+    print(json.dumps(out, indent=2))
+    return 0
+
+
+def _cmd_sideload(args: argparse.Namespace) -> int:
+    from src.provision_and_sideload import (
+        audit_ipa_for_livecontainer_and_sidestore,
+        generate_sidestore_source_feed,
+        push_ipa_to_connected_device,
+    )
+
+    payload: dict[str, Any] = {
+        "audit": audit_ipa_for_livecontainer_and_sidestore(args.ipa_path),
+    }
+    if args.source_out:
+        dl = args.download_url or f"http://127.0.0.1:8000/{Path(args.ipa_path).name}"
+        payload["feed"] = generate_sidestore_source_feed(
+            args.ipa_path,
+            args.source_out,
+            download_url=dl,
+            icon_url=args.icon_url,
+        )
+    if args.install:
+        payload["install"] = push_ipa_to_connected_device(args.ipa_path, udid=args.udid)
+    print(json.dumps(payload, indent=2))
+    return 0 if payload["audit"]["passed"] else 1
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1589,6 +1632,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_xc.add_argument("--scheme", default="")
     p_xc.add_argument("--target", default="")
     p_xc.add_argument("--configuration", default="Release")
+    p_xc.add_argument("--arch", default="arm64", choices=["arm64", "x86_64", "universal"], help="Target architecture (universal supported on macOS).")
     p_xc.add_argument("--platform", default="ios", choices=("ios", "macos", "watchos", "tvos", "visionos"))
     p_xc.add_argument("--bundle-id", default="")
     p_xc.add_argument("--version", default="")
@@ -1718,6 +1762,33 @@ def build_parser() -> argparse.ArgumentParser:
     p_tbd.add_argument("--framework", action="append", default=[])
     p_tbd.add_argument("--extra-target", action="append", default=[])
     p_tbd.set_defaults(handler=cmd_extract_tbd)
+
+    p_prov = sub.add_parser(
+        "provision",
+        help="Zero-Keychain RSA CSR + App Store Connect API v1 certificate & .mobileprovision generator.",
+    )
+    p_prov.add_argument("--key-id", required=True, help="App Store Connect API Key ID.")
+    p_prov.add_argument("--issuer-id", required=True, help="App Store Connect Issuer ID.")
+    p_prov.add_argument("--private-key", required=True, help="Path, PEM, or base64 of AuthKey_*.p8.")
+    p_prov.add_argument("--bundle-id", required=True, help="Bundle identifier to register/provision.")
+    p_prov.add_argument("--out-dir", default="dist-provision", help="Output directory for key, .cer, .p12, and profile.")
+    p_prov.add_argument("--profile-type", default="IOS_APP_DEVELOPMENT")
+    p_prov.add_argument("--certificate-type", default="IOS_DEVELOPMENT")
+    p_prov.add_argument("--device-udid", default="")
+    p_prov.add_argument("--p12-password", default="")
+    p_prov.set_defaults(handler=_cmd_provision)
+
+    p_side = sub.add_parser(
+        "sideload",
+        help="Audit .ipa for LiveContainer/SideStore, generate SideStore apps.json feed, or push over USB/Wi-Fi.",
+    )
+    p_side.add_argument("ipa_path", help="Path to signed .ipa or .tipa archive.")
+    p_side.add_argument("--source-out", default="", help="Optional output path for SideStore/AltStore apps.json feed.")
+    p_side.add_argument("--download-url", default="", help="Public/LAN download URL when generating apps.json.")
+    p_side.add_argument("--icon-url", default="")
+    p_side.add_argument("--install", action="store_true", help="Push .ipa to connected iOS/iPadOS device via pymobiledevice3/ideviceinstaller.")
+    p_side.add_argument("--udid", default="", help="Optional target device UDID.")
+    p_side.set_defaults(handler=_cmd_sideload)
 
     return parser
 

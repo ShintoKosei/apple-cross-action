@@ -285,7 +285,7 @@ def test_synthesize_ios_swiftinterfaces_and_shims_schema4(tmp_path: Path) -> Non
     ca_iface = (ios_sdk / "usr/lib/swift/CoreAudio.swiftmodule/arm64-apple-ios.swiftinterface").read_text(encoding="utf-8")
     assert "-target arm64-apple-ios18.2" in ca_iface
     assert "ios9.0" not in ca_iface
-    assert "schema=19" in (ios_sdk / synth._SYNTH_MARKER).read_text(encoding="utf-8")
+    assert "schema=20" in (ios_sdk / synth._SYNTH_MARKER).read_text(encoding="utf-8")
 
 
 def test_sanitize_macos_sdk_for_swift(tmp_path: Path) -> None:
@@ -461,8 +461,9 @@ def test_install_swift_toolchain_bridges_ios_resources_and_wrappers(
     assert expected_ld_flag in mac_toolset["swiftCompiler"]["extraCLIOptions"]
     assert "-isysroot" in mac_toolset["swiftCompiler"]["extraCLIOptions"]
     tools_entries = sorted(p.name for p in (work_dir / "swift-darwin-tools").iterdir())
-    assert tools_entries == ["ld", "ld64.lld"]
-    for tname in tools_entries:
+    expected_tools = ["ld", "ld64.lld"] if os.name == "nt" else ["_apple_cross_libtool.py", "ld", "ld64.lld", "libtool"]
+    assert tools_entries == expected_tools
+    for tname in ("ld", "ld64.lld"):
         assert "ld64_wrapper.py" in (work_dir / "swift-darwin-tools" / tname).read_text(encoding="utf-8")
     assert result["ios_arm64"] == "arm64-apple-ios"
     assert Path(result["ios_bundle_path"]).is_dir()
@@ -564,12 +565,14 @@ def test_pbxproj_parser_info_plist_and_proprietary_signpost(tmp_path: Path) -> N
         "UISceneConfigurations": {},
     }
 
-    # Proprietary Xcode-only asset boundary check
+    # Storyboard, XIB, CoreData, Metal, and CoreML are now natively compiled; only Reality Composer .rcproject signposts
+    native_ok = xcb._check_proprietary_assets(
+        [tmp_path / "Main.storyboard", tmp_path / "Model.xcdatamodeld", tmp_path / "Shaders.metal", tmp_path / "Classifier.mlmodel"]
+    )
+    assert len(native_ok) == 4
     with pytest.raises(xcb.XcodeprojBuildError, match="xcode-linux-arm-action"):
-        xcb._check_proprietary_assets([tmp_path / "Main.storyboard"])
-    with pytest.raises(xcb.XcodeprojBuildError, match="momc"):
-        xcb._check_proprietary_assets([tmp_path / "Model.xcdatamodeld"])
-    kept = xcb._check_proprietary_assets([tmp_path / "Main.storyboard", tmp_path / "ok.png"], allow_skip=True)
+        xcb._check_proprietary_assets([tmp_path / "Scene.rcproject"])
+    kept = xcb._check_proprietary_assets([tmp_path / "Scene.rcproject", tmp_path / "ok.png"], allow_skip=True)
     assert [p.name for p in kept] == ["ok.png"]
 
 

@@ -1211,11 +1211,13 @@ def verify_bundle(
             strict_code_signature=strict_code_signature,
         )
         if check_linkage and not is_main:
+            is_own_exec = any(s.filetype in (MH_EXECUTE, "execute", "MH_EXECUTE") for s in res.slices)
+            bin_exec_dir = binary.parent if is_own_exec else exec_dir
             verify_macho_linkage(
                 binary,
-                executable_dir=exec_dir,
+                executable_dir=bin_exec_dir,
                 bundle_root=bundle,
-                extra_rpath_dirs=main_rpaths,
+                extra_rpath_dirs=() if is_own_exec else main_rpaths,
                 _arch_cache=arch_cache,
             )
         results.append(res)

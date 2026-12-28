@@ -28,9 +28,13 @@ inputs:
     required: false
     default: "Release"
   platform:
-    description: "Target platform: 'ios' (default) or 'macos'."
+    description: "Target Apple platform ('ios', 'macos', 'watchos', 'tvos', or 'visionos')."
     required: false
     default: "ios"
+  arch:
+    description: "Target architecture ('arm64', 'x86_64', or 'universal' fat Mach-O for macOS)."
+    required: false
+    default: "arm64"
   bundle-id:
     description: "Optional CFBundleIdentifier override."
     required: false

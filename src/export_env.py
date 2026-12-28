@@ -96,6 +96,7 @@ def _prepare_clang_resource_dir(
     *,
     clang_rt_ios_path: Path | None = None,
     clang_rt_iossim_path: Path | None = None,
+    clang_exe_override: str | Path | None = None,
 ) -> Path | None:
     """Build a runner-local Clang resource dir with C++20 float.h shim and Darwin compiler-rt links.
 
@@ -109,7 +110,7 @@ def _prepare_clang_resource_dir(
         and (clang_rt_iossim_path is None or not clang_rt_iossim_path.is_file())
     ):
         return None
-    clang_exe = find_llvm_tool("clang")
+    clang_exe = str(clang_exe_override) if clang_exe_override else find_llvm_tool("clang")
     if not clang_exe:
         return None
     try:
@@ -127,10 +128,18 @@ def _prepare_clang_resource_dir(
     darwin_lib_dir.mkdir(parents=True, exist_ok=True)
 
     # Real include dir so we can place a C++20 float.h compatibility shim without touching system dirs.
+    origin_marker = local_res / ".origin_resource_dir"
     inc_dir = local_res / "include"
     if inc_dir.is_symlink():
         inc_dir.unlink()
+    elif inc_dir.is_dir() and (
+        not origin_marker.is_file() or origin_marker.read_text(encoding="utf-8").strip() != str(sys_res_dir)
+    ):
+        import shutil as _shutil
+
+        _shutil.rmtree(inc_dir)
     inc_dir.mkdir(parents=True, exist_ok=True)
+    origin_marker.write_text(str(sys_res_dir) + "\n", encoding="utf-8")
 
     from src.host_adapter import safe_symlink_or_copy
 
@@ -324,7 +333,9 @@ def _render_clang_wrapper(
         "fi",
         'COMMON_ARGS+=("-iframework" "$SDK/System/Library/Frameworks")',
         'if [ -n "$CLANG_RES_DIR" ] && [ -d "$CLANG_RES_DIR/include" ]; then',
-        '  COMMON_ARGS+=("-resource-dir" "$CLANG_RES_DIR")',
+        '  if [ ! -f "$CLANG_RES_DIR/.origin_resource_dir" ] || [ "$("$COMPILER" -print-resource-dir 2>/dev/null || true)" = "$(tr -d "\r\n" < "$CLANG_RES_DIR/.origin_resource_dir")" ]; then',
+        '    COMMON_ARGS+=("-resource-dir" "$CLANG_RES_DIR")',
+        "  fi",
         "fi",
         'if [ -n "$CXX_INC" ] && [ -d "$CXX_INC" ]; then',
         '  COMMON_ARGS+=("-idirafter" "$CXX_INC")',
@@ -980,7 +991,9 @@ def _render_ios_clang_wrapper(
         "fi",
         'COMMON_ARGS+=("-iframework" "$SDK/System/Library/Frameworks")',
         'if [ -n "$CLANG_RES_DIR" ] && [ -d "$CLANG_RES_DIR/include" ]; then',
-        '  COMMON_ARGS+=("-resource-dir" "$CLANG_RES_DIR")',
+        '  if [ ! -f "$CLANG_RES_DIR/.origin_resource_dir" ] || [ "$("$COMPILER" -print-resource-dir 2>/dev/null || true)" = "$(tr -d "\r\n" < "$CLANG_RES_DIR/.origin_resource_dir")" ]; then',
+        '    COMMON_ARGS+=("-resource-dir" "$CLANG_RES_DIR")',
+        "  fi",
         "fi",
         'if [ -n "$CXX_INC" ] && [ -d "$CXX_INC" ]; then',
         '  COMMON_ARGS+=("-idirafter" "$CXX_INC")',

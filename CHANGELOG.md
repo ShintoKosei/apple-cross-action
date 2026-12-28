@@ -2,6 +2,28 @@
 
 All notable changes to `apple-cross-action` (formerly `macos-cross-action`) are documented in this file.
 
+## [v1.6.0] - 2026-12-28
+
+### English
+
+Delivers **full-ceiling pure-Python Apple asset compilers**, **SwiftData & Swift 6 `Testing`**, **multi-target `.appex` & macOS Universal `arm64+x86_64` builds**, and **zero-keychain App Store Connect provisioning & sideloading** across all 5 Apple OS families.
+
+#### Added
+- **Pure-Python Apple Binary Asset Compilers (`src/apple_asset_compilers.py`, `src/bom_car_writer.py`, `src/xcassets_compiler.py`)**: Native Storyboard/XIB `NSKeyedArchiver` compilation (`.storyboardc`/`.nib`), CoreData `.mom`/`.momd` + `@NSManaged` Swift codegen, Metal `#include` preprocessor + `MTLDevice` runtime bridge, CoreML `.mlmodel` Protobuf Swift codegen, Siri `.intentdefinition` codegen, and `Assets.car` (`BOMStore`) + `GeneratedAssetSymbols.swift`.
+- **SwiftData & Swift 6 `Testing` (`src/swift_macro_plugin_server.py`, `src/setup_tools.py`)**: Expands `@Model`, `@ModelActor`, `@Query`, `AppIntentsMacros`, and `FoundationModelsMacros`; enables `-enable-cross-import-overlays`; synthesizes `Testing.swiftmodule` + `libTesting.tbd` from ELF `.dynsym` for Darwin targets.
+- **Multi-Target `.appex`, Universal `arm64+x86_64` & `schema=20` SDK (`src/xcodeproj_builder.py`, `src/synthesize_ios_sdk.py`, `src/verify_artifacts.py`)**: Adds `arch` (`arm64`/`x86_64`/`universal`) to `actions/build-xcodeproj`, nested `.appex` `@executable_path` linkage audit, `libtool` shim on POSIX, and `Foundation.Process`/`Security.SecTask` synthesis fixes (`schema=20`).
+- **Zero-Keychain Provisioning & Sideloading (`src/provision_and_sideload.py`, `src/local_cli.py`)**: Adds `apple-cross provision` (local RSA-2048 CSR + ES256 JWT -> App Store Connect REST API v1 `.p12` & `.mobileprovision`) and `apple-cross sideload` (`LiveContainer` `MH_PIE` / `SideStore` `apps.json` feed & USB/Wi-Fi device push).
+
+### 简体中文
+
+带来**纯 Python 全套 Apple 专属资产编译器**、**SwiftData 与 Swift 6 `Testing` 支持**、**多 Target `.appex` 与 macOS Universal `arm64+x86_64` 构建**，以及**免钥匙串 App Store Connect 自动签发与侧载直推**。
+
+#### 新增
+- **纯 Python Apple 二进制资产编译器（`src/apple_asset_compilers.py`、`src/bom_car_writer.py`、`src/xcassets_compiler.py`）**：原生编译 Storyboard/XIB（`NSKeyedArchiver` `.storyboardc`/`.nib`）、CoreData（`.mom`/`.momd` 与 `@NSManaged` 代码生成）、Metal（`#include` 预处理与 `MTLDevice` 运行期桥接）、CoreML（`.mlmodel` Protobuf 强类型代码生成）、Siri `.intentdefinition` 以及 `Assets.car`（`BOMStore`）+ `GeneratedAssetSymbols.swift`。
+- **SwiftData 与 Swift 6 `Testing`（`src/swift_macro_plugin_server.py`、`src/setup_tools.py`）**：支持 `@Model`/`@ModelActor`/`@Query`、`AppIntentsMacros`、`FoundationModelsMacros` 宏展开，默认开启 `-enable-cross-import-overlays`，并从 ELF `.dynsym` 合成 Darwin `Testing.swiftmodule` + `libTesting.tbd`。
+- **多 Target `.appex`、Universal `arm64+x86_64` 与 `schema=20` SDK（`src/xcodeproj_builder.py`、`src/synthesize_ios_sdk.py`、`src/verify_artifacts.py`）**：`actions/build-xcodeproj` 新增 `arch` 输入（支持 macOS Universal 胖二进制），补齐嵌套 `.appex` `@executable_path` 校验、POSIX `libtool` 垫片及 `Foundation.Process`/`Security.SecTask` 合成修复（`schema=20`）。
+- **免钥匙串签发与侧载直推（`src/provision_and_sideload.py`、`src/local_cli.py`）**：新增 `apple-cross provision`（本地 RSA-2048 CSR + ES256 JWT 直连 App Store Connect API v1 签发 `.p12`/`.mobileprovision`）与 `apple-cross sideload`（`LiveContainer`/`SideStore` `apps.json` 订阅源生成与 USB/Wi-Fi 真机直推）。
+
 ## [v1.5.0] - 2026-12-28
 
 ### English
