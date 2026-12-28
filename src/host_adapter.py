@@ -1413,6 +1413,13 @@ def execute_cross_driver(config: Mapping[str, Any], user_args: Sequence[str]) ->
 
         return int(udif_main(args))
 
+    if mode == "macro-plugin":
+        from src.swift_macro_plugin_server import main as macro_main
+
+        cfg_p = str(config.get("config_path") or "")
+        plugin_args = ["--config", cfg_p, *args] if cfg_p else args
+        return int(macro_main(plugin_args))
+
     rsp_path: Path | None = None
     child_env = dict(os.environ)
     if is_wsl_environment(child_env):
@@ -1516,26 +1523,29 @@ def execute_cross_driver(config: Mapping[str, Any], user_args: Sequence[str]) ->
             if is_info:
                 return subprocess.run([compiler, *args], env=child_env, check=False).returncode
 
-            sdk_env_key = (
+            llvm_sys = str(config.get("llvm_sys") or ("ios" if is_ios else "macos"))
+            sdk_env_key = str(config.get("sdk_env_key") or (
                 ("IPHONESIMULATOR_SDKROOT" if is_sim else "IPHONEOS_SDKROOT")
                 if is_ios
                 else "MACOSX_SDKROOT"
-            )
+            ))
             sdk = child_env.get(sdk_env_key, "").strip() or str(config.get("sdk_path") or "")
-            deploy_env_key = "IPHONEOS_DEPLOYMENT_TARGET" if is_ios else "MACOSX_DEPLOYMENT_TARGET"
+            deploy_env_key = str(config.get("deploy_env_key") or (
+                "IPHONEOS_DEPLOYMENT_TARGET" if is_ios else "MACOSX_DEPLOYMENT_TARGET"
+            ))
             deploy = child_env.get(deploy_env_key, "").strip() or str(config.get("deployment_target") or "13.0")
-            rt_env_key = (
+            rt_env_key = str(config.get("rt_env_key") or (
                 ("APPLE_CLANG_RT_IOSSIM" if is_sim else "APPLE_CLANG_RT_IOS")
                 if is_ios
                 else "APPLE_CLANG_RT_OSX"
-            )
+            ))
             clang_rt = child_env.get(rt_env_key, "").strip() or str(config.get("clang_rt_path") or "")
 
             common_args: list[str] = []
             if not has_target:
                 if is_ios:
                     sim_suf = "-simulator" if is_sim else ""
-                    common_args.extend(["-target", f"arm64-apple-ios{deploy}{sim_suf}"])
+                    common_args.extend(["-target", f"arm64-apple-{llvm_sys}{deploy}{sim_suf}"])
                 elif has_min_ver:
                     common_args.extend(["-target", f"{arch}-apple-darwin"])
                 else:

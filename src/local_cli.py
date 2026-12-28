@@ -343,6 +343,13 @@ def cmd_setup(args: argparse.Namespace) -> int:
             persist_cache=True,
             enable_ios=bool(getattr(args, "enable_ios", False)),
             ios_deployment_target=getattr(args, "ios_deployment_target", "16.0"),
+            enable_watchos=bool(getattr(args, "enable_watchos", False)),
+            watchos_deployment_target=getattr(args, "watchos_deployment_target", "10.0"),
+            enable_tvos=bool(getattr(args, "enable_tvos", False)),
+            tvos_deployment_target=getattr(args, "tvos_deployment_target", "17.0"),
+            enable_visionos=bool(getattr(args, "enable_visionos", False)),
+            visionos_deployment_target=getattr(args, "visionos_deployment_target", "2.0"),
+            enable_all_apple_sdks=bool(getattr(args, "enable_all_apple_sdks", False)),
         )
         if args.local_sdk_path.strip():
             if staged.clang_rt_path is None:
@@ -403,6 +410,9 @@ def cmd_setup(args: argparse.Namespace) -> int:
             staged=staged,
             deployment_target=effective_deployment_target,
             ios_deployment_target=getattr(args, "ios_deployment_target", "16.0"),
+            watchos_deployment_target=getattr(args, "watchos_deployment_target", "10.0"),
+            tvos_deployment_target=getattr(args, "tvos_deployment_target", "17.0"),
+            visionos_deployment_target=getattr(args, "visionos_deployment_target", "2.0"),
             rcodesign_path=rcodesign_path,
             dmg_path=dmg_path,
             write_github_files=False,
@@ -429,6 +439,15 @@ def cmd_setup(args: argparse.Namespace) -> int:
                 ios_deployment_target=getattr(args, "ios_deployment_target", "17.0"),
                 clang_rt_ios_path=staged.clang_rt_ios_path,
                 clang_rt_iossim_path=staged.clang_rt_iossim_path,
+                watchos_sdk_path=staged.watchos_sdk_path,
+                watchos_sim_sdk_path=staged.watchsimulator_sdk_path,
+                watchos_deployment_target=getattr(args, "watchos_deployment_target", "10.0"),
+                tvos_sdk_path=staged.appletvos_sdk_path,
+                tvos_sim_sdk_path=staged.appletvsimulator_sdk_path,
+                tvos_deployment_target=getattr(args, "tvos_deployment_target", "17.0"),
+                visionos_sdk_path=staged.xros_sdk_path,
+                visionos_sim_sdk_path=staged.xrsimulator_sdk_path,
+                visionos_deployment_target=getattr(args, "visionos_deployment_target", "2.0"),
                 tool_cache_dir=tools_dir,
             )
             swift_state = {
@@ -1181,6 +1200,53 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_build_swiftpm(args: argparse.Namespace) -> int:
+    """Build a `Package.swift` executable target and package it directly into `.ipa`/`.tipa`/`.dmg`."""
+    from src.xcodeproj_builder import build_xcodeproj
+
+    res = build_xcodeproj(
+        package_path=args.package_path,
+        target=args.product,
+        configuration=args.configuration,
+        platform=args.platform,
+        bundle_id=args.bundle_id,
+        version=args.version,
+        short_version=args.short_version,
+        deployment_target=args.deployment_target,
+        codesign_identity=args.codesign_identity,
+        p12_file=args.p12_file,
+        p12_password=args.p12_password,
+        windows_cert_thumbprint=args.windows_cert_thumbprint,
+        mobileprovision_file=args.mobileprovision_file,
+        entitlements_path=args.entitlements_path,
+        output_dir=args.output_dir,
+        ipa_out=args.ipa_out,
+        create_tipa=bool(args.create_tipa),
+        dmg_out=args.dmg_out,
+        check_linkage=bool(args.check_linkage),
+    )
+    print(json.dumps(res, indent=2, sort_keys=True))
+    return 0
+
+
+def cmd_extract_tbd(args: argparse.Namespace) -> int:
+    """Extract TAPI `.tbd` v4 link stubs from a Mach-O dylib or `dyld_shared_cache`."""
+    from src.dyld_tbd_extractor import main as tbd_main
+
+    cli_args: list[str] = ["--output", args.output, "--platform", args.platform]
+    if args.macho:
+        cli_args.extend(["--macho", args.macho])
+    if args.dyld_cache:
+        cli_args.extend(["--dyld-cache", args.dyld_cache])
+    if args.install_name:
+        cli_args.extend(["--install-name", args.install_name])
+    for fw in args.framework:
+        cli_args.extend(["--framework", fw])
+    for et in args.extra_target:
+        cli_args.extend(["--extra-target", et])
+    return int(tbd_main(cli_args))
+
+
 def cmd_deploy_idroid(args: argparse.Namespace) -> int:
     """Unpack an `.ipa`/`.tipa` and stage it into a local rooted Android `iDroid` container."""
     from src.host_adapter import stage_ipa_for_local_idroid
@@ -1233,6 +1299,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Synthesize zero-Xcode iPhoneOS.sdk & iPhoneSimulator.sdk from MacOSX.sdk/System/iOSSupport and export iOS cross toolchains.",
     )
     p_setup.add_argument("--ios-deployment-target", default="16.0")
+    p_setup.add_argument("--enable-watchos", action="store_true", help="Synthesize WatchOS.sdk & WatchSimulator.sdk.")
+    p_setup.add_argument("--watchos-deployment-target", default="10.0")
+    p_setup.add_argument("--enable-tvos", action="store_true", help="Synthesize AppleTVOS.sdk & AppleTVSimulator.sdk.")
+    p_setup.add_argument("--tvos-deployment-target", default="17.0")
+    p_setup.add_argument("--enable-visionos", action="store_true", help="Synthesize XROS.sdk & XRSimulator.sdk (visionOS).")
+    p_setup.add_argument("--visionos-deployment-target", default="2.0")
+    p_setup.add_argument("--enable-all-apple-sdks", action="store_true", help="Synthesize iOS, watchOS, tvOS, and visionOS SDKs in one step.")
     p_setup.add_argument("--sdk-major-version", default="")
     p_setup.add_argument("--sdk-archive-url", default="")
     p_setup.add_argument("--sdk-archive-sha256", default="")
@@ -1516,7 +1589,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_xc.add_argument("--scheme", default="")
     p_xc.add_argument("--target", default="")
     p_xc.add_argument("--configuration", default="Release")
-    p_xc.add_argument("--platform", default="ios", choices=("ios", "macos"))
+    p_xc.add_argument("--platform", default="ios", choices=("ios", "macos", "watchos", "tvos", "visionos"))
     p_xc.add_argument("--bundle-id", default="")
     p_xc.add_argument("--version", default="")
     p_xc.add_argument("--short-version", default="")
@@ -1605,6 +1678,46 @@ def build_parser() -> argparse.ArgumentParser:
     p_idroid.add_argument("--uuid", default="", help="Optional deterministic MCMAppContainer UUID.")
     p_idroid.add_argument("--dry-run", action="store_true", help="Inspect and validate IPA without writing container files.")
     p_idroid.set_defaults(handler=cmd_deploy_idroid)
+
+    # --- build-swiftpm ---
+    p_spm = sub.add_parser(
+        "build-swiftpm",
+        help="Compile a SwiftPM Package.swift executable target and bundle it into a signed .ipa/.tipa or UDZO .dmg.",
+    )
+    p_spm.add_argument("--package-path", default=".", help="Directory containing Package.swift (default: current directory).")
+    p_spm.add_argument("--product", default="", help="Executable product name in Package.swift.")
+    p_spm.add_argument("--configuration", default="Release")
+    p_spm.add_argument("--platform", default="ios", choices=("ios", "macos", "watchos", "tvos", "visionos"))
+    p_spm.add_argument("--bundle-id", default="com.example.swiftpmapp")
+    p_spm.add_argument("--version", default="1")
+    p_spm.add_argument("--short-version", default="1.0.0")
+    p_spm.add_argument("--deployment-target", default="")
+    p_spm.add_argument("--codesign-identity", default="adhoc")
+    p_spm.add_argument("--p12-file", default="")
+    p_spm.add_argument("--p12-password", default="")
+    p_spm.add_argument("--windows-cert-thumbprint", default="")
+    p_spm.add_argument("--mobileprovision-file", default="")
+    p_spm.add_argument("--entitlements-path", default="")
+    p_spm.add_argument("--output-dir", default="dist-swiftpm")
+    p_spm.add_argument("--ipa-out", default="")
+    p_spm.add_argument("--create-tipa", action="store_true")
+    p_spm.add_argument("--dmg-out", default="")
+    p_spm.add_argument("--check-linkage", action=argparse.BooleanOptionalAction, default=True)
+    p_spm.set_defaults(handler=cmd_build_swiftpm)
+
+    # --- extract-tbd ---
+    p_tbd = sub.add_parser(
+        "extract-tbd",
+        help="Extract TAPI .tbd v4 link stubs from a Mach-O dylib or Apple dyld_shared_cache.",
+    )
+    p_tbd.add_argument("--macho", default="", help="Path to thin or Universal Mach-O dylib.")
+    p_tbd.add_argument("--dyld-cache", default="", help="Path to dyld_shared_cache primary file.")
+    p_tbd.add_argument("--output", "-o", required=True, help="Destination .tbd file or SDK root directory.")
+    p_tbd.add_argument("--install-name", default="")
+    p_tbd.add_argument("--platform", default="ios")
+    p_tbd.add_argument("--framework", action="append", default=[])
+    p_tbd.add_argument("--extra-target", action="append", default=[])
+    p_tbd.set_defaults(handler=cmd_extract_tbd)
 
     return parser
 

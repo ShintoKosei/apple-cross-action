@@ -174,6 +174,38 @@ def _prepare_clang_resource_dir(
             continue
         rt_link = darwin_lib_dir / lib_name
         safe_symlink_or_copy(lib_path, rt_link, target_is_directory=False)
+
+    # Synthesize retagged compiler-rt archives for watchOS, tvOS, and visionOS (xros)
+    from src.dyld_tbd_extractor import retag_macho_or_ar_platform
+
+    if clang_rt_ios_path is not None and clang_rt_ios_path.is_file():
+        ios_rt_bytes = clang_rt_ios_path.read_bytes()
+        for plat_sys, min_v, fname in (
+            ("watchos", "10.0", "libclang_rt.watchos.a"),
+            ("tvos", "17.0", "libclang_rt.tvos.a"),
+            ("xros", "2.0", "libclang_rt.xros.a"),
+        ):
+            dst_rt = darwin_lib_dir / fname
+            if not dst_rt.is_file():
+                dst_rt.write_bytes(
+                    retag_macho_or_ar_platform(
+                        ios_rt_bytes, target_platform=plat_sys, minos_version=min_v
+                    )
+                )
+    if clang_rt_iossim_path is not None and clang_rt_iossim_path.is_file():
+        sim_rt_bytes = clang_rt_iossim_path.read_bytes()
+        for plat_sys, min_v, fname in (
+            ("watchos-simulator", "10.0", "libclang_rt.watchossim.a"),
+            ("tvos-simulator", "17.0", "libclang_rt.tvossim.a"),
+            ("xros-simulator", "2.0", "libclang_rt.xrossim.a"),
+        ):
+            dst_rt = darwin_lib_dir / fname
+            if not dst_rt.is_file():
+                dst_rt.write_bytes(
+                    retag_macho_or_ar_platform(
+                        sim_rt_bytes, target_platform=plat_sys, minos_version=min_v
+                    )
+                )
     return local_res
 
 
@@ -869,11 +901,16 @@ def _render_ios_clang_wrapper(
     clang_include_dir: Path | None,
     clang_resource_dir: Path | None,
     ios_ld_bin_dir: Path,
+    llvm_sys: str = "ios",
+    sdk_env_var_override: str = "",
+    deploy_env_var_override: str = "",
+    rt_env_var_override: str = "",
 ) -> str:
     compiler_var = "MACOS_CROSS_CLANGXX" if is_cxx else "MACOS_CROSS_CLANG"
     compiler_stem = "clang++" if is_cxx else "clang"
-    sdk_env_var = "IPHONESIMULATOR_SDKROOT" if is_sim else "IPHONEOS_SDKROOT"
-    rt_env_var = "APPLE_CLANG_RT_IOSSIM" if is_sim else "APPLE_CLANG_RT_IOS"
+    sdk_env_var = sdk_env_var_override or ("IPHONESIMULATOR_SDKROOT" if is_sim else "IPHONEOS_SDKROOT")
+    deploy_env_var = deploy_env_var_override or "IPHONEOS_DEPLOYMENT_TARGET"
+    rt_env_var = rt_env_var_override or ("APPLE_CLANG_RT_IOSSIM" if is_sim else "APPLE_CLANG_RT_IOS")
     triple_suffix = "-simulator" if is_sim else ""
     q = shlex.quote
     lines = [
@@ -889,7 +926,7 @@ def _render_ios_clang_wrapper(
         f"DEFAULT_SDK={q(str(sdk_path))}",
         f'SDK="${{{sdk_env_var}:-$DEFAULT_SDK}}"',
         f"DEFAULT_DEPLOY={q(ios_deployment_target)}",
-        'DEPLOY="${IPHONEOS_DEPLOYMENT_TARGET:-$DEFAULT_DEPLOY}"',
+        f'DEPLOY="${{{deploy_env_var}:-$DEFAULT_DEPLOY}}"',
         f"DEFAULT_CLANG_RT={q(str(clang_rt_path) if clang_rt_path else '')}",
         f'CLANG_RT="${{{rt_env_var}:-$DEFAULT_CLANG_RT}}"',
         f"CXX_INC={q(str(cxx_include_dir) if (is_cxx and cxx_include_dir) else '')}",
@@ -927,7 +964,7 @@ def _render_ios_clang_wrapper(
         "      HAS_TARGET=1 ;;",
         "    -isysroot|--sysroot|--sysroot=*)",
         "      HAS_SYSROOT=1 ;;",
-        "    *libclang_rt.ios*.a)",
+        "    *libclang_rt.*.a)",
         "      HAS_CLANG_RT=1 ;;",
         "  esac",
         '  EXPANDED_ARGS+=("$arg")',
@@ -936,7 +973,7 @@ def _render_ios_clang_wrapper(
         "",
         "COMMON_ARGS=()",
         'if [ "$HAS_TARGET" -eq 0 ]; then',
-        f'  COMMON_ARGS+=("-target" "arm64-apple-ios${{DEPLOY}}{triple_suffix}")',
+        f'  COMMON_ARGS+=("-target" "arm64-apple-{llvm_sys}${{DEPLOY}}{triple_suffix}")',
         "fi",
         'if [ "$HAS_SYSROOT" -eq 0 ]; then',
         '  COMMON_ARGS+=("-isysroot" "$SDK")',
@@ -1119,6 +1156,9 @@ def export_toolchain_env(
     staged: SDKStageResult,
     deployment_target: str = "13.0",
     ios_deployment_target: str = "16.0",
+    watchos_deployment_target: str = "10.0",
+    tvos_deployment_target: str = "17.0",
+    visionos_deployment_target: str = "2.0",
     rcodesign_path: Path | None = None,
     dmg_path: Path | None = None,
     write_github_files: bool = True,
@@ -1444,6 +1484,22 @@ def export_toolchain_env(
         env_vars["APPLE_CLANG_RT_IOS"] = str(staged.clang_rt_ios_path)
     if staged.clang_rt_iossim_path:
         env_vars["APPLE_CLANG_RT_IOSSIM"] = str(staged.clang_rt_iossim_path)
+    if getattr(staged, "watchos_sdk_path", None):
+        env_vars["WATCHOS_SDKROOT"] = str(staged.watchos_sdk_path)
+        env_vars["WATCHOS_DEPLOYMENT_TARGET"] = watchos_deployment_target
+    if getattr(staged, "watchsimulator_sdk_path", None):
+        env_vars["WATCHSIMULATOR_SDKROOT"] = str(staged.watchsimulator_sdk_path)
+    if getattr(staged, "appletvos_sdk_path", None):
+        env_vars["APPLETVOS_SDKROOT"] = str(staged.appletvos_sdk_path)
+        env_vars["TVOS_DEPLOYMENT_TARGET"] = tvos_deployment_target
+    if getattr(staged, "appletvsimulator_sdk_path", None):
+        env_vars["APPLETVSIMULATOR_SDKROOT"] = str(staged.appletvsimulator_sdk_path)
+    if getattr(staged, "xros_sdk_path", None):
+        env_vars["XROS_SDKROOT"] = str(staged.xros_sdk_path)
+        env_vars["VISIONOS_SDKROOT"] = str(staged.xros_sdk_path)
+        env_vars["XROS_DEPLOYMENT_TARGET"] = visionos_deployment_target
+    if getattr(staged, "xrsimulator_sdk_path", None):
+        env_vars["XRSIMULATOR_SDKROOT"] = str(staged.xrsimulator_sdk_path)
 
     cmake_ios_arm64: Path | None = None
     meson_ios_arm64: Path | None = None
@@ -1609,6 +1665,147 @@ def export_toolchain_env(
                 "ZIG_IOS_SDK_ARGS": f"-isysroot {staged.iphoneos_sdk_path} -F{ios_fw_dir} -L{ios_lib_dir}",
             }
         )
+
+    extra_apple_families = (
+        (
+            "watchos",
+            "watchos",
+            getattr(staged, "watchos_sdk_path", None),
+            getattr(staged, "watchsimulator_sdk_path", None),
+            watchos_deployment_target,
+            "WATCHOS_SDKROOT",
+            "WATCHSIMULATOR_SDKROOT",
+            "WATCHOS_DEPLOYMENT_TARGET",
+            "libclang_rt.watchos.a",
+            "libclang_rt.watchossim.a",
+            "APPLE_CLANG_RT_WATCHOS",
+            "APPLE_CLANG_RT_WATCHOSSIM",
+        ),
+        (
+            "tvos",
+            "tvos",
+            getattr(staged, "appletvos_sdk_path", None),
+            getattr(staged, "appletvsimulator_sdk_path", None),
+            tvos_deployment_target,
+            "APPLETVOS_SDKROOT",
+            "APPLETVSIMULATOR_SDKROOT",
+            "TVOS_DEPLOYMENT_TARGET",
+            "libclang_rt.tvos.a",
+            "libclang_rt.tvossim.a",
+            "APPLE_CLANG_RT_TVOS",
+            "APPLE_CLANG_RT_TVOSSIM",
+        ),
+        (
+            "visionos",
+            "xros",
+            getattr(staged, "xros_sdk_path", None),
+            getattr(staged, "xrsimulator_sdk_path", None),
+            visionos_deployment_target,
+            "XROS_SDKROOT",
+            "XRSIMULATOR_SDKROOT",
+            "XROS_DEPLOYMENT_TARGET",
+            "libclang_rt.xros.a",
+            "libclang_rt.xrossim.a",
+            "APPLE_CLANG_RT_XROS",
+            "APPLE_CLANG_RT_XROSSIM",
+        ),
+    )
+    if any(fam[2] is not None for fam in extra_apple_families):
+        shared_ld_bin_dir = _create_ios_ld_bin_dir(work_dir)
+        darwin_rt_dir = clang_res_dir / "lib" / "darwin" if clang_res_dir else None
+        for (
+            prefix_label,
+            llvm_sys,
+            dev_sdk,
+            sim_sdk,
+            fam_deploy,
+            dev_sdk_env,
+            sim_sdk_env,
+            dep_env,
+            dev_rt_leaf,
+            sim_rt_leaf,
+            dev_rt_env,
+            sim_rt_env,
+        ) in extra_apple_families:
+            if dev_sdk is None:
+                continue
+            dev_rt_p = (darwin_rt_dir / dev_rt_leaf) if (darwin_rt_dir and (darwin_rt_dir / dev_rt_leaf).is_file()) else None
+            sim_rt_p = (darwin_rt_dir / sim_rt_leaf) if (darwin_rt_dir and (darwin_rt_dir / sim_rt_leaf).is_file()) else None
+            if dev_rt_p:
+                env_vars[dev_rt_env] = str(dev_rt_p)
+            if sim_rt_p:
+                env_vars[sim_rt_env] = str(sim_rt_p)
+            fam_wrappers: dict[str, Path] = {}
+            for w_label, is_cxx, is_sim, sdk_p, rt_p, s_env, r_env in (
+                (f"{prefix_label}-arm64-clang", False, False, dev_sdk, dev_rt_p, dev_sdk_env, dev_rt_env),
+                (f"{prefix_label}-arm64-clang++", True, False, dev_sdk, dev_rt_p, dev_sdk_env, dev_rt_env),
+                (
+                    f"{prefix_label}-sim-arm64-clang",
+                    False,
+                    True,
+                    sim_sdk or dev_sdk,
+                    sim_rt_p,
+                    sim_sdk_env,
+                    sim_rt_env,
+                ),
+                (
+                    f"{prefix_label}-sim-arm64-clang++",
+                    True,
+                    True,
+                    sim_sdk or dev_sdk,
+                    sim_rt_p,
+                    sim_sdk_env,
+                    sim_rt_env,
+                ),
+            ):
+                wp = bin_dir / w_label
+                wp.write_text(
+                    _render_ios_clang_wrapper(
+                        is_cxx=is_cxx,
+                        is_sim=is_sim,
+                        sdk_path=sdk_p,
+                        ios_deployment_target=fam_deploy,
+                        clang_rt_path=rt_p,
+                        cxx_include_dir=staged.cxx_include_dir,
+                        clang_include_dir=staged.clang_include_dir,
+                        clang_resource_dir=clang_res_dir,
+                        ios_ld_bin_dir=shared_ld_bin_dir,
+                        llvm_sys=llvm_sys,
+                        sdk_env_var_override=s_env,
+                        deploy_env_var_override=dep_env,
+                        rt_env_var_override=r_env,
+                    ),
+                    encoding="utf-8",
+                    newline="\n",
+                )
+                fam_wrappers[w_label] = wp
+                if emit_win:
+                    exe_p, _c_p, _p_p = write_windows_native_wrapper_bundle(
+                        bin_dir=bin_dir,
+                        stem=w_label,
+                        driver_config={
+                            "mode": "ios-clang",
+                            "llvm_sys": llvm_sys,
+                            "sdk_env_key": s_env,
+                            "deploy_env_key": dep_env,
+                            "rt_env_key": r_env,
+                            "arch": "arm64",
+                            "is_cxx": is_cxx,
+                            "is_sim": is_sim,
+                            "sdk_path": str(sdk_p),
+                            "deployment_target": fam_deploy,
+                            "clang_rt_path": str(rt_p) if rt_p else "",
+                            "cxx_include_dir": str(staged.cxx_include_dir) if (is_cxx and staged.cxx_include_dir) else "",
+                            "clang_include_dir": str(staged.clang_include_dir) if staged.clang_include_dir else "",
+                            "clang_resource_dir": str(clang_res_dir) if clang_res_dir else "",
+                            "ld_bin_dir": str(shared_ld_bin_dir),
+                            "bin_dir": str(bin_dir),
+                        },
+                    )
+                    if host.is_windows:
+                        fam_wrappers[w_label] = exe_p
+            ensure_executable([p for p in fam_wrappers.values() if p.suffix != ".exe"])
+            wrappers.update(fam_wrappers)
 
     if brew_sysroot_arm64 is not None:
         pc_arm64 = ":".join(

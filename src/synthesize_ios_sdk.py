@@ -41,8 +41,124 @@ _ARM_CATALYST_OR_MAC = frozenset(
     {"arm64-maccatalyst", "arm64e-maccatalyst", "arm64-macos", "arm64e-macos"}
 )
 _X64_CATALYST_OR_MAC = frozenset({"x86_64-maccatalyst", "x86_64-macos"})
-_ARM_IOS_TARGETS = ("arm64-ios", "arm64e-ios", "arm64-ios-simulator")
-_X64_IOS_TARGETS = ("x86_64-ios-simulator",)
+_ARM_IOS_TARGETS = (
+    "arm64-ios",
+    "arm64e-ios",
+    "arm64-ios-simulator",
+    "arm64-tvos",
+    "arm64-tvos-simulator",
+    "arm64-watchos",
+    "arm64e-watchos",
+    "arm64-watchos-simulator",
+    "arm64-xros",
+    "arm64-xros-simulator",
+)
+_X64_IOS_TARGETS = (
+    "x86_64-ios-simulator",
+    "x86_64-tvos-simulator",
+    "x86_64-watchos-simulator",
+    "x86_64-xros-simulator",
+)
+
+_APPLE_SYNTH_SPECS: dict[str, dict[str, Any]] = {
+    "iphoneos": {
+        "sdk_dir_name": "iPhoneOS.sdk",
+        "plat_name": "iphoneos",
+        "llvm_sys": "ios",
+        "is_sim": False,
+        "avail_os": "iOS",
+        "default_deploy": "16.0",
+        "min_deploy": "15.0",
+        "deploy_key": "IPHONEOS_DEPLOYMENT_TARGET",
+        "display_prefix": "iOS",
+    },
+    "iphonesimulator": {
+        "sdk_dir_name": "iPhoneSimulator.sdk",
+        "plat_name": "iphonesimulator",
+        "llvm_sys": "ios",
+        "is_sim": True,
+        "avail_os": "iOS",
+        "default_deploy": "16.0",
+        "min_deploy": "15.0",
+        "deploy_key": "IPHONEOS_DEPLOYMENT_TARGET",
+        "display_prefix": "Simulator - iOS",
+    },
+    "watchos": {
+        "sdk_dir_name": "WatchOS.sdk",
+        "plat_name": "watchos",
+        "llvm_sys": "watchos",
+        "is_sim": False,
+        "avail_os": "watchOS",
+        "default_deploy": "10.0",
+        "min_deploy": "9.0",
+        "deploy_key": "WATCHOS_DEPLOYMENT_TARGET",
+        "display_prefix": "watchOS",
+    },
+    "watchsimulator": {
+        "sdk_dir_name": "WatchSimulator.sdk",
+        "plat_name": "watchsimulator",
+        "llvm_sys": "watchos",
+        "is_sim": True,
+        "avail_os": "watchOS",
+        "default_deploy": "10.0",
+        "min_deploy": "9.0",
+        "deploy_key": "WATCHOS_DEPLOYMENT_TARGET",
+        "display_prefix": "Simulator - watchOS",
+    },
+    "appletvos": {
+        "sdk_dir_name": "AppleTVOS.sdk",
+        "plat_name": "appletvos",
+        "llvm_sys": "tvos",
+        "is_sim": False,
+        "avail_os": "tvOS",
+        "default_deploy": "17.0",
+        "min_deploy": "15.0",
+        "deploy_key": "TVOS_DEPLOYMENT_TARGET",
+        "display_prefix": "tvOS",
+    },
+    "appletvsimulator": {
+        "sdk_dir_name": "AppleTVSimulator.sdk",
+        "plat_name": "appletvsimulator",
+        "llvm_sys": "tvos",
+        "is_sim": True,
+        "avail_os": "tvOS",
+        "default_deploy": "17.0",
+        "min_deploy": "15.0",
+        "deploy_key": "TVOS_DEPLOYMENT_TARGET",
+        "display_prefix": "Simulator - tvOS",
+    },
+    "xros": {
+        "sdk_dir_name": "XROS.sdk",
+        "plat_name": "xros",
+        "llvm_sys": "xros",
+        "is_sim": False,
+        "avail_os": "visionOS",
+        "default_deploy": "2.0",
+        "min_deploy": "1.0",
+        "deploy_key": "XROS_DEPLOYMENT_TARGET",
+        "display_prefix": "visionOS",
+    },
+    "xrsimulator": {
+        "sdk_dir_name": "XRSimulator.sdk",
+        "plat_name": "xrsimulator",
+        "llvm_sys": "xros",
+        "is_sim": True,
+        "avail_os": "visionOS",
+        "default_deploy": "2.0",
+        "min_deploy": "1.0",
+        "deploy_key": "XROS_DEPLOYMENT_TARGET",
+        "display_prefix": "Simulator - visionOS",
+    },
+}
+
+_PLATFORM_ALIASES: dict[str, str] = {
+    "ios": "iphoneos",
+    "iossimulator": "iphonesimulator",
+    "tvos": "appletvos",
+    "tvossimulator": "appletvsimulator",
+    "visionos": "xros",
+    "visionossimulator": "xrsimulator",
+}
 
 _MACOS_ONLY_FRAMEWORKS = frozenset(
     {
@@ -67,7 +183,7 @@ _MACOS_ONLY_FRAMEWORKS = frozenset(
 )
 _SWIFT_FLAGS_LINE_RE = re.compile(r"^(\s*//\s*swift-module-flags(?:-ignorable)?:)(.*)$")
 _SWIFT_TARGET_ANY_RE = re.compile(
-    r"(-target(?:\s+|=))[A-Za-z0-9_.]+-apple-(ios|macos|macosx)([0-9]+(?:\.[0-9]+)*)?(-macabi|-simulator)?\b"
+    r"(-target(?:\s+|=))[A-Za-z0-9_.]+-apple-(ios|macos|macosx|tvos|watchos|xros)([0-9]+(?:\.[0-9]+)*)?(-macabi|-simulator)?\b"
 )
 _SWIFT_TARGET_MACOS_ONLY_RE = re.compile(
     r"(-target(?:\s+|=))[A-Za-z0-9_.]+-apple-macos(?:x)?([0-9]+(?:\.[0-9]+)*)?\b"
@@ -343,14 +459,18 @@ def rewrite_tbd_for_ios(content: str) -> str:
     return _expand_tbd_yaml(cleaned)
 
 
-def _derive_ios_version(macos_version: str) -> str:
+def _derive_ios_version(macos_version: str, llvm_sys: str = "ios") -> str:
     parts = [p for p in macos_version.strip().split(".") if p.isdigit()]
     if not parts:
-        return "18.0"
+        return "2.0" if llvm_sys == "xros" else ("11.0" if llvm_sys == "watchos" else "18.0")
     major = int(parts[0])
     minor = parts[1] if len(parts) > 1 else "0"
     if major >= 26:
         return f"{major}.{minor}"
+    if llvm_sys == "watchos":
+        return f"{max(10, major - 4)}.{minor}" if major >= 14 else "10.0"
+    if llvm_sys == "xros":
+        return f"{max(1, major - 13)}.{minor}" if major >= 14 else "2.0"
     if major >= 11:
         return f"{major + 3}.{minor}"
     return "18.0"
@@ -651,6 +771,14 @@ def _inject_opengles_stub(sdk_dir: Path) -> None:
     (fw / "OpenGLES.tbd").write_text(_CLEAN_OPENGLES_TBD, encoding="utf-8", newline="\n")
 
 
+def _resolve_synth_spec(platform: str) -> dict[str, Any]:
+    raw = platform.strip().lower()
+    key = _PLATFORM_ALIASES.get(raw, raw)
+    if key not in _APPLE_SYNTH_SPECS:
+        raise ValueError(f"Unsupported Apple SDK synthesis platform: {platform!r}")
+    return _APPLE_SYNTH_SPECS[key]
+
+
 def _write_ios_sdk_settings(
     sdk_dir: Path,
     *,
@@ -658,33 +786,74 @@ def _write_ios_sdk_settings(
     ios_version: str,
     ios_deployment_target: str,
 ) -> None:
-    is_sim = platform == "iphonesimulator"
-    plat_name = "iphonesimulator" if is_sim else "iphoneos"
+    spec = _resolve_synth_spec(platform)
+    is_sim = bool(spec["is_sim"])
+    plat_name = str(spec["plat_name"])
+    llvm_sys = str(spec["llvm_sys"])
+    deploy_key = str(spec["deploy_key"])
+    display_prefix = str(spec["display_prefix"])
+    min_deploy = str(spec["min_deploy"])
     archs = ["arm64", "x86_64"] if is_sim else ["arm64", "arm64e"]
     target_cfg: dict[str, Any] = {
         "Archs": archs,
         "DefaultDeploymentTarget": ios_deployment_target,
         "LLVMTargetTripleVendor": "apple",
-        "LLVMTargetTripleSys": "ios",
+        "LLVMTargetTripleSys": llvm_sys,
         "LLVMTargetTripleEnvironment": "simulator" if is_sim else "",
-        "MinimumDeploymentTarget": "15.0",
+        "MinimumDeploymentTarget": min_deploy,
         "MaximumDeploymentTarget": ios_version,
-        "ValidDeploymentTargets": [ios_deployment_target, ios_version],
+        "ValidDeploymentTargets": sorted({min_deploy, ios_deployment_target, ios_version}),
     }
 
-    settings = {
+    version_map: dict[str, dict[str, str]] = {}
+    if llvm_sys == "watchos":
+        ios_to_w = {
+            "11.0": "4.0", "12.0": "5.0", "13.0": "6.0", "14.0": "7.0",
+            "15.0": "8.0", "16.0": "9.0", "17.0": "10.0", "18.0": "11.0",
+            "26.0": "26.0", "27.0": "27.0", ios_version: ios_version,
+        }
+        version_map = {
+            "iOS_watchOS": ios_to_w,
+            "watchOS_iOS": {v: k for k, v in ios_to_w.items()},
+        }
+    elif llvm_sys == "tvos":
+        ios_to_tv = {
+            f"{m}.0": f"{m}.0" for m in (12, 13, 14, 15, 16, 17, 18, 26, 27)
+        }
+        ios_to_tv[ios_version] = ios_version
+        version_map = {"iOS_tvOS": ios_to_tv, "tvOS_iOS": dict(ios_to_tv)}
+    elif llvm_sys == "xros":
+        ios_to_xr = {
+            "13.0": "1.0", "14.0": "1.0", "15.0": "1.0", "16.0": "1.0",
+            "17.0": "1.0", "17.1": "1.0", "17.4": "1.1", "18.0": "2.0",
+            "26.0": "26.0", "27.0": "27.0", ios_version: ios_version,
+        }
+        xr_to_ios = {
+            "1.0": "17.1", "1.1": "17.4", "2.0": "18.0",
+            "26.0": "26.0", "27.0": "27.0", ios_version: ios_version,
+        }
+        version_map = {
+            "iOS_visionOS": ios_to_xr,
+            "visionOS_iOS": xr_to_ios,
+            "iOS_xrOS": dict(ios_to_xr),
+            "xrOS_iOS": dict(xr_to_ios),
+        }
+
+    settings: dict[str, Any] = {
         "CanonicalName": f"{plat_name}{ios_version}",
-        "DisplayName": f"{'Simulator - ' if is_sim else ''}iOS {ios_version}",
+        "DisplayName": f"{display_prefix} {ios_version}",
         "IsBaseSDK": "YES",
         "MinimalDisplayName": ios_version,
         "MaximumDeploymentTarget": ios_version,
         "Version": ios_version,
         "DefaultProperties": {
             "PLATFORM_NAME": plat_name,
-            "IPHONEOS_DEPLOYMENT_TARGET": ios_deployment_target,
+            deploy_key: ios_deployment_target,
         },
         "SupportedTargets": {plat_name: target_cfg},
     }
+    if version_map:
+        settings["VersionMap"] = version_map
     (sdk_dir / "SDKSettings.json").write_text(
         json.dumps(settings, indent=2) + "\n", encoding="utf-8", newline="\n"
     )
@@ -705,8 +874,20 @@ def _strip_quoted_strings(text: str) -> str:
     return _QUOTED_STR_RE.sub("", text)
 
 
-def _map_macos_to_ios_tuple(mac_ver_str: str) -> tuple[int, int, int]:
+def _map_macos_to_ios_tuple(mac_ver_str: str, avail_os: str = "iOS") -> tuple[int, int, int]:
     maj, min_, _patch = _ver_tuple(mac_ver_str)
+    if avail_os == "visionOS":
+        if maj >= 26:
+            return (maj, min_, 0)
+        if maj >= 15:
+            return (2, 0, 0)
+        return (1, 0, 0)
+    if avail_os == "watchOS":
+        if maj >= 26:
+            return (maj, min_, 0)
+        if maj >= 11:
+            return (max(7, maj - 4), 0, 0)
+        return (9, 0, 0)
     if maj == 11:
         return (14, 0, 0)
     if maj == 12:
@@ -899,10 +1080,14 @@ def _scan_braces_outside_strings(line: str) -> list[str]:
     return braces
 
 
-def _normalize_ios_availability(lines: list[str]) -> list[str]:
+def _normalize_ios_availability(lines: list[str], *, avail_os: str = "iOS") -> list[str]:
     scope_stack: list[tuple[bool, tuple[int, int, int] | None]] = []
     pending_attrs: list[str] = []
     result: list[str] = []
+    os_word_re = re.compile(rf"\b{re.escape(avail_os)}\b")
+    os_ver_re = re.compile(rf"\b{re.escape(avail_os)}\s+([0-9]+(?:\.[0-9]+)*)\b")
+    os_unavail_re = re.compile(rf"^\s*{re.escape(avail_os)}\s*,.*\bunavailable\b")
+    floor_tuple = (1, 0, 0) if avail_os == "visionOS" else ((9, 0, 0) if avail_os == "watchOS" else (13, 0, 0))
 
     def _rewrite_attr_text(
         text: str,
@@ -918,27 +1103,36 @@ def _normalize_ios_availability(lines: list[str]) -> list[str]:
                 return match.group(0)
             if _AVAIL_KEYWORD_RE.search(stripped):
                 return match.group(0)
-            if re.search(r"\biOS\b", stripped):
+            if os_word_re.search(stripped):
                 return match.group(0)
             m_cat = _MACCATALYST_VER_TOKEN_RE.search(stripped)
             m_mac = _MACOS_VER_TOKEN_RE.search(stripped)
-            if m_cat:
+            m_ios = _IOS_VER_TOKEN_RE.search(stripped)
+            if m_cat and avail_os in ("iOS", "tvOS"):
                 mapped = _ver_tuple(m_cat.group(1))
                 token_re = _MACCATALYST_VER_TOKEN_RE
             elif m_mac:
-                mapped = _map_macos_to_ios_tuple(m_mac.group(1))
+                mapped = _map_macos_to_ios_tuple(m_mac.group(1), avail_os=avail_os)
                 token_re = _MACOS_VER_TOKEN_RE
+            elif m_ios:
+                ios_maj, ios_min, _ = _ver_tuple(m_ios.group(1))
+                if avail_os == "visionOS":
+                    mapped = (ios_maj, ios_min, 0) if ios_maj >= 26 else ((2, 0, 0) if ios_maj >= 18 else (1, 0, 0))
+                elif avail_os == "watchOS":
+                    mapped = (ios_maj, ios_min, 0) if ios_maj >= 26 else (max(9, ios_maj - 7), 0, 0)
+                else:
+                    mapped = (ios_maj, ios_min, 0)
+                token_re = _IOS_VER_TOKEN_RE
             else:
                 return match.group(0)
-            candidates = [mapped, (13, 0, 0)]
+            candidates = [mapped, floor_tuple]
             if eff_base_min is not None:
                 candidates.append(eff_base_min)
             eff_tuple = max(candidates)
             if best_min is None or eff_tuple > best_min:
                 best_min = eff_tuple
-            # Insert right after token in raw inner (outside quotes)
-            ios_clause = f", iOS {_format_ver_tuple(eff_tuple)}"
-            new_inner = token_re.sub(lambda tm: f"{tm.group(0)}{ios_clause}", inner, count=1)
+            os_clause = f", {avail_os} {_format_ver_tuple(eff_tuple)}"
+            new_inner = token_re.sub(lambda tm: f"{tm.group(0)}{os_clause}", inner, count=1)
             return f"@available({new_inner})"
 
         return _AVAIL_ATTR_RE.sub(_repl, text), best_min
@@ -967,13 +1161,13 @@ def _normalize_ios_availability(lines: list[str]) -> list[str]:
         for gt in group_texts:
             for am in _AVAIL_ATTR_RE.finditer(gt):
                 s_inner = _strip_quoted_strings(am.group(1))
-                if re.match(r"^\s*iOS\s*,.*\bunavailable\b", s_inner):
+                if os_unavail_re.match(s_inner):
                     group_ios_unavail = True
                 elif (
                     ("*" in s_inner.split(",") or re.search(r",\s*\*\s*$", s_inner))
                     and not _AVAIL_KEYWORD_RE.search(s_inner)
                 ):
-                    mi = _IOS_VER_TOKEN_RE.search(s_inner)
+                    mi = os_ver_re.search(s_inner)
                     if mi:
                         vt = _ver_tuple(mi.group(1))
                         if group_explicit_ios is None or vt > group_explicit_ios:
@@ -1018,19 +1212,22 @@ def rewrite_swiftinterface_for_ios(
     ios_version: str,
     simulator: bool = False,
     min_ios_version: str = "13.0",
+    llvm_sys: str = "ios",
+    avail_os: str = "iOS",
 ) -> str:
-    """Rewrite a MacCatalyst/macOS .swiftinterface header for iOS or iOS Simulator."""
+    """Rewrite a MacCatalyst/macOS .swiftinterface header for iOS, watchOS, tvOS, visionOS, or Simulators."""
     env_suffix = "-simulator" if simulator else ""
     fallback_ver = ios_version or min_ios_version
+    min_floor = (1, 0, 0) if llvm_sys == "xros" else ((9, 0, 0) if llvm_sys == "watchos" else (13, 0, 0))
     out_lines: list[str] = []
 
     def _replace_target(match: re.Match[str]) -> str:
         prefix, os_name, ver = match.group(1), match.group(2), match.group(3)
-        if os_name.startswith("macos") or not ver or _ver_tuple(ver) < (13, 0, 0):
+        if os_name != llvm_sys or not ver or _ver_tuple(ver) < min_floor:
             eff_ver = fallback_ver
         else:
             eff_ver = ver
-        return f"{prefix}{out_arch}-apple-ios{eff_ver}{env_suffix}"
+        return f"{prefix}{out_arch}-apple-{llvm_sys}{eff_ver}{env_suffix}"
 
     skip_nscontrol_ext = False
     nscontrol_brace_depth = 0
@@ -1054,7 +1251,7 @@ def rewrite_swiftinterface_for_ios(
             prefix, flags = m.group(1), m.group(2)
             flags, count = _SWIFT_TARGET_ANY_RE.subn(_replace_target, flags)
             if count == 0 and "-ignorable" not in prefix:
-                flags = f" -target {out_arch}-apple-ios{fallback_ver}{env_suffix}{flags}"
+                flags = f" -target {out_arch}-apple-{llvm_sys}{fallback_ver}{env_suffix}{flags}"
             flags = _SWIFT_TARGET_ARCH_VARIANT_RE.sub("", flags)
             flags = _SWIFT_TARGET_VARIANT_RE.sub("", flags)
             flags = _sanitize_swift_module_flags(flags)
@@ -1063,7 +1260,7 @@ def rewrite_swiftinterface_for_ios(
         else:
             out_lines.append(line)
     out_lines = _strip_swiftui_wrapper_macros(out_lines)
-    out_lines = _normalize_ios_availability(out_lines)
+    out_lines = _normalize_ios_availability(out_lines, avail_os=avail_os)
     trailing_nl = "\n" if content.endswith("\n") else ""
     return "\n".join(out_lines) + trailing_nl
 
@@ -1175,13 +1372,21 @@ def synthesize_ios_swiftinterfaces(
     platform: str,
     ios_version: str,
 ) -> int:
-    """Synthesize iOS / iOS Simulator .swiftinterface files across a staged SDK tree."""
-    plat = platform.strip().lower()
-    is_sim = plat == "iphonesimulator"
+    """Synthesize Apple platform (.swiftinterface) files across a staged SDK tree."""
+    spec = _resolve_synth_spec(platform)
+    is_sim = bool(spec["is_sim"])
+    llvm_sys = str(spec["llvm_sys"])
+    avail_os = str(spec["avail_os"])
     targets = (
-        (("arm64", "arm64-apple-ios-simulator.swiftinterface"), ("x86_64", "x86_64-apple-ios-simulator.swiftinterface"))
+        (
+            ("arm64", f"arm64-apple-{llvm_sys}-simulator.swiftinterface"),
+            ("x86_64", f"x86_64-apple-{llvm_sys}-simulator.swiftinterface"),
+        )
         if is_sim
-        else (("arm64", "arm64-apple-ios.swiftinterface"), ("arm64e", "arm64e-apple-ios.swiftinterface"))
+        else (
+            ("arm64", f"arm64-apple-{llvm_sys}.swiftinterface"),
+            ("arm64e", f"arm64e-apple-{llvm_sys}.swiftinterface"),
+        )
     )
     roots = (
         (sdk_dir / "System" / "Library" / "Frameworks", False),
@@ -1236,6 +1441,8 @@ def synthesize_ios_swiftinterfaces(
                             out_arch=out_arch,
                             ios_version=ios_version,
                             simulator=is_sim,
+                            llvm_sys=llvm_sys,
+                            avail_os=avail_os,
                         )
                         dst = resolved_mod / out_name
                         if dst.exists() or dst.is_symlink():
@@ -1495,10 +1702,10 @@ def synthesize_ios_sdk(
     runtime_swift_root: Path | None = None,
     force: bool = False,
 ) -> Path:
-    """Synthesize a single iPhoneOS.sdk or iPhoneSimulator.sdk from MacOSX.sdk."""
-    plat = platform.strip().lower()
-    if plat not in ("iphoneos", "iphonesimulator"):
-        raise ValueError(f"Unsupported iOS SDK platform: {platform!r}")
+    """Synthesize a single Apple platform SDK (iOS, watchOS, tvOS, visionOS, or Simulator) from MacOSX.sdk."""
+    spec = _resolve_synth_spec(platform)
+    plat = str(spec["plat_name"])
+    llvm_sys = str(spec["llvm_sys"])
 
     src_sdk = Path(macos_sdk).resolve()
     if not src_sdk.is_dir():
@@ -1506,7 +1713,7 @@ def synthesize_ios_sdk(
 
     sdk_dir = Path(output_dir)
     macos_ver = _read_macos_sdk_version(src_sdk)
-    ios_ver = _derive_ios_version(macos_ver)
+    ios_ver = _derive_ios_version(macos_ver, llvm_sys=llvm_sys)
     from src.host_adapter import can_create_symlinks
 
     symlinks_ok = (os.name != "nt") and can_create_symlinks(
@@ -1515,7 +1722,7 @@ def synthesize_ios_sdk(
     flat_suffix = "" if symlinks_ok else "flat=1\n"
     marker = sdk_dir / _SYNTH_MARKER
     expected_marker = (
-        f"schema=18\nplatform={plat}\nsource={macos_ver}\nios={ios_ver}\ndeploy={ios_deployment_target}\n{flat_suffix}"
+        f"schema=19\nplatform={plat}\nsource={macos_ver}\nos_ver={ios_ver}\ndeploy={ios_deployment_target}\n{flat_suffix}"
     )
 
     if not force and marker.is_file() and (sdk_dir / "SDKSettings.json").is_file():
@@ -1625,3 +1832,49 @@ def synthesize_ios_sdks(
         force=force,
     )
     return ios_sdk, sim_sdk
+
+
+def synthesize_apple_platform_sdks(
+    macos_sdk: Path,
+    output_root: Path,
+    *,
+    platform_family: str,
+    deployment_target: str = "",
+    runtime_swift_root: Path | None = None,
+    force: bool = False,
+) -> tuple[Path, Path]:
+    """Synthesize `<Device>.sdk` and `<Simulator>.sdk` for `ios`, `watchos`, `tvos`, or `visionos`."""
+    fam = platform_family.strip().lower()
+    pair_map: dict[str, tuple[str, str]] = {
+        "ios": ("iphoneos", "iphonesimulator"),
+        "watchos": ("watchos", "watchsimulator"),
+        "tvos": ("appletvos", "appletvsimulator"),
+        "visionos": ("xros", "xrsimulator"),
+        "xros": ("xros", "xrsimulator"),
+    }
+    if fam not in pair_map:
+        raise ValueError(f"Unsupported Apple platform family: {platform_family!r}")
+    dev_plat, sim_plat = pair_map[fam]
+    dev_spec = _APPLE_SYNTH_SPECS[dev_plat]
+    sim_spec = _APPLE_SYNTH_SPECS[sim_plat]
+    eff_deploy = deployment_target.strip() or str(dev_spec["default_deploy"])
+
+    root = Path(output_root)
+    root.mkdir(parents=True, exist_ok=True)
+    dev_sdk = synthesize_ios_sdk(
+        macos_sdk,
+        root / str(dev_spec["sdk_dir_name"]),
+        platform=dev_plat,
+        ios_deployment_target=eff_deploy,
+        runtime_swift_root=runtime_swift_root,
+        force=force,
+    )
+    sim_sdk = synthesize_ios_sdk(
+        macos_sdk,
+        root / str(sim_spec["sdk_dir_name"]),
+        platform=sim_plat,
+        ios_deployment_target=eff_deploy,
+        runtime_swift_root=runtime_swift_root,
+        force=force,
+    )
+    return dev_sdk, sim_sdk

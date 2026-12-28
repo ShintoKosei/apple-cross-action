@@ -2,6 +2,28 @@
 
 All notable changes to `apple-cross-action` (formerly `macos-cross-action`) are documented in this file.
 
+## [v1.5.0] - 2026-12-28
+
+### English
+
+Delivers **Swift 100% Macro Engine support**, **5-OS Apple SDK synthesis (`macOS`, `iOS`, `tvOS`, `watchOS`, `visionOS`)**, **Clean-Room `dyld_shared_cache` TBD v4 extraction**, **Pure-Python UDIF `UDZO` `.dmg` packaging**, and **4-host native execution** (Linux, WSL2, Native Windows PE32+, and Android Termux).
+
+#### Added
+- **Swift 100% External Macro Plugin Server (`src/swift_macro_plugin_server.py`)**: Host-side Swift macro plugin server (`swiftc -external-plugin-path` / `-load-plugin-executable`) enabling full macro expansion without macOS-only binary plugins.
+- **5-OS Apple SDK Synthesis (`src/synthesize_ios_sdk.py`, `schema=19`)**: Extends zero-Xcode SDK synthesis beyond `iOS` / `iPhoneSimulator` to support `tvOS`, `watchOS`, and `visionOS` (`xros`) targets alongside macOS.
+- **Zero-Secret `dyld_shared_cache` TBD v4 Extractor (`src/dyld_tbd_extractor.py`)**: Clean-Room pure-Python extractor emitting linker-ready `.tbd` v4 symbol stubs from locally staged Apple caches with zero redistribution.
+- **Pure-Python UDIF `UDZO` `.dmg` & 4-Host Native Engine (`src/udif_dmg_writer.py`, `src/host_adapter.py`)**: Zero-dependency `UDZO` `.dmg` creation, Win64 PE32+ `.exe` toolchain shims with GNU-escaped `@response.rsp`, bottom-up zero-symlink NTFS SDK materialization, Windows Cert Store signing, and Android Termux Bionic overlay support.
+
+### 简体中文
+
+带来 **Swift 100% 宏插件引擎**、**5 大 Apple 平台 SDK 合成（`macOS` / `iOS` / `tvOS` / `watchOS` / `visionOS`）**、**洁净室 `dyld_shared_cache` TBD v4 提取器**、**纯 Python UDIF `UDZO` `.dmg` 引擎** 与 **四宿主原生运行**（Linux、WSL2、纯原生 Windows PE32+ 与 Android Termux）。
+
+#### 新增
+- **Swift 100% 外部宏插件服务（`src/swift_macro_plugin_server.py`）**：提供纯 Python 宏插件协议服务，无需依赖 macOS 专有宏插件二进制即可完成 Swift 宏展开。
+- **5 大 Apple OS SDK 合成（`src/synthesize_ios_sdk.py`，`schema=19`）**：在 `macOS` / `iOS` / `iPhoneSimulator` 基础上扩展支持 `tvOS`、`watchOS` 与 `visionOS`（`xros`）目标平台合成。
+- **零密钥 `dyld_shared_cache` TBD v4 提取器（`src/dyld_tbd_extractor.py`）**：洁净室纯 Python 从本地缓存生成 `.tbd` v4 符号存根，零二进制再分发。
+- **纯 Python UDIF `UDZO` `.dmg` 与四宿主原生支持（`src/udif_dmg_writer.py`、`src/host_adapter.py`）**：零依赖生成 `UDZO` `.dmg`，支持 Win64 PE32+ `.exe` 包装器、GNU 风格 `@response.rsp` 反斜杠转义、NTFS 自底向上零软链 SDK 物化、Windows 证书存储签名及 Android Termux Bionic 覆盖。
+
 ## [v1.4.0] - 2026-12-28
 
 ### English

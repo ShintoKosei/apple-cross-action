@@ -64,6 +64,13 @@ def run_setup() -> dict[str, str]:
     deployment_target = get_input("deployment-target", "13.0")
     enable_ios = get_bool_input("enable-ios", False)
     ios_deployment_target = get_input("ios-deployment-target", "16.0")
+    enable_watchos = get_bool_input("enable-watchos", False)
+    watchos_deployment_target = get_input("watchos-deployment-target", "10.0")
+    enable_tvos = get_bool_input("enable-tvos", False)
+    tvos_deployment_target = get_input("tvos-deployment-target", "17.0")
+    enable_visionos = get_bool_input("enable-visionos", False)
+    visionos_deployment_target = get_input("visionos-deployment-target", "2.0")
+    enable_all_apple_sdks = get_bool_input("enable-all-apple-sdks", False)
     install_swift = get_bool_input("install-swift", False)
     swift_version = get_input("swift-version", "")
     should_install_nsh = get_bool_input("install-nsh", False)
@@ -101,6 +108,13 @@ def run_setup() -> dict[str, str]:
         sdk_cache_dir=sdk_cache_dir,
         enable_ios=enable_ios,
         ios_deployment_target=ios_deployment_target,
+        enable_watchos=enable_watchos,
+        watchos_deployment_target=watchos_deployment_target,
+        enable_tvos=enable_tvos,
+        tvos_deployment_target=tvos_deployment_target,
+        enable_visionos=enable_visionos,
+        visionos_deployment_target=visionos_deployment_target,
+        enable_all_apple_sdks=enable_all_apple_sdks,
     )
 
     rcodesign_path = install_rcodesign(
@@ -132,6 +146,9 @@ def run_setup() -> dict[str, str]:
         staged=staged,
         deployment_target=effective_deployment_target,
         ios_deployment_target=ios_deployment_target,
+        watchos_deployment_target=watchos_deployment_target,
+        tvos_deployment_target=tvos_deployment_target,
+        visionos_deployment_target=visionos_deployment_target,
         rcodesign_path=rcodesign_path,
         dmg_path=dmg_path,
         install_codesign_shim=install_codesign_shim,
@@ -154,6 +171,15 @@ def run_setup() -> dict[str, str]:
             ios_deployment_target=ios_deployment_target,
             clang_rt_ios_path=staged.clang_rt_ios_path,
             clang_rt_iossim_path=staged.clang_rt_iossim_path,
+            watchos_sdk_path=staged.watchos_sdk_path,
+            watchos_sim_sdk_path=staged.watchsimulator_sdk_path,
+            watchos_deployment_target=watchos_deployment_target,
+            tvos_sdk_path=staged.appletvos_sdk_path,
+            tvos_sim_sdk_path=staged.appletvsimulator_sdk_path,
+            tvos_deployment_target=tvos_deployment_target,
+            visionos_sdk_path=staged.xros_sdk_path,
+            visionos_sim_sdk_path=staged.xrsimulator_sdk_path,
+            visionos_deployment_target=visionos_deployment_target,
             tool_cache_dir=tool_cache_dir,
         )
 
@@ -212,6 +238,9 @@ def run_setup() -> dict[str, str]:
             if exported.meson_cross_ios_arm64
             else ""
         ),
+        "watchos-sdk-path": str(staged.watchos_sdk_path) if staged.watchos_sdk_path else "",
+        "tvos-sdk-path": str(staged.appletvos_sdk_path) if staged.appletvos_sdk_path else "",
+        "visionos-sdk-path": str(staged.xros_sdk_path) if staged.xros_sdk_path else "",
     }
     for key, val in outputs.items():
         set_github_output(key, val)

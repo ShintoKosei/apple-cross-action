@@ -84,11 +84,11 @@ inputs:
   p12-password:
     description: "Optional password protecting the .p12 certificate (passed via 0o600 file only)."
     required: false
-    default: ""
+    default: \"\"
   windows-cert-thumbprint:
     description: "Optional SHA-1 certificate thumbprint in Windows CurrentUser\\My certificate store for native Windows rcodesign.exe signing."
     required: false
-    default: ""
+    default: \"\"
   mobileprovision-file:
     description: "Optional .mobileprovision file embedded as embedded.mobileprovision."
     required: false

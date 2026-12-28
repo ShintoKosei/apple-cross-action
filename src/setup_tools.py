@@ -771,12 +771,121 @@ def _create_swift_darwin_resource_dir(
         _link_entry("macosx", inst_swift / "macosx")
 
     # Darwin-safe allowlist (explicitly omits Linux os/, dispatch/, Block/, CoreFoundation/, linux/)
-    for name in ("host", "bridging", "swiftToCxx", "iphoneos", "iphonesimulator"):
+    for name in (
+        "host",
+        "bridging",
+        "swiftToCxx",
+        "iphoneos",
+        "iphonesimulator",
+        "watchos",
+        "watchsimulator",
+        "appletvos",
+        "appletvsimulator",
+        "xros",
+        "xrsimulator",
+    ):
         cand = inst_swift / name
         if cand.exists() or cand.is_symlink():
             _link_entry(name, cand)
 
     return resource_dir
+
+
+def _create_swift_macro_plugin_launcher(
+    work_dir: Path,
+    install_dir: Path,
+) -> Path:
+    """Create a host-native SwiftCompilerPlugin launcher for Swift 100% modern macros."""
+    from src.host_adapter import (
+        detect_host_environment,
+        posix_bash_shebang,
+        write_windows_native_wrapper_bundle,
+    )
+    import shlex
+
+    plugin_dir = work_dir / "swift-macro-plugin"
+    plugin_dir.mkdir(parents=True, exist_ok=True)
+    host = detect_host_environment()
+
+    server_candidates = [
+        install_dir / "usr" / "bin" / ("swift-plugin-server.exe" if host.is_windows else "swift-plugin-server"),
+        install_dir / "bin" / ("swift-plugin-server.exe" if host.is_windows else "swift-plugin-server"),
+    ]
+    plugin_server_bin = next((str(c) for c in server_candidates if c.is_file()), "")
+
+    foundation_candidates = [
+        install_dir / "usr" / "lib" / "swift" / "host" / "plugins" / "libFoundationMacros.so",
+        install_dir / "usr" / "lib" / "swift" / "host" / "plugins" / "FoundationMacros.dll",
+        install_dir / "usr" / "bin" / "FoundationMacros.dll",
+        install_dir / "bin" / "FoundationMacros.dll",
+    ]
+    foundation_lib = next((str(c) for c in foundation_candidates if c.is_file()), "")
+
+    env_map: dict[str, str] = {}
+    host_lib_dirs = [
+        str(d)
+        for d in (
+            install_dir / "usr" / "lib" / "swift" / "host",
+            install_dir / "usr" / "lib",
+        )
+        if d.is_dir()
+    ]
+    if host_lib_dirs and not host.is_windows:
+        env_map["LD_LIBRARY_PATH"] = ":".join(host_lib_dirs)
+
+    cfg_path = plugin_dir / "macro-plugin-config.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "plugin_server_bin": plugin_server_bin,
+                "foundation_plugin_lib": foundation_lib,
+                "env": env_map,
+            },
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+
+    server_py = Path(__file__).resolve().parent / "swift_macro_plugin_server.py"
+    launcher = plugin_dir / "apple-cross-macro-plugin"
+    q = shlex.quote
+    launcher.write_text(
+        "\n".join(
+            [
+                posix_bash_shebang(host),
+                "set -euo pipefail",
+                'PYTHON_BIN="${APPLE_CROSS_PYTHON:-${MACOS_CROSS_PYTHON:-}}"',
+                'if [ -z "$PYTHON_BIN" ]; then',
+                '  if command -v python3 >/dev/null 2>&1 && python3 --version >/dev/null 2>&1; then PYTHON_BIN="python3"; else PYTHON_BIN="python"; fi',
+                "fi",
+                f'exec "$PYTHON_BIN" {q(str(server_py))} --config {q(str(cfg_path))} "$@"',
+                "",
+            ]
+        ),
+        encoding="utf-8",
+        newline="\n",
+    )
+    ensure_executable([launcher])
+
+    emit_win = host.is_windows or (
+        os.environ.get("APPLE_CROSS_EMIT_WINDOWS_SHIMS", "").strip().lower() in ("1", "true", "yes")
+    )
+    if emit_win:
+        exe_p, _cmd_p, _py_p = write_windows_native_wrapper_bundle(
+            bin_dir=plugin_dir,
+            stem="apple-cross-macro-plugin",
+            driver_config={
+                "mode": "macro-plugin",
+                "config_path": str(cfg_path),
+            },
+        )
+        if host.is_windows:
+            return exe_p
+
+    return launcher
 
 
 def _has_swiftshims_modulemap(shims_dir: Path) -> Path | None:
@@ -876,30 +985,61 @@ def _bridge_swift_darwin_resources(
     if swift_clang.is_dir():
         darwin_rt_dirs.append(swift_clang / "lib" / "darwin")
 
+    from src.dyld_tbd_extractor import retag_macho_or_ar_platform
+
     rt_items = (
         ("libclang_rt.osx.a", clang_rt_path),
         ("libclang_rt.ios.a", clang_rt_ios_path),
         ("libclang_rt.iossim.a", clang_rt_iossim_path),
     )
+    retagged_ios_blobs: dict[str, bytes] = {}
+    if clang_rt_ios_path is not None and clang_rt_ios_path.is_file():
+        raw_ios_rt = clang_rt_ios_path.read_bytes()
+        for plat_sys, min_v, fname in (
+            ("watchos", "10.0", "libclang_rt.watchos.a"),
+            ("tvos", "17.0", "libclang_rt.tvos.a"),
+            ("xros", "2.0", "libclang_rt.xros.a"),
+        ):
+            retagged_ios_blobs[fname] = retag_macho_or_ar_platform(
+                raw_ios_rt, target_platform=plat_sys, minos_version=min_v
+            )
+    if clang_rt_iossim_path is not None and clang_rt_iossim_path.is_file():
+        raw_sim_rt = clang_rt_iossim_path.read_bytes()
+        for plat_sys, min_v, fname in (
+            ("watchos-simulator", "10.0", "libclang_rt.watchossim.a"),
+            ("tvos-simulator", "17.0", "libclang_rt.tvossim.a"),
+            ("xros-simulator", "2.0", "libclang_rt.xrossim.a"),
+        ):
+            retagged_ios_blobs[fname] = retag_macho_or_ar_platform(
+                raw_sim_rt, target_platform=plat_sys, minos_version=min_v
+            )
+
     for ddir in darwin_rt_dirs:
+        ddir.mkdir(parents=True, exist_ok=True)
         for fname, src_rt in rt_items:
             if src_rt is not None and src_rt.is_file():
                 _symlink_or_copy_file(src_rt, ddir / fname)
+        for fname, blob in retagged_ios_blobs.items():
+            dst_rt = ddir / fname
+            if not dst_rt.is_file():
+                dst_rt.write_bytes(blob)
 
-    if ios_sdk_path is not None:
-        dep_parts = [p for p in ios_deployment_target.strip().split(".") if p.isdigit()]
-        if dep_parts and int(dep_parts[0]) < 16:
-            log_warn(
-                f"ios-deployment-target={ios_deployment_target} is below 16.0; "
-                "empty libswiftCompatibility*.a stubs do not provide pre-iOS-16 back-deploy runtime symbols."
-            )
-        for plat_leaf in ("iphoneos", "iphonesimulator"):
-            plat_dir = install_dir / "usr" / "lib" / "swift" / plat_leaf
-            plat_dir.mkdir(parents=True, exist_ok=True)
-            for archive_name in _SWIFT_COMPAT_ARCHIVES:
-                archive_path = plat_dir / archive_name
-                if not archive_path.exists() and not archive_path.is_symlink():
-                    archive_path.write_bytes(b"!<arch>\n")
+    for plat_leaf in (
+        "iphoneos",
+        "iphonesimulator",
+        "watchos",
+        "watchsimulator",
+        "appletvos",
+        "appletvsimulator",
+        "xros",
+        "xrsimulator",
+    ):
+        plat_dir = install_dir / "usr" / "lib" / "swift" / plat_leaf
+        plat_dir.mkdir(parents=True, exist_ok=True)
+        for archive_name in _SWIFT_COMPAT_ARCHIVES:
+            archive_path = plat_dir / archive_name
+            if not archive_path.exists() and not archive_path.is_symlink():
+                archive_path.write_bytes(b"!<arch>\n")
 
     return shims_dir
 
@@ -914,6 +1054,7 @@ def _render_swiftc_wrapper(
     extra_lib_dirs: tuple[Path, ...] = (),
     resource_dir: Path | None = None,
     shims_dir: Path | None = None,
+    macro_plugin_exe: Path | None = None,
 ) -> str:
     import shlex
 
@@ -938,6 +1079,13 @@ def _render_swiftc_wrapper(
         base_flags.extend(["-I", str(inc_dir)])
     for lib_dir in extra_lib_dirs:
         base_flags.extend(["-L", str(lib_dir)])
+    if macro_plugin_exe is not None and macro_plugin_exe.is_file():
+        from src.swift_macro_plugin_server import INTERCEPTED_MACRO_MODULES
+
+        mod_csv = ",".join(INTERCEPTED_MACRO_MODULES)
+        base_flags.extend(
+            ["-Xfrontend", "-load-resolved-plugin", "-Xfrontend", f"#{macro_plugin_exe}#{mod_csv}"]
+        )
 
     from src.host_adapter import detect_host_environment, posix_bash_shebang
 
@@ -994,8 +1142,18 @@ def _create_swiftc_wrappers(
     ios_sdk_path: Path | None = None,
     ios_sim_sdk_path: Path | None = None,
     ios_deployment_target: str = "17.0",
+    watchos_sdk_path: Path | None = None,
+    watchos_sim_sdk_path: Path | None = None,
+    watchos_deployment_target: str = "10.0",
+    tvos_sdk_path: Path | None = None,
+    tvos_sim_sdk_path: Path | None = None,
+    tvos_deployment_target: str = "17.0",
+    visionos_sdk_path: Path | None = None,
+    visionos_sim_sdk_path: Path | None = None,
+    visionos_deployment_target: str = "2.0",
     resource_dir: Path | None = None,
     shims_dir: Path | None = None,
+    macro_plugin_exe: Path | None = None,
 ) -> dict[str, Path]:
     bin_dir.mkdir(parents=True, exist_ok=True)
     mac_lib = (swift_macosx_dir,) if (swift_macosx_dir and swift_macosx_dir.is_dir()) else ()
@@ -1019,6 +1177,30 @@ def _create_swiftc_wrappers(
                 "ios-sim-arm64-swiftc",
                 f"arm64-apple-ios{ios_deployment_target}-simulator",
                 sim_sdk,
+                (),
+                sim_lib,
+            )
+        )
+    for prefix_label, llvm_sys, dev_sdk, sim_sdk_opt, fam_deploy in (
+        ("watchos", "watchos", watchos_sdk_path, watchos_sim_sdk_path, watchos_deployment_target),
+        ("tvos", "tvos", tvos_sdk_path, tvos_sim_sdk_path, tvos_deployment_target),
+        ("visionos", "xros", visionos_sdk_path, visionos_sim_sdk_path, visionos_deployment_target),
+    ):
+        if dev_sdk is None:
+            continue
+        dev_swift = dev_sdk / "usr" / "lib" / "swift"
+        dev_lib = (dev_swift,) if dev_swift.is_dir() else ()
+        specs.append(
+            (f"{prefix_label}-arm64-swiftc", f"arm64-apple-{llvm_sys}{fam_deploy}", dev_sdk, (), dev_lib)
+        )
+        eff_sim = sim_sdk_opt or dev_sdk
+        sim_swift = eff_sim / "usr" / "lib" / "swift"
+        sim_lib = (sim_swift,) if sim_swift.is_dir() else ()
+        specs.append(
+            (
+                f"{prefix_label}-sim-arm64-swiftc",
+                f"arm64-apple-{llvm_sys}{fam_deploy}-simulator",
+                eff_sim,
                 (),
                 sim_lib,
             )
@@ -1047,6 +1229,7 @@ def _create_swiftc_wrappers(
                 extra_lib_dirs=lib_dirs,
                 resource_dir=resource_dir,
                 shims_dir=shims_dir,
+                macro_plugin_exe=macro_plugin_exe,
             ),
             encoding="utf-8",
             newline="\n",
@@ -1075,6 +1258,13 @@ def _create_swiftc_wrappers(
                 base_flags.extend(["-I", str(inc_d)])
             for lib_d in lib_dirs:
                 base_flags.extend(["-L", str(lib_d)])
+            if macro_plugin_exe is not None and macro_plugin_exe.is_file():
+                from src.swift_macro_plugin_server import INTERCEPTED_MACRO_MODULES
+
+                mod_csv = ",".join(INTERCEPTED_MACRO_MODULES)
+                base_flags.extend(
+                    ["-Xfrontend", "-load-resolved-plugin", "-Xfrontend", f"#{macro_plugin_exe}#{mod_csv}"]
+                )
 
             exe_p, _cmd_p, _py_p = write_windows_native_wrapper_bundle(
                 bin_dir=bin_dir,
@@ -1109,6 +1299,7 @@ def generate_swift_sdk_bundle(
     darwin_tools_dir: Path | None = None,
     shims_dir: Path | None = None,
     resource_dir: Path | None = None,
+    macro_plugin_exe: Path | None = None,
 ) -> dict[str, str]:
     """Generate SwiftPM cross-compilation Swift SDK artifact bundles for macOS (and optional iOS)."""
     bundle_dir = work_dir / "swift-sdks" / "macos-cross.artifactbundle"
@@ -1153,6 +1344,13 @@ def generate_swift_sdk_bundle(
             swift_flags.extend(["-resource-dir", str(resource_dir)])
         if swift_macosx_dir and swift_macosx_dir.is_dir():
             swift_flags.extend(["-I", str(swift_macosx_dir), "-L", str(swift_macosx_dir)])
+        if macro_plugin_exe is not None and macro_plugin_exe.is_file():
+            from src.swift_macro_plugin_server import INTERCEPTED_MACRO_MODULES
+
+            mod_csv = ",".join(INTERCEPTED_MACRO_MODULES)
+            swift_flags.extend(
+                ["-Xfrontend", "-load-resolved-plugin", "-Xfrontend", f"#{macro_plugin_exe}#{mod_csv}"]
+            )
 
         return {
             "schemaVersion": "1.0",
@@ -1250,6 +1448,13 @@ def generate_swift_sdk_bundle(
                 swift_flags.extend(["-resource-dir", str(resource_dir)])
             if shims_dir is not None and _has_swiftshims_modulemap(shims_dir) is not None:
                 swift_flags.extend(["-I", str(shims_dir), "-Xcc", "-isystem", "-Xcc", str(shims_dir)])
+            if macro_plugin_exe is not None and macro_plugin_exe.is_file():
+                from src.swift_macro_plugin_server import INTERCEPTED_MACRO_MODULES
+
+                mod_csv = ",".join(INTERCEPTED_MACRO_MODULES)
+                swift_flags.extend(
+                    ["-Xfrontend", "-load-resolved-plugin", "-Xfrontend", f"#{macro_plugin_exe}#{mod_csv}"]
+                )
             return {
                 "schemaVersion": "1.0",
                 "swiftCompiler": {"extraCLIOptions": swift_flags},
@@ -1329,6 +1534,15 @@ def install_swift_toolchain(
     ios_deployment_target: str = "17.0",
     clang_rt_ios_path: Path | None = None,
     clang_rt_iossim_path: Path | None = None,
+    watchos_sdk_path: Path | None = None,
+    watchos_sim_sdk_path: Path | None = None,
+    watchos_deployment_target: str = "10.0",
+    tvos_sdk_path: Path | None = None,
+    tvos_sim_sdk_path: Path | None = None,
+    tvos_deployment_target: str = "17.0",
+    visionos_sdk_path: Path | None = None,
+    visionos_sim_sdk_path: Path | None = None,
+    visionos_deployment_target: str = "2.0",
     arch: str | None = None,
     tool_cache_dir: Path | None = None,
 ) -> dict[str, str]:
@@ -1435,6 +1649,7 @@ def install_swift_toolchain(
         if (swift_resource_dir / "shims").is_dir()
         else shims_dir
     )
+    macro_plugin_exe = _create_swift_macro_plugin_launcher(work_dir, install_dir)
     _create_swiftc_wrappers(
         bin_dir=bin_dir,
         swiftc_exe=swiftc_exe,
@@ -1445,8 +1660,18 @@ def install_swift_toolchain(
         ios_sdk_path=ios_sdk_path,
         ios_sim_sdk_path=ios_sim_sdk_path,
         ios_deployment_target=ios_deployment_target,
+        watchos_sdk_path=watchos_sdk_path,
+        watchos_sim_sdk_path=watchos_sim_sdk_path,
+        watchos_deployment_target=watchos_deployment_target,
+        tvos_sdk_path=tvos_sdk_path,
+        tvos_sim_sdk_path=tvos_sim_sdk_path,
+        tvos_deployment_target=tvos_deployment_target,
+        visionos_sdk_path=visionos_sdk_path,
+        visionos_sim_sdk_path=visionos_sim_sdk_path,
+        visionos_deployment_target=visionos_deployment_target,
         resource_dir=swift_resource_dir,
         shims_dir=effective_shims_dir,
+        macro_plugin_exe=macro_plugin_exe,
     )
 
     append_github_path(swift_bin_dir)
@@ -1466,7 +1691,9 @@ def install_swift_toolchain(
         darwin_tools_dir=darwin_tools_dir,
         shims_dir=effective_shims_dir,
         resource_dir=swift_resource_dir,
+        macro_plugin_exe=macro_plugin_exe,
     )
+    bundle_info["macro_plugin_exe"] = str(macro_plugin_exe)
     bundle_info["swift_bin_dir"] = str(swift_bin_dir)
     bundle_info["swift_version"] = resolved_ver
     bundle_info["darwin_tools_dir"] = str(darwin_tools_dir)

@@ -13,7 +13,7 @@
 [![Release](https://img.shields.io/github/v/release/ShintoKosei/apple-cross-action?display_name=tag&logo=github&logoColor=white&label=Release)](https://github.com/ShintoKosei/apple-cross-action/releases)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-2563EB?logo=apache&logoColor=white)](LICENSE)
 [![Hosts](https://img.shields.io/badge/Hosts-Linux%20%7C%20WSL2%20%7C%20Windows%20Native%20%7C%20Android%20Termux-E95420?logo=linux&logoColor=white)](#四端宿主矩阵与全栈架构)
-[![Targets](https://img.shields.io/badge/Targets-macOS%20(.dmg%2F.pkg)%20%7C%20iOS%20(.ipa%2F.tipa)%20%7C%20.xcframework-111827?logo=apple&logoColor=white)](#支持目标与姊妹仓分工)
+[![Targets](https://img.shields.io/badge/Targets-macOS%20%7C%20iOS%20%7C%20watchOS%20%7C%20tvOS%20%7C%20visionOS-111827?logo=apple&logoColor=white)](#支持目标与姊妹仓分工)
 
 > 原名 **`ShintoKosei/macos-cross-action`** —— 完整保留永久 Git/Web `301` 重定向与 [GitHub Marketplace 官方页面](https://github.com/marketplace/actions/macos-cross-compile-dmg-packager-linux)，同时兼容 `apple-cross` 与 `macos-cross` 双 CLI。
 
@@ -25,8 +25,8 @@
 
 | 基础设施分层 | 净室核心引擎 | 零 Mac 关键技术突破 |
 | --- | --- | --- |
-| **1. SDK 免密提取与 iOS 合成** | `fetch_apple_clt.py` + `synthesize_ios_sdk.py`（`schema=18`） | 流式解包 Apple 公开免密 CLT `MacOSX.sdk`（`pbzx`/`cpio`），约 6 秒现场合成 `iPhoneOS.sdk` 与 `iPhoneSimulator.sdk`（`.tbd` v4/v5 + `.swiftinterface` + Cryptex 框架补全），并在免管理员 Windows 上自动将符号链接展开为实体目录/文件 |
-| **2. 多宿主编译与 SwiftUI 直编驱动** | `host_adapter.py` + `export_env.py` + `xcodeproj_builder.py` | 纯 SwiftUI `.xcodeproj` / `Package.swift` 零密钥直编（含纯 Python `.xcassets` 与 `.xcstrings` 编译）、原生 Windows 2 KB `x86_64` PE32+ `.exe` 编译器垫片（直通 `CreateProcessW`）、超长参数自动溢出 UTF-8 `@response.rsp`（`> 7,000` 字符）、以及 Android Termux Bionic 原生 Swift/LLVM 零篡改覆盖层 |
+| **1. 五大 Apple OS SDK 免密提取与合成** | `fetch_apple_clt.py` + `synthesize_ios_sdk.py`（`schema=19`）+ `dyld_tbd_extractor.py` | 流式解包 Apple 公开免密 CLT `MacOSX.sdk`，现场合成 **五大 Apple 系统 SDK**（`MacOSX`、`iPhoneOS`、`WatchOS`、`AppleTVOS`、`XROS`/`visionOS` 及模拟器），支持纯 Python 从 `dyld_shared_cache` / Mach-O 直提 `.tbd` v4 桩，并在免管理员 Windows 上自动扁平化展开符号链接 |
+| **2. Swift 100% 现代宏引擎与四端编译驱动** | `swift_macro_plugin_server.py` + `host_adapter.py` + `xcodeproj_builder.py` | 零 Xcode 原生展开 **Swift 100% 现代宏**（`@Observable`、`#Predicate`、`@Entry`、`@Animatable`、`#Preview`、`@Previewable`），支持 `.xcodeproj` 与 `build-swiftpm` 直编打包（`.xcassets`、`.xcstrings`、`.storyboard`/`.xib` LaunchScreen 自动桥接）、Windows 2 KB PE32+ `.exe` 垫片及 Android Termux Bionic 原地挂载 |
 | **3. 纯 Python 流式 `UDZO` `.dmg` 与全格式封装** | `udif_dmg_writer.py` + `pkg_builder.py` + `package_ios.py` | 纯 Python 零外部工具流式生成 ISO9660 + Rock Ridge（虚拟注入 `SL` `/Applications` 软链、`PX` `0755` 权限与 `NM` 长文件名）+ zlib `mish`（`0x80000005`）+ `koly` v4 压缩 `.dmg`（彻底告别 `genisoimage` 与 CMake 编译 `libdmg-hfsplus`），同步支持 Flat `.pkg`、`.ipa`、`.tipa`、`.xcframework` 与 AltStore/SideStore 订阅源 |
 | **4. 代码签名、公证与免 SDK 深度审计** | `rcodesign 0.29.0` + `verify_artifacts.py` | 自底向上递归签名（Ad-hoc、`.p12`、Windows 证书存储 `--windows-cert-thumbprint`、App Store Connect 公证 API）+ 零 SDK 二进制深度校验（`__LINKEDIT`、`CS_SuperBlob`、`@rpath` 闭包、`0xFADE7171` Entitlements、`UDZO` zlib 块与 CRC-32 完整性） |
 

@@ -23,7 +23,8 @@ from typing import Mapping, Sequence
 # Match Xcode.app SDK paths (including versioned Xcode_16.2.app etc.).
 _XCODE_SDK_RE = re.compile(
     r"/Applications/Xcode[^/\s\"']*\.app/Contents/Developer/Platforms/"
-    r"(MacOSX|iPhoneOS|iPhoneSimulator)\.platform/Developer/SDKs/[^/\s\"']+\.sdk"
+    r"(MacOSX|iPhoneOS|iPhoneSimulator|WatchOS|WatchSimulator|AppleTVOS|AppleTVSimulator|XROS|XRSimulator)"
+    r"\.platform/Developer/SDKs/[^/\s\"']+\.sdk"
     r"(/[^\s\"']*)?"
 )
 
@@ -36,7 +37,7 @@ _CLT_SDK_RE = re.compile(
 _XCODE_SWIFT_RE = re.compile(
     r"(?:/Applications/Xcode[^/\s\"']*\.app/Contents/Developer/Toolchains/"
     r"XcodeDefault\.xctoolchain|/Library/Developer/CommandLineTools)"
-    r"/usr/lib/swift/(macosx|iphoneos|iphonesimulator)(/[^\s\"']*)?"
+    r"/usr/lib/swift/(macosx|iphoneos|iphonesimulator|watchos|watchsimulator|appletvos|appletvsimulator|xros|xrsimulator)(/[^\s\"']*)?"
 )
 
 # Match Xcode or CommandLineTools Darwin compiler-rt archives.
@@ -65,6 +66,15 @@ _VERSION_MIN_TO_PLATFORM_META: dict[str, tuple[str, str]] = {
     "-iphoneos_version_min": ("ios", "15.0"),
     "-ios_simulator_version_min": ("ios-simulator", "15.0"),
     "-iphonesimulator_version_min": ("ios-simulator", "15.0"),
+    "-tvos_version_min": ("tvos", "15.0"),
+    "-appletvos_version_min": ("tvos", "15.0"),
+    "-tvos_simulator_version_min": ("tvos-simulator", "15.0"),
+    "-appletvsimulator_version_min": ("tvos-simulator", "15.0"),
+    "-watchos_version_min": ("watchos", "9.0"),
+    "-watchos_simulator_version_min": ("watchos-simulator", "9.0"),
+    "-watchsimulator_version_min": ("watchos-simulator", "9.0"),
+    "-xros_version_min": ("xros", "1.0"),
+    "-xros_simulator_version_min": ("xros-simulator", "1.0"),
 }
 
 # Windows DrvFS mount prefix under WSL (e.g. /mnt/c, /mnt/c/Program Files (x86)/...).
@@ -185,6 +195,12 @@ class LinkerContext:
     macosx_sdk: str = ""
     iphoneos_sdk: str = ""
     iphonesimulator_sdk: str = ""
+    watchos_sdk: str = ""
+    watchsimulator_sdk: str = ""
+    appletvos_sdk: str = ""
+    appletvsimulator_sdk: str = ""
+    xros_sdk: str = ""
+    xrsimulator_sdk: str = ""
     swift_lib_dir: str = ""
     clang_rt_osx: str = ""
     clang_rt_ios: str = ""
@@ -197,6 +213,18 @@ class LinkerContext:
             return self.iphonesimulator_sdk or self.macosx_sdk
         if target in ("iphoneos", "ios"):
             return self.iphoneos_sdk or self.macosx_sdk
+        if target in ("watchsimulator", "watchos-simulator", "watchos_simulator"):
+            return self.watchsimulator_sdk or self.watchos_sdk or self.iphonesimulator_sdk or self.macosx_sdk
+        if target == "watchos":
+            return self.watchos_sdk or self.iphoneos_sdk or self.macosx_sdk
+        if target in ("appletvsimulator", "tvos-simulator", "tvos_simulator"):
+            return self.appletvsimulator_sdk or self.appletvos_sdk or self.iphonesimulator_sdk or self.macosx_sdk
+        if target in ("appletvos", "tvos"):
+            return self.appletvos_sdk or self.iphoneos_sdk or self.macosx_sdk
+        if target in ("xrsimulator", "xros-simulator", "xros_simulator", "visionos-simulator"):
+            return self.xrsimulator_sdk or self.xros_sdk or self.iphonesimulator_sdk or self.macosx_sdk
+        if target in ("xros", "visionos"):
+            return self.xros_sdk or self.iphoneos_sdk or self.macosx_sdk
         return self.macosx_sdk
 
     def swift_dir_for_platform(self, plat: str | None = None) -> str:
@@ -232,21 +260,43 @@ class LinkerContext:
 
 
 def detect_target_platform(argv: Sequence[str]) -> str:
-    """Infer Apple linker platform ('macos', 'ios', or 'ios-simulator') from argv."""
+    """Infer Apple linker platform ('macos', 'ios', 'watchos', 'tvos', 'xros', or '*-simulator') from argv."""
     idx = 0
     while idx < len(argv):
         arg = argv[idx]
         if arg == "-platform_version" and idx + 1 < len(argv):
             plat = argv[idx + 1].strip().lower()
+            if "watch" in plat and "sim" in plat:
+                return "watchos-simulator"
+            if "watch" in plat:
+                return "watchos"
+            if ("tvos" in plat or "appletv" in plat) and "sim" in plat:
+                return "tvos-simulator"
+            if "tvos" in plat or "appletv" in plat:
+                return "tvos"
+            if ("xros" in plat or "visionos" in plat) and "sim" in plat:
+                return "xros-simulator"
+            if "xros" in plat or "visionos" in plat:
+                return "xros"
             if "ios-simulator" in plat or "iphonesimulator" in plat:
                 return "ios-simulator"
             if plat == "ios" or "iphoneos" in plat:
                 return "ios"
             return "macos"
-        if arg in ("-ios_simulator_version_min", "-iphonesimulator_version_min"):
-            return "ios-simulator"
-        if arg in ("-ios_version_min", "-iphoneos_version_min"):
-            return "ios"
+        if arg in _VERSION_MIN_TO_PLATFORM_META:
+            return _VERSION_MIN_TO_PLATFORM_META[arg][0]
+        if "WatchSimulator" in arg:
+            return "watchos-simulator"
+        if "WatchOS.sdk" in arg:
+            return "watchos"
+        if "AppleTVSimulator" in arg:
+            return "tvos-simulator"
+        if "AppleTVOS.sdk" in arg:
+            return "tvos"
+        if "XRSimulator" in arg:
+            return "xros-simulator"
+        if "XROS.sdk" in arg:
+            return "xros"
         if "iPhoneSimulator" in arg:
             return "ios-simulator"
         if "iPhoneOS" in arg:
@@ -313,6 +363,12 @@ def build_context(
         macosx_sdk=macosx_sdk,
         iphoneos_sdk=iphoneos_sdk,
         iphonesimulator_sdk=iphonesimulator_sdk,
+        watchos_sdk=environ.get("WATCHOS_SDKROOT", "").strip(),
+        watchsimulator_sdk=environ.get("WATCHSIMULATOR_SDKROOT", "").strip(),
+        appletvos_sdk=environ.get("APPLETVOS_SDKROOT", "").strip(),
+        appletvsimulator_sdk=environ.get("APPLETVSIMULATOR_SDKROOT", "").strip(),
+        xros_sdk=environ.get("XROS_SDKROOT", "").strip(),
+        xrsimulator_sdk=environ.get("XRSIMULATOR_SDKROOT", "").strip(),
         swift_lib_dir=swift_lib_dir,
         clang_rt_osx=clang_rt_osx,
         clang_rt_ios=clang_rt_ios,

@@ -13,7 +13,7 @@ In production, [`ShintoKosei/Opuix`](https://github.com/ShintoKosei/Opuix) migra
 [![Release](https://img.shields.io/github/v/release/ShintoKosei/apple-cross-action?display_name=tag&logo=github&logoColor=white&label=Release)](https://github.com/ShintoKosei/apple-cross-action/releases)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-2563EB?logo=apache&logoColor=white)](LICENSE)
 [![Hosts](https://img.shields.io/badge/Hosts-Linux%20%7C%20WSL2%20%7C%20Windows%20Native%20%7C%20Android%20Termux-E95420?logo=linux&logoColor=white)](#host-matrix--architecture)
-[![Targets](https://img.shields.io/badge/Targets-macOS%20(.dmg%2F.pkg)%20%7C%20iOS%20(.ipa%2F.tipa)%20%7C%20.xcframework-111827?logo=apple&logoColor=white)](#supported-targets--companion-split)
+[![Targets](https://img.shields.io/badge/Targets-macOS%20%7C%20iOS%20%7C%20watchOS%20%7C%20tvOS%20%7C%20visionOS-111827?logo=apple&logoColor=white)](#supported-targets--companion-split)
 
 > Formerly **`ShintoKosei/macos-cross-action`** — permanent Git/Web `301` redirect and [GitHub Marketplace listing](https://github.com/marketplace/actions/macos-cross-compile-dmg-packager-linux) preserved; both `apple-cross` and `macos-cross` CLIs remain 100% compatible.
 
@@ -25,8 +25,8 @@ Unlike single-purpose cross-compiler scripts, `apple-cross-action` provides ever
 
 | Pipeline Layer | Clean-Room Engine | Key Zero-Mac Breakthroughs |
 | --- | --- | --- |
-| **1. SDK Provisioning &amp; iOS Synthesis** | `fetch_apple_clt.py` + `synthesize_ios_sdk.py` (`schema=18`) | Streams Apple's login-free public CLT `MacOSX.sdk` (`pbzx`/`cpio`), synthesizes `iPhoneOS.sdk` &amp; `iPhoneSimulator.sdk` (`.tbd` v4/v5 + `.swiftinterface` + Cryptex frameworks) in ~6s, and auto-flattens symlinks on non-admin Windows |
-| **2. Multi-Host Compiler &amp; SwiftUI Driver** | `host_adapter.py` + `export_env.py` + `xcodeproj_builder.py` | Direct pure SwiftUI `.xcodeproj` / `Package.swift` builder (`.xcassets` + `.xcstrings`), 2 KB `x86_64` PE32+ `.exe` native Windows shims (`CreateProcessW`-ready), automatic UTF-8 `@response.rsp` spilling (`> 7,000` chars), and Bionic Swift/LLVM overlay on Android Termux |
+| **1. 5-OS SDK Provisioning &amp; Synthesis** | `fetch_apple_clt.py` + `synthesize_ios_sdk.py` (`schema=19`) + `dyld_tbd_extractor.py` | Streams Apple's login-free public CLT `MacOSX.sdk` (`pbzx`/`cpio`), synthesizes **all 5 Apple OS families** (`MacOSX`, `iPhoneOS`, `WatchOS`, `AppleTVOS`, `XROS`/`visionOS` + Simulators), extracts pure-iOS `.tbd` v4 stubs from `dyld_shared_cache` / Mach-O, and auto-flattens symlinks on non-admin Windows |
+| **2. Swift 100% Macro Engine &amp; Multi-Host Driver** | `swift_macro_plugin_server.py` + `host_adapter.py` + `xcodeproj_builder.py` | Zero-Xcode **Swift 100% Modern Macro Server** (`@Observable`, `#Predicate`, `@Entry`, `@Animatable`, `#Preview`, `@Previewable`), `.xcodeproj` &amp; `build-swiftpm` packager (`.xcassets`, `.xcstrings`, `.storyboard`/`.xib` LaunchScreen bridge), 2 KB Win64 PE32+ `.exe` shims + `@response.rsp`, and Android Termux Bionic overlay |
 | **3. Pure-Python UDIF `UDZO` `.dmg` &amp; Packaging** | `udif_dmg_writer.py` + `pkg_builder.py` + `package_ios.py` | Zero-tool streaming ISO9660 + Rock Ridge (`SL` `/Applications` symlink, `PX` `0755` modes, `NM` long names) + zlib `mish` (`0x80000005`) + `koly` v4 `.dmg` writer (eliminating `genisoimage` &amp; C `libdmg-hfsplus`), plus Flat `.pkg`, `.ipa`, `.tipa`, `.xcframework`, and AltStore/SideStore JSON |
 | **4. Signing, Notarization &amp; Zero-SDK Audit** | `rcodesign 0.29.0` + `verify_artifacts.py` | Bottom-up Mach-O signing (ad-hoc, `.p12`, Windows Certificate Store `--windows-cert-thumbprint`, App Store Connect Notary API) + deep structural audit (`__LINKEDIT`, `CS_SuperBlob`, `@rpath` closure, `0xFADE7171` Entitlements, `UDZO` chunk/CRC check) |
 

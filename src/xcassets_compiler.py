@@ -318,3 +318,107 @@ def compile_xcstrings(xcstrings_path: str | Path, resources_out: str | Path) -> 
         out_file.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
         written.append(out_file)
     return written
+
+
+def _write_solid_rgba_png(out_path: Path, r: int, g: int, b: int, a: int = 255, size: int = 16) -> Path:
+    """Emit a valid stdlib-only RGBA PNG swatch for custom LaunchScreen RGB backgrounds."""
+    import struct
+    import zlib
+
+    def _chunk(tag: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+    row = b"\x00" + bytes([r & 0xFF, g & 0xFF, b & 0xFF, a & 0xFF]) * size
+    raw = row * size
+    png = (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0))
+        + _chunk(b"IDAT", zlib.compress(raw, 9))
+        + _chunk(b"IEND", b"")
+    )
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_bytes(png)
+    return out_path
+
+
+def compile_storyboard_or_xib(
+    ib_path: str | Path,
+    resources_out: str | Path,
+) -> dict[str, Any]:
+    """Parse an Interface Builder `.storyboard` or `.xib` XML document into a modern `UILaunchScreen` dictionary.
+
+    Extracts launch image (`UIImageName`), named/custom background color (`UIColorName` or synthesized
+    PNG swatch), safe-area constraints (`UIImageRespectsSafeAreaInsets`), and navigation/tab/toolbar
+    descriptors so Xcode projects carrying `LaunchScreen.storyboard` / `LaunchScreen.xib` build and boot
+    cleanly on zero-Xcode hosts without binary `ibtool`.
+    """
+    import xml.etree.ElementTree as ET
+
+    src = Path(ib_path)
+    out_root = Path(resources_out)
+    root = ET.fromstring(src.read_text(encoding="utf-8"))
+    is_launch = (
+        root.attrib.get("launchScreen") == "YES"
+        or "launch" in src.stem.lower()
+    )
+
+    launch_dict: dict[str, Any] = {}
+    image_name = ""
+    respects_safe_area = False
+    has_nav_bar = False
+    has_tab_bar = False
+    has_toolbar = False
+    bg_color_elem: ET.Element | None = None
+
+    for elem in root.iter():
+        tag = elem.tag
+        if tag == "viewLayoutGuide" and elem.attrib.get("key") == "safeArea":
+            respects_safe_area = True
+        elif tag == "imageView" and not image_name:
+            cand_img = (elem.attrib.get("image") or "").strip()
+            if cand_img:
+                image_name = cand_img
+        elif tag == "navigationBar":
+            has_nav_bar = True
+        elif tag == "tabBar":
+            has_tab_bar = True
+        elif tag == "toolbar":
+            has_toolbar = True
+        elif tag == "color" and elem.attrib.get("key") == "backgroundColor" and bg_color_elem is None:
+            bg_color_elem = elem
+
+    if image_name:
+        launch_dict["UIImageName"] = image_name
+        if respects_safe_area:
+            launch_dict["UIImageRespectsSafeAreaInsets"] = True
+
+    if bg_color_elem is not None:
+        named = (bg_color_elem.attrib.get("name") or "").strip()
+        if named:
+            launch_dict["UIColorName"] = named
+        elif all(k in bg_color_elem.attrib for k in ("red", "green", "blue")):
+            try:
+                r = max(0, min(255, round(float(bg_color_elem.attrib["red"]) * 255)))
+                g = max(0, min(255, round(float(bg_color_elem.attrib["green"]) * 255)))
+                b = max(0, min(255, round(float(bg_color_elem.attrib["blue"]) * 255)))
+                a = max(0, min(255, round(float(bg_color_elem.attrib.get("alpha", "1.0")) * 255)))
+                swatch_name = f"__AppleCrossLaunchBG_{src.stem}"
+                _write_solid_rgba_png(out_root / f"{swatch_name}.png", r, g, b, a)
+                if "UIImageName" not in launch_dict:
+                    launch_dict["UIImageName"] = swatch_name
+            except ValueError:
+                pass
+
+    if has_nav_bar:
+        launch_dict["UINavigationBar"] = {}
+    if has_tab_bar:
+        launch_dict["UITabBar"] = {}
+    if has_toolbar:
+        launch_dict["UIToolbar"] = {}
+
+    return {
+        "stem": src.stem,
+        "is_launch_screen": is_launch,
+        "ui_launch_screen": launch_dict,
+    }

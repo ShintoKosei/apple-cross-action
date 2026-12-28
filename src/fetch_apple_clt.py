@@ -194,6 +194,12 @@ class SDKStageResult:
     clang_include_dir: Path | None = None
     iphoneos_sdk_path: Path | None = None
     iphonesimulator_sdk_path: Path | None = None
+    watchos_sdk_path: Path | None = None
+    watchsimulator_sdk_path: Path | None = None
+    appletvos_sdk_path: Path | None = None
+    appletvsimulator_sdk_path: Path | None = None
+    xros_sdk_path: Path | None = None
+    xrsimulator_sdk_path: Path | None = None
 
 
 @dataclasses.dataclass
@@ -1765,26 +1771,72 @@ def _maybe_synthesize_ios(
     enable_ios: bool,
     ios_deployment_target: str,
     should_scrub: bool,
+    enable_watchos: bool = False,
+    watchos_deployment_target: str = "10.0",
+    enable_tvos: bool = False,
+    tvos_deployment_target: str = "17.0",
+    enable_visionos: bool = False,
+    visionos_deployment_target: str = "2.0",
 ) -> SDKStageResult:
-    if not enable_ios:
+    if not (enable_ios or enable_watchos or enable_tvos or enable_visionos):
         return result
-    if result.iphoneos_sdk_path and result.iphonesimulator_sdk_path:
-        return result
-    from src.synthesize_ios_sdk import synthesize_ios_sdks
+    from src.synthesize_ios_sdk import synthesize_apple_platform_sdks, synthesize_ios_sdks
 
     if should_scrub:
         register_scrub_path(synth_root)
-    ios_sdk, sim_sdk = synthesize_ios_sdks(
-        result.sdk_path,
-        synth_root,
-        ios_deployment_target=ios_deployment_target,
-        runtime_swift_root=result.runtime_swift_root,
-    )
-    return dataclasses.replace(
-        result,
-        iphoneos_sdk_path=result.iphoneos_sdk_path or ios_sdk,
-        iphonesimulator_sdk_path=result.iphonesimulator_sdk_path or sim_sdk,
-    )
+    updated = result
+    if enable_ios and not (updated.iphoneos_sdk_path and updated.iphonesimulator_sdk_path):
+        ios_sdk, sim_sdk = synthesize_ios_sdks(
+            updated.sdk_path,
+            synth_root,
+            ios_deployment_target=ios_deployment_target,
+            runtime_swift_root=updated.runtime_swift_root,
+        )
+        updated = dataclasses.replace(
+            updated,
+            iphoneos_sdk_path=updated.iphoneos_sdk_path or ios_sdk,
+            iphonesimulator_sdk_path=updated.iphonesimulator_sdk_path or sim_sdk,
+        )
+    if enable_watchos and not (updated.watchos_sdk_path and updated.watchsimulator_sdk_path):
+        w_sdk, w_sim = synthesize_apple_platform_sdks(
+            updated.sdk_path,
+            synth_root,
+            platform_family="watchos",
+            deployment_target=watchos_deployment_target,
+            runtime_swift_root=updated.runtime_swift_root,
+        )
+        updated = dataclasses.replace(
+            updated,
+            watchos_sdk_path=updated.watchos_sdk_path or w_sdk,
+            watchsimulator_sdk_path=updated.watchsimulator_sdk_path or w_sim,
+        )
+    if enable_tvos and not (updated.appletvos_sdk_path and updated.appletvsimulator_sdk_path):
+        t_sdk, t_sim = synthesize_apple_platform_sdks(
+            updated.sdk_path,
+            synth_root,
+            platform_family="tvos",
+            deployment_target=tvos_deployment_target,
+            runtime_swift_root=updated.runtime_swift_root,
+        )
+        updated = dataclasses.replace(
+            updated,
+            appletvos_sdk_path=updated.appletvos_sdk_path or t_sdk,
+            appletvsimulator_sdk_path=updated.appletvsimulator_sdk_path or t_sim,
+        )
+    if enable_visionos and not (updated.xros_sdk_path and updated.xrsimulator_sdk_path):
+        x_sdk, x_sim = synthesize_apple_platform_sdks(
+            updated.sdk_path,
+            synth_root,
+            platform_family="visionos",
+            deployment_target=visionos_deployment_target,
+            runtime_swift_root=updated.runtime_swift_root,
+        )
+        updated = dataclasses.replace(
+            updated,
+            xros_sdk_path=updated.xros_sdk_path or x_sdk,
+            xrsimulator_sdk_path=updated.xrsimulator_sdk_path or x_sim,
+        )
+    return updated
 
 
 def stage_sdk(
@@ -1799,8 +1851,29 @@ def stage_sdk(
     sdk_cache_dir: str = "",
     enable_ios: bool = False,
     ios_deployment_target: str = "16.0",
+    enable_watchos: bool = False,
+    watchos_deployment_target: str = "10.0",
+    enable_tvos: bool = False,
+    tvos_deployment_target: str = "17.0",
+    enable_visionos: bool = False,
+    visionos_deployment_target: str = "2.0",
+    enable_all_apple_sdks: bool = False,
 ) -> SDKStageResult:
     """Stage macOS SDK (and optional synthesized iOS SDKs) from local path, cache, URL, or Apple CLT."""
+    if enable_all_apple_sdks:
+        enable_ios = True
+        enable_watchos = True
+        enable_tvos = True
+        enable_visionos = True
+    any_embedded = enable_ios or enable_watchos or enable_tvos or enable_visionos
+    synth_kwargs = {
+        "enable_watchos": enable_watchos,
+        "watchos_deployment_target": watchos_deployment_target,
+        "enable_tvos": enable_tvos,
+        "tvos_deployment_target": tvos_deployment_target,
+        "enable_visionos": enable_visionos,
+        "visionos_deployment_target": visionos_deployment_target,
+    }
     should_scrub_default = is_github_actions() and not persist_cache
     if local_sdk_path.strip():
         local_root = Path(os.path.abspath(local_sdk_path.strip()))
@@ -1814,6 +1887,7 @@ def stage_sdk(
             enable_ios=enable_ios,
             ios_deployment_target=ios_deployment_target,
             should_scrub=should_scrub_default,
+            **synth_kwargs,
         )
 
     stage_root = work_dir
@@ -1836,7 +1910,7 @@ def stage_sdk(
             try:
                 sanitize_sdk_tbd_files(cache_sdk_root)
                 cached = _discover_staged_sdks(cache_sdk_root)
-                if enable_ios:
+                if any_embedded:
                     if not validated_archive_url:
                         cached = _heal_cached_ios_runtime(
                             cached,
@@ -1848,9 +1922,10 @@ def stage_sdk(
                     cached = _maybe_synthesize_ios(
                         cached,
                         cache_sdk_root / "synthesized",
-                        enable_ios=True,
+                        enable_ios=enable_ios,
                         ios_deployment_target=ios_deployment_target,
                         should_scrub=False,
+                        **synth_kwargs,
                     )
                 log_info(f"Reusing cached macOS SDK from {cache_sdk_root} (0s reuse)")
                 return cached
@@ -1885,6 +1960,7 @@ def stage_sdk(
             enable_ios=enable_ios,
             ios_deployment_target=ios_deployment_target,
             should_scrub=should_scrub_staged,
+            **synth_kwargs,
         )
 
     selector = normalize_sdk_selector(sdk_major_version)
@@ -2017,6 +2093,7 @@ def stage_sdk(
         enable_ios=enable_ios,
         ios_deployment_target=ios_deployment_target,
         should_scrub=should_scrub_staged,
+        **synth_kwargs,
     )
 
 

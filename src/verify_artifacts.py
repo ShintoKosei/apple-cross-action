@@ -117,16 +117,41 @@ PLATFORM_MACOS = 1
 PLATFORM_IOS = 2
 PLATFORM_TVOS = 3
 PLATFORM_WATCHOS = 4
+PLATFORM_BRIDGEOS = 5
 PLATFORM_MACCATALYST = 6
 PLATFORM_IOSSIMULATOR = 7
+PLATFORM_TVOSSIMULATOR = 8
+PLATFORM_WATCHOSSIMULATOR = 9
+PLATFORM_DRIVERKIT = 10
+PLATFORM_XROS = 11
+PLATFORM_VISIONOS = 11
+PLATFORM_XROSSIMULATOR = 12
+PLATFORM_VISIONOSSIMULATOR = 12
+
+EMBEDDED_APPLE_PLATFORMS: tuple[int, ...] = (
+    PLATFORM_IOS,
+    PLATFORM_IOSSIMULATOR,
+    PLATFORM_TVOS,
+    PLATFORM_TVOSSIMULATOR,
+    PLATFORM_WATCHOS,
+    PLATFORM_WATCHOSSIMULATOR,
+    PLATFORM_XROS,
+    PLATFORM_XROSSIMULATOR,
+)
 
 PLATFORM_NAMES: dict[int, str] = {
     PLATFORM_MACOS: "macOS",
     PLATFORM_IOS: "iOS",
     PLATFORM_TVOS: "tvOS",
     PLATFORM_WATCHOS: "watchOS",
+    PLATFORM_BRIDGEOS: "bridgeOS",
     PLATFORM_MACCATALYST: "MacCatalyst",
     PLATFORM_IOSSIMULATOR: "iOSSimulator",
+    PLATFORM_TVOSSIMULATOR: "tvOSSimulator",
+    PLATFORM_WATCHOSSIMULATOR: "watchOSSimulator",
+    PLATFORM_DRIVERKIT: "DriverKit",
+    PLATFORM_XROS: "visionOS",
+    PLATFORM_XROSSIMULATOR: "visionOSSimulator",
 }
 
 # Apple UDIF trailer constants
@@ -1107,7 +1132,7 @@ def verify_ipa(
             check_linkage=check_linkage,
             check_nested=check_nested,
             check_entitlements_path=entitlements_path,
-            expected_platform=(PLATFORM_IOS, PLATFORM_IOSSIMULATOR),
+            expected_platform=EMBEDDED_APPLE_PLATFORMS,
             strict_code_signature=require_signed,
         )
         return {

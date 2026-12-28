@@ -30,7 +30,7 @@ from src.common import (
     set_github_output,
     which_linux_tool,
 )
-from src.xcassets_compiler import compile_xcassets, compile_xcstrings
+from src.xcassets_compiler import compile_storyboard_or_xib, compile_xcassets, compile_xcstrings
 from src.xcframework_resolver import resolve_xcframework_slice
 
 _PROPRIETARY_EXT_TOOLS: dict[str, str] = {
@@ -572,15 +572,45 @@ def _collect_synchronized_files(
     return collected
 
 
+def _is_bridged_launch_ib_file(p: Path, *, launch_storyboard_name: str = "", has_programmatic_entry: bool = False) -> bool:
+    ext = p.suffix.lower()
+    if ext not in (".storyboard", ".xib"):
+        return False
+    stem_low = p.stem.lower()
+    if "launch" in stem_low:
+        return True
+    if launch_storyboard_name and stem_low == Path(launch_storyboard_name).stem.lower():
+        return True
+    if p.is_file():
+        try:
+            head = p.read_text(encoding="utf-8", errors="ignore")[:2048]
+            if 'launchScreen="YES"' in head:
+                return True
+        except OSError:
+            pass
+    # Hybrid SwiftUI @main / programmatic SceneDelegate apps often retain template Main.storyboard unused
+    if has_programmatic_entry:
+        return True
+    return False
+
+
 def _check_proprietary_assets(
     paths: list[Path],
     *,
     allow_skip: bool = False,
+    launch_storyboard_name: str = "",
+    has_programmatic_entry: bool = False,
 ) -> list[Path]:
     offending: list[tuple[Path, str]] = []
     for p in paths:
         ext = p.suffix.lower()
         if ext in _PROPRIETARY_EXT_TOOLS:
+            if _is_bridged_launch_ib_file(
+                p,
+                launch_storyboard_name=launch_storyboard_name,
+                has_programmatic_entry=has_programmatic_entry,
+            ):
+                continue
             offending.append((p, _PROPRIETARY_EXT_TOOLS[ext]))
     if not offending:
         return paths
@@ -629,10 +659,11 @@ def synthesize_info_plist(
     deployment_target: str,
     project_root: Path,
     icon_plist_keys: dict[str, Any] | None = None,
+    launch_screen_dict: dict[str, Any] | None = None,
     scene_delegate_class: str = "",
 ) -> dict[str, Any]:
     """Synthesize a complete Info.plist dict from build settings & `INFOPLIST_KEY_*` entries."""
-    is_ios = platform == "ios"
+    is_ios = platform in ("ios", "watchos", "tvos", "visionos")
     plist: dict[str, Any] = {}
 
     info_file_rel = expand_build_setting(settings.get("INFOPLIST_FILE", ""), settings).strip()
@@ -676,7 +707,10 @@ def synthesize_info_plist(
         plist["MinimumOSVersion"] = deployment_target
         plist.setdefault("UIDeviceFamily", [1, 2])
         plist.setdefault("UIRequiredDeviceCapabilities", ["arm64"])
-        if gen_launch_screen or "UILaunchScreen" not in plist:
+        if launch_screen_dict is not None:
+            plist["UILaunchScreen"] = dict(launch_screen_dict)
+            plist.pop("UILaunchStoryboardName", None)
+        elif gen_launch_screen or "UILaunchScreen" not in plist:
             plist["UILaunchScreen"] = {}
         # iOS 27 BaseBoard requires UIApplicationSceneManifest for apps linked against SDK >= 27.
         # Pure SwiftUI @main apps register their own scene delegate dynamically, so an empty
@@ -790,15 +824,22 @@ def _compile_mixed_and_swift(
                     return hit_win
         return None
 
-    is_ios = platform == "ios"
-    swiftc = _which_cross_wrapper("ios-arm64-swiftc" if is_ios else "macos-arm64-swiftc")
-    clang_c = _which_cross_wrapper("ios-arm64-clang" if is_ios else "macos-arm64-clang")
-    clang_cxx = _which_cross_wrapper("ios-arm64-clang++" if is_ios else "macos-arm64-clang++")
+    is_ios = platform in ("ios", "watchos", "tvos", "visionos")
+    wrapper_prefix_map = {
+        "ios": "ios-arm64",
+        "macos": "macos-arm64",
+        "watchos": "watchos-arm64",
+        "tvos": "tvos-arm64",
+        "visionos": "visionos-arm64",
+    }
+    w_prefix = wrapper_prefix_map.get(platform, "ios-arm64")
+    swiftc = _which_cross_wrapper(f"{w_prefix}-swiftc")
+    clang_c = _which_cross_wrapper(f"{w_prefix}-clang")
+    clang_cxx = _which_cross_wrapper(f"{w_prefix}-clang++")
     if not swiftc:
         raise XcodeprojBuildError(
-            f"Missing {'ios-arm64-swiftc' if is_ios else 'macos-arm64-swiftc'} wrapper. "
-            "Run actions/setup with install-swift: 'true'"
-            + (" and enable-ios: 'true'." if is_ios else ".")
+            f"Missing {w_prefix}-swiftc wrapper. Run actions/setup with install-swift: 'true' "
+            f"and enable-{platform}: 'true'."
         )
 
     obj_dir = work_dir / f"objs-{module_name}-{platform}"
@@ -853,11 +894,14 @@ def _compile_mixed_and_swift(
             if fw.stem.startswith("lib"):
                 link_libs.append(f"-l{fw.stem[3:]}")
 
-    target_triple = (
-        f"arm64-apple-ios{deployment_target}"
-        if is_ios
-        else f"arm64-apple-macos{deployment_target}"
-    )
+    llvm_sys_map = {
+        "ios": "ios",
+        "macos": "macos",
+        "watchos": "watchos",
+        "tvos": "tvos",
+        "visionos": "xros",
+    }
+    target_triple = f"arm64-apple-{llvm_sys_map.get(platform, 'ios')}{deployment_target}"
     bridging_rel = expand_build_setting(settings.get("SWIFT_OBJC_BRIDGING_HEADER", ""), settings).strip()
     swift_ver_raw = expand_build_setting(settings.get("SWIFT_VERSION", ""), settings).strip()
     swift_conds = expand_build_setting(settings.get("SWIFT_ACTIVE_COMPILATION_CONDITIONS", ""), settings)
@@ -933,10 +977,15 @@ def _compile_mixed_and_swift(
     )
     output_lines: list[str] = []
     child_env = dict(os.environ)
-    target_sdk = (
-        os.environ.get("IPHONEOS_SDKROOT", "")
-        if is_ios
-        else (os.environ.get("MACOSX_SDKROOT") or os.environ.get("SDKROOT", ""))
+    sdk_env_lookup = {
+        "ios": "IPHONEOS_SDKROOT",
+        "watchos": "WATCHOS_SDKROOT",
+        "tvos": "APPLETVOS_SDKROOT",
+        "visionos": "XROS_SDKROOT",
+        "macos": "MACOSX_SDKROOT",
+    }
+    target_sdk = os.environ.get(sdk_env_lookup.get(platform, "SDKROOT"), "") or (
+        os.environ.get("SDKROOT", "") if platform == "macos" else ""
     )
     if target_sdk:
         child_env["SDKROOT"] = target_sdk
@@ -1083,6 +1132,8 @@ def _build_swiftpm_package(
     product_name: str,
 ) -> Path:
     swift_bin = which_linux_tool("swift")
+    if not swift_bin and os.name == "nt":
+        swift_bin = shutil.which("swift.exe")
     if not swift_bin:
         raise XcodeprojBuildError("Missing `swift` binary. Run actions/setup with install-swift: 'true'.")
     sdk_triple = (
@@ -1091,20 +1142,39 @@ def _build_swiftpm_package(
         else os.environ.get("SWIFT_SDK_ARM64", "arm64-apple-macosx")
     )
     cfg_flag = "release" if configuration.lower() == "release" else "debug"
-    cmd = [swift_bin, "build", "--package-path", str(package_path), "-c", cfg_flag, "--swift-sdk", sdk_triple]
+    base_args = [swift_bin, "build", "--package-path", str(package_path), "-c", cfg_flag, "--swift-sdk", sdk_triple]
+    cmd = list(base_args)
     if product_name:
         cmd.extend(["--product", product_name])
     log_info(f"Building SwiftPM package at {package_path} for {sdk_triple} ({cfg_flag})...")
     run_cmd(cmd)
-    build_dir = package_path / ".build" / cfg_flag
-    if product_name:
-        cand = build_dir / product_name
-        if cand.is_file():
-            return cand
-    for item in sorted(build_dir.iterdir()):
-        if item.is_file() and os.access(item, os.X_OK):
-            return item
-    raise XcodeprojBuildError(f"Could not locate built SwiftPM executable in {build_dir}")
+
+    search_dirs: list[Path] = []
+    bin_probe = run_cmd([*base_args, "--show-bin-path"], check=False, capture_output=True)
+    if bin_probe.returncode == 0 and bin_probe.stdout.strip():
+        cand_dir = Path(bin_probe.stdout.strip().splitlines()[-1].strip())
+        if cand_dir.is_dir():
+            search_dirs.append(cand_dir)
+    for fallback_dir in (
+        package_path / ".build" / sdk_triple / cfg_flag,
+        package_path / ".build" / f"arm64-apple-{'ios' if platform == 'ios' else 'macosx'}" / cfg_flag,
+        package_path / ".build" / cfg_flag,
+    ):
+        if fallback_dir.is_dir() and fallback_dir not in search_dirs:
+            search_dirs.append(fallback_dir)
+
+    from src.verify_artifacts import is_macho_file
+
+    for bdir in search_dirs:
+        if product_name:
+            cand = bdir / product_name
+            if cand.is_file():
+                return cand
+        for item in sorted(bdir.iterdir()):
+            if item.is_file() and not item.name.endswith((".d", ".o", ".swiftmodule", ".swiftdoc", ".abi.json")):
+                if is_macho_file(item) or os.access(item, os.X_OK):
+                    return item
+    raise XcodeprojBuildError(f"Could not locate built SwiftPM executable in {search_dirs or [package_path / '.build']}")
 
 
 # ---------------------------------------------------------------------------
@@ -1148,8 +1218,12 @@ def build_xcodeproj(
 ) -> dict[str, str]:
     """Directly build a pure SwiftUI `.xcodeproj`, `.xcworkspace`, or `Package.swift` on Linux."""
     plat = platform.strip().lower()
-    if plat not in ("ios", "macos"):
-        raise ValueError(f"Unsupported platform {platform!r}; expected 'ios' or 'macos'.")
+    if plat == "xros":
+        plat = "visionos"
+    if plat not in ("ios", "macos", "watchos", "tvos", "visionos"):
+        raise ValueError(
+            f"Unsupported platform {platform!r}; expected 'ios', 'macos', 'watchos', 'tvos', or 'visionos'."
+        )
 
     mask_secret(p12_base64)
     mask_secret(p12_password)
@@ -1166,7 +1240,8 @@ def build_xcodeproj(
     eff_bundle_id = bundle_id.strip() or "com.example.app"
     eff_version = version.strip() or "1"
     eff_short_version = short_version.strip() or "1.0.0"
-    eff_deploy = deployment_target.strip() or ("17.0" if plat == "ios" else "14.0")
+    default_deploys = {"ios": "17.0", "macos": "14.0", "watchos": "10.0", "tvos": "17.0", "visionos": "2.0"}
+    eff_deploy = deployment_target.strip() or default_deploys[plat]
     info_plist_path = ""
     fw_stage_paths: list[str] = []
 
@@ -1181,6 +1256,22 @@ def build_xcodeproj(
             product_name=target.strip() or scheme.strip(),
         )
         app_name = built_bin.name
+        swiftpm_launch_dict: dict[str, Any] | None = None
+        sources_root = pkg_dir / "Sources"
+        if sources_root.is_dir():
+            for res_cand in sorted(sources_root.rglob("*")):
+                low_c = res_cand.name.lower()
+                if low_c.endswith(".xcassets") and res_cand.is_dir():
+                    xc_res = compile_xcassets(res_cand, res_stage, platform=plat, icon_out_dir=wd)
+                    if xc_res.get("icon_path") and not icon_path:
+                        icon_path = str(xc_res["icon_path"])
+                        icon_plist_keys = dict(xc_res.get("plist_keys") or {})
+                elif low_c.endswith(".xcstrings") and res_cand.is_file():
+                    compile_xcstrings(res_cand, res_stage)
+                elif low_c.endswith((".storyboard", ".xib")) and res_cand.is_file():
+                    ib_info = compile_storyboard_or_xib(res_cand, res_stage)
+                    if ib_info.get("is_launch_screen"):
+                        swiftpm_launch_dict = dict(ib_info.get("ui_launch_screen") or {})
         plist_dict = synthesize_info_plist(
             settings={},
             platform=plat,
@@ -1190,6 +1281,8 @@ def build_xcodeproj(
             short_version=eff_short_version,
             deployment_target=eff_deploy,
             project_root=pkg_dir,
+            icon_plist_keys=icon_plist_keys,
+            launch_screen_dict=swiftpm_launch_dict,
             scene_delegate_class=scene_delegate_class,
         )
         plist_file = wd / "Info.plist"
@@ -1307,12 +1400,33 @@ def build_xcodeproj(
                 elif sf.suffix.lower() in (".xcassets", ".xcstrings", ".plist", ".json"):
                     resources.append(sf)
 
-        _check_proprietary_assets(sources, allow_skip=allow_skip_proprietary_assets)
-        resources = _check_proprietary_assets(resources, allow_skip=allow_skip_proprietary_assets)
+        has_prog_entry = bool(scene_delegate_class.strip()) or any(
+            p.is_file() and ("@main" in p.read_text(encoding="utf-8", errors="ignore") or "@UIApplicationMain" in p.read_text(encoding="utf-8", errors="ignore"))
+            for p in sources
+            if p.suffix.lower() in _SWIFT_EXTS
+        )
+        launch_sb_setting = expand_build_setting(
+            t_settings.get("INFOPLIST_KEY_UILaunchStoryboardName", "")
+            or t_settings.get("UILaunchStoryboardName", ""),
+            t_settings,
+        ).strip()
+        _check_proprietary_assets(
+            sources,
+            allow_skip=allow_skip_proprietary_assets,
+            launch_storyboard_name=launch_sb_setting,
+            has_programmatic_entry=has_prog_entry,
+        )
+        resources = _check_proprietary_assets(
+            resources,
+            allow_skip=allow_skip_proprietary_assets,
+            launch_storyboard_name=launch_sb_setting,
+            has_programmatic_entry=has_prog_entry,
+        )
 
         if not sources:
             raise XcodeprojBuildError(f"Target {tname!r} has no Swift/C/ObjC source files.")
 
+        launch_screen_dict: dict[str, Any] | None = None
         for res_item in resources:
             if not res_item.exists():
                 continue
@@ -1324,6 +1438,12 @@ def build_xcodeproj(
                     icon_plist_keys = dict(xc_res.get("plist_keys") or {})
             elif low.endswith(".xcstrings") and res_item.is_file():
                 compile_xcstrings(res_item, res_stage)
+            elif low.endswith((".storyboard", ".xib")) and res_item.is_file():
+                ib_res = compile_storyboard_or_xib(res_item, res_stage)
+                if ib_res.get("is_launch_screen") or (
+                    launch_sb_setting and res_item.stem.lower() == Path(launch_sb_setting).stem.lower()
+                ):
+                    launch_screen_dict = dict(ib_res.get("ui_launch_screen") or {})
             elif res_item.is_file():
                 shutil.copy2(res_item, res_stage / res_item.name)
             elif res_item.is_dir():
@@ -1358,13 +1478,16 @@ def build_xcodeproj(
             deployment_target=eff_deploy,
             project_root=project_root,
             icon_plist_keys=icon_plist_keys,
+            launch_screen_dict=launch_screen_dict,
             scene_delegate_class=scene_delegate_class,
         )
+        if has_prog_entry:
+            plist_dict.pop("UIMainStoryboardFile", None)
         plist_file = wd / "Info.plist"
         plist_file.write_bytes(plistlib.dumps(plist_dict, fmt=plistlib.FMT_XML, sort_keys=True))
         info_plist_path = str(plist_file)
 
-    if plat == "ios":
+    if plat in ("ios", "watchos", "tvos", "visionos"):
         from src.package_ios import package_ios
 
         pkg_fmt = "both" if create_tipa else "ipa"
