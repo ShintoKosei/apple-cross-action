@@ -48,7 +48,7 @@ _SWIFT_EXTS = frozenset({".swift"})
 _C_EXTS = frozenset({".c", ".m"})
 _CXX_EXTS = frozenset({".cc", ".cpp", ".cxx", ".mm"})
 
-_VAR_RE = re.compile(r"\$\(([^)]+)\)|\$\{([^}]+)\}")
+_VAR_RE = re.compile(r"\$\(([^)]*)\)|\$\{([^}]*)\}")
 _XCCONFIG_INCLUDE_RE = re.compile(r'^\s*#include(\??)\s+"([^"]+)"\s*$')
 _XCCONFIG_ASSIGN_RE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)(?:\[([^\]]*)\])?\s*=\s*(.*)$")
 
@@ -255,13 +255,41 @@ def parse_pbxproj(content: str | bytes) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+def _xcconfig_condition_matches(condition: str, *, platform: str, configuration: str) -> bool:
+    if not condition.strip():
+        return True
+    sdk_map = {
+        "ios": "iphoneos",
+        "macos": "macosx",
+        "watchos": "watchos",
+        "tvos": "appletvos",
+        "visionos": "xros",
+    }
+    sdk_tag = sdk_map.get(platform, "iphoneos")
+    for clause in condition.split(","):
+        clause = clause.strip()
+        if not clause or "=" not in clause:
+            continue
+        ckey, cpat = [x.strip() for x in clause.split("=", 1)]
+        regex = "^" + re.escape(cpat).replace(r"\*", ".*") + "$"
+        if ckey == "sdk":
+            if not re.match(regex, sdk_tag, re.IGNORECASE):
+                return False
+        elif ckey == "config":
+            if not re.match(regex, configuration, re.IGNORECASE):
+                return False
+    return True
+
+
 def parse_xcconfig(
     path: str | Path,
     *,
     platform: str = "ios",
+    configuration: str = "Release",
+    project_root: Path | None = None,
     _seen: set[Path] | None = None,
 ) -> dict[str, str]:
-    """Parse an `.xcconfig` file including nested `#include` directives."""
+    """Parse an `.xcconfig` file including nested `#include` directives, `$()` URLs, and `[sdk=...]`/`[config=...]`."""
     cfg_path = Path(path).resolve()
     seen = set() if _seen is None else _seen
     if cfg_path in seen or not cfg_path.is_file():
@@ -269,27 +297,39 @@ def parse_xcconfig(
     seen.add(cfg_path)
 
     settings: dict[str, str] = {}
-    sdk_tag = "iphoneos" if platform == "ios" else "macosx"
+    sentinel = "__APPLE_CROSS_EMPTY_VAR__"
     for raw_line in cfg_path.read_text(encoding="utf-8", errors="replace").splitlines():
-        line = raw_line.split("//", 1)[0].strip()
+        protected = raw_line.replace("$()", sentinel).replace("${}", sentinel)
+        line = protected.split("//", 1)[0].replace(sentinel, "$()").strip()
         if not line:
             continue
         inc = _XCCONFIG_INCLUDE_RE.match(line)
         if inc:
             inc_rel = inc.group(2)
             inc_path = (cfg_path.parent / inc_rel).resolve()
+            if not inc_path.is_file() and project_root is not None:
+                alt = (project_root / inc_rel).resolve()
+                if alt.is_file():
+                    inc_path = alt
             if inc_path.is_file():
-                settings.update(parse_xcconfig(inc_path, platform=platform, _seen=seen))
+                settings.update(
+                    parse_xcconfig(
+                        inc_path,
+                        platform=platform,
+                        configuration=configuration,
+                        project_root=project_root,
+                        _seen=seen,
+                    )
+                )
             continue
         assign = _XCCONFIG_ASSIGN_RE.match(line)
         if not assign:
             continue
         key, condition, val = assign.group(1), assign.group(2) or "", assign.group(3).strip()
-        if condition:
-            if f"sdk={sdk_tag}" not in condition and "sdk=*" not in condition:
-                continue
-        if "$(inherited)" in val and key in settings:
-            val = val.replace("$(inherited)", settings[key]).strip()
+        if condition and not _xcconfig_condition_matches(condition, platform=platform, configuration=configuration):
+            continue
+        if "$(inherited)" in val:
+            val = val.replace("$(inherited)", settings.get(key, "")).strip()
         settings[key] = val
     return settings
 
@@ -458,15 +498,33 @@ def _resolve_build_config(
         return dict(base_settings)
 
     merged = dict(base_settings)
+    src_root = Path(merged.get("SRCROOT", "."))
     base_ref_id = chosen.get("baseConfigurationReference")
     if isinstance(base_ref_id, str) and base_ref_id in objects:
         xccfg_obj = objects[base_ref_id]
         xccfg_path = str(xccfg_obj.get("path") or "").strip()
         if xccfg_path:
-            src_root = Path(merged.get("SRCROOT", "."))
             cand = (src_root / xccfg_path).resolve()
             if cand.is_file():
-                merged = _merge_build_settings(merged, parse_xcconfig(cand, platform=platform))
+                merged = _merge_build_settings(
+                    merged,
+                    parse_xcconfig(cand, platform=platform, configuration=configuration, project_root=src_root),
+                )
+    anchor_id = chosen.get("baseConfigurationReferenceAnchor")
+    rel_xccfg = str(chosen.get("baseConfigurationReferenceRelativePath") or "").strip()
+    if rel_xccfg:
+        anchor_dir = src_root
+        if isinstance(anchor_id, str) and anchor_id in objects:
+            a_obj = objects[anchor_id]
+            a_rel = str(a_obj.get("path") or "").strip() if isinstance(a_obj, dict) else ""
+            if a_rel:
+                anchor_dir = (src_root / a_rel).resolve()
+        cand = (anchor_dir / rel_xccfg).resolve()
+        if cand.is_file():
+            merged = _merge_build_settings(
+                merged,
+                parse_xcconfig(cand, platform=platform, configuration=configuration, project_root=src_root),
+            )
 
     bs = chosen.get("buildSettings") or {}
     if isinstance(bs, dict):
@@ -502,30 +560,78 @@ def _pick_target(
     return targets[0][1]
 
 
+def _matches_platform_filter(pfilter: str, platform: str) -> bool:
+    pf = pfilter.strip().lower()
+    if not pf:
+        return True
+    if pf == "ios":
+        return platform == "ios"
+    if pf in ("macos", "macosx"):
+        return platform == "macos"
+    if pf == "maccatalyst":
+        return False
+    if pf == "watchos":
+        return platform == "watchos"
+    if pf == "tvos":
+        return platform == "tvos"
+    if pf in ("xros", "visionos"):
+        return platform == "visionos"
+    return pf == platform
+
+
+def _find_object_id(objects: dict[str, Any], target_dict: dict[str, Any]) -> str:
+    for oid, obj in objects.items():
+        if obj is target_dict:
+            return str(oid)
+    return ""
+
+
 def _collect_target_dependencies(
     objects: dict[str, Any],
     target_obj: dict[str, Any],
+    *,
+    platform: str = "ios",
 ) -> list[dict[str, Any]]:
     ordered: list[dict[str, Any]] = []
     visited: set[str] = set()
 
-    def _visit(tobj: dict[str, Any]) -> None:
+    def _visit(tobj: dict[str, Any], cur_plat: str) -> None:
         tname = str(tobj.get("name") or "")
         for dep_id in tobj.get("dependencies") or []:
             dep = objects.get(dep_id)
             if not isinstance(dep, dict):
                 continue
+            if not _matches_platform_filter(str(dep.get("platformFilter") or ""), cur_plat):
+                continue
             tid = dep.get("target")
             if isinstance(tid, str) and tid not in visited and isinstance(objects.get(tid), dict):
                 visited.add(tid)
                 dep_target = objects[tid]
-                _visit(dep_target)
+                # Detect if dependency target has its own SDKROOT (e.g. watchos companion app)
+                child_plat = _detect_target_platform_override(objects, dep_target, default_plat=cur_plat)
+                _visit(dep_target, child_plat)
                 ordered.append(dep_target)
         if tname:
             visited.add(tname)
 
-    _visit(target_obj)
+    _visit(target_obj, platform)
     return ordered
+
+
+def _detect_target_platform_override(objects: dict[str, Any], target_obj: dict[str, Any], default_plat: str) -> str:
+    cfg_list_id = target_obj.get("buildConfigurationList")
+    if isinstance(cfg_list_id, str) and isinstance(objects.get(cfg_list_id), dict):
+        for cid in objects[cfg_list_id].get("buildConfigurations") or []:
+            cobj = objects.get(cid)
+            if isinstance(cobj, dict) and isinstance(cobj.get("buildSettings"), dict):
+                sdk_val = str(cobj["buildSettings"].get("SDKROOT") or "").strip().lower()
+                if sdk_val.startswith("watchos"):
+                    return "watchos"
+                if sdk_val.startswith("appletvos"):
+                    return "tvos"
+                if sdk_val.startswith("xros"):
+                    return "visionos"
+    return default_plat
 
 
 def _collect_phase_files(
@@ -533,6 +639,8 @@ def _collect_phase_files(
     target_obj: dict[str, Any],
     phase_isa: str,
     group_paths: dict[str, Path],
+    *,
+    platform: str = "ios",
 ) -> list[Path]:
     files: list[Path] = []
     seen: set[Path] = set()
@@ -544,6 +652,8 @@ def _collect_phase_files(
             bf = objects.get(bf_id)
             if not isinstance(bf, dict):
                 continue
+            if not _matches_platform_filter(str(bf.get("platformFilter") or ""), platform):
+                continue
             fref_id = bf.get("fileRef")
             if isinstance(fref_id, str) and fref_id in group_paths:
                 p = group_paths[fref_id]
@@ -553,23 +663,82 @@ def _collect_phase_files(
     return files
 
 
+_OPAQUE_BUNDLE_EXTS = frozenset(
+    {".xcassets", ".xcframework", ".bundle", ".xcdatamodeld", ".xcdatamodel", ".mlpackage", ".lproj", ".scnassets"}
+)
+_IGNORED_SYNC_EXTS = frozenset({".xcconfig", ".entitlements", ".xctestplan", ".md"})
+
+
 def _collect_synchronized_files(
     objects: dict[str, Any],
     target_obj: dict[str, Any],
     project_root: Path,
 ) -> list[Path]:
-    """Support Xcode 16+ PBXFileSystemSynchronizedRootGroup targets."""
+    """Support Xcode 16+ `PBXFileSystemSynchronizedRootGroup` + symmetric `membershipExceptions`."""
+    target_id = _find_object_id(objects, target_obj)
+    member_gids = {str(g) for g in (target_obj.get("fileSystemSynchronizedGroups") or [])}
     collected: list[Path] = []
+    seen: set[Path] = set()
+
+    def _walk_sync_dir(cur_dir: Path, group_root: Path, excluded_rels: set[str]) -> None:
+        if not cur_dir.is_dir():
+            return
+        for entry in sorted(cur_dir.iterdir()):
+            if entry.name.startswith(".") or entry.name == "Preview Content":
+                continue
+            rel_posix = entry.relative_to(group_root).as_posix()
+            if rel_posix in excluded_rels or entry.name in excluded_rels:
+                continue
+            ext = entry.suffix.lower()
+            if entry.is_dir():
+                if ext in _OPAQUE_BUNDLE_EXTS:
+                    rp = entry.resolve()
+                    if rp not in seen:
+                        seen.add(rp)
+                        collected.append(rp)
+                else:
+                    _walk_sync_dir(entry, group_root, excluded_rels)
+            elif entry.is_file():
+                if ext in _IGNORED_SYNC_EXTS or entry.name == "Info.plist":
+                    continue
+                rp = entry.resolve()
+                if rp not in seen:
+                    seen.add(rp)
+                    collected.append(rp)
+
+    # 1. Walk synchronized groups explicitly attached to this target (membershipExceptions = EXCLUDE)
     for gid in target_obj.get("fileSystemSynchronizedGroups") or []:
-        gobj = objects.get(gid)
+        gobj = objects.get(str(gid))
         if not isinstance(gobj, dict):
             continue
         rel = str(gobj.get("path") or "").strip()
-        root = (project_root / rel).resolve() if rel else project_root
-        if root.is_dir():
-            for item in sorted(root.rglob("*")):
-                if item.is_file() or item.suffix.lower() in (".xcassets", ".xcframework", ".bundle", ".xcdatamodeld", ".xcdatamodel", ".mlpackage", ".lproj", ".scnassets"):
-                    collected.append(item)
+        group_root = (project_root / rel).resolve() if rel else project_root
+        excluded: set[str] = set()
+        for exc_id in gobj.get("exceptions") or []:
+            exc_obj = objects.get(str(exc_id))
+            if isinstance(exc_obj, dict) and str(exc_obj.get("target") or "") == target_id:
+                for m_rel in exc_obj.get("membershipExceptions") or []:
+                    excluded.add(str(m_rel).strip().strip('"'))
+        _walk_sync_dir(group_root, group_root, excluded)
+
+    # 2. Check OTHER synchronized groups NOT attached to this target whose exception sets INCLUDE specific files into target_id!
+    if target_id:
+        for gid, gobj in objects.items():
+            if str(gid) in member_gids or not isinstance(gobj, dict):
+                continue
+            if gobj.get("isa") != "PBXFileSystemSynchronizedRootGroup":
+                continue
+            rel = str(gobj.get("path") or "").strip()
+            group_root = (project_root / rel).resolve() if rel else project_root
+            for exc_id in gobj.get("exceptions") or []:
+                exc_obj = objects.get(str(exc_id))
+                if isinstance(exc_obj, dict) and str(exc_obj.get("target") or "") == target_id:
+                    for m_rel in exc_obj.get("membershipExceptions") or []:
+                        cand = (group_root / str(m_rel).strip().strip('"')).resolve()
+                        if cand.exists() and cand not in seen:
+                            seen.add(cand)
+                            collected.append(cand)
+
     return collected
 
 
@@ -988,7 +1157,11 @@ def _compile_mixed_and_swift(
     emit_app_extension: bool = False,
     emit_module_dir: Path | None = None,
     module_search_dirs: list[Path] | None = None,
+    extra_include_dirs: list[Path] | None = None,
+    extra_modulemaps: list[Path] | None = None,
+    extra_framework_dirs: list[Path] | None = None,
     extra_system_frameworks: list[str] | None = None,
+    extra_linked_libraries: list[str] | None = None,
     extra_link_inputs: list[Path] | None = None,
 ) -> Path:
     def _which_cross_wrapper(stem: str) -> str | None:
@@ -1097,12 +1270,12 @@ def _compile_mixed_and_swift(
         str(mod_cache),
         "-diagnostic-style=llvm",
         "-whole-module-optimization",
-        "-explicit-module-build",
+        *(["-explicit-module-build"] if platform in ("ios", "macos") else []),
         "-j",
         str(min(os.cpu_count() or 4, 4)),
         "-Xfrontend",
         "-Rmodule-interface-rebuild",
-        "-O",
+        (expand_build_setting(settings.get("SWIFT_OPTIMIZATION_LEVEL", ""), settings).strip() or "-O"),
     ]
     if swift_ver_raw.startswith("6"):
         cmd.extend(["-swift-version", "6"])
@@ -1124,11 +1297,24 @@ def _compile_mixed_and_swift(
     for mdir in module_search_dirs or []:
         if mdir.is_dir():
             cmd.extend(["-I", str(mdir)])
+    for idir in extra_include_dirs or []:
+        if idir.is_dir():
+            cmd.extend(["-I", str(idir), "-Xcc", f"-I{idir}"])
+    for mmf in extra_modulemaps or []:
+        if mmf.is_file():
+            cmd.extend(["-Xcc", f"-fmodule-map-file={mmf}"])
+    for efdir in extra_framework_dirs or []:
+        if efdir.is_dir() and efdir not in framework_dirs:
+            framework_dirs.append(efdir)
 
     for fdir in framework_dirs:
         cmd.extend(["-F", str(fdir)])
     for fw_name in framework_names:
         cmd.extend(["-framework", fw_name])
+    for llib in extra_linked_libraries or []:
+        tok = llib if llib.startswith("-l") else f"-l{llib}"
+        if tok not in link_libs:
+            link_libs.append(tok)
     for lib_tok in link_libs:
         cmd.append(lib_tok)
     for dep_bin in extra_link_inputs or []:
@@ -1161,6 +1347,8 @@ def _compile_mixed_and_swift(
             ]
         )
     else:
+        if (os.cpu_count() or 1) > 1:
+            cmd.extend(["-num-threads", str(min(os.cpu_count() or 4, 8))])
         has_at_main = any(
             "@main" in sf.read_text(encoding="utf-8", errors="ignore")
             or "@UIApplicationMain" in sf.read_text(encoding="utf-8", errors="ignore")
@@ -1214,6 +1402,7 @@ def _compile_mixed_and_swift(
         text=True,
         bufsize=1,
         env=child_env,
+        start_new_session=(os.name != "nt"),
     )
     import threading
 
@@ -1229,7 +1418,15 @@ def _compile_mixed_and_swift(
     try:
         rc = proc.wait(timeout=timeout_sec)
     except subprocess.TimeoutExpired:
-        proc.kill()
+        proc_pid = getattr(proc, "pid", None)
+        if os.name != "nt" and isinstance(proc_pid, int):
+            try:
+                import signal
+                os.killpg(proc_pid, signal.SIGKILL)
+            except OSError:
+                proc.kill()
+        else:
+            proc.kill()
         reader.join(timeout=5)
         lock_files = sorted(p.name for p in mod_cache.glob("*.lock*")) if mod_cache.is_dir() else []
         built_mods = sorted(p.name for p in mod_cache.glob("*.swiftmodule")) if mod_cache.is_dir() else []
@@ -1716,35 +1913,50 @@ def build_xcodeproj(
         codegen_dir = wd / "generated-sources"
         codegen_dir.mkdir(parents=True, exist_ok=True)
 
+        from src.swiftpm_dep_builder import SpmBuildArtifacts, build_xcodeproj_swiftpm_dependencies
+
         # 1. Resolve SwiftPM package dependencies (local & Package.resolved) per arch slice
-        spm_libs_by_arch: dict[str, list[Path]] = {}
+        spm_by_arch: dict[str, SpmBuildArtifacts] = {}
         for sl_arch in arch_slices:
-            mod_arch_dir = modules_root / sl_arch
-            spm_libs_by_arch[sl_arch] = _resolve_xcodeproj_swiftpm_packages(
+            mod_arch_dir = modules_root / f"{plat}-{sl_arch}"
+            art = build_xcodeproj_swiftpm_dependencies(
                 objects=objects,
-                project_obj=project_obj,
                 target_obj=target_obj,
                 xproj=xproj,
                 project_root=project_root,
                 platform=plat,
                 deployment_target=eff_deploy,
                 arch=sl_arch,
+                configuration=configuration,
                 work_dir=wd,
                 module_dir=mod_arch_dir,
             )
+            spm_by_arch[sl_arch] = art
+            for rbun in art.resource_bundles:
+                if rbun.is_dir():
+                    shutil.copytree(rbun, res_stage / rbun.name, dirs_exist_ok=True)
+            for dfw in art.dynamic_frameworks:
+                if str(dfw) not in fw_stage_paths:
+                    fw_stage_paths.append(str(dfw))
 
-        # 2. Compile internal target dependencies (static libraries, dynamic frameworks, AND `.appex` PlugIns!)
-        dep_libs_by_arch: dict[str, list[Path]] = {a: list(spm_libs_by_arch.get(a, [])) for a in arch_slices}
-        for dep_obj in _collect_target_dependencies(objects, target_obj):
+        # 2. Compile internal target dependencies (static libraries, dynamic frameworks, `.appex` PlugIns, AND companion Watch `.app`!)
+        internal_static_libs_by_arch: dict[str, list[Path]] = {a: [] for a in arch_slices}
+        for dep_obj in _collect_target_dependencies(objects, target_obj, platform=plat):
             dep_name = str(dep_obj.get("name") or "Dep")
             dep_prod_type = str(dep_obj.get("productType") or "")
-            dep_sources = _collect_phase_files(objects, dep_obj, "PBXSourcesBuildPhase", group_paths)
-            dep_resources = _collect_phase_files(objects, dep_obj, "PBXResourcesBuildPhase", group_paths)
-            dep_fws = _collect_phase_files(objects, dep_obj, "PBXFrameworksBuildPhase", group_paths)
+            dep_plat = _detect_target_platform_override(objects, dep_obj, default_plat=plat)
+            if dep_plat == "watchos" and plat == "ios":
+                # Build companion watchOS app (and any watchOS .appex) ONLY if watchOS SDK is staged; skip gracefully otherwise
+                if not os.environ.get("WATCHOS_SDKROOT", "").strip():
+                    log_warn(f"Skipping companion watchOS target {dep_name!r} (WATCHOS_SDKROOT not staged)")
+                    continue
+            dep_sources = _collect_phase_files(objects, dep_obj, "PBXSourcesBuildPhase", group_paths, platform=dep_plat)
+            dep_resources = _collect_phase_files(objects, dep_obj, "PBXResourcesBuildPhase", group_paths, platform=dep_plat)
+            dep_fws = _collect_phase_files(objects, dep_obj, "PBXFrameworksBuildPhase", group_paths, platform=dep_plat)
             dep_sync = _collect_synchronized_files(objects, dep_obj, project_root)
             if dep_sync and not dep_sources:
                 for dsf in dep_sync:
-                    if dsf.suffix.lower() in (_SWIFT_EXTS | _C_EXTS | _CXX_EXTS | {".metal"}):
+                    if dsf.suffix.lower() in (_SWIFT_EXTS | _C_EXTS | _CXX_EXTS | {".metal", ".xcdatamodeld", ".xcdatamodel", ".mlmodel", ".mlpackage", ".intentdefinition"}):
                         dep_sources.append(dsf)
                     else:
                         dep_resources.append(dsf)
@@ -1752,20 +1964,118 @@ def build_xcodeproj(
                 objects,
                 dep_obj.get("buildConfigurationList"),
                 configuration,
-                platform=plat,
+                platform=dep_plat,
                 base_settings={**proj_settings, "TARGET_NAME": dep_name, "PRODUCT_NAME": dep_name},
             )
             dep_prod_name = expand_build_setting(dep_settings.get("PRODUCT_NAME", dep_name), dep_settings).strip() or dep_name
+            dep_deploy_key = {
+                "ios": "IPHONEOS_DEPLOYMENT_TARGET",
+                "watchos": "WATCHOS_DEPLOYMENT_TARGET",
+                "tvos": "TVOS_DEPLOYMENT_TARGET",
+                "visionos": "XROS_DEPLOYMENT_TARGET",
+                "macos": "MACOSX_DEPLOYMENT_TARGET",
+            }.get(dep_plat, "IPHONEOS_DEPLOYMENT_TARGET")
+            dep_eff_deploy = (
+                expand_build_setting(dep_settings.get(dep_deploy_key, ""), dep_settings).strip()
+                or default_deploys[dep_plat]
+            )
+            dep_arch_slices = ["arm64"] if dep_plat != "macos" else arch_slices
+            dep_spm_by_arch: dict[str, SpmBuildArtifacts] = {}
+            for d_arch in dep_arch_slices:
+                dep_spm_by_arch[d_arch] = build_xcodeproj_swiftpm_dependencies(
+                    objects=objects,
+                    target_obj=dep_obj,
+                    xproj=xproj,
+                    project_root=project_root,
+                    platform=dep_plat,
+                    deployment_target=dep_eff_deploy,
+                    arch=d_arch,
+                    configuration=configuration,
+                    work_dir=wd,
+                    module_dir=modules_root / f"{dep_plat}-{d_arch}",
+                )
 
             is_appex = any(k in dep_prod_type for k in ("app-extension", "widgetkit-extension", "extensionkit-extension"))
             is_dyn_fw = dep_prod_type == "com.apple.product-type.framework"
+            is_companion_watch_app = ("application" in dep_prod_type and dep_plat == "watchos" and plat == "ios")
+            if is_companion_watch_app:
+                watch_app_dir = res_stage / "Watch" / f"{dep_prod_name}.app"
+                watch_app_dir.mkdir(parents=True, exist_ok=True)
+                # Move any already-built watchOS .appex (e.g. MoblinWidget.appex) into Watch/<App>.app/PlugIns/
+                watch_plugins_stage = wd / "watchos-plugins"
+                if watch_plugins_stage.is_dir():
+                    shutil.copytree(watch_plugins_stage, watch_app_dir / "PlugIns", dirs_exist_ok=True)
+                dep_assets = _process_target_assets_and_codegen(
+                    sources=dep_sources,
+                    resources=dep_resources,
+                    res_stage=watch_app_dir,
+                    codegen_dir=codegen_dir / f"watch_{dep_name}",
+                    platform="watchos",
+                    module_name=dep_prod_name,
+                    project_root=project_root,
+                    launch_sb_setting="",
+                    icon_out_dir=wd,
+                )
+                w_spm = dep_spm_by_arch["arm64"]
+                for rbun in w_spm.resource_bundles:
+                    if rbun.is_dir():
+                        shutil.copytree(rbun, watch_app_dir / rbun.name, dirs_exist_ok=True)
+                w_out = watch_app_dir / dep_prod_name
+                _compile_mixed_and_swift(
+                    sources=dep_assets["sources"],
+                    frameworks=dep_fws,
+                    module_name=dep_prod_name,
+                    output_bin=w_out,
+                    platform="watchos",
+                    deployment_target=dep_eff_deploy,
+                    arch="arm64",
+                    settings=dep_settings,
+                    project_root=project_root,
+                    work_dir=wd,
+                    module_search_dirs=[modules_root / "watchos-arm64"],
+                    extra_include_dirs=w_spm.include_dirs,
+                    extra_modulemaps=w_spm.modulemap_files,
+                    extra_framework_dirs=w_spm.framework_search_dirs,
+                    extra_system_frameworks=[*dep_assets["extra_frameworks"], *w_spm.linked_frameworks],
+                    extra_linked_libraries=w_spm.linked_libraries,
+                    extra_link_inputs=w_spm.static_archives,
+                )
+                w_bid = (
+                    expand_build_setting(dep_settings.get("PRODUCT_BUNDLE_IDENTIFIER", ""), dep_settings).strip()
+                    or f"{eff_bundle_id}.watchkitapp"
+                )
+                w_plist = synthesize_info_plist(
+                    settings=dep_settings,
+                    platform="watchos",
+                    app_name=dep_prod_name,
+                    bundle_id=w_bid,
+                    version=eff_version,
+                    short_version=eff_short_version,
+                    deployment_target=dep_eff_deploy,
+                    project_root=project_root,
+                    icon_plist_keys=dep_assets["icon_plist_keys"],
+                )
+                w_plist["WKApplication"] = True
+                (watch_app_dir / "Info.plist").write_bytes(plistlib.dumps(w_plist, fmt=plistlib.FMT_XML, sort_keys=True))
+                rcodesign_bin = which_linux_tool("rcodesign")
+                if rcodesign_bin:
+                    w_ent_rel = expand_build_setting(dep_settings.get("CODE_SIGN_ENTITLEMENTS", ""), dep_settings).strip()
+                    scmd = [rcodesign_bin, "sign"]
+                    if w_ent_rel and (project_root / w_ent_rel).is_file():
+                        scmd.extend(["--entitlements-xml-path", str((project_root / w_ent_rel).resolve())])
+                    scmd.append(str(watch_app_dir))
+                    run_cmd(scmd)
+                continue
 
             if is_appex:
-                appex_dir = (res_stage / "PlugIns" / f"{dep_prod_name}.appex") if plat != "macos" else (
-                    wd / "macos-plugins" / f"{dep_prod_name}.appex"
-                )
-                appex_res_dir = (appex_dir / "Contents" / "Resources") if plat == "macos" else appex_dir
-                appex_bin_dir = (appex_dir / "Contents" / "MacOS") if plat == "macos" else appex_dir
+                if dep_plat == "watchos" and plat == "ios":
+                    appex_dir = wd / "watchos-plugins" / f"{dep_prod_name}.appex"
+                elif dep_plat == "macos":
+                    appex_dir = wd / "macos-plugins" / f"{dep_prod_name}.appex"
+                else:
+                    appex_dir = res_stage / "PlugIns" / f"{dep_prod_name}.appex"
+                appex_res_dir = (appex_dir / "Contents" / "Resources") if dep_plat == "macos" else appex_dir
+                appex_bin_dir = (appex_dir / "Contents" / "MacOS") if dep_plat == "macos" else appex_dir
                 appex_res_dir.mkdir(parents=True, exist_ok=True)
                 appex_bin_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1773,31 +2083,39 @@ def build_xcodeproj(
                     sources=dep_sources,
                     resources=dep_resources,
                     res_stage=appex_res_dir,
-                    codegen_dir=codegen_dir / f"appex_{dep_prod_name}",
-                    platform=plat,
+                    codegen_dir=codegen_dir / f"appex_{dep_name}",
+                    platform=dep_plat,
                     module_name=dep_prod_name,
                     project_root=project_root,
                     launch_sb_setting="",
                     icon_out_dir=wd,
                 )
                 ext_slices: list[Path] = []
-                for sl_arch in arch_slices:
+                for sl_arch in dep_arch_slices:
+                    d_spm = dep_spm_by_arch[sl_arch]
+                    for rbun in d_spm.resource_bundles:
+                        if rbun.is_dir():
+                            shutil.copytree(rbun, appex_res_dir / rbun.name, dirs_exist_ok=True)
                     sl_out = wd / f"{dep_prod_name}.appex.{sl_arch}"
                     _compile_mixed_and_swift(
                         sources=dep_assets["sources"],
                         frameworks=dep_fws,
                         module_name=dep_prod_name,
                         output_bin=sl_out,
-                        platform=plat,
-                        deployment_target=eff_deploy,
+                        platform=dep_plat,
+                        deployment_target=dep_eff_deploy,
                         arch=sl_arch,
                         settings=dep_settings,
                         project_root=project_root,
                         work_dir=wd,
                         emit_app_extension=True,
-                        module_search_dirs=[modules_root / sl_arch],
-                        extra_system_frameworks=dep_assets["extra_frameworks"],
-                        extra_link_inputs=dep_libs_by_arch[sl_arch],
+                        module_search_dirs=[modules_root / f"{dep_plat}-{sl_arch}"],
+                        extra_include_dirs=d_spm.include_dirs,
+                        extra_modulemaps=d_spm.modulemap_files,
+                        extra_framework_dirs=d_spm.framework_search_dirs,
+                        extra_system_frameworks=[*dep_assets["extra_frameworks"], *d_spm.linked_frameworks],
+                        extra_linked_libraries=d_spm.linked_libraries,
+                        extra_link_inputs=d_spm.static_archives if dep_plat != plat else [*internal_static_libs_by_arch[sl_arch], *(a for a in d_spm.static_archives if a not in internal_static_libs_by_arch[sl_arch])],
                     )
                     ext_slices.append(sl_out)
                 final_ext_bin = appex_bin_dir / dep_prod_name
@@ -1813,12 +2131,12 @@ def build_xcodeproj(
                 )
                 ext_plist = synthesize_info_plist(
                     settings=dep_settings,
-                    platform=plat,
+                    platform=dep_plat,
                     app_name=dep_prod_name,
                     bundle_id=ext_bid,
                     version=eff_version,
                     short_version=eff_short_version,
-                    deployment_target=eff_deploy,
+                    deployment_target=dep_eff_deploy,
                     project_root=project_root,
                 )
                 ext_plist["CFBundlePackageType"] = "XPC!"
@@ -1826,7 +2144,7 @@ def build_xcodeproj(
                     "NSExtension",
                     {"NSExtensionPointIdentifier": "com.apple.widgetkit-extension"},
                 )
-                ext_plist_dest = (appex_dir / "Contents" / "Info.plist") if plat == "macos" else (appex_dir / "Info.plist")
+                ext_plist_dest = (appex_dir / "Contents" / "Info.plist") if dep_plat == "macos" else (appex_dir / "Info.plist")
                 ext_plist_dest.write_bytes(plistlib.dumps(ext_plist, fmt=plistlib.FMT_XML, sort_keys=True))
 
                 rcodesign_bin = which_linux_tool("rcodesign")
@@ -1855,7 +2173,7 @@ def build_xcodeproj(
                 )
                 fw_slices: list[Path] = []
                 for sl_arch in arch_slices:
-                    mod_arch_dir = modules_root / sl_arch
+                    mod_arch_dir = modules_root / f"{plat}-{sl_arch}"
                     sl_out = wd / f"{dep_prod_name}.fw.{sl_arch}"
                     _compile_mixed_and_swift(
                         sources=dep_assets["sources"],
@@ -1905,7 +2223,7 @@ def build_xcodeproj(
                 icon_out_dir=wd,
             )
             for sl_arch in arch_slices:
-                mod_arch_dir = modules_root / sl_arch
+                mod_arch_dir = modules_root / f"{plat}-{sl_arch}"
                 dep_out = wd / f"lib{dep_prod_name}_{sl_arch}.a"
                 _compile_mixed_and_swift(
                     sources=dep_assets["sources"],
@@ -1923,14 +2241,14 @@ def build_xcodeproj(
                     module_search_dirs=[mod_arch_dir],
                     extra_system_frameworks=dep_assets["extra_frameworks"],
                 )
-                dep_libs_by_arch[sl_arch].append(dep_out)
+                internal_static_libs_by_arch[sl_arch].append(dep_out)
 
-        sources = _collect_phase_files(objects, target_obj, "PBXSourcesBuildPhase", group_paths)
-        resources = _collect_phase_files(objects, target_obj, "PBXResourcesBuildPhase", group_paths)
+        sources = _collect_phase_files(objects, target_obj, "PBXSourcesBuildPhase", group_paths, platform=plat)
+        resources = _collect_phase_files(objects, target_obj, "PBXResourcesBuildPhase", group_paths, platform=plat)
         frameworks = [
             *frameworks,
-            *(f for f in _collect_phase_files(objects, target_obj, "PBXFrameworksBuildPhase", group_paths) if f not in frameworks),
-        ] if 'frameworks' in locals() else _collect_phase_files(objects, target_obj, "PBXFrameworksBuildPhase", group_paths)
+            *(f for f in _collect_phase_files(objects, target_obj, "PBXFrameworksBuildPhase", group_paths, platform=plat) if f not in frameworks),
+        ]
 
         sync_files = _collect_synchronized_files(objects, target_obj, project_root)
         if sync_files and not sources:
@@ -1973,6 +2291,7 @@ def build_xcodeproj(
 
         built_slices: list[Path] = []
         for sl_arch in arch_slices:
+            m_spm = spm_by_arch[sl_arch]
             sl_bin = wd / f"{app_name}-{plat}-{sl_arch}"
             _compile_mixed_and_swift(
                 sources=sources,
@@ -1985,9 +2304,13 @@ def build_xcodeproj(
                 settings=t_settings,
                 project_root=project_root,
                 work_dir=wd,
-                module_search_dirs=[modules_root / sl_arch],
-                extra_system_frameworks=asset_out["extra_frameworks"],
-                extra_link_inputs=dep_libs_by_arch[sl_arch],
+                module_search_dirs=[modules_root / f"{plat}-{sl_arch}"],
+                extra_include_dirs=m_spm.include_dirs,
+                extra_modulemaps=m_spm.modulemap_files,
+                extra_framework_dirs=m_spm.framework_search_dirs,
+                extra_system_frameworks=[*asset_out["extra_frameworks"], *m_spm.linked_frameworks],
+                extra_linked_libraries=m_spm.linked_libraries,
+                extra_link_inputs=[*m_spm.static_archives, *internal_static_libs_by_arch[sl_arch]],
             )
             built_slices.append(sl_bin)
 

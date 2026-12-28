@@ -294,10 +294,10 @@ framework module OpenGLES [system] {
 _CLEAN_OPENGLES_TBD = """\
 --- !tapi-tbd
 tbd-version:     4
-targets:         [ arm64-ios, arm64e-ios, arm64-ios-simulator, x86_64-ios-simulator ]
+targets:         [ arm64-ios, arm64e-ios, arm64-ios-simulator, x86_64-ios-simulator, arm64-watchos, arm64e-watchos, arm64-watchos-simulator, x86_64-watchos-simulator, arm64-tvos, arm64-tvos-simulator, x86_64-tvos-simulator, arm64-xros, arm64-xros-simulator, x86_64-xros-simulator ]
 install-name:    '/System/Library/Frameworks/OpenGLES.framework/OpenGLES'
 exports:
-  - targets:     [ arm64-ios, arm64e-ios, arm64-ios-simulator, x86_64-ios-simulator ]
+  - targets:     [ arm64-ios, arm64e-ios, arm64-ios-simulator, x86_64-ios-simulator, arm64-watchos, arm64e-watchos, arm64-watchos-simulator, x86_64-watchos-simulator, arm64-tvos, arm64-tvos-simulator, x86_64-tvos-simulator, arm64-xros, arm64-xros-simulator, x86_64-xros-simulator ]
     symbols:     [ _kEAGLColorFormatRGB565, _kEAGLColorFormatRGBA8,
                    _kEAGLColorFormatSRGBA8, _kEAGLDrawablePropertyColorFormat,
                    _kEAGLDrawablePropertyRetainedBacking ]
@@ -646,7 +646,7 @@ def _mirror_tree_for_ios(
                 continue
 
             if fname.endswith(".tbd"):
-                if dst_file.exists() or dst_file.is_symlink():
+                if os.path.lexists(dst_file):
                     if not prefer_overwrite:
                         continue
                     _remove_path(dst_file)
@@ -753,22 +753,402 @@ def _link_subframeworks(sdk_dir: Path) -> None:
             shutil.copytree(entry, dst, symlinks=False, dirs_exist_ok=True)
 
 
+_CLEAN_OPENGLES_GLTYPES_H = """\
+#ifndef _APPLE_CROSS_OPENGLES_GLTYPES_H_
+#define _APPLE_CROSS_OPENGLES_GLTYPES_H_
+#if __has_include(<OpenGL/gltypes.h>)
+#include <OpenGL/gltypes.h>
+#else
+#include <stdint.h>
+typedef uint32_t GLenum;
+typedef uint8_t GLboolean;
+typedef uint32_t GLbitfield;
+typedef int8_t GLbyte;
+typedef int16_t GLshort;
+typedef int32_t GLint;
+typedef int32_t GLsizei;
+typedef uint8_t GLubyte;
+typedef uint16_t GLushort;
+typedef uint32_t GLuint;
+typedef float GLfloat;
+typedef float GLclampf;
+typedef int32_t GLfixed;
+typedef intptr_t GLintptr;
+typedef intptr_t GLsizeiptr;
+#endif
+#endif
+"""
+
+_CLEAN_OPENGLES_AVAIL_H = """\
+#ifndef _APPLE_CROSS_OPENGLES_AVAIL_H_
+#define _APPLE_CROSS_OPENGLES_AVAIL_H_
+#include <os/availability.h>
+#ifndef OPENGLES_DEPRECATED
+#define OPENGLES_DEPRECATED(...)
+#endif
+#endif
+"""
+
+_CLEAN_OPENGLES_GL_H = """\
+#ifndef _APPLE_CROSS_OPENGLES_GL_H_
+#define _APPLE_CROSS_OPENGLES_GL_H_
+#include <OpenGLES/gltypes.h>
+#if __has_include(<OpenGL/gl3.h>)
+#include <OpenGL/gl3.h>
+#endif
+#ifndef GL_TEXTURE_2D
+#define GL_TEXTURE_2D 0x0DE1
+#endif
+#ifndef GL_TEXTURE_CUBE_MAP
+#define GL_TEXTURE_CUBE_MAP 0x8513
+#endif
+#endif
+"""
+
+
+
+_CLEAN_DDUI_TBD = """\
+--- !tapi-tbd
+tbd-version:     4
+targets:         [ arm64-ios, arm64e-ios, arm64-ios-simulator, x86_64-ios-simulator, arm64-tvos, arm64-tvos-simulator, x86_64-tvos-simulator ]
+install-name:    '/System/Library/Frameworks/DeviceDiscoveryUI.framework/DeviceDiscoveryUI'
+swift-abi-version: 7
+exports:
+  - targets:     [ arm64-ios, arm64e-ios, arm64-ios-simulator, x86_64-ios-simulator, arm64-tvos, arm64-tvos-simulator, x86_64-tvos-simulator ]
+    objc-classes: [ DDDevicePickerViewController ]
+...
+"""
+
+
+def _build_clean_ddui_swiftinterface(target_triple: str) -> str:
+    return (
+        "// swift-interface-format-version: 1.0\n"
+        "// swift-compiler-version: Swift version 6.4.4 (swift-6.4.4-RELEASE)\n"
+        f"// swift-module-flags: -target {target_triple} -enable-objc-interop -enable-library-evolution -swift-version 5 -O -module-name DeviceDiscoveryUI\n"
+        "import Foundation\n"
+        "import Network\n"
+        "import Swift\n"
+        "import SwiftUI\n"
+        "import _Concurrency\n"
+        "@available(iOS 16.0, tvOS 16.0, *)\n"
+        "@available(macOS, unavailable)\n"
+        "@available(watchOS, unavailable)\n"
+        "@frozen @_Concurrency.MainActor @preconcurrency public struct DevicePicker<Label, Fallback> : SwiftUI.View where Label : SwiftUI.View, Fallback : SwiftUI.View {\n"
+        "  @usableFromInline internal let _fallback: Fallback\n"
+        "  @_alwaysEmitIntoClient @_Concurrency.MainActor @preconcurrency public init<Provider>(_ browserProvider: Provider, onSelect: @escaping (Provider.Endpoint) -> Swift.Void, @SwiftUI.ViewBuilder label: () -> Label, @SwiftUI.ViewBuilder fallback: () -> Fallback, parameters: (() -> Network.NWParameters)? = nil) where Provider : Network.BrowserProvider {\n"
+        "    _ = browserProvider\n"
+        "    _ = onSelect\n"
+        "    _ = label()\n"
+        "    _ = parameters\n"
+        "    self._fallback = fallback()\n"
+        "  }\n"
+        "  @_alwaysEmitIntoClient @_Concurrency.MainActor @preconcurrency public init(_ browseDescriptor: Network.NWBrowser.Descriptor, onSelect: @escaping (Network.NWEndpoint) -> Swift.Void, @SwiftUI.ViewBuilder label: () -> Label, @SwiftUI.ViewBuilder fallback: () -> Fallback, parameters: (() -> Network.NWParameters)? = nil) {\n"
+        "    _ = browseDescriptor\n"
+        "    _ = onSelect\n"
+        "    _ = label()\n"
+        "    _ = parameters\n"
+        "    self._fallback = fallback()\n"
+        "  }\n"
+        "  @_alwaysEmitIntoClient @_Concurrency.MainActor @preconcurrency public var body: some SwiftUI.View {\n"
+        "    get { return self._fallback }\n"
+        "  }\n"
+        "}\n"
+        "@available(iOS 26.0, tvOS 26.0, *)\n"
+        "@available(macOS, unavailable)\n"
+        "@available(watchOS, unavailable)\n"
+        "@frozen @_Concurrency.MainActor @preconcurrency public struct DevicePairingView<Label, Fallback> : SwiftUI.View where Label : SwiftUI.View, Fallback : SwiftUI.View {\n"
+        "  @usableFromInline internal let _fallback: Fallback\n"
+        "  @_alwaysEmitIntoClient @_Concurrency.MainActor @preconcurrency public init<Provider>(_ listenerProvider: Provider, @SwiftUI.ViewBuilder label: () -> Label, @SwiftUI.ViewBuilder fallback: () -> Fallback) where Provider : Network.ListenerProvider {\n"
+        "    _ = listenerProvider\n"
+        "    _ = label()\n"
+        "    self._fallback = fallback()\n"
+        "  }\n"
+        "  @_alwaysEmitIntoClient @_Concurrency.MainActor @preconcurrency public var body: some SwiftUI.View {\n"
+        "    get { return self._fallback }\n"
+        "  }\n"
+        "}\n"
+    )
+
+
+def _inject_devicediscoveryui_stub(sdk_dir: Path, *, llvm_sys: str, ios_version: str, is_sim: bool) -> None:
+    """Inject a Clean-Room public `DeviceDiscoveryUI.framework` stub (`DevicePicker`, `DevicePairingView`)
+    on synthesized iOS/tvOS SDKs where Apple CLT only ships the macOS AirDrop PrivateFramework."""
+    if llvm_sys not in ("ios", "tvos"):
+        return
+    fw = sdk_dir / "System" / "Library" / "Frameworks" / "DeviceDiscoveryUI.framework"
+    mod_dir = fw / "Modules" / "DeviceDiscoveryUI.swiftmodule"
+    if (mod_dir / f"arm64-apple-{llvm_sys}{'-simulator' if is_sim else ''}.swiftinterface").is_file():
+        return
+    mod_dir.mkdir(parents=True, exist_ok=True)
+    (fw / "DeviceDiscoveryUI.tbd").write_text(_CLEAN_DDUI_TBD, encoding="utf-8", newline="\n")
+    env_sfx = "-simulator" if is_sim else ""
+    arches = ("arm64", "x86_64") if is_sim else ("arm64", "arm64e")
+    for a in arches:
+        triple = f"{a}-apple-{llvm_sys}{ios_version}{env_sfx}"
+        iface_name = f"{a}-apple-{llvm_sys}{env_sfx}.swiftinterface"
+        (mod_dir / iface_name).write_text(
+            _build_clean_ddui_swiftinterface(triple),
+            encoding="utf-8",
+            newline="\n",
+        )
+
+
+
+_CLEAN_WATCHKIT_TBD = """\
+--- !tapi-tbd
+tbd-version:     4
+targets:         [ arm64-watchos, arm64e-watchos, arm64-watchos-simulator, x86_64-watchos-simulator ]
+install-name:    '/System/Library/Frameworks/WatchKit.framework/WatchKit'
+exports:
+  - targets:     [ arm64-watchos, arm64e-watchos, arm64-watchos-simulator, x86_64-watchos-simulator ]
+    objc-classes: [ WKApplication, WKExtendedRuntimeSession, WKExtension, WKInterfaceDevice ]
+...
+"""
+
+_CLEAN_WATCHKIT_MODULEMAP = """\
+framework module WatchKit [system] {
+  umbrella header "WatchKit.h"
+  link framework "WatchKit"
+  export *
+  module * { export * }
+}
+"""
+
+_CLEAN_WATCHKIT_H = """\
+#ifndef _APPLE_CROSS_WATCHKIT_H_
+#define _APPLE_CROSS_WATCHKIT_H_
+#import <Foundation/Foundation.h>
+#import <CoreGraphics/CoreGraphics.h>
+
+NS_ASSUME_NONNULL_BEGIN
+
+typedef NS_ENUM(NSInteger, WKHapticType) {
+    WKHapticTypeNotification = 0,
+    WKHapticTypeDirectionUp = 1,
+    WKHapticTypeDirectionDown = 2,
+    WKHapticTypeSuccess = 3,
+    WKHapticTypeFailure = 4,
+    WKHapticTypeRetry = 5,
+    WKHapticTypeStart = 6,
+    WKHapticTypeStop = 7,
+    WKHapticTypeClick = 8,
+    WKHapticTypeNavigationLeftTurn = 9,
+    WKHapticTypeNavigationRightTurn = 10,
+    WKHapticTypeNavigationGenericManeuver = 11,
+    WKHapticTypeUnderwaterDepthPrompt = 12,
+    WKHapticTypeUnderwaterDepthCriticalPrompt = 13,
+};
+
+typedef NS_ENUM(NSInteger, WKWristLocation) {
+    WKWristLocationLeft = 0,
+    WKWristLocationRight = 1,
+};
+
+typedef NS_ENUM(NSInteger, WKCrownOrientation) {
+    WKCrownOrientationLeft = 0,
+    WKCrownOrientationRight = 1,
+};
+
+@interface WKInterfaceDevice : NSObject
++ (WKInterfaceDevice *)currentDevice NS_SWIFT_NAME(current());
+- (void)playHaptic:(WKHapticType)type NS_SWIFT_NAME(play(_:));
+@property (nonatomic, readonly) CGRect screenBounds;
+@property (nonatomic, readonly) CGFloat screenScale;
+@property (nonatomic, readonly, copy) NSString *systemVersion;
+@property (nonatomic, readonly, copy) NSString *name;
+@property (nonatomic, readonly, copy) NSString *model;
+@property (nonatomic, readonly, copy) NSString *localizedModel;
+@property (nonatomic, readonly, copy) NSString *systemName;
+@property (nonatomic, readonly) WKWristLocation wristLocation;
+@property (nonatomic, readonly) WKCrownOrientation crownOrientation;
+@property (nonatomic, getter=isBatteryMonitoringEnabled) BOOL batteryMonitoringEnabled;
+@property (nonatomic, readonly) float batteryLevel;
+@property (nonatomic, readonly) BOOL isWaterLockEnabled;
+- (void)enableWaterLock;
+@end
+
+@protocol WKApplicationDelegate <NSObject>
+@optional
+- (void)applicationDidFinishLaunching;
+- (void)applicationDidBecomeActive;
+- (void)applicationWillResignActive;
+- (void)applicationWillEnterForeground;
+- (void)applicationDidEnterBackground;
+@end
+
+@interface WKApplication : NSObject
++ (WKApplication *)sharedApplication NS_SWIFT_NAME(shared());
+@property (nonatomic, weak, nullable) id<WKApplicationDelegate> delegate;
+@end
+
+@protocol WKExtensionDelegate <NSObject>
+@optional
+- (void)applicationDidFinishLaunching;
+- (void)applicationDidBecomeActive;
+- (void)applicationWillResignActive;
+@end
+
+@interface WKExtension : NSObject
++ (WKExtension *)sharedExtension NS_SWIFT_NAME(shared());
+@property (nonatomic, weak, nullable) id<WKExtensionDelegate> delegate;
+@end
+
+@class WKExtendedRuntimeSession;
+@protocol WKExtendedRuntimeSessionDelegate <NSObject>
+@optional
+- (void)extendedRuntimeSessionDidStart:(WKExtendedRuntimeSession *)extendedRuntimeSession;
+- (void)extendedRuntimeSessionWillExpire:(WKExtendedRuntimeSession *)extendedRuntimeSession;
+@end
+
+@interface WKExtendedRuntimeSession : NSObject
++ (instancetype)session;
+@property (nonatomic, weak, nullable) id<WKExtendedRuntimeSessionDelegate> delegate;
+- (void)start;
+- (void)invalidate;
+@end
+
+NS_ASSUME_NONNULL_END
+#endif
+"""
+
+
+def _inject_watchkit_stub(sdk_dir: Path, *, llvm_sys: str) -> None:
+    """Inject a Clean-Room public `WatchKit.framework` stub (`WKInterfaceDevice`, `WKHapticType`,
+    `WKApplication`, `WKExtendedRuntimeSession`) on synthesized watchOS SDKs."""
+    if llvm_sys != "watchos":
+        return
+    fw = sdk_dir / "System" / "Library" / "Frameworks" / "WatchKit.framework"
+    hdrs = fw / "Headers"
+    mods = fw / "Modules"
+    hdrs.mkdir(parents=True, exist_ok=True)
+    mods.mkdir(parents=True, exist_ok=True)
+    (hdrs / "WatchKit.h").write_text(_CLEAN_WATCHKIT_H, encoding="utf-8", newline="\n")
+    (mods / "module.modulemap").write_text(_CLEAN_WATCHKIT_MODULEMAP, encoding="utf-8", newline="\n")
+    (fw / "WatchKit.tbd").write_text(_CLEAN_WATCHKIT_TBD, encoding="utf-8", newline="\n")
+
+
 def _inject_opengles_stub(sdk_dir: Path) -> None:
     """Inject a Clean-Room OpenGLES.framework compatibility stub required under TARGET_OS_IOS=1."""
     fw = sdk_dir / "System" / "Library" / "Frameworks" / "OpenGLES.framework"
-    eagl_h = fw / "Headers" / "EAGL.h"
-    if eagl_h.exists():
-        return
-    (fw / "Headers").mkdir(parents=True, exist_ok=True)
+    hdrs = fw / "Headers"
+    hdrs.mkdir(parents=True, exist_ok=True)
     (fw / "Modules").mkdir(parents=True, exist_ok=True)
-    eagl_h.write_text(_CLEAN_EAGL_H, encoding="utf-8", newline="\n")
-    (fw / "Headers" / "EAGLDrawable.h").write_text(
-        _CLEAN_EAGL_DRAWABLE_H, encoding="utf-8", newline="\n"
-    )
+    (hdrs / "EAGL.h").write_text(_CLEAN_EAGL_H, encoding="utf-8", newline="\n")
+    (hdrs / "EAGLDrawable.h").write_text(_CLEAN_EAGL_DRAWABLE_H, encoding="utf-8", newline="\n")
+    (hdrs / "gltypes.h").write_text(_CLEAN_OPENGLES_GLTYPES_H, encoding="utf-8", newline="\n")
+    (hdrs / "OpenGLESAvailability.h").write_text(_CLEAN_OPENGLES_AVAIL_H, encoding="utf-8", newline="\n")
+    for sub in ("ES1", "ES2", "ES3"):
+        (hdrs / sub).mkdir(parents=True, exist_ok=True)
+        (hdrs / sub / "gl.h").write_text(_CLEAN_OPENGLES_GL_H, encoding="utf-8", newline="\n")
+        (hdrs / sub / "glext.h").write_text(_CLEAN_OPENGLES_GL_H, encoding="utf-8", newline="\n")
     (fw / "Modules" / "module.modulemap").write_text(
         _CLEAN_OPENGLES_MODULEMAP, encoding="utf-8", newline="\n"
     )
     (fw / "OpenGLES.tbd").write_text(_CLEAN_OPENGLES_TBD, encoding="utf-8", newline="\n")
+
+
+_FW_ANGLE_INCLUDE_LINE_RE = re.compile(
+    r"^(\s*#\s*(?:include|import)\s*<([A-Za-z0-9_]+)/([^>]+)>[^\n]*)$"
+)
+
+
+def _guard_missing_clt_framework_includes(sdk_dir: Path) -> int:
+    """Wrap any `#include <Fw/Hdr.h>` / `#import <Fw/Hdr.h>` whose target header was omitted from
+    the CLT `MacOSX.sdk` (e.g., `<AudioToolbox/CASpatialAudioExperience.h>`, `<GLKit/GLKView.h>`)
+    with `#if __has_include(<Fw/Hdr.h>) ... #endif` without mutating symlink targets in `MacOSX.sdk`.
+    """
+    fw_roots = (
+        sdk_dir / "System" / "Library" / "Frameworks",
+        sdk_dir / "System" / "Library" / "SubFrameworks",
+        sdk_dir / "System" / "Library" / "PrivateFrameworks",
+    )
+    usr_inc = sdk_dir / "usr" / "include"
+    known_fws: set[str] = set()
+    for r in fw_roots:
+        if r.is_dir():
+            for entry in r.iterdir():
+                if entry.name.endswith(".framework"):
+                    known_fws.add(entry.name[:-10])
+
+    header_exists_cache: dict[tuple[str, str], bool] = {}
+
+    def _target_header_exists(pkg: str, sub: str) -> bool:
+        key = (pkg, sub)
+        if key in header_exists_cache:
+            return header_exists_cache[key]
+        found = False
+        for r in fw_roots:
+            fw_p = r / f"{pkg}.framework"
+            if (fw_p / "Headers" / sub).is_file() or (fw_p / "PrivateHeaders" / sub).is_file():
+                found = True
+                break
+        if not found and (usr_inc / pkg / sub).is_file():
+            found = True
+        header_exists_cache[key] = found
+        return found
+
+    patched_files = 0
+    for r in fw_roots[:2]:
+        if not r.is_dir():
+            continue
+        for fw in sorted(r.glob("*.framework")):
+            if fw.stem == "Kernel":
+                continue
+            hdir = fw / "Headers"
+            if not hdir.is_dir():
+                continue
+            # Collect concrete .h paths inside Headers/ (avoiding duplicate Versions/A/Headers walks)
+            for hfile in sorted(hdir.rglob("*.h")):
+                if not hfile.is_file():
+                    continue
+                try:
+                    raw = hfile.read_text(encoding="utf-8", errors="surrogateescape")
+                except OSError:
+                    continue
+                if "<" not in raw:
+                    continue
+                lines = raw.splitlines()
+                changed = False
+                new_lines: list[str] = []
+                for idx, ln in enumerate(lines):
+                    m = _FW_ANGLE_INCLUDE_LINE_RE.match(ln)
+                    if m:
+                        pkg, sub = m.group(2), m.group(3)
+                        if pkg in known_fws and not _target_header_exists(pkg, sub):
+                            prev_ln = lines[idx - 1].strip() if idx > 0 else ""
+                            if f"__has_include(<{pkg}/{sub}>)" not in prev_ln:
+                                new_lines.append(f"#if __has_include(<{pkg}/{sub}>)")
+                                new_lines.append(ln)
+                                new_lines.append("#endif")
+                                changed = True
+                                continue
+                    new_lines.append(ln)
+                if changed:
+                    # Materialize parent directory if symlinked, then unlink symlink on hfile
+                    cur_ancestors: list[Path] = []
+                    p_cur = hfile.parent
+                    while p_cur != sdk_dir and sdk_dir in p_cur.parents:
+                        cur_ancestors.append(p_cur)
+                        p_cur = p_cur.parent
+                    for anc in reversed(cur_ancestors):
+                        if anc.is_symlink():
+                            target_dir = anc.resolve()
+                            anc.unlink()
+                            anc.mkdir(parents=True, exist_ok=True)
+                            for child in target_dir.iterdir():
+                                dst_c = anc / child.name
+                                try:
+                                    os.symlink(child, dst_c)
+                                except OSError:
+                                    if child.is_dir():
+                                        shutil.copytree(child, dst_c, symlinks=False, dirs_exist_ok=True)
+                                    else:
+                                        shutil.copy2(child, dst_c)
+                    if hfile.is_symlink():
+                        hfile.unlink()
+                    hfile.write_text("\n".join(new_lines) + "\n", encoding="utf-8", errors="surrogateescape", newline="\n")
+                    patched_files += 1
+    return patched_files
 
 
 def _resolve_synth_spec(platform: str) -> dict[str, Any]:
@@ -886,18 +1266,18 @@ def _map_macos_to_ios_tuple(mac_ver_str: str, avail_os: str = "iOS") -> tuple[in
         if maj >= 26:
             return (maj, min_, 0)
         if maj >= 11:
-            return (max(7, maj - 4), 0, 0)
+            return max((7, 0, 0), (maj - 4, min_, 0))
         return (9, 0, 0)
     if maj == 11:
-        return (14, 0, 0)
+        return (14, min_, 0)
     if maj == 12:
-        return (15, 0, 0)
+        return (15, min_, 0)
     if maj == 13:
-        return (16, 0, 0)
+        return (16, min_, 0)
     if maj == 14:
-        return (17, 0, 0)
+        return (17, min_, 0)
     if maj == 15:
-        return (18, 0, 0)
+        return (18, min_, 0)
     if maj >= 26:
         return (maj, min_, 0)
     return (13, 0, 0)
@@ -1119,7 +1499,7 @@ def _normalize_ios_availability(lines: list[str], *, avail_os: str = "iOS") -> l
                 if avail_os == "visionOS":
                     mapped = (ios_maj, ios_min, 0) if ios_maj >= 26 else ((2, 0, 0) if ios_maj >= 18 else (1, 0, 0))
                 elif avail_os == "watchOS":
-                    mapped = (ios_maj, ios_min, 0) if ios_maj >= 26 else (max(9, ios_maj - 7), 0, 0)
+                    mapped = (ios_maj, ios_min, 0) if ios_maj >= 26 else max((9, 0, 0), (ios_maj - 7, ios_min, 0))
                 else:
                     mapped = (ios_maj, ios_min, 0)
                 token_re = _IOS_VER_TOKEN_RE
@@ -1214,6 +1594,7 @@ def rewrite_swiftinterface_for_ios(
     min_ios_version: str = "13.0",
     llvm_sys: str = "ios",
     avail_os: str = "iOS",
+    fw_stem: str = "",
 ) -> str:
     """Rewrite a MacCatalyst/macOS .swiftinterface header for iOS, watchOS, tvOS, visionOS, or Simulators."""
     env_suffix = "-simulator" if simulator else ""
@@ -1237,7 +1618,7 @@ def rewrite_swiftinterface_for_ios(
             if nscontrol_brace_depth <= 0:
                 skip_nscontrol_ext = False
             continue
-        if re.match(r"^\s*extension\s+(?:NSControl\.ControlSize|Foundation(?:::|\.)Process)\b", line):
+        if re.match(r"^\s*extension\s+(?:NSControl\.ControlSize|Foundation(?:::|\.)Process|XPC(?:::|\.)XPCPeerRequirement)\b", line) or (llvm_sys in ("watchos", "tvos", "xros") and ("AVCaption" in line or "AVMutableCaption" in line or (llvm_sys == "watchos" and "MKSelectionAccessory" in line) or (llvm_sys in ("watchos", "tvos") and ("LookAroundPreview" in line or "MKLookAround" in line or "lookAroundViewer" in line)))):
             _pop_preceding_attrs(out_lines)
             nscontrol_brace_depth = line.count("{") - line.count("}")
             if nscontrol_brace_depth > 0:
@@ -1246,7 +1627,7 @@ def rewrite_swiftinterface_for_ios(
         if "NSControl.ControlSize" in line and re.match(r"^\s*public\s+init\s*\(", line):
             _pop_preceding_attrs(out_lines)
             continue
-        if ("Security::SecTask" in line or "Security.SecTask" in line) and "{" not in line:
+        if (any(tok in line for tok in ("Security::SecTask", "Security.SecTask", "Security::SecStaticCode", "Security.SecStaticCode", "Security::SecCode,", "Security.SecCode,")) or (llvm_sys in ("watchos", "tvos", "xros") and ("AVCaption" in line or "AVMutableCaption" in line or (llvm_sys == "watchos" and "MKSelectionAccessory" in line) or (llvm_sys in ("watchos", "tvos") and ("LookAroundPreview" in line or "MKLookAround" in line or "lookAroundViewer" in line))))) and "{" not in line:
             _pop_preceding_attrs(out_lines)
             continue
         m = _SWIFT_FLAGS_LINE_RE.match(line)
@@ -1263,6 +1644,47 @@ def rewrite_swiftinterface_for_ios(
         else:
             out_lines.append(line)
     out_lines = _strip_swiftui_wrapper_macros(out_lines)
+    if llvm_sys in ("watchos", "tvos", "xros"):
+        out_lines = [re.sub(r"@backDeployed\s*\([^)]*\)\s*", "", ln) for ln in out_lines]
+    if llvm_sys == "watchos" and fw_stem == "SwiftUI":
+        joined_sw = "\n".join(out_lines)
+        joined_sw = re.sub(
+            r"get\s*\{\s*\.navigationBar(?:Leading|Trailing)\s*\}",
+            "get",
+            joined_sw,
+        )
+        if "import WatchKit" not in joined_sw:
+            joined_sw = joined_sw.replace("import Swift\n", "import Swift\n@_exported import WatchKit\n", 1)
+        out_lines = joined_sw.splitlines()
+    if llvm_sys == "watchos":
+        def _align_watch8(m: re.Match[str]) -> str:
+            inner = m.group(1)
+            m_ios = re.search(r"\biOS\s+([0-9]+)(?:\.([0-9]+))?", inner)
+            if m_ios and 17 <= int(m_ios.group(1)) <= 18 and re.search(r"\bwatchOS\s+[1-8](?:\.[0-9]+)?\b", inner):
+                w_maj = max(10, int(m_ios.group(1)) - 7)
+                w_min = int(m_ios.group(2) or "0")
+                inner = re.sub(r"\bwatchOS\s+[1-8](?:\.[0-9]+)?\b", f"watchOS {w_maj}.{w_min}", inner)
+            return f"@available({inner})"
+        fixed_w: list[str] = []
+        recent_ios_unavail = False
+        for ln in out_lines:
+            s_ln = ln.strip()
+            if re.search(r"@available\(\s*iOS\s*,\s*unavailable", s_ln):
+                recent_ios_unavail = True
+            if fw_stem == "UIKit" and not recent_ios_unavail:
+                ln = re.sub(r"@available\(\s*watchOS\s*,\s*unavailable[^)]*\)\s*", "", ln)
+            elif fw_stem == "SwiftUI" and re.match(
+                r"^\s*extension\s+(?:SwiftUI(?:\.|::))?(?:UIViewControllerRepresentable|UIViewRepresentable)\b",
+                s_ln,
+            ):
+                fixed_w.append("@available(watchOS, unavailable)")
+
+            ln = re.sub(r"@available\(([^)]*\bwatchOS\s+[0-9]+[^)]*)\)", _align_watch8, ln)
+            if s_ln and not s_ln.startswith("@"):
+                recent_ios_unavail = False
+            if ln.strip():
+                fixed_w.append(ln)
+        out_lines = fixed_w
     out_lines = _normalize_ios_availability(out_lines, avail_os=avail_os)
     trailing_nl = "\n" if content.endswith("\n") else ""
     return "\n".join(out_lines) + trailing_nl
@@ -1446,6 +1868,7 @@ def synthesize_ios_swiftinterfaces(
                             simulator=is_sim,
                             llvm_sys=llvm_sys,
                             avail_os=avail_os,
+                            fw_stem=fw_stem,
                         )
                         dst = resolved_mod / out_name
                         if dst.exists() or dst.is_symlink():
@@ -1641,6 +2064,130 @@ def _ensure_usr_lib_swift_tbds_rewritten(sdk_dir: Path) -> None:
             continue
 
 
+_MACOS_ONLY_FRAMEWORK_NAMES = frozenset({
+    "AppKit",
+    "Cocoa",
+    "Automator",
+    "AppleScriptKit",
+    "AppleScriptObjC",
+    "InstallerPlugins",
+    "PreferencePanes",
+    "ScreenSaver",
+    "ScriptingBridge",
+    "SecurityInterface",
+    "SecurityUI",
+})
+
+
+def _prune_macos_only_frameworks(sdk_dir: Path, *, llvm_sys: str = "ios") -> None:
+    """Remove macOS-exclusive AppKit/Cocoa frameworks from synthesized embedded-OS SDKs so
+    `#if canImport(AppKit)` / `#if canImport(Cocoa)` evaluates to false on iOS/watchOS/tvOS/visionOS."""
+    for rel in (
+        Path("System/Library/Frameworks"),
+        Path("System/Library/SubFrameworks"),
+        Path("System/Library/PrivateFrameworks"),
+    ):
+        fdir = sdk_dir / rel
+        if not fdir.is_dir():
+            continue
+        for entry in list(fdir.iterdir()):
+            if not entry.name.endswith(".framework"):
+                continue
+            stem = entry.name[:-10]
+            if stem in _MACOS_ONLY_FRAMEWORK_NAMES or stem.endswith("_AppKit"):
+                _remove_path(entry)
+    usr_swift = sdk_dir / "usr" / "lib" / "swift"
+    if usr_swift.is_dir():
+        for pat in ("AppKit.swiftmodule", "*_AppKit.swiftmodule", "libswiftAppKit.tbd"):
+            for item in list(usr_swift.glob(pat)):
+                _remove_path(item)
+    if llvm_sys in ("watchos", "tvos"):
+        for omit_fw in (("FileProvider", "AVKit", "_AVKit_SwiftUI") if llvm_sys == "watchos" else ("FileProvider",)):
+            fw_p = sdk_dir / f"System/Library/Frameworks/{omit_fw}.framework"
+            if fw_p.is_dir():
+                for sm in [
+                    fw_p / f"Modules/{omit_fw}.swiftmodule",
+                    *fw_p.glob(f"Versions/*/Modules/{omit_fw}.swiftmodule"),
+                    fw_p / f"Modules/{omit_fw}.swiftcrossimport",
+                    *fw_p.glob(f"Versions/*/Modules/{omit_fw}.swiftcrossimport"),
+                ]:
+                    if sm.exists() or sm.is_symlink():
+                        _remove_path(sm)
+
+
+def _relax_watchos_c_unavailability(sdk_dir: Path) -> None:
+    """Allow MacCatalyst-derived SwiftUICore/SwiftUI/WidgetKit .swiftinterface files to compile on
+    synthesized watchOS SDKs where C headers mark CALayer/UIView `API_UNAVAILABLE(watchos)`."""
+    inc = sdk_dir / "usr" / "include"
+    if not inc.exists():
+        return
+    if inc.is_symlink():
+        target = inc.resolve()
+        inc.unlink()
+        inc.mkdir(parents=True, exist_ok=True)
+        for child in target.iterdir():
+            dst_c = inc / child.name
+            try:
+                os.symlink(child, dst_c)
+            except OSError:
+                if child.is_dir():
+                    shutil.copytree(child, dst_c, symlinks=False, dirs_exist_ok=True)
+                else:
+                    shutil.copy2(child, dst_c)
+    for rel_name, repls in (
+        ("AvailabilityInternal.h", (("watchos,unavailable", "watchos,introduced=2.0"),)),
+        ("Availability.h", (("__OS_AVAILABILITY(watchos,unavailable)", ""),)),
+    ):
+        hp = inc / rel_name
+        if not hp.exists():
+            continue
+        try:
+            raw = hp.resolve().read_text(encoding="utf-8", errors="surrogateescape")
+        except OSError:
+            continue
+        updated = raw
+        for old_s, new_s in repls:
+            updated = updated.replace(old_s, new_s)
+        if updated != raw:
+            if hp.is_symlink():
+                hp.unlink()
+            hp.write_text(updated, encoding="utf-8", errors="surrogateescape", newline="\n")
+    wcs_hdr = sdk_dir / "System/Library/Frameworks/WatchConnectivity.framework/Headers/WCSession.h"
+    if wcs_hdr.exists():
+        try:
+            wcs_raw = wcs_hdr.resolve().read_text(encoding="utf-8", errors="surrogateescape")
+        except OSError:
+            wcs_raw = ""
+        target_wcs = "- (void)sessionDidBecomeInactive:(WCSession *)session"
+        if target_wcs in wcs_raw and "@optional\n- (void)sessionDidBecomeInactive:" not in wcs_raw:
+            cur_anc: list[Path] = []
+            p_c = wcs_hdr.parent
+            while p_c != sdk_dir and sdk_dir in p_c.parents:
+                cur_anc.append(p_c)
+                p_c = p_c.parent
+            for anc in reversed(cur_anc):
+                if anc.is_symlink():
+                    t_dir = anc.resolve()
+                    anc.unlink()
+                    anc.mkdir(parents=True, exist_ok=True)
+                    for ch in t_dir.iterdir():
+                        try:
+                            os.symlink(ch, anc / ch.name)
+                        except OSError:
+                            if ch.is_dir():
+                                shutil.copytree(ch, anc / ch.name, symlinks=False, dirs_exist_ok=True)
+                            else:
+                                shutil.copy2(ch, anc / ch.name)
+            if wcs_hdr.is_symlink():
+                wcs_hdr.unlink()
+            wcs_hdr.write_text(
+                wcs_raw.replace(target_wcs, "@optional\n" + target_wcs, 1),
+                encoding="utf-8",
+                errors="surrogateescape",
+                newline="\n",
+            )
+
+
 def _prune_duplicate_usr_swiftmodules(sdk_dir: Path) -> list[str]:
     """Remove usr/lib/swift and PrivateFrameworks *.swiftmodule shadowed by Frameworks/SubFrameworks.
 
@@ -1725,7 +2272,7 @@ def synthesize_ios_sdk(
     flat_suffix = "" if symlinks_ok else "flat=1\n"
     marker = sdk_dir / _SYNTH_MARKER
     expected_marker = (
-        f"schema=20\nplatform={plat}\nsource={macos_ver}\nos_ver={ios_ver}\ndeploy={ios_deployment_target}\n{flat_suffix}"
+        f"schema=36\nplatform={plat}\nsource={macos_ver}\nos_ver={ios_ver}\ndeploy={ios_deployment_target}\n{flat_suffix}"
     )
 
     if not force and marker.is_file() and (sdk_dir / "SDKSettings.json").is_file():
@@ -1782,10 +2329,16 @@ def synthesize_ios_sdk(
     # 4. Complete SubFrameworks -> Frameworks symlinks (e.g. UIUtilities.framework)
     _link_subframeworks(sdk_dir)
 
-    # 5. Inject Clean-Room OpenGLES.framework stub required by CoreImage/QuartzCore on iOS
+    # 5. Inject Clean-Room OpenGLES.framework stub & guard CLT-stripped framework includes
     _inject_opengles_stub(sdk_dir)
+    _inject_devicediscoveryui_stub(sdk_dir, llvm_sys=llvm_sys, ios_version=ios_ver, is_sim=bool(spec["is_sim"]))
+    _inject_watchkit_stub(sdk_dir, llvm_sys=llvm_sys)
+    _guard_missing_clt_framework_includes(sdk_dir)
 
-    # 5b. Prune duplicate usr/lib/swift/<Name>.swiftmodule shadowed by Frameworks/
+    # 5b. Prune macOS-only AppKit/Cocoa frameworks & duplicate usr/lib/swift overlays
+    _prune_macos_only_frameworks(sdk_dir, llvm_sys=llvm_sys)
+    if llvm_sys == "watchos":
+        _relax_watchos_c_unavailability(sdk_dir)
     _prune_duplicate_usr_swiftmodules(sdk_dir)
 
     # 6. Synthesize iOS / Simulator .swiftinterface files & normalize libswift*.tbd

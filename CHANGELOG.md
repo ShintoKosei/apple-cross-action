@@ -2,6 +2,28 @@
 
 All notable changes to `apple-cross-action` (formerly `macos-cross-action`) are documented in this file.
 
+## [v1.7.0] - 2026-12-28
+
+### English
+
+Adds **production SwiftPM DAG & `.binaryTarget` `.xcframework` dependency building**, **Xcode 16 `PBXFileSystemSynchronizedRootGroup`**, **conditional `.xcconfig` evaluation**, **watchOS companion `Watch/*.app` support**, and **`schema=36` 5-OS SDK parity** (benchmark-verified on the 812-file `Moblin v41.3.0` app).
+
+#### Added
+- **Production SwiftPM DAG Builder (`src/swiftpm_dep_builder.py`)**: Resolves `Package.resolved` pins, fetches/builds multi-package SwiftPM dependency graphs and `.binaryTarget` `.xcframework` archives, detects per-package Swift language mode (`toolsVersion` / `swiftLanguageModes`), and synthesizes `Bundle.module` resource accessors.
+- **Xcode 16 Sync Groups, Conditional `.xcconfig` & Companion Apps (`src/xcodeproj_builder.py`)**: Supports `PBXFileSystemSynchronizedRootGroup`, `sdk=`/`config=` conditional `.xcconfig` matching, `watchOS` companion `Watch/*.app` nesting, and per-slice SwiftPM module/archive linking.
+- **Mac Catalyst vs iOS `.xcframework` Disambiguation (`src/xcframework_resolver.py`)**: Strictly separates `maccatalyst`, `simulator`, and device slices across `ios`, `tvos`, `watchos`, and `xros` (`visionOS`).
+- **5-OS SDK Parity (`src/synthesize_ios_sdk.py`, `schema=36`)**: Adds Clean-Room `OpenGLES` `gltypes.h`, `DeviceDiscoveryUI`, and `WatchKit` stubs, CLT-stripped framework include guards, macOS-only AppKit pruning, and `watchOS` C unavailability relaxation.
+
+### 简体中文
+
+新增**生产级 SwiftPM DAG 与 `.binaryTarget` `.xcframework` 依赖构建器**、**Xcode 16 `PBXFileSystemSynchronizedRootGroup`**、**条件 `.xcconfig` 求值**、**watchOS 伴侣应用 `Watch/*.app` 支持**以及 **`schema=36` 五端 SDK 对齐**（已通过 812 文件 `Moblin v41.3.0` 实测对齐）。
+
+#### 新增
+- **生产级 SwiftPM DAG 构建器（`src/swiftpm_dep_builder.py`）**：解析 `Package.resolved` 锁定版本，拉取并编译多包 SwiftPM 依赖图与 `.binaryTarget` `.xcframework`，自动识别 Swift 语言模式（`toolsVersion` / `swiftLanguageModes`），并合成 `Bundle.module` 资源访问器。
+- **Xcode 16 同步目录、条件 `.xcconfig` 与伴侣应用（`src/xcodeproj_builder.py`）**：支持 `PBXFileSystemSynchronizedRootGroup`、`sdk=`/`config=` 条件 `.xcconfig` 匹配、`watchOS` 伴侣 `Watch/*.app` 嵌套及按架构切片链接 SwiftPM 模块与静态库。
+- **Mac Catalyst 与 iOS `.xcframework` 严格消歧（`src/xcframework_resolver.py`）**：在 `ios`、`tvos`、`watchos`、`xros`（`visionOS`）上严格区分 `maccatalyst`、`simulator` 与真机切片。
+- **五端 SDK 深度对齐（`src/synthesize_ios_sdk.py`，`schema=36`）**：新增洁净室 `OpenGLES` `gltypes.h`、`DeviceDiscoveryUI` 与 `WatchKit` 框架桩，补齐 CLT 精简头文件守卫、macOS 专有 AppKit 裁剪与 `watchOS` C 不可用性放宽。
+
 ## [v1.6.0] - 2026-12-28
 
 ### English

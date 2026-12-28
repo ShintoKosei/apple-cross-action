@@ -196,10 +196,25 @@ def resolve_xcframework_slice(
         raise ValueError(f"Invalid .xcframework (empty AvailableLibraries): {xcfw}")
 
     want_plat = platform.strip().lower()
-    if want_plat in ("iphoneos", "iphonesimulator", "ios-simulator"):
+    want_catalyst = False
+    if want_plat in ("maccatalyst", "ios-maccatalyst", "catalyst"):
+        want_plat = "ios"
+        want_catalyst = True
+    elif want_plat in ("iphoneos", "iphonesimulator", "ios-simulator"):
         if "sim" in want_plat:
             simulator = True
         want_plat = "ios"
+    elif want_plat in ("appletvos", "appletvsimulator", "tvos-simulator"):
+        if "sim" in want_plat:
+            simulator = True
+        want_plat = "tvos"
+    elif want_plat in ("watchsimulator", "watchos-simulator"):
+        simulator = True
+        want_plat = "watchos"
+    elif want_plat in ("visionos", "xros", "xrsimulator", "visionos-simulator"):
+        if "sim" in want_plat:
+            simulator = True
+        want_plat = "xros"
     want_arch = arch.strip().lower()
     if want_arch == "aarch64":
         want_arch = "arm64"
@@ -214,9 +229,8 @@ def resolve_xcframework_slice(
         sup_arches = [str(a).strip().lower() for a in (entry.get("SupportedArchitectures") or [])]
         if sup_plat != want_plat:
             continue
-        if simulator and sup_var != "simulator":
-            continue
-        if not simulator and sup_var == "simulator":
+        want_var = "maccatalyst" if want_catalyst else ("simulator" if simulator else "")
+        if sup_var != want_var:
             continue
         if want_arch not in sup_arches:
             continue

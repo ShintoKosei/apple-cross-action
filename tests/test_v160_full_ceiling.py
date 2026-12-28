@@ -377,3 +377,12 @@ def test_zero_keychain_provisioning_and_sideload_audit(tmp_path: Path) -> None:
     assert res["audit"]["sidestore_ready"] is True
     parsed_feed = json.loads(feed_p.read_text(encoding="utf-8"))
     assert parsed_feed["apps"][0]["bundleIdentifier"] == "com.example.demo"
+
+
+def test_swiftpm_dep_builder_language_mode_and_dotfiles(tmp_path):
+    from src.swiftpm_dep_builder import _resolve_spm_swift_version
+
+    assert _resolve_spm_swift_version({"toolsVersion": {"_version": "6.0.0"}}, []) == "6"
+    assert _resolve_spm_swift_version({"toolsVersion": {"_version": "5.9.0"}}, []) == "5"
+    assert _resolve_spm_swift_version({"toolsVersion": {"_version": "6.2.0"}, "swiftLanguageModes": ["5"]}, []) == "5"
+    assert _resolve_spm_swift_version({"toolsVersion": {"_version": "6.0.0"}}, ["-swift-version", "5"]) is None
