@@ -46,7 +46,7 @@ from src.common import (
 )
 
 DEFAULT_TERMUX_PREFIX = "/data/data/com.termux/files/usr"
-DEFAULT_RSP_THRESHOLD_CHARS = 7000
+DEFAULT_RSP_THRESHOLD_CHARS = 24000
 
 _ANDROID_FUSE_PREFIXES: tuple[str, ...] = (
     "/sdcard",
@@ -1813,7 +1813,7 @@ def write_windows_native_wrapper_bundle(
                 "        ca.extend(['-isystem', os.path.join(br, 'include')])",
                 "    cmd = [cc, *ca, *args]",
                 "    _rt = os.environ.get('APPLE_CROSS_RSP_THRESHOLD', '').strip()",
-                "    _thr = int(_rt) if _rt.isdigit() else 7000",
+                "    _thr = int(_rt) if _rt.isdigit() else 24000",
                 "    if sum(len(x) + 3 for x in cmd) >= _thr:",
                 "        return None",
                 "    return subprocess.run(cmd, check=False).returncode",

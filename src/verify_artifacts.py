@@ -17,8 +17,10 @@ CLI usage:
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import plistlib
+import re
 import struct
 import sys
 import tempfile
@@ -27,7 +29,7 @@ import zipfile
 import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 
 # Mach-O magic numbers (<mach-o/loader.h>, <mach-o/fat.h>)
 MH_MAGIC_64 = 0xFEEDFACF
@@ -1396,6 +1398,247 @@ def _safe_extract_zip_with_symlinks(archive_path: Path, dest_dir: Path) -> None:
         raise VerificationError(f"{archive_path}: invalid zip archive: {exc}") from exc
 
 
+_SYNTHETIC_STUB_MARKERS: tuple[bytes, ...] = (
+    b"__apple_cross_stub__",
+    b"APPLE_CROSS_SYNTHETIC_STUB",
+    b"apple-cross synthetic stub",
+    b"synthetic placeholder stub",
+)
+
+_UI_STACK_MIN_BYTES: dict[str, int] = {
+    "rn": 6 * 1024 * 1024,
+    "expo": 6 * 1024 * 1024,
+    "kmp": 4 * 1024 * 1024,
+}
+
+
+def _collect_ui_tree_classes(node: Any, classes: set[str], texts: list[str]) -> None:
+    if isinstance(node, dict):
+        for k in ("class", "className", "type", "viewClass", "elementType", "name"):
+            v = node.get(k)
+            if isinstance(v, str) and v.strip():
+                classes.add(v.strip())
+        for k in ("text", "label", "title", "value"):
+            v = node.get(k)
+            if isinstance(v, str) and v.strip():
+                texts.append(v.strip())
+        for k in ("children", "subviews", "nodes", "elements", "windows"):
+            sub = node.get(k)
+            if isinstance(sub, list):
+                for child in sub:
+                    _collect_ui_tree_classes(child, classes, texts)
+        for v in node.values():
+            if isinstance(v, (dict, list)):
+                _collect_ui_tree_classes(v, classes, texts)
+    elif isinstance(node, list):
+        for item in node:
+            _collect_ui_tree_classes(item, classes, texts)
+
+
+def verify_authentic_ui_tree(
+    ui_tree: str | Path | Mapping[str, Any] | Sequence[Any],
+    *,
+    ui_stack: str = "auto",
+) -> dict[str, Any]:
+    """Audit a captured runtime UI view hierarchy against anti-stub authenticity rules."""
+    raw_text = ""
+    classes: set[str] = set()
+    texts: list[str] = []
+
+    if isinstance(ui_tree, (str, Path)) and Path(str(ui_tree)).is_file():
+        raw_text = Path(str(ui_tree)).read_text(encoding="utf-8", errors="replace")
+        try:
+            parsed = json.loads(raw_text)
+            _collect_ui_tree_classes(parsed, classes, texts)
+        except json.JSONDecodeError:
+            classes.update(re.findall(r"\b(?:UI|RCT|Flutter|WK|GLK|MTK|NS|SwiftUI)[A-Za-z0-9_]+\b", raw_text))
+    elif isinstance(ui_tree, (Mapping, list, tuple)):
+        _collect_ui_tree_classes(ui_tree, classes, texts)
+        raw_text = json.dumps(ui_tree)
+    else:
+        raw_text = str(ui_tree)
+        try:
+            parsed = json.loads(raw_text)
+            _collect_ui_tree_classes(parsed, classes, texts)
+        except json.JSONDecodeError:
+            classes.update(re.findall(r"\b(?:UI|RCT|Flutter|WK|GLK|MTK|NS|SwiftUI)[A-Za-z0-9_]+\b", raw_text))
+
+    lower_blob = (raw_text + "\n" + "\n".join(texts)).lower()
+    for marker in _SYNTHETIC_STUB_MARKERS:
+        if marker.decode("ascii", errors="ignore").lower() in lower_blob:
+            raise VerificationError(
+                f"Anti-stub UI tree check failed: synthetic stub marker {marker.decode('ascii', errors='ignore')!r} detected."
+            )
+
+    stack = (ui_stack or "auto").strip().lower()
+    if stack == "flutter":
+        if not any("FlutterView" in c or c == "FlutterSurfaceView" for c in classes):
+            raise VerificationError(
+                f"Anti-stub UI tree check failed (flutter): expected FlutterView in UI tree, got classes={sorted(classes)[:12]}"
+            )
+    elif stack in ("rn", "expo"):
+        if not any(c.startswith("RCT") or "RNCSafeArea" in c or "Fabric" in c for c in classes):
+            raise VerificationError(
+                f"Anti-stub UI tree check failed ({stack}): expected RCT* view class in UI tree, got classes={sorted(classes)[:12]}"
+            )
+    else:
+        non_trivial = {
+            c
+            for c in classes
+            if c not in ("UIWindow", "UIView", "UILabel", "UITransitionView", "UIDropShadowView", "UILayoutContainerView")
+        }
+        if classes and not non_trivial and any("stub" in t.lower() or "placeholder" in t.lower() for t in texts):
+            raise VerificationError(
+                "Anti-stub UI tree check failed: hierarchy consists solely of static UILabel placeholder."
+            )
+
+    return {
+        "ui_stack": stack,
+        "detected_classes": sorted(classes),
+        "authentic_ui_tree": True,
+    }
+
+
+def _detect_bundle_ui_stack(bundle_dir: Path, main_exe: Path | None) -> str:
+    fw_dir = bundle_dir / "Frameworks"
+    if (fw_dir / "Flutter.framework").is_dir() or (bundle_dir / "flutter_assets").is_dir():
+        return "flutter"
+    if (
+        (fw_dir / "React.framework").is_dir()
+        or (fw_dir / "hermes.framework").is_dir()
+        or (bundle_dir / "main.jsbundle").is_file()
+    ):
+        return "rn"
+    if main_exe is not None and main_exe.is_file():
+        try:
+            head = main_exe.read_bytes()
+            if b"RCTBridge" in head or b"React.framework" in head or b"EXAppDelegate" in head:
+                return "rn"
+            if b"FlutterEngine" in head or b"Flutter.framework" in head:
+                return "flutter"
+        except OSError:
+            pass
+    return "uikit"
+
+
+def verify_authentic_ui_bundle(
+    bundle_dir: Path,
+    *,
+    ui_stack: str = "auto",
+    min_bytes: int | None = None,
+    ui_tree_path: str | Path | None = None,
+    main_exe: Path | None = None,
+) -> dict[str, Any]:
+    """Enforce Task 3 Anti-Stub UI Authenticity Gate on a bundle directory."""
+    stack = (ui_stack or "auto").strip().lower()
+    if stack == "auto":
+        stack = _detect_bundle_ui_stack(bundle_dir, main_exe)
+
+    if main_exe is None:
+        machos = [
+            Path(r) / f
+            for r, _ds, fs in os.walk(bundle_dir, followlinks=False)
+            for f in sorted(fs)
+            if is_macho_file(Path(r) / f)
+        ]
+        main_exe = _locate_bundle_main_executable(bundle_dir, sorted(machos))
+
+    if main_exe is None or not main_exe.is_file():
+        raise VerificationError(f"{bundle_dir}: anti-stub gate could not locate main Mach-O executable")
+
+    exe_bytes = main_exe.read_bytes()
+    for marker in _SYNTHETIC_STUB_MARKERS:
+        if marker in exe_bytes:
+            raise VerificationError(
+                f"{main_exe}: anti-stub gate rejected synthetic stub marker {marker.decode('ascii', errors='ignore')!r}"
+            )
+
+    # Check total relevant binary payload size (main executable + dynamic frameworks).
+    exe_size = len(exe_bytes)
+    payload_size = exe_size
+    fw_dir = bundle_dir / "Frameworks"
+    if fw_dir.is_dir():
+        for item in fw_dir.rglob("*"):
+            if item.is_file() and not item.is_symlink():
+                payload_size += item.stat().st_size
+
+    eff_min = min_bytes if (min_bytes is not None and min_bytes > 0) else _UI_STACK_MIN_BYTES.get(stack)
+    if eff_min is not None and max(exe_size, payload_size) < eff_min:
+        raise VerificationError(
+            f"{bundle_dir}: anti-stub gate ({stack}) size {max(exe_size, payload_size)} bytes "
+            f"< minimum required {eff_min} bytes"
+        )
+
+    if stack == "flutter":
+        has_flutter_fw = (fw_dir / "Flutter.framework").is_dir()
+        has_app_fw = (fw_dir / "App.framework").is_dir()
+        has_kernel_blob = (bundle_dir / "flutter_assets" / "kernel_blob.bin").is_file() or any(
+            bundle_dir.rglob("kernel_blob.bin")
+        )
+        if not has_flutter_fw:
+            raise VerificationError(
+                f"{bundle_dir}: anti-stub gate (flutter) missing Frameworks/Flutter.framework"
+            )
+        if not (has_app_fw or has_kernel_blob):
+            raise VerificationError(
+                f"{bundle_dir}: anti-stub gate (flutter) missing Frameworks/App.framework or flutter_assets/kernel_blob.bin"
+            )
+    elif stack in ("rn", "expo"):
+        has_react = (
+            (fw_dir / "React.framework").is_dir()
+            or (fw_dir / "hermes.framework").is_dir()
+            or (fw_dir / "hermesvm.framework").is_dir()
+            or b"React.framework" in exe_bytes
+            or b"RCTBridge" in exe_bytes
+            or b"RCTRootView" in exe_bytes
+            or b"facebook::react" in exe_bytes
+            or (bundle_dir / "main.jsbundle").is_file()
+        )
+        if not has_react:
+            raise VerificationError(
+                f"{bundle_dir}: anti-stub gate ({stack}) missing React/Hermes linkage or main.jsbundle"
+            )
+
+    # On iOS bundles: zero ApplicationServices linkage and no raw unexpanded $(...) in embedded entitlements.
+    if is_ios_flat_app_bundle(bundle_dir):
+        if b"ApplicationServices.framework" in exe_bytes:
+            raise VerificationError(
+                f"{main_exe}: anti-stub gate rejected macOS-only ApplicationServices linkage in iOS binary"
+            )
+        check_bins = [main_exe]
+        plugins_dir = bundle_dir / "PlugIns"
+        if plugins_dir.is_dir():
+            for appex in sorted(plugins_dir.glob("*.appex")):
+                if appex.is_dir():
+                    for cand in sorted(appex.iterdir()):
+                        if cand.is_file() and is_macho_file(cand):
+                            check_bins.append(cand)
+        for bin_p in check_bins:
+            try:
+                _u, parsed_slices = _parse_macho_slices_with_entitlements(bin_p, strict_code_signature=False)
+                for _sl, ent_xml in parsed_slices:
+                    if ent_xml and (b"$(" in ent_xml or b"${" in ent_xml):
+                        raise VerificationError(
+                            f"{bin_p}: anti-stub gate found unexpanded build setting variable in embedded entitlements"
+                        )
+            except VerificationError:
+                raise
+            except Exception:
+                pass
+
+    tree_report: dict[str, Any] = {}
+    if ui_tree_path is not None and str(ui_tree_path).strip():
+        tree_report = verify_authentic_ui_tree(ui_tree_path, ui_stack=stack)
+
+    return {
+        "authentic_ui": True,
+        "ui_stack": stack,
+        "main_binary_bytes": exe_size,
+        "payload_bytes": payload_size,
+        **tree_report,
+    }
+
+
 def verify_ipa(
     ipa_path: str | Path,
     *,
@@ -1404,8 +1647,12 @@ def verify_ipa(
     check_linkage: bool = True,
     check_nested: bool = True,
     entitlements_path: str | Path | None = None,
+    require_authentic_ui: bool = False,
+    ui_stack: str = "auto",
+    min_bytes: int | None = None,
+    ui_tree_path: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Verify an iOS .ipa or .tipa archive (Payload/<App>.app, metadata, Mach-O, linkage, signature)."""
+    """Verify an iOS .ipa or .tipa archive (Payload/<App>.app, metadata, Mach-O, linkage, signature, anti-stub)."""
     archive = Path(ipa_path)
     if not archive.is_file():
         raise VerificationError(f"IPA/TIPA file does not exist: {archive}")
@@ -1429,7 +1676,19 @@ def verify_ipa(
             check_entitlements_path=entitlements_path,
             expected_platform=EMBEDDED_APPLE_PLATFORMS,
             strict_code_signature=require_signed,
+            require_authentic_ui=require_authentic_ui,
+            ui_stack=ui_stack,
+            min_bytes=min_bytes,
+            ui_tree_path=ui_tree_path,
         )
+        auth_meta: dict[str, Any] = {}
+        if require_authentic_ui:
+            auth_meta = verify_authentic_ui_bundle(
+                app_dir,
+                ui_stack=ui_stack,
+                min_bytes=min_bytes,
+                ui_tree_path=ui_tree_path,
+            )
         return {
             "format": "ipa" if archive.name.lower().endswith(".ipa") else "tipa",
             "path": str(archive),
@@ -1438,6 +1697,7 @@ def verify_ipa(
             "arches": sorted({a for r in results for a in r.archs}),
             "signed": all(all(s.has_code_signature for s in r.slices) for r in results),
             **meta,
+            **auth_meta,
         }
 
 
@@ -1453,6 +1713,10 @@ def verify_bundle(
     allowed_filetypes: Sequence[int] | None = None,
     require_code_signature: bool | None = None,
     strict_code_signature: bool = False,
+    require_authentic_ui: bool = False,
+    ui_stack: str = "auto",
+    min_bytes: int | None = None,
+    ui_tree_path: str | Path | None = None,
 ) -> list[MachOVerificationResult]:
     """Walk a macOS bundle (.app, .vst3, .clap, .component, .plugin, .driver, .bundle, .framework)
     and verify its main executable and (when check_nested=True) all nested Mach-O binaries.
@@ -1492,6 +1756,9 @@ def verify_bundle(
             strict_codesign=strict_code_signature,
             check_linkage=check_linkage,
             check_nested=check_nested,
+            require_authentic_ui=require_authentic_ui,
+            ui_stack=ui_stack if require_authentic_ui else "",
+            min_bytes=min_bytes if require_authentic_ui else None,
         )
         if isinstance(_rb_res, dict):
             if _rb_res.get("ok") is True and _rb_res.get("files"):
@@ -1507,6 +1774,14 @@ def verify_bundle(
                     if main_exe is None:
                         raise VerificationError(f"Cannot verify entitlements: no main executable found in {bundle}")
                     verify_entitlements_slot(main_exe, check_entitlements_path)
+                if require_authentic_ui:
+                    verify_authentic_ui_bundle(
+                        bundle,
+                        ui_stack=ui_stack,
+                        min_bytes=min_bytes,
+                        ui_tree_path=ui_tree_path,
+                        main_exe=main_exe,
+                    )
                 return _out_results
             elif _rb_res.get("ok") is False:
                 _errs = _rb_res.get("errors") or ([_rb_res.get("error")] if _rb_res.get("error") else [])
@@ -1562,6 +1837,15 @@ def verify_bundle(
                 f"Cannot verify entitlements: no main executable found in {bundle}"
             )
         verify_entitlements_slot(main_exe, check_entitlements_path)
+
+    if require_authentic_ui:
+        verify_authentic_ui_bundle(
+            bundle,
+            ui_stack=ui_stack,
+            min_bytes=min_bytes,
+            ui_tree_path=ui_tree_path,
+            main_exe=main_exe,
+        )
 
     return results
 
@@ -2036,6 +2320,10 @@ def verify_artifact_path(
     check_nested: bool = True,
     entitlements_path: str | Path | None = None,
     expected_platform: int | Sequence[int] | None = PLATFORM_MACOS,
+    require_authentic_ui: bool = False,
+    ui_stack: str = "auto",
+    min_bytes: int | None = None,
+    ui_tree_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Auto-detect and verify a Mach-O file, macOS bundle, .dmg, .pkg, or .xcframework(.zip)."""
     target = Path(target_path)
@@ -2052,6 +2340,10 @@ def verify_artifact_path(
             check_linkage=check_linkage,
             check_nested=check_nested,
             entitlements_path=entitlements_path,
+            require_authentic_ui=require_authentic_ui,
+            ui_stack=ui_stack,
+            min_bytes=min_bytes,
+            ui_tree_path=ui_tree_path,
         )
 
     if lower_name.endswith(".xcframework") or lower_name.endswith(".xcframework.zip"):
@@ -2070,6 +2362,20 @@ def verify_artifact_path(
             check_entitlements_path=entitlements_path,
             expected_platform=eff_platform,
             strict_code_signature=require_signed,
+            require_authentic_ui=require_authentic_ui,
+            ui_stack=ui_stack,
+            min_bytes=min_bytes,
+            ui_tree_path=ui_tree_path,
+        )
+        auth_meta = (
+            verify_authentic_ui_bundle(
+                target,
+                ui_stack=ui_stack,
+                min_bytes=min_bytes,
+                ui_tree_path=ui_tree_path,
+            )
+            if require_authentic_ui
+            else {}
         )
         return {
             "format": "ios-app" if is_ios else "bundle",
@@ -2078,6 +2384,7 @@ def verify_artifact_path(
             "arches": sorted({a for r in results for a in r.archs}),
             "signed": all(all(s.has_code_signature for s in r.slices) for r in results),
             **meta,
+            **auth_meta,
         }
 
     if lower_name.endswith(".dmg"):
@@ -2106,12 +2413,27 @@ def verify_artifact_path(
             verify_macho_linkage(target)
         if entitlements_path is not None and str(entitlements_path).strip():
             verify_entitlements_slot(target, entitlements_path)
+        if require_authentic_ui:
+            raw_m = target.read_bytes()
+            for marker in _SYNTHETIC_STUB_MARKERS:
+                if marker in raw_m:
+                    raise VerificationError(
+                        f"{target}: anti-stub gate rejected synthetic stub marker {marker.decode('ascii', errors='ignore')!r}"
+                    )
+            eff_min = min_bytes if (min_bytes is not None and min_bytes > 0) else _UI_STACK_MIN_BYTES.get((ui_stack or "auto").strip().lower())
+            if eff_min is not None and len(raw_m) < eff_min:
+                raise VerificationError(
+                    f"{target}: anti-stub gate size {len(raw_m)} bytes < minimum {eff_min} bytes"
+                )
+            if ui_tree_path is not None and str(ui_tree_path).strip():
+                verify_authentic_ui_tree(ui_tree_path, ui_stack=ui_stack)
         return {
             "format": "macho",
             "path": str(macho_res.path),
             "is_universal": macho_res.is_universal,
             "arches": list(macho_res.archs),
             "signed": all(s.has_code_signature for s in macho_res.slices),
+            **({"authentic_ui": True, "ui_stack": (ui_stack or "auto").strip().lower()} if require_authentic_ui else {}),
         }
 
     raise VerificationError(
@@ -2220,6 +2542,27 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=None,
         help="Optional maximum permitted DMG file size in bytes.",
     )
+    parser.add_argument(
+        "--require-authentic-ui",
+        action="store_true",
+        help="Enforce anti-stub UI authenticity gate (real framework/runtime size & non-stub checks).",
+    )
+    parser.add_argument(
+        "--ui-stack",
+        default="auto",
+        help="Target UI stack for authenticity gate (auto, flutter, rn, expo, kmp, swiftui, uikit, dioxus).",
+    )
+    parser.add_argument(
+        "--min-bytes",
+        type=int,
+        default=None,
+        help="Minimum required binary/payload size in bytes when --require-authentic-ui is enabled.",
+    )
+    parser.add_argument(
+        "--ui-tree",
+        default="",
+        help="Optional captured runtime UI view hierarchy JSON/text path to audit.",
+    )
     args = parser.parse_args(argv)
 
     if not any((args.path, args.macho, args.app, args.dmg, args.pkg, args.xcframework)):
@@ -2250,6 +2593,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 check_nested=args.check_nested,
                 entitlements_path=ent_path,
                 expected_platform=args.platform,
+                require_authentic_ui=bool(args.require_authentic_ui),
+                ui_stack=args.ui_stack,
+                min_bytes=args.min_bytes,
+                ui_tree_path=args.ui_tree.strip() or None,
             )
             print(f"[verify] OK ({summary['format']}): {summary['path']} {summary}")
 

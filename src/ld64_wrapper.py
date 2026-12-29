@@ -1335,7 +1335,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if "PATH" in child_env:
             child_env["PATH"] = sanitize_wsl_path(child_env["PATH"], environ=child_env)
         raw_thresh = child_env.get("APPLE_CROSS_RSP_THRESHOLD", "").strip()
-        threshold = int(raw_thresh) if raw_thresh.isdigit() else 7000
+        threshold = int(raw_thresh) if raw_thresh.isdigit() else 24000
         est_len = sum(len(tok) + 3 for tok in [*lld_cmd, *rewritten])
         if rewritten and est_len > threshold:
             fd, tmp_rsp = tempfile.mkstemp(prefix="ld64-cmd-", suffix=".rsp")

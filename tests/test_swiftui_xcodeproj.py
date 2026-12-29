@@ -285,7 +285,7 @@ def test_synthesize_ios_swiftinterfaces_and_shims_schema4(tmp_path: Path) -> Non
     ca_iface = (ios_sdk / "usr/lib/swift/CoreAudio.swiftmodule/arm64-apple-ios.swiftinterface").read_text(encoding="utf-8")
     assert "-target arm64-apple-ios18.2" in ca_iface
     assert "ios9.0" not in ca_iface
-    assert "schema=39" in (ios_sdk / synth._SYNTH_MARKER).read_text(encoding="utf-8")
+    assert "schema=40" in (ios_sdk / synth._SYNTH_MARKER).read_text(encoding="utf-8")
 
 
 def test_sanitize_macos_sdk_for_swift(tmp_path: Path) -> None:

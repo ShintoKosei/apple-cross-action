@@ -323,7 +323,7 @@ def run_rust_synth_sdks(
     threads: int | None = None,
     binary: Path | None = None,
 ) -> dict[str, Any] | None:
-    """Delegate Apple SDK synthesis (`schema=39`) to `apple-cross-core synth-sdks`."""
+    """Delegate Apple SDK synthesis (`schema=40`) to `apple-cross-core synth-sdks`."""
     core_bin = binary or get_rust_core_binary()
     if core_bin is None:
         return None
@@ -451,9 +451,12 @@ def run_rust_macho_verify(
     bundle_root: Path | None = None,
     executable_dir: Path | None = None,
     entitlements: Path | None = None,
+    require_authentic_ui: bool = False,
+    ui_stack: str = "",
+    min_bytes: int | None = None,
     binary: Path | None = None,
 ) -> dict[str, Any] | None:
-    """Delegate Mach-O structural/linkage/F24/F25 verification to `apple-cross-core macho-verify`."""
+    """Delegate Mach-O structural/linkage/F24/F25/authenticity verification to `apple-cross-core macho-verify`."""
     core_bin = binary or get_rust_core_binary()
     if core_bin is None or not paths:
         return None
@@ -475,6 +478,12 @@ def run_rust_macho_verify(
         cmd.extend(["--executable-dir", str(executable_dir)])
     if entitlements is not None:
         cmd.extend(["--entitlements", str(entitlements)])
+    if require_authentic_ui:
+        cmd.append("--require-authentic-ui")
+    if ui_stack.strip():
+        cmd.extend(["--ui-stack", ui_stack.strip()])
+    if min_bytes is not None and int(min_bytes) > 0:
+        cmd.extend(["--min-bytes", str(int(min_bytes))])
     return _run_json_subcommand(core_bin, cmd, timeout=300, return_on_error=True)
 
 
@@ -535,3 +544,173 @@ def run_rust_cache_gc(
     if dry_run:
         cmd.append("--dry-run")
     return _run_json_subcommand(core_bin, cmd, timeout=300)
+
+
+def run_rust_entitlements_sanitize(
+    *,
+    input_path: Path,
+    output_path: Path,
+    mode: str = "adhoc",
+    bundle_id: str = "",
+    team_id: str = "",
+    profile_path: Path | None = None,
+    preserve_raw: bool = False,
+    binary: Path | None = None,
+) -> dict[str, Any] | None:
+    """Delegate iOS entitlements sanitization (F27) to `apple-cross-core entitlements-sanitize`."""
+    core_bin = binary or get_rust_core_binary()
+    if core_bin is None:
+        return None
+    cmd = [
+        "entitlements-sanitize",
+        "--input",
+        str(input_path),
+        "--output",
+        str(output_path),
+        "--mode",
+        mode.strip().lower() or "adhoc",
+    ]
+    if bundle_id.strip():
+        cmd.extend(["--bundle-id", bundle_id.strip()])
+    if team_id.strip():
+        cmd.extend(["--team-id", team_id.strip()])
+    if profile_path is not None:
+        cmd.extend(["--profile", str(profile_path)])
+    if preserve_raw:
+        cmd.append("--preserve-raw")
+    return _run_json_subcommand(core_bin, cmd, timeout=60, return_on_error=True)
+
+
+def run_rust_certs_inspect(
+    *,
+    p12_path: Path,
+    password: str = "",
+    password_file: Path | None = None,
+    binary: Path | None = None,
+) -> dict[str, Any] | None:
+    """Delegate PKCS#12 multi-identity SHA-1 inspection to `apple-cross-core certs-inspect`."""
+    core_bin = binary or get_rust_core_binary()
+    if core_bin is None:
+        return None
+    cmd = ["certs-inspect", "--p12", str(p12_path)]
+    tmp_dir: tempfile.TemporaryDirectory[str] | None = None
+    try:
+        if password_file is not None:
+            cmd.extend(["--password-file", str(password_file)])
+        elif password != "":
+            tmp_dir = tempfile.TemporaryDirectory(prefix="apple-cross-p12pw-")
+            pw_path = Path(tmp_dir.name) / "p12.pass"
+            pw_path.write_bytes(password.encode("utf-8"))
+            if os.name != "nt":
+                os.chmod(pw_path, 0o600)
+            cmd.extend(["--password-file", str(pw_path)])
+        return _run_json_subcommand(core_bin, cmd, timeout=60, return_on_error=True)
+    finally:
+        if tmp_dir is not None:
+            tmp_dir.cleanup()
+
+
+def run_rust_fetch_clt_range(
+    *,
+    url: str,
+    output_path: Path,
+    sha256: str = "",
+    range_start: int | None = None,
+    range_end: int | None = None,
+    extract_prefixes: Sequence[str] | None = None,
+    fallback_full: bool = True,
+    binary: Path | None = None,
+) -> dict[str, Any] | None:
+    """Delegate HTTP Range partial fetch to `apple-cross-core fetch-clt-range`."""
+    core_bin = binary or get_rust_core_binary()
+    if core_bin is None:
+        return None
+    cmd = [
+        "fetch-clt-range",
+        "--url",
+        url,
+        "--output",
+        str(output_path),
+    ]
+    if sha256.strip():
+        cmd.extend(["--sha256", sha256.strip().lower()])
+    if range_start is not None:
+        cmd.extend(["--range-start", str(int(range_start))])
+    if range_end is not None:
+        cmd.extend(["--range-end", str(int(range_end))])
+    if extract_prefixes:
+        cleaned = [p.strip() for p in extract_prefixes if p.strip()]
+        if cleaned:
+            cmd.extend(["--extract-prefixes", ",".join(cleaned)])
+    if fallback_full:
+        cmd.append("--fallback-full")
+    return _run_json_subcommand(core_bin, cmd, timeout=300, return_on_error=True)
+
+
+def run_rust_doctor(
+    *,
+    project_dir: Path | None = None,
+    github_annotations: bool = False,
+    json_output: bool = True,
+    binary: Path | None = None,
+) -> dict[str, Any] | None:
+    """Delegate project/environment preflight diagnosis to `apple-cross-core doctor`."""
+    core_bin = binary or get_rust_core_binary()
+    if core_bin is None:
+        return None
+    cmd = ["doctor"]
+    if project_dir is not None:
+        cmd.extend(["--project-dir", str(project_dir)])
+    if github_annotations:
+        cmd.append("--github-annotations")
+    if json_output:
+        cmd.append("--json")
+    return _run_json_subcommand(core_bin, cmd, timeout=60, return_on_error=True)
+
+
+def run_rust_framework_symlinks(
+    *,
+    root_dir: Path,
+    binary: Path | None = None,
+) -> dict[str, Any] | None:
+    """Delegate Versioned `.framework` virtual symlink planning to `apple-cross-core framework-symlinks`."""
+    core_bin = binary or get_rust_core_binary()
+    if core_bin is None:
+        return None
+    cmd = ["framework-symlinks", "--root", str(root_dir)]
+    res = _run_json_subcommand(core_bin, cmd, timeout=60, return_on_error=False)
+    if isinstance(res, dict) and res.get("ok") is True and isinstance(res.get("symlinks"), list):
+        return res
+    return None
+
+
+def run_rust_zip_pack(
+    *,
+    input_dir: Path,
+    output_zip: Path,
+    restore_framework_symlinks: bool = True,
+    deterministic: bool = True,
+    level: int = 6,
+    binary: Path | None = None,
+) -> dict[str, Any] | None:
+    """Delegate pure-Rust macOS `.zip` packing with virtual POSIX symlinks to `apple-cross-core zip-pack`."""
+    core_bin = binary or get_rust_core_binary()
+    if core_bin is None:
+        return None
+    cmd = [
+        "zip-pack",
+        "--input",
+        str(input_dir),
+        "--output",
+        str(output_zip),
+        "--level",
+        str(max(1, min(9, int(level)))),
+    ]
+    if restore_framework_symlinks:
+        cmd.append("--restore-framework-symlinks")
+    if deterministic:
+        cmd.append("--deterministic")
+    res = _run_json_subcommand(core_bin, cmd, timeout=600, return_on_error=False)
+    if isinstance(res, dict) and res.get("ok") is True and output_zip.is_file():
+        return res
+    return None

@@ -72,6 +72,10 @@ inputs:
     description: "Optional custom Info.plist template to embed instead of auto-creating one."
     required: false
     default: ""
+  info-plist-extra:
+    description: "Optional extra Info.plist entries (JSON object or KEY=VALUE lines) merged into Info.plist."
+    required: false
+    default: ""
   resources-dir:
     description: "Optional directory whose contents are copied into Contents/Resources/."
     required: false
@@ -100,6 +104,10 @@ inputs:
     description: "Password protecting the PKCS#12 (.p12) certificate."
     required: false
     default: ""
+  cert-sha1:
+    description: "Optional 40-char SHA-1 thumbprint to select a specific signing identity from a multi-identity .p12."
+    required: false
+    default: ""
   windows-cert-thumbprint:
     description: "Optional SHA-1 certificate thumbprint in Windows CurrentUser\\My certificate store for native Windows rcodesign.exe signing."
     required: false
@@ -112,6 +120,14 @@ inputs:
     description: "Submit signed artifacts to Apple Notary service and staple tickets via rcodesign."
     required: false
     default: "false"
+  notary-submission-id:
+    description: "Optional existing Apple Notary submission UUID to resume waiting/stapling without re-uploading."
+    required: false
+    default: ""
+  channels:
+    description: "Optional comma-separated distribution channels for single-build dual-channel export (e.g. 'app-store,developer-id')."
+    required: false
+    default: ""
   app-store-connect-key-id:
     description: "App Store Connect API Key ID for notarization."
     required: false
@@ -125,7 +141,7 @@ inputs:
     required: false
     default: ""
   bundle-type:
-    description: "Output bundle kind: 'app' (default .app), 'plugin' (.vst3/.clap/.component/.plugin/.driver/.bundle), or 'framework' (.framework)."
+    description: "Output bundle kind: 'app' (default .app), 'plugin' (.vst3/.clap/.component/.plugin/.driver/.bundle), 'framework' (.framework), or 'binary' (<1s standalone CLI Mach-O)."
     required: false
     default: "app"
   bundle-extension:

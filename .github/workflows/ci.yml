@@ -50,9 +50,10 @@ jobs:
       - name: Verify Node 24 ESM, Bash CLI/Scripts, and Python syntax
         run: |
           node --check dist/*.mjs
-          bash -n bin/macos-cross scripts/install.sh
+          bash -n bin/apple-cross bin/macos-cross scripts/install.sh
+          ./bin/apple-cross --help
           ./bin/macos-cross --help
-          python3 -m py_compile src/*.py tests/*.py tests/fixtures/generate_electron_fixture.py
+          python3 -W error -m py_compile src/*.py tests/*.py tests/fixtures/generate_electron_fixture.py
 
       - name: Validate Action, Workflow, Marketplace, Example, and Governance YAML schemas
         run: |
@@ -102,6 +103,31 @@ jobs:
               *sorted(Path("examples").glob("*.yml")),
           ]
           assert Path("examples/build-and-test-on-idroid.yml").is_file(), "Missing examples/build-and-test-on-idroid.yml"
+          for req_action in (
+              "actions/build-flutter-ios/action.yml",
+              "actions/build-rn-ios/action.yml",
+              "actions/build-unity-apple/action.yml",
+              "actions/provision/action.yml",
+              "actions/upload-testflight/action.yml",
+              "actions/cleanup-guard/action.yml",
+          ):
+              assert Path(req_action).is_file(), f"Missing expected v2.0.0 action: {req_action}"
+          for req_dist in (
+              "dist/build-flutter-ios-main.mjs",
+              "dist/build-rn-ios-main.mjs",
+              "dist/build-unity-apple-main.mjs",
+              "dist/provision-main.mjs",
+              "dist/upload-testflight-main.mjs",
+              "dist/cleanup-main.mjs",
+              "dist/cleanup-post.mjs",
+          ):
+              assert Path(req_dist).is_file(), f"Missing expected v2.0.0 dist entry: {req_dist}"
+          for req_test in (
+              "tests/test_v200_core_and_compliance.py",
+              "tests/test_v200_builders_and_asc.py",
+              "tests/test_v200_game_and_eco_builders.py",
+          ):
+              assert Path(req_test).is_file(), f"Missing expected v2.0.0 test suite: {req_test}"
           for wf in extra_yaml:
               assert wf.is_file(), f"Missing expected YAML file: {wf}"
               yaml.safe_load(wf.read_text(encoding="utf-8"))

@@ -2,8 +2,8 @@
 //! Shared Apple platform specifications, F25 macOS-only framework lists,
 //! and clean-room compatibility stubs.
 
-pub const ENGINE_VERSION: &str = "1.8.0";
-pub const SYNTHESIS_SCHEMA_VERSION: u32 = 39;
+pub const ENGINE_VERSION: &str = "1.8.9";
+pub const SYNTHESIS_SCHEMA_VERSION: u32 = 40;
 pub const SYNTH_MARKER_NAME: &str = ".macos-cross-ios-synth-v1";
 
 /// Complete 32-framework union of macOS-exclusive frameworks (F25) that must
@@ -66,6 +66,48 @@ pub fn is_macos_only_framework(name: &str) -> bool {
 
 pub fn is_prune_entire_macos_only_framework(name: &str) -> bool {
     PRUNE_ENTIRE_MACOS_ONLY_FRAMEWORKS.contains(&name) || name.ends_with("_AppKit")
+}
+
+/// Strip Windows Win32 extended-length verbatim path prefixes (`\\?\` and
+/// `\\?\UNC\`) so paths written into JSON manifests (`state.json`,
+/// `.apple-cross-drivers.json`) or passed to `-isysroot` / `-syslibroot`
+/// remain plain Win32/UNC paths accepted by Clang and `ld64.lld` (F32).
+///
+/// - `\\?\A:\sdk` -> `A:\sdk`
+/// - `\\?\UNC\server\share` (case-insensitive `UNC\`) -> `\\server\share`
+/// - Device/volume GUID paths like `\\?\Volume{...}\...` are left intact.
+pub fn strip_verbatim_prefix_str(s: &str) -> String {
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 4 && rest[..4].eq_ignore_ascii_case(r"UNC\") {
+            return format!(r"\\{}", &rest[4..]);
+        }
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return rest.to_string();
+        }
+    }
+    s.to_string()
+}
+
+/// Strip Windows `\\?\` / `\\?\UNC\` verbatim prefix from a `PathBuf` (F32).
+pub fn strip_verbatim_prefix(p: std::path::PathBuf) -> std::path::PathBuf {
+    if let Some(s) = p.to_str() {
+        if s.starts_with(r"\\?\") {
+            let stripped = strip_verbatim_prefix_str(s);
+            if stripped != s {
+                return std::path::PathBuf::from(stripped);
+            }
+        }
+    }
+    p
+}
+
+/// Canonicalize a path when possible while stripping any Windows `\\?\`
+/// verbatim prefix so returned SDK/manifest paths never break Windows Clang
+/// `-isysroot` header resolution (F32).
+pub fn canonicalize_clean(p: &std::path::Path) -> std::path::PathBuf {
+    let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    strip_verbatim_prefix(canon)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2141,3 +2183,51 @@ extension SwiftUI.DragGesture.Value {
   }
 }
 ";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn f32_strip_verbatim_prefix_handles_drive_unc_and_volume_paths() {
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"\\?\A:\sdk")),
+            PathBuf::from(r"A:\sdk")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"\\?\A:\sdk\iPhoneOS.sdk")),
+            PathBuf::from(r"A:\sdk\iPhoneOS.sdk")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"\\?\UNC\server\share")),
+            PathBuf::from(r"\\server\share")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"\\?\unc\server\share\sdks\iPhoneOS.sdk")),
+            PathBuf::from(r"\\server\share\sdks\iPhoneOS.sdk")
+        );
+        // Volume GUID device paths must remain intact
+        let vol = r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\sdk";
+        assert_eq!(strip_verbatim_prefix_str(vol), vol);
+        assert_eq!(strip_verbatim_prefix(PathBuf::from(vol)), PathBuf::from(vol));
+        // Plain Win32 and POSIX paths remain unchanged
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"A:\sdk\iPhoneOS.sdk")),
+            PathBuf::from(r"A:\sdk\iPhoneOS.sdk")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from("/opt/sdks/iPhoneOS.sdk")),
+            PathBuf::from("/opt/sdks/iPhoneOS.sdk")
+        );
+
+        // canonicalize_clean on a real directory must never emit a \\?\ prefix
+        let tmp = std::env::temp_dir();
+        let cleaned = canonicalize_clean(&tmp);
+        assert!(
+            !cleaned.to_string_lossy().starts_with(r"\\?\"),
+            "canonicalize_clean leaked verbatim prefix: {}",
+            cleaned.display()
+        );
+    }
+}

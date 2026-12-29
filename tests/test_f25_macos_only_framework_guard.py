@@ -78,7 +78,7 @@ def _make_macho64_with_dylib(
 
 
 def test_f25_layer1_synthesize_sdk_strips_macos_only_tbds_and_modules(tmp_path: Path) -> None:
-    assert synthesize_ios_sdk._SYNTHESIS_SCHEMA_VERSION == 39
+    assert synthesize_ios_sdk._SYNTHESIS_SCHEMA_VERSION == 40
     assert "ApplicationServices" in synthesize_ios_sdk._MACOS_ONLY_FRAMEWORKS
     assert "Carbon" in synthesize_ios_sdk._MACOS_ONLY_FRAMEWORKS
     assert "AppKit" in synthesize_ios_sdk._MACOS_ONLY_FRAMEWORKS

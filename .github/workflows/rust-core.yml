@@ -12,7 +12,12 @@ on:
       - "src/verify_artifacts.py"
       - "src/synthesize_ios_sdk.py"
       - "src/swiftpm_dep_builder.py"
+      - "src/xcodeproj_builder.py"
+      - "src/package_ios.py"
+      - "src/package_macos.py"
+      - "src/fetch_apple_clt.py"
       - "tests/test_v180_rust_core_and_eco.py"
+      - "tests/test_v200_core_and_compliance.py"
       - ".github/workflows/rust-core.yml"
   pull_request:
     paths:
@@ -24,7 +29,12 @@ on:
       - "src/verify_artifacts.py"
       - "src/synthesize_ios_sdk.py"
       - "src/swiftpm_dep_builder.py"
+      - "src/xcodeproj_builder.py"
+      - "src/package_ios.py"
+      - "src/package_macos.py"
+      - "src/fetch_apple_clt.py"
       - "tests/test_v180_rust_core_and_eco.py"
+      - "tests/test_v200_core_and_compliance.py"
       - ".github/workflows/rust-core.yml"
   workflow_dispatch:
 
@@ -85,5 +95,27 @@ jobs:
           CORE_BIN="$(python -c "import os, pathlib, sys; sys.stdout.write(pathlib.Path('crates/apple-cross-core/target/release/apple-cross-core' + ('.exe' if os.name == 'nt' else '')).resolve().as_posix())")"
           echo "Using built Rust core: $CORE_BIN"
           test -f "$CORE_BIN"
-          APPLE_CROSS_RUST_CORE_BIN="$CORE_BIN" python -m pytest -v tests/test_v180_rust_core_and_eco.py
-          APPLE_CROSS_DISABLE_RUST_CORE=1 python -m pytest -v tests/test_v180_rust_core_and_eco.py
+          APPLE_CROSS_RUST_CORE_BIN="$CORE_BIN" python -m pytest -v tests/test_v180_rust_core_and_eco.py tests/test_v200_core_and_compliance.py
+          APPLE_CROSS_DISABLE_RUST_CORE=1 python -m pytest -v tests/test_v180_rust_core_and_eco.py tests/test_v200_core_and_compliance.py
+
+  rust-core-msrv:
+    name: Rust Core MSRV (rustc 1.85.0)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust MSRV 1.85.0
+        uses: dtolnay/rust-toolchain@1.85.0
+
+      - name: Cache Rust MSRV build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/apple-cross-core
+          key: msrv-1.85.0
+
+      - name: Build and test apple-cross-core under MSRV 1.85.0
+        run: |
+          cargo build --release --locked --manifest-path crates/apple-cross-core/Cargo.toml
+          cargo test --release --locked --manifest-path crates/apple-cross-core/Cargo.toml

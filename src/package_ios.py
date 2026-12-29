@@ -15,13 +15,14 @@ from __future__ import annotations
 import base64
 import os
 import plistlib
+import re
 import shutil
 import stat
 import struct
 import tempfile
 import zipfile
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Mapping, Sequence
 
 from src.common import (
     ensure_executable,
@@ -30,6 +31,7 @@ from src.common import (
     get_work_dir,
     log_info,
     mask_secret,
+    parse_info_plist_extra,
     register_scrub_path,
     run_cmd,
     set_github_output,
@@ -55,6 +57,285 @@ from src.verify_artifacts import is_macho_file, prune_unsignable_bundle_build_ob
 
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 _MIN_IOS_ICON_SIZE = 120
+
+_ENT_VAR_RE = re.compile(r"\$\(([^)]*)\)|\$\{([^}]*)\}")
+
+# Cloud-portal-only entitlements stripped in ad-hoc mode unless preserve-raw-entitlements=true.
+_CLOUD_PORTAL_ENTITLEMENT_EXACT: frozenset[str] = frozenset(
+    {
+        "aps-environment",
+        "beta-reports-active",
+        "inter-app-audio",
+        "com.apple.external-accessory.wireless-configuration",
+        "com.apple.security.app-sandbox",
+        "com.apple.developer.applesignin",
+        "com.apple.developer.associated-domains",
+        "com.apple.developer.associated-domains.applinks.read-write",
+        "com.apple.developer.ClassKit-environment",
+        "com.apple.developer.default-data-protection",
+        "com.apple.developer.devicecheck.appattest-environment",
+        "com.apple.developer.family-controls",
+        "com.apple.developer.game-center",
+        "com.apple.developer.group-session",
+        "com.apple.developer.healthkit",
+        "com.apple.developer.homekit",
+        "com.apple.developer.icloud-container-development-container-identifiers",
+        "com.apple.developer.icloud-container-environment",
+        "com.apple.developer.icloud-container-identifiers",
+        "com.apple.developer.icloud-services",
+        "com.apple.developer.in-app-payments",
+        "com.apple.developer.matter.allow-setup-payload",
+        "com.apple.developer.pass-type-identifiers",
+        "com.apple.developer.push-to-talk",
+        "com.apple.developer.siri",
+        "com.apple.developer.team-identifier",
+        "com.apple.developer.ubiquity-container-identifiers",
+        "com.apple.developer.ubiquity-kvstore-identifier",
+        "com.apple.developer.weatherkit",
+    }
+)
+
+_CLOUD_PORTAL_ENTITLEMENT_PREFIXES: tuple[str, ...] = (
+    "com.apple.developer.usernotifications.",
+    "com.apple.developer.networking.",
+    "com.apple.developer.icloud-",
+    "com.apple.developer.ubiquity-",
+    "com.apple.developer.healthkit.",
+    "com.apple.developer.nfc.",
+    "com.apple.developer.carplay-",
+    "com.apple.developer.sensorkit.",
+    "com.apple.developer.journal.",
+    "com.apple.developer.kernel.",
+    "com.apple.developer.driverkit",
+    "com.apple.developer.coremedia.",
+    "com.apple.developer.authentication-services.",
+    "com.apple.developer.web-browser.",
+    "com.apple.developer.storekit.",
+    "com.apple.developer.managed-app-distribution.",
+    "com.apple.developer.sensitivecontentanalysis.",
+    "com.apple.developer.associated-domains",
+)
+
+# Entitlements explicitly retained after variable expansion in ad-hoc mode.
+_ADHOC_SAFE_ENTITLEMENT_KEYS: frozenset[str] = frozenset(
+    {
+        "application-identifier",
+        "com.apple.security.application-groups",
+        "keychain-access-groups",
+        "get-task-allow",
+    }
+)
+
+
+def extract_mobileprovision_plist(profile_path: str | Path) -> dict[str, Any]:
+    """Extract the embedded XML plist dictionary from a CMS-signed `.mobileprovision` file."""
+    raw = Path(profile_path).read_bytes()
+    start = raw.find(b"<?xml")
+    if start == -1:
+        start = raw.find(b"<plist")
+    end = raw.find(b"</plist>", max(start, 0))
+    if start == -1 or end == -1:
+        raise ValueError(f"Could not locate XML plist inside mobileprovision: {profile_path}")
+    xml_bytes = raw[start : end + len(b"</plist>")]
+    parsed = plistlib.loads(xml_bytes)
+    if not isinstance(parsed, dict):
+        raise ValueError(f"Mobileprovision plist root is not a dictionary: {profile_path}")
+    return parsed
+
+
+def _is_cloud_portal_entitlement(key: str) -> bool:
+    if key in _ADHOC_SAFE_ENTITLEMENT_KEYS:
+        return False
+    if key in _CLOUD_PORTAL_ENTITLEMENT_EXACT:
+        return True
+    return any(key.startswith(pref) for pref in _CLOUD_PORTAL_ENTITLEMENT_PREFIXES)
+
+
+def _expand_entitlement_value(val: Any, vars_map: Mapping[str, str]) -> Any:
+    if isinstance(val, str):
+        def _repl(m: re.Match[str]) -> str:
+            k = (m.group(1) or m.group(2) or "").strip()
+            return vars_map.get(k, "")
+
+        out = val
+        for _ in range(6):
+            nxt = _ENT_VAR_RE.sub(_repl, out)
+            if nxt == out:
+                break
+            out = nxt
+        return out
+    if isinstance(val, list):
+        expanded_list = [_expand_entitlement_value(item, vars_map) for item in val]
+        return [item for item in expanded_list if item != ""]
+    if isinstance(val, dict):
+        return {k: _expand_entitlement_value(v, vars_map) for k, v in val.items()}
+    return val
+
+
+def _matches_profile_wildcard(value: str, allowed_pattern: str) -> bool:
+    if allowed_pattern == "*" or value == allowed_pattern:
+        return True
+    if allowed_pattern.endswith("*"):
+        return value.startswith(allowed_pattern[:-1])
+    return False
+
+
+def sanitize_entitlements_for_signing(
+    input_path: str | Path,
+    output_path: str | Path,
+    *,
+    mode: str = "adhoc",
+    bundle_id: str = "",
+    team_id: str = "",
+    profile_path: str | Path | None = None,
+    preserve_raw: bool = False,
+    extra_vars: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Sanitize iOS `.entitlements` plist for ad-hoc or `.mobileprovision` signing (F27).
+
+    - Expands `$(AppIdentifierPrefix)`, `$(CFBundleIdentifier)`, `$(PRODUCT_BUNDLE_IDENTIFIER)`,
+      and any supplied build-setting variables (`extra_vars`).
+    - In `adhoc` mode (`preserve_raw=False`): retains expanded `com.apple.security.application-groups`
+      and `keychain-access-groups`, while stripping cloud-portal-only keys (`aps-environment`,
+      `com.apple.developer.associated-domains`, `com.apple.developer.icloud-*`,
+      `com.apple.developer.usernotifications.*`, etc.).
+    - In `profile` mode (`profile_path` supplied and `preserve_raw=False`): extracts the real
+      `<TEAM>.` prefix and `Entitlements` whitelist from `.mobileprovision`, expands variables,
+      and trims/aligns entitlements to the provisioning profile whitelist.
+    """
+    src = Path(input_path)
+    dst = Path(output_path)
+    if not src.is_file():
+        raise FileNotFoundError(f"Entitlements plist not found: {src}")
+
+    eff_mode = (mode or "adhoc").strip().lower()
+    if profile_path is not None and str(profile_path).strip() and eff_mode == "adhoc":
+        eff_mode = "profile"
+
+    # When no custom extra_vars override is needed, attempt Rust acceleration first.
+    if not extra_vars:
+        try:
+            from src.rust_core import run_rust_entitlements_sanitize
+
+            rust_res = run_rust_entitlements_sanitize(
+                input_path=src,
+                output_path=dst,
+                mode=eff_mode,
+                bundle_id=bundle_id,
+                team_id=team_id,
+                profile_path=Path(profile_path) if (profile_path and str(profile_path).strip()) else None,
+                preserve_raw=preserve_raw,
+            )
+            if isinstance(rust_res, dict) and rust_res.get("ok") is True and dst.is_file():
+                return rust_res
+        except Exception:
+            pass
+
+    raw_data = plistlib.loads(src.read_bytes())
+    if not isinstance(raw_data, dict):
+        raise ValueError(f"Entitlements plist must be a top-level dictionary: {src}")
+
+    profile_entitlements: dict[str, Any] = {}
+    resolved_team = team_id.strip()
+    app_id_prefix = f"{resolved_team}." if resolved_team else ""
+
+    if eff_mode == "profile" and profile_path is not None and str(profile_path).strip():
+        mp = extract_mobileprovision_plist(profile_path)
+        mp_ent = mp.get("Entitlements")
+        if isinstance(mp_ent, dict):
+            profile_entitlements = mp_ent
+        mp_prefixes = mp.get("ApplicationIdentifierPrefix")
+        if isinstance(mp_prefixes, list) and mp_prefixes and str(mp_prefixes[0]).strip():
+            raw_pref = str(mp_prefixes[0]).strip()
+            app_id_prefix = raw_pref if raw_pref.endswith(".") else f"{raw_pref}."
+            if not resolved_team:
+                resolved_team = raw_pref.rstrip(".")
+        mp_teams = mp.get("TeamIdentifier")
+        if not resolved_team and isinstance(mp_teams, list) and mp_teams and str(mp_teams[0]).strip():
+            resolved_team = str(mp_teams[0]).strip()
+            if not app_id_prefix:
+                app_id_prefix = f"{resolved_team}."
+
+    vars_map: dict[str, str] = {}
+    if extra_vars:
+        for k, v in extra_vars.items():
+            vars_map[str(k)] = str(v)
+    if bundle_id.strip():
+        vars_map["CFBundleIdentifier"] = bundle_id.strip()
+        vars_map["PRODUCT_BUNDLE_IDENTIFIER"] = bundle_id.strip()
+    vars_map["AppIdentifierPrefix"] = app_id_prefix
+    if resolved_team:
+        vars_map.setdefault("DEVELOPMENT_TEAM", resolved_team)
+        vars_map.setdefault("TeamIdentifierPrefix", app_id_prefix)
+
+    expanded: dict[str, Any] = {
+        k: _expand_entitlement_value(v, vars_map) for k, v in raw_data.items()
+    }
+
+    stripped_keys: list[str] = []
+    if preserve_raw:
+        sanitized = expanded
+    elif eff_mode == "profile" and profile_entitlements:
+        sanitized = {}
+        for k, v in expanded.items():
+            if k not in profile_entitlements:
+                if k in ("com.apple.security.application-groups", "keychain-access-groups") and not _is_cloud_portal_entitlement(k):
+                    # Only retain if profile also grants the key; otherwise trim strictly to profile whitelist.
+                    stripped_keys.append(k)
+                    continue
+                stripped_keys.append(k)
+                continue
+            allowed = profile_entitlements[k]
+            if isinstance(v, list) and isinstance(allowed, list):
+                allowed_strs = [str(a) for a in allowed]
+                kept_items = [
+                    item
+                    for item in v
+                    if any(_matches_profile_wildcard(str(item), pat) for pat in allowed_strs)
+                ]
+                if kept_items:
+                    sanitized[k] = kept_items
+                else:
+                    stripped_keys.append(k)
+            elif isinstance(v, str) and isinstance(allowed, str):
+                if _matches_profile_wildcard(v, allowed):
+                    sanitized[k] = v
+                else:
+                    sanitized[k] = allowed
+            else:
+                sanitized[k] = v
+        # Ensure team/application identifiers from profile are aligned if present.
+        if "com.apple.developer.team-identifier" in profile_entitlements:
+            sanitized.setdefault(
+                "com.apple.developer.team-identifier",
+                profile_entitlements["com.apple.developer.team-identifier"],
+            )
+        if "application-identifier" in profile_entitlements:
+            prof_ai = str(profile_entitlements["application-identifier"])
+            target_ai = f"{app_id_prefix}{bundle_id.strip()}" if (app_id_prefix and bundle_id.strip()) else prof_ai
+            if _matches_profile_wildcard(target_ai, prof_ai):
+                sanitized["application-identifier"] = target_ai
+            else:
+                sanitized["application-identifier"] = prof_ai
+    else:
+        sanitized = {}
+        for k, v in expanded.items():
+            if _is_cloud_portal_entitlement(k):
+                stripped_keys.append(k)
+                continue
+            sanitized[k] = v
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    dst.write_bytes(plistlib.dumps(sanitized, fmt=plistlib.FMT_XML, sort_keys=True))
+    return {
+        "ok": True,
+        "mode": eff_mode,
+        "preserve_raw": bool(preserve_raw),
+        "output_path": str(dst),
+        "kept_keys": sorted(sanitized.keys()),
+        "stripped_keys": sorted(stripped_keys),
+        "entitlements": sanitized,
+    }
 
 
 def _read_png_dimensions(png_bytes: bytes) -> tuple[int, int]:
@@ -434,6 +715,8 @@ def assemble_ios_app_bundle(
     bundles_dir: str = "",
     scene_delegate_class: str = "",
     extra_info_plist_keys: dict[str, object] | None = None,
+    info_plist_extra: str | Mapping[str, object] = "",
+    allow_local_networking: bool = False,
     mobileprovision_file: str = "",
     mobileprovision_base64: str = "",
 ) -> Path:
@@ -504,6 +787,26 @@ def assemble_ios_app_bundle(
                 extra_keys=extra_info_plist_keys,
             )
         )
+
+    merged_extra: dict[str, object] = {}
+    if extra_info_plist_keys and info_plist_path.strip():
+        merged_extra.update(extra_info_plist_keys)
+    parsed_extra = parse_info_plist_extra(info_plist_extra)
+    if parsed_extra:
+        merged_extra.update(parsed_extra)
+    if merged_extra or allow_local_networking:
+        plist_file = app_bundle / "Info.plist"
+        if plist_file.is_file():
+            plist_dict = plistlib.loads(plist_file.read_bytes())
+            if isinstance(plist_dict, dict):
+                if merged_extra:
+                    plist_dict.update(merged_extra)
+                if allow_local_networking:
+                    ats = plist_dict.get("NSAppTransportSecurity")
+                    ats_dict = dict(ats) if isinstance(ats, dict) else {}
+                    ats_dict["NSAllowsLocalNetworking"] = True
+                    plist_dict["NSAppTransportSecurity"] = ats_dict
+                plist_file.write_bytes(plistlib.dumps(plist_dict, fmt=plistlib.FMT_XML, sort_keys=True))
 
     if privacy_manifest_path.strip():
         src_priv = Path(privacy_manifest_path)
@@ -589,12 +892,20 @@ def _apply_automatic_ios_scene_bridge(
         return
 
     profile = inspect_ios_binary_scene_profile(main_bin)
+    plist_modified = False
+    if profile.get('links_webkit') and 'UILaunchScreen' not in plist_dict and 'UILaunchStoryboardName' not in plist_dict:
+        plist_dict['UILaunchScreen'] = {}
+        plist_modified = True
     if not profile['links_uikit'] or profile['links_swiftui'] or profile['has_custom_scene_delegate']:
+        if plist_modified:
+            plist_path.write_bytes(plistlib.dumps(plist_dict, fmt=plistlib.FMT_XML, sort_keys=True))
         return
 
     existing_manifest = plist_dict.get('UIApplicationSceneManifest')
     existing_cfgs = existing_manifest.get('UISceneConfigurations') if isinstance(existing_manifest, dict) else None
     if isinstance(existing_cfgs, dict) and any(bool(v) for v in existing_cfgs.values()):
+        if plist_modified:
+            plist_path.write_bytes(plistlib.dumps(plist_dict, fmt=plistlib.FMT_XML, sort_keys=True))
         return
 
     has_bridge = bool(profile['has_bridge_class'])
@@ -611,6 +922,8 @@ def _apply_automatic_ios_scene_bridge(
             has_bridge = True
 
     if not has_bridge:
+        if plist_modified:
+            plist_path.write_bytes(plistlib.dumps(plist_dict, fmt=plistlib.FMT_XML, sort_keys=True))
         return
 
     new_manifest = dict(existing_manifest) if isinstance(existing_manifest, dict) else {}
@@ -677,12 +990,16 @@ def sign_ios_app_bundle(
     p12_file: str = "",
     p12_base64: str = "",
     p12_password: str = "",
+    cert_sha1: str = "",
     windows_cert_thumbprint: str = "",
     entitlements_path: str = "",
+    preserve_raw_entitlements: bool = False,
+    extension_entitlements: Mapping[str, str | Path] | None = None,
+    bundle_id: str = "",
     work_dir: Path,
 ) -> list[Path]:
     """Sign an iOS .app bundle strictly bottom-up via rcodesign (never exposes --p12-password)."""
-    from src.package_macos import resolve_appstore_env_credentials
+    from src.package_macos import resolve_appstore_env_credentials, select_p12_identity
 
     _asc_env = resolve_appstore_env_credentials()
     p12_base64 = p12_base64 or _asc_env["p12_base64"]
@@ -726,16 +1043,69 @@ def sign_ios_app_bundle(
                 raise ValueError(
                     "Non-adhoc signing requested but neither p12-file nor p12-base64 was provided."
                 )
+            if cert_sha1.strip() and p12_path is not None:
+                p12_path, _sel_meta = select_p12_identity(
+                    p12_path,
+                    cert_sha1=cert_sha1.strip(),
+                    p12_password=p12_password,
+                    work_dir=secrets_dir,
+                )
             if p12_password != "":
                 pw_path = _write_secure_temp_file(
                     secrets_dir, "cert.pass", p12_password.encode("utf-8")
                 )
 
+        embedded_mp = app_bundle / "embedded.mobileprovision"
+        profile_for_san = embedded_mp if (embedded_mp.is_file() and not is_adhoc) else None
+        san_mode = "profile" if profile_for_san is not None else "adhoc"
+
+        eff_bid = bundle_id.strip()
+        if not eff_bid and (app_bundle / "Info.plist").is_file():
+            try:
+                _ip = plistlib.loads((app_bundle / "Info.plist").read_bytes())
+                if isinstance(_ip, dict):
+                    eff_bid = str(_ip.get("CFBundleIdentifier") or "").strip()
+            except Exception:
+                pass
+
         ent_file: Path | None = None
         if entitlements_path.strip():
-            ent_file = Path(entitlements_path).resolve()
-            if not ent_file.is_file():
-                raise FileNotFoundError(f"entitlements-path not found: {ent_file}")
+            raw_ent = Path(entitlements_path).resolve()
+            if not raw_ent.is_file():
+                raise FileNotFoundError(f"entitlements-path not found: {raw_ent}")
+            if preserve_raw_entitlements:
+                ent_file = raw_ent
+            else:
+                ent_file = secrets_dir / "sanitized-main.entitlements"
+                sanitize_entitlements_for_signing(
+                    raw_ent,
+                    ent_file,
+                    mode=san_mode,
+                    bundle_id=eff_bid,
+                    profile_path=profile_for_san,
+                    preserve_raw=False,
+                )
+
+        ext_ent_map: dict[str, Path] = {}
+        if extension_entitlements:
+            for ext_key, raw_ext_ent in extension_entitlements.items():
+                ep = Path(raw_ext_ent).resolve()
+                if not ep.is_file():
+                    continue
+                if preserve_raw_entitlements:
+                    ext_ent_map[ext_key] = ep
+                else:
+                    safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", ext_key)
+                    dst_ext_ent = secrets_dir / f"sanitized-ext-{safe_name}.entitlements"
+                    sanitize_entitlements_for_signing(
+                        ep,
+                        dst_ext_ent,
+                        mode=san_mode,
+                        bundle_id=f"{eff_bid}.{safe_name}" if eff_bid else "",
+                        profile_path=profile_for_san,
+                        preserve_raw=False,
+                    )
+                    ext_ent_map[ext_key] = dst_ext_ent
 
         for target in targets:
             cmd = [rcodesign, "sign"]
@@ -752,11 +1122,16 @@ def sign_ios_app_bundle(
                         windows_cert_thumbprint.strip(),
                     ]
                 )
+            from src.common import format_rcodesign_entitlements_arg, strip_rcodesign_figment_env
+
             if ent_file is not None and target.resolve() == app_bundle.resolve():
-                cmd.extend(["--entitlements-xml-file", str(ent_file)])
+                cmd.extend(["--entitlements-xml-file", format_rcodesign_entitlements_arg(ent_file)])
+            elif target.suffix.lower() == ".appex":
+                matched_ext_ent = ext_ent_map.get(target.name) or ext_ent_map.get(target.stem)
+                if matched_ext_ent is not None and matched_ext_ent.is_file():
+                    cmd.extend(["--entitlements-xml-file", format_rcodesign_entitlements_arg(matched_ext_ent)])
             cmd.append(str(target))
             log_info(f"Signing iOS target ({'adhoc' if is_adhoc else 'certificate'}): {target.name}")
-            from src.common import strip_rcodesign_figment_env
 
             run_cmd(cmd, env=strip_rcodesign_figment_env())
     finally:
@@ -836,16 +1211,21 @@ def package_ios(
     bundles_dir: str = "",
     scene_delegate_class: str = "",
     extra_info_plist_keys: dict[str, object] | None = None,
+    info_plist_extra: str | Mapping[str, object] = "",
+    allow_local_networking: bool = False,
     strip_symbols: bool = True,
     extract_dsym: bool = False,
     codesign_identity: str = "adhoc",
     p12_file: str = "",
     p12_base64: str = "",
     p12_password: str = "",
+    cert_sha1: str = "",
     windows_cert_thumbprint: str = "",
     mobileprovision_file: str = "",
     mobileprovision_base64: str = "",
     entitlements_path: str = "",
+    preserve_raw_entitlements: bool = False,
+    extension_entitlements: Mapping[str, str | Path] | None = None,
     package_format: str = "ipa",
     output_dir: str = "dist-ios",
     ipa_out: str = "",
@@ -887,6 +1267,8 @@ def package_ios(
         bundles_dir=bundles_dir,
         scene_delegate_class=scene_delegate_class,
         extra_info_plist_keys=extra_info_plist_keys,
+        info_plist_extra=info_plist_extra,
+        allow_local_networking=allow_local_networking,
         mobileprovision_file=mobileprovision_file,
         mobileprovision_base64=mobileprovision_base64,
     )
@@ -904,14 +1286,38 @@ def package_ios(
     if strip_symbols:
         strip_app_bundle_machos(app_bundle)
 
+    effective_verify_entitlements = entitlements_path
+    if entitlements_path.strip() and not preserve_raw_entitlements:
+        embedded_mp = app_bundle / "embedded.mobileprovision"
+        is_adhoc_pkg = (
+            codesign_identity.strip().lower() == "adhoc"
+            and not p12_file.strip()
+            and not p12_base64.strip()
+            and not windows_cert_thumbprint.strip()
+        )
+        san_ent_path = wd / "sanitized-main.entitlements"
+        sanitize_entitlements_for_signing(
+            entitlements_path.strip(),
+            san_ent_path,
+            mode="profile" if (embedded_mp.is_file() and not is_adhoc_pkg) else "adhoc",
+            bundle_id=bundle_id,
+            profile_path=embedded_mp if (embedded_mp.is_file() and not is_adhoc_pkg) else None,
+            preserve_raw=False,
+        )
+        effective_verify_entitlements = str(san_ent_path)
+
     sign_ios_app_bundle(
         app_bundle,
         codesign_identity=codesign_identity,
         p12_file=p12_file,
         p12_base64=p12_base64,
         p12_password=p12_password,
+        cert_sha1=cert_sha1,
         windows_cert_thumbprint=windows_cert_thumbprint,
-        entitlements_path=entitlements_path,
+        entitlements_path=effective_verify_entitlements,
+        preserve_raw_entitlements=True if effective_verify_entitlements != entitlements_path else preserve_raw_entitlements,
+        extension_entitlements=extension_entitlements,
+        bundle_id=bundle_id,
         work_dir=wd,
     )
 
@@ -929,7 +1335,7 @@ def package_ios(
                 require_signed=True,
                 check_linkage=True,
                 check_nested=True,
-                entitlements_path=entitlements_path or None,
+                entitlements_path=effective_verify_entitlements or None,
             )
 
     if fmt in ("tipa", "both"):
@@ -947,7 +1353,7 @@ def package_ios(
                 require_signed=True,
                 check_linkage=True,
                 check_nested=True,
-                entitlements_path=entitlements_path or None,
+                entitlements_path=effective_verify_entitlements or None,
             )
 
     altstore_source_path = ""
@@ -1001,16 +1407,20 @@ def run() -> dict[str, object]:
         frameworks_dir=get_input("frameworks-dir", ""),
         bundles_dir=get_input("bundles-dir", ""),
         scene_delegate_class=get_input("scene-delegate-class", ""),
+        info_plist_extra=get_input("info-plist-extra", ""),
+        allow_local_networking=get_bool_input("allow-local-networking", False),
         strip_symbols=get_bool_input("strip-symbols", True),
         extract_dsym=get_bool_input("extract-dsym", False),
         codesign_identity=get_input("codesign-identity", "adhoc"),
         p12_file=get_input("p12-file", ""),
         p12_base64=get_input("p12-base64", "") or os.environ.get("APPSTORE_CERTIFICATES_FILE_BASE64", "").strip(),
         p12_password=get_input("p12-password", "") or os.environ.get("APPSTORE_CERTIFICATES_PASSWORD", ""),
+        cert_sha1=get_input("cert-sha1", ""),
         windows_cert_thumbprint=get_input("windows-cert-thumbprint", ""),
         mobileprovision_file=get_input("mobileprovision-file", ""),
         mobileprovision_base64=get_input("mobileprovision-base64", ""),
         entitlements_path=get_input("entitlements-path", ""),
+        preserve_raw_entitlements=get_bool_input("preserve-raw-entitlements", False),
         package_format=get_input("package-format", "ipa"),
         output_dir=get_input("output-dir", "dist-ios"),
         ipa_out=get_input("ipa-out", ""),

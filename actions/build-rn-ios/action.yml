@@ -1,0 +1,138 @@
+name: "Build React Native / Expo iOS App to Signed .ipa (Zero-Mac)"
+author: "ShintoKosei"
+description: "Bundle JS/TS + Hermes .hbc, stage React-Core-prebuilt XCFrameworks, cross-compile RCTAppDelegate to signed .ipa."
+
+inputs:
+  project-dir:
+    description: "Path to the React Native or Expo project root containing package.json."
+    required: false
+    default: "."
+  entry-file:
+    description: "Optional JS/TS entry file (auto-detected for Expo or bare React Native)."
+    required: false
+    default: ""
+  app-name:
+    description: "Optional iOS app bundle name (inferred from app.json or ios/ project)."
+    required: false
+    default: ""
+  bundle-id:
+    description: "Optional CFBundleIdentifier (inferred from app.json or ios/ Info.plist)."
+    required: false
+    default: ""
+  version:
+    description: "CFBundleVersion build number."
+    required: false
+    default: "1"
+  short-version:
+    description: "CFBundleShortVersionString marketing version."
+    required: false
+    default: "1.0.0"
+  min-ios-version:
+    description: "Minimum iOS deployment target (default '16.0')."
+    required: false
+    default: "16.0"
+  build-mode:
+    description: "Build mode: 'release' (default) or 'debug'."
+    required: false
+    default: "release"
+  react-native-version:
+    description: "Optional explicit React Native version (auto-detected from package.json / node_modules)."
+    required: false
+    default: ""
+  hermes-version:
+    description: "Optional explicit MIT Hermes source tag for ARM64 host hermesc build fallback."
+    required: false
+    default: ""
+  hermesc-path:
+    description: "Optional explicit path to host-architecture hermesc executable."
+    required: false
+    default: ""
+  allow-hermesc-source-build:
+    description: "Allow building host hermesc from matching MIT Hermes source tarball on ARM64 Linux/Termux."
+    required: false
+    default: "true"
+  prebuilt-xcframeworks-dir:
+    description: "Optional local directory containing pre-staged React/Hermes .xcframework bundles."
+    required: false
+    default: ""
+  prebuilt-manifest-json:
+    description: "Optional JSON object mapping XCFramework name to {url, sha256} overrides."
+    required: false
+    default: ""
+  tool-cache-dir:
+    description: "Optional persistent directory for caching hermesc and React-Core-prebuilt XCFrameworks."
+    required: false
+    default: ""
+  skip-js-bundle:
+    description: "Skip Metro/Expo JS bundling and use an existing js-bundle-path."
+    required: false
+    default: "false"
+  js-bundle-path:
+    description: "Optional pre-built JS or Hermes .hbc bundle path."
+    required: false
+    default: ""
+  strip-symbols:
+    description: "Strip local symbols via llvm-strip -x before signing."
+    required: false
+    default: "true"
+  codesign-identity:
+    description: "Signing mode: 'adhoc' (default) or certificate signing with p12 credentials."
+    required: false
+    default: "adhoc"
+  p12-file:
+    description: "Optional path to PKCS#12 (.p12) iOS signing certificate."
+    required: false
+    default: ""
+  p12-base64:
+    description: "Optional base64-encoded PKCS#12 (.p12) certificate."
+    required: false
+    default: ""
+  p12-password:
+    description: "Optional password protecting the .p12 certificate."
+    required: false
+    default: ""
+  windows-cert-thumbprint:
+    description: "Optional SHA-1 certificate thumbprint in Windows CurrentUser\\My certificate store."
+    required: false
+    default: ""
+  mobileprovision-file:
+    description: "Optional .mobileprovision file embedded as embedded.mobileprovision."
+    required: false
+    default: ""
+  mobileprovision-base64:
+    description: "Optional base64-encoded .mobileprovision."
+    required: false
+    default: ""
+  entitlements-path:
+    description: "Optional XML entitlements plist for outer .app signing."
+    required: false
+    default: ""
+  output-dir:
+    description: "Output directory for packaged .app and .ipa artifacts."
+    required: false
+    default: "dist-rn-ios"
+  ipa-out:
+    description: "Optional exact output path for the signed .ipa archive."
+    required: false
+    default: ""
+  check-linkage:
+    description: "Run deep verify_artifacts audit after packaging."
+    required: false
+    default: "true"
+
+outputs:
+  ipa-path:
+    description: "Path to the signed React Native / Expo iOS .ipa archive."
+  app-path:
+    description: "Path to the assembled and signed <App>.app bundle."
+  js-bundle-path:
+    description: "Path to the compiled Hermes .hbc main.jsbundle."
+  hermesc-path:
+    description: "Path to the resolved or source-built host hermesc compiler."
+  react-xcframework-dir:
+    description: "Directory containing staged React-Core-prebuilt and Hermes XCFrameworks."
+
+runs:
+  using: "node24"
+  main: "../../dist/build-rn-ios-main.mjs"
+  post: "../../dist/post.mjs"

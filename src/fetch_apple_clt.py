@@ -25,7 +25,7 @@ import tempfile
 import xml.etree.ElementTree as ET
 import zlib
 from pathlib import Path
-from typing import BinaryIO, Callable, Iterator, Mapping
+from typing import Any, BinaryIO, Callable, Iterator, Mapping, Sequence
 
 from src.common import (
     download_file,
@@ -37,6 +37,7 @@ from src.common import (
     register_scrub_path,
     run_cmd,
     validate_https_url,
+    verify_sha256,
     which_linux_tool,
 )
 
@@ -1992,6 +1993,363 @@ def _maybe_synthesize_ios(
     return updated
 
 
+def _write_lf_file(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text.replace("\r\n", "\n"), encoding="utf-8", newline="\n")
+
+
+def _render_clean_room_tbd(
+    install_name: str,
+    *,
+    targets: Sequence[str],
+    symbols: Sequence[str] = (),
+    objc_classes: Sequence[str] = (),
+) -> str:
+    tgt_list = ", ".join(targets)
+    lines = [
+        "--- !tapi-tbd",
+        "tbd-version:     4",
+        f"targets:         [ {tgt_list} ]",
+        f"install-name:    '{install_name}'",
+        "exports:",
+        f"  - targets:         [ {tgt_list} ]",
+    ]
+    if symbols:
+        sym_str = ", ".join(symbols)
+        lines.append(f"    symbols:         [ {sym_str} ]")
+    if objc_classes:
+        cls_str = ", ".join(objc_classes)
+        lines.append(f"    objc-classes:    [ {cls_str} ]")
+    lines.append("...")
+    return "\n".join(lines) + "\n"
+
+
+def synthesize_minimal_stub_sdk(
+    dest_root: str | Path,
+    *,
+    deployment_target: str = "13.0",
+    enable_ios: bool = False,
+    ios_deployment_target: str = "16.0",
+) -> SDKStageResult:
+    """Synthesize a Clean-Room zero-download minimal Apple SDK (`sdk-mode: minimal-stubs`).
+
+    Provides valid `SDKSettings.json`, minimal POSIX/Darwin C headers, and symbol-only
+    TAPI v4 `.tbd` stubs for `libSystem.B`, `libobjc.A`, and core Apple frameworks without
+    downloading any Apple CLT archive. Pure LF and zero symlinks (Windows NTFS safe).
+    """
+    root = Path(dest_root).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+
+    def _build_one_stub_sdk(sdk_dir: Path, *, platform_name: str, targets: tuple[str, ...], deploy: str) -> Path:
+        sdk_dir.mkdir(parents=True, exist_ok=True)
+        canon = f"{platform_name}{deploy}"
+        settings = {
+            "CanonicalName": canon,
+            "DefaultDeploymentTarget": deploy,
+            "DisplayName": f"Minimal Clean-Room {platform_name} {deploy}",
+            "MinimalDisplayName": f"{platform_name} {deploy}",
+            "Version": deploy,
+            "SupportedTargets": {
+                platform_name: {
+                    "Archs": ["arm64", "x86_64"] if platform_name == "macosx" else ["arm64"],
+                    "DefaultDeploymentTarget": deploy,
+                    "MinimumDeploymentTarget": deploy,
+                }
+            },
+        }
+        _write_lf_file(sdk_dir / "SDKSettings.json", json.dumps(settings, indent=2, sort_keys=True) + "\n")
+
+        inc = sdk_dir / "usr" / "include"
+        _write_lf_file(
+            inc / "stddef.h",
+            "#ifndef _APPLE_CROSS_STUB_STDDEF_H\n#define _APPLE_CROSS_STUB_STDDEF_H\n"
+            "typedef __SIZE_TYPE__ size_t;\ntypedef __PTRDIFF_TYPE__ ptrdiff_t;\n"
+            "#ifndef NULL\n#define NULL ((void *)0)\n#endif\n#endif\n",
+        )
+        _write_lf_file(
+            inc / "stdint.h",
+            "#ifndef _APPLE_CROSS_STUB_STDINT_H\n#define _APPLE_CROSS_STUB_STDINT_H\n"
+            "typedef signed char int8_t;\ntypedef unsigned char uint8_t;\n"
+            "typedef short int16_t;\ntypedef unsigned short uint16_t;\n"
+            "typedef int int32_t;\ntypedef unsigned int uint32_t;\n"
+            "typedef long long int64_t;\ntypedef unsigned long long uint64_t;\n"
+            "typedef long intptr_t;\ntypedef unsigned long uintptr_t;\n#endif\n",
+        )
+        _write_lf_file(
+            inc / "stdbool.h",
+            "#ifndef _APPLE_CROSS_STUB_STDBOOL_H\n#define _APPLE_CROSS_STUB_STDBOOL_H\n"
+            "#ifndef __cplusplus\n#define bool _Bool\n#define true 1\n#define false 0\n#endif\n#endif\n",
+        )
+        _write_lf_file(
+            inc / "stdio.h",
+            "#ifndef _APPLE_CROSS_STUB_STDIO_H\n#define _APPLE_CROSS_STUB_STDIO_H\n"
+            "#include <stddef.h>\ntypedef struct __sFILE FILE;\n"
+            "extern FILE *__stdinp;\nextern FILE *__stdoutp;\nextern FILE *__stderrp;\n"
+            "#define stdin __stdinp\n#define stdout __stdoutp\n#define stderr __stderrp\n"
+            "int printf(const char *fmt, ...);\nint fprintf(FILE *fp, const char *fmt, ...);\n"
+            "int snprintf(char *buf, size_t n, const char *fmt, ...);\nint puts(const char *s);\n#endif\n",
+        )
+        _write_lf_file(
+            inc / "stdlib.h",
+            "#ifndef _APPLE_CROSS_STUB_STDLIB_H\n#define _APPLE_CROSS_STUB_STDLIB_H\n"
+            "#include <stddef.h>\nvoid *malloc(size_t sz);\nvoid *calloc(size_t n, size_t sz);\n"
+            "void *realloc(void *p, size_t sz);\nvoid free(void *p);\nvoid exit(int code);\n"
+            "void abort(void);\nconst char *getenv(const char *name);\n#endif\n",
+        )
+        _write_lf_file(
+            inc / "string.h",
+            "#ifndef _APPLE_CROSS_STUB_STRING_H\n#define _APPLE_CROSS_STUB_STRING_H\n"
+            "#include <stddef.h>\nsize_t strlen(const char *s);\nvoid *memcpy(void *d, const void *s, size_t n);\n"
+            "void *memset(void *d, int c, size_t n);\nint strcmp(const char *a, const char *b);\n#endif\n",
+        )
+        _write_lf_file(
+            inc / "unistd.h",
+            "#ifndef _APPLE_CROSS_STUB_UNISTD_H\n#define _APPLE_CROSS_STUB_UNISTD_H\n"
+            "#include <stddef.h>\ntypedef long ssize_t;\nssize_t write(int fd, const void *buf, size_t n);\n"
+            "int close(int fd);\n#endif\n",
+        )
+        _write_lf_file(
+            inc / "TargetConditionals.h",
+            "#ifndef _APPLE_CROSS_STUB_TARGETCONDITIONALS_H\n#define _APPLE_CROSS_STUB_TARGETCONDITIONALS_H\n"
+            "#define TARGET_OS_MAC 1\n"
+            + ("#define TARGET_OS_OSX 1\n#define TARGET_OS_IPHONE 0\n" if platform_name == "macosx" else "#define TARGET_OS_OSX 0\n#define TARGET_OS_IPHONE 1\n#define TARGET_OS_IOS 1\n")
+            + "#endif\n",
+        )
+        _write_lf_file(
+            inc / "Availability.h",
+            "#ifndef _APPLE_CROSS_STUB_AVAILABILITY_H\n#define _APPLE_CROSS_STUB_AVAILABILITY_H\n"
+            "#define __OSX_AVAILABLE_STARTING(_osx, _ios)\n#endif\n",
+        )
+        _write_lf_file(
+            inc / "dlfcn.h",
+            "#ifndef _APPLE_CROSS_STUB_DLFCN_H\n#define _APPLE_CROSS_STUB_DLFCN_H\n"
+            "#define RTLD_NOW 0x2\n#define RTLD_GLOBAL 0x8\n"
+            "void *dlopen(const char *path, int mode);\nvoid *dlsym(void *handle, const char *sym);\n"
+            "const char *dlerror(void);\nint dlclose(void *handle);\n#endif\n",
+        )
+        _write_lf_file(
+            inc / "mach-o" / "dyld.h",
+            "#ifndef _APPLE_CROSS_STUB_DYLD_H\n#define _APPLE_CROSS_STUB_DYLD_H\n"
+            "#include <stdint.h>\nint _NSGetExecutablePath(char *buf, uint32_t *bufsize);\n#endif\n",
+        )
+
+        lib_dir = sdk_dir / "usr" / "lib"
+        _write_lf_file(
+            lib_dir / "libSystem.B.tbd",
+            _render_clean_room_tbd(
+                "/usr/lib/libSystem.B.dylib",
+                targets=targets,
+                symbols=(
+                    "_printf", "_fprintf", "_snprintf", "_puts", "_malloc", "_calloc",
+                    "_realloc", "_free", "_exit", "_abort", "_getenv", "_strlen",
+                    "_memcpy", "_memset", "_strcmp", "_write", "_close", "_dlopen",
+                    "_dlsym", "_dlerror", "_dlclose", "__NSGetExecutablePath",
+                    "___stdinp", "___stdoutp", "___stderrp", "___stack_chk_fail",
+                    "___stack_chk_guard", "_realpath", "_strrchr", "_strncpy", "_strcpy",
+                ),
+            ),
+        )
+        _write_lf_file(
+            lib_dir / "libSystem.tbd",
+            _render_clean_room_tbd(
+                "/usr/lib/libSystem.B.dylib",
+                targets=targets,
+                symbols=("_printf", "_malloc", "_free", "_exit", "_abort"),
+            ),
+        )
+        _write_lf_file(
+            lib_dir / "libobjc.A.tbd",
+            _render_clean_room_tbd(
+                "/usr/lib/libobjc.A.dylib",
+                targets=targets,
+                symbols=("_objc_msgSend", "_objc_retain", "_objc_release", "_objc_autoreleasePoolPush", "_objc_autoreleasePoolPop"),
+                objc_classes=("NSObject",),
+            ),
+        )
+
+        fw_root = sdk_dir / "System" / "Library" / "Frameworks"
+        fw_specs = {
+            "CoreFoundation": (["_CFRelease", "_CFRetain", "_CFStringCreateWithCString"], []),
+            "Foundation": (["_NSLog"], ["NSString", "NSArray", "NSDictionary", "NSBundle", "NSURL"]),
+            "Security": (["_SecItemCopyMatching", "_SecItemAdd"], []),
+        }
+        if platform_name == "macosx":
+            fw_specs["AppKit"] = (["_NSApplicationMain"], ["NSApplication", "NSWindow", "NSView"])
+        else:
+            fw_specs["UIKit"] = (["_UIApplicationMain"], ["UIApplication", "UIWindow", "UIView", "UIViewController"])
+
+        for fw_name, (syms, classes) in fw_specs.items():
+            fw_dir = fw_root / f"{fw_name}.framework"
+            _write_lf_file(
+                fw_dir / f"{fw_name}.tbd",
+                _render_clean_room_tbd(
+                    f"/System/Library/Frameworks/{fw_name}.framework/{fw_name}",
+                    targets=targets,
+                    symbols=syms,
+                    objc_classes=classes,
+                ),
+            )
+            _write_lf_file(
+                fw_dir / "Headers" / f"{fw_name}.h",
+                f"#ifndef _APPLE_CROSS_STUB_{fw_name.upper()}_H\n#define _APPLE_CROSS_STUB_{fw_name.upper()}_H\n#endif\n",
+            )
+        return sdk_dir.resolve()
+
+    mac_sdk = _build_one_stub_sdk(
+        root / "MacOSX.sdk",
+        platform_name="macosx",
+        targets=("arm64-macos", "x86_64-macos"),
+        deploy=deployment_target.strip() or "13.0",
+    )
+    ios_sdk: Path | None = None
+    iossim_sdk: Path | None = None
+    if enable_ios:
+        ios_sdk = _build_one_stub_sdk(
+            root / "iPhoneOS.sdk",
+            platform_name="iphoneos",
+            targets=("arm64-ios",),
+            deploy=ios_deployment_target.strip() or "16.0",
+        )
+        iossim_sdk = _build_one_stub_sdk(
+            root / "iPhoneSimulator.sdk",
+            platform_name="iphonesimulator",
+            targets=("arm64-ios-simulator", "x86_64-ios-simulator"),
+            deploy=ios_deployment_target.strip() or "16.0",
+        )
+
+    log_info(f"Synthesized Clean-Room minimal-stubs SDK at {mac_sdk} (zero Apple CDN fetch)")
+    return SDKStageResult(
+        sdk_path=mac_sdk,
+        sdk_version=deployment_target.strip() or "13.0",
+        clang_rt_path=None,
+        swift_macosx_dir=None,
+        cxx_include_dir=None,
+        clang_include_dir=None,
+        iphoneos_sdk_path=ios_sdk,
+        iphonesimulator_sdk_path=iossim_sdk,
+    )
+
+
+def fetch_clt_range(
+    url: str,
+    dest: str | Path,
+    *,
+    expected_sha256: str = "",
+    range_start: int | None = None,
+    range_end: int | None = None,
+    extract_prefixes: Sequence[str] | None = None,
+    fallback_full: bool = True,
+    headers: Mapping[str, str] | None = None,
+    timeout: float = 60.0,
+) -> dict[str, Any]:
+    """Fetch a byte range or XAR Payload slice using HTTP `Range` (206 Partial Content),
+    with automatic full-download fallback (`fallback_full=True`) and strict SHA-256 verification."""
+    import urllib.request
+    from src.common import _ORIG_URLOPEN
+
+    dst = Path(dest)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+
+    # Delegate to Rust acceleration when urllib wasn't monkeypatched in unit tests.
+    if urllib.request.urlopen is _ORIG_URLOPEN and not headers:
+        try:
+            from src.rust_core import run_rust_fetch_clt_range
+
+            rust_res = run_rust_fetch_clt_range(
+                url=url,
+                output_path=dst,
+                sha256=expected_sha256,
+                range_start=range_start,
+                range_end=range_end,
+                extract_prefixes=extract_prefixes,
+                fallback_full=fallback_full,
+            )
+            if isinstance(rust_res, dict) and rust_res.get("ok") is True and dst.is_file():
+                if expected_sha256.strip():
+                    verify_sha256(dst, expected_sha256)
+                return rust_res
+        except Exception:
+            pass
+
+    def _get_status(resp: Any) -> int:
+        st = getattr(resp, "status", None)
+        if st is None and hasattr(resp, "getcode"):
+            st = resp.getcode()
+        return int(st or 200)
+
+    def _range_get(start: int, end: int) -> tuple[int, bytes]:
+        req_hdrs = dict(headers or {})
+        req_hdrs["Accept-Encoding"] = "identity"
+        req_hdrs["Range"] = f"bytes={start}-{end}"
+        with http_request_with_retry(url, headers=req_hdrs, timeout=timeout) as resp:
+            return _get_status(resp), resp.read()
+
+    # Mode A: Explicit byte range request.
+    if range_start is not None and range_end is not None:
+        if range_start < 0 or range_end < range_start:
+            raise ValueError(f"Invalid byte range: {range_start}..{range_end}")
+        status, data = _range_get(range_start, range_end)
+        mode = "range"
+        if status == 206:
+            dst.write_bytes(data)
+        elif status == 200 and fallback_full:
+            mode = "full-fallback"
+            dst.write_bytes(data)
+        else:
+            raise ValueError(
+                f"Server returned HTTP {status} for Range request on {redact_url(url)} (fallback_full={fallback_full})"
+            )
+        if expected_sha256.strip():
+            verify_sha256(dst, expected_sha256)
+        return {
+            "ok": True,
+            "mode": mode,
+            "status": status,
+            "bytes_downloaded": dst.stat().st_size,
+            "output": str(dst),
+        }
+
+    # Mode B: XAR header/TOC selective Payload range fetch when prefixes requested (and no whole-file sha256 forcing full).
+    if extract_prefixes and not expected_sha256.strip():
+        st_hdr, hdr_bytes = _range_get(0, 27)
+        if st_hdr == 206 and len(hdr_bytes) == 28 and hdr_bytes[:4] == XAR_MAGIC:
+            _magic, header_size, _ver, toc_comp_len, toc_uncomp_len, _alg = struct.unpack(">4sHHQQI", hdr_bytes)
+            st_toc, toc_comp = _range_get(header_size, header_size + toc_comp_len - 1)
+            if st_toc == 206 and len(toc_comp) == toc_comp_len:
+                toc_xml = zlib.decompress(toc_comp)
+                if len(toc_xml) == toc_uncomp_len:
+                    root = ET.fromstring(toc_xml)
+                    heap_offset = header_size + toc_comp_len
+                    payload_el = next(_iter_xar_payload_elements(root), None)
+                    if payload_el is not None:
+                        p_off = int(payload_el.findtext("offset") or "0")
+                        p_len = int(payload_el.findtext("length") or "0")
+                        if p_len > 0:
+                            st_pay, pay_bytes = _range_get(heap_offset + p_off, heap_offset + p_off + p_len - 1)
+                            if st_pay == 206 and len(pay_bytes) == p_len:
+                                dst.write_bytes(pay_bytes)
+                                return {
+                                    "ok": True,
+                                    "mode": "xar-range",
+                                    "status": 206,
+                                    "bytes_downloaded": 28 + toc_comp_len + p_len,
+                                    "payload_bytes": p_len,
+                                    "output": str(dst),
+                                }
+
+    if not fallback_full:
+        raise ValueError(f"HTTP Range partial fetch unavailable for {redact_url(url)} and fallback_full=False")
+
+    download_file(url, dst, expected_sha256=expected_sha256, headers=headers, timeout=timeout)
+    return {
+        "ok": True,
+        "mode": "full-fallback",
+        "status": 200,
+        "bytes_downloaded": dst.stat().st_size,
+        "output": str(dst),
+    }
+
+
 def stage_sdk(
     work_dir: Path,
     *,
@@ -1999,6 +2357,8 @@ def stage_sdk(
     sdk_archive_url: str = "",
     sdk_archive_sha256: str = "",
     sdk_major_version: str = "",
+    sdk_mode: str = "full",
+    deployment_target: str = "13.0",
     catalog_url: str = DEFAULT_SUCATALOG_URL,
     persist_cache: bool = False,
     sdk_cache_dir: str = "",
@@ -2012,7 +2372,7 @@ def stage_sdk(
     visionos_deployment_target: str = "2.0",
     enable_all_apple_sdks: bool = False,
 ) -> SDKStageResult:
-    """Stage macOS SDK (and optional synthesized iOS SDKs) from local path, cache, URL, or Apple CLT."""
+    """Stage macOS SDK (and optional synthesized iOS SDKs) from minimal-stubs, local path, cache, URL, or Apple CLT."""
     if enable_all_apple_sdks:
         enable_ios = True
         enable_watchos = True
@@ -2041,6 +2401,21 @@ def stage_sdk(
             ios_deployment_target=ios_deployment_target,
             should_scrub=should_scrub_default,
             **synth_kwargs,
+        )
+
+    if str(sdk_mode or "full").strip().lower() == "minimal-stubs" and not sdk_archive_url.strip():
+        stub_root = (
+            Path(os.path.abspath(sdk_cache_dir.strip())) / "minimal-stubs"
+            if sdk_cache_dir.strip()
+            else (work_dir / "minimal-stubs")
+        )
+        if should_scrub_default and not sdk_cache_dir.strip():
+            register_scrub_path(stub_root)
+        return synthesize_minimal_stub_sdk(
+            stub_root,
+            deployment_target=deployment_target,
+            enable_ios=enable_ios,
+            ios_deployment_target=ios_deployment_target,
         )
 
     stage_root = work_dir

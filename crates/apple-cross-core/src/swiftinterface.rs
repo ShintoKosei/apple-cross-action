@@ -118,7 +118,6 @@ fn security_macos_types_ac() -> &'static AhoCorasick {
     })
 }
 
-#[optimize(speed)]
 fn contains_word(haystack: &str, word: &str) -> bool {
     let hb = haystack.as_bytes();
     let wb = word.as_bytes();
@@ -143,11 +142,13 @@ pub fn ver_tuple(ver_str: &str) -> (u32, u32, u32) {
         if idx >= 3 {
             break;
         }
-        if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())
-            && let Ok(v) = p.parse::<u32>() {
+        if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) {
+            if let Ok(v) = p.parse::<u32>() {
                 parts[idx] = v;
                 idx += 1;
+            
             }
+        }
     }
     (parts[0], parts[1], parts[2])
 }
@@ -888,14 +889,16 @@ fn normalize_ios_availability(lines: Vec<String>, avail_os: &str) -> Vec<String>
                 let s_inner = strip_quoted_strings(inner);
                 if is_os_unavail_inner(&s_inner, avail_os) {
                     group_ios_unavail = true;
-                } else if has_star_wildcard(&s_inner)
-                    && !AVAIL_KEYWORDS.iter().any(|kw| contains_word(&s_inner, kw))
-                    && let Some((_, _, v)) = find_os_ver_token(&s_inner, avail_os) {
+                } else {
+                    if has_star_wildcard(&s_inner) && !AVAIL_KEYWORDS.iter().any(|kw| contains_word(&s_inner, kw)) {                    if let Some((_, _, v)) = find_os_ver_token(&s_inner, avail_os) {
                         let vt = ver_tuple(&v);
                         if group_explicit_ios.is_none_or(|cur| vt > cur) {
                             group_explicit_ios = Some(vt);
                         }
+                    
                     }
+                    }
+                }
                 String::new()
             });
         };
@@ -1066,10 +1069,12 @@ fn ensure_originally_defined_in_for_os(lines: Vec<String>, avail_os: &str) -> Ve
         let has_unavail = avail_only.iter().any(|ln| ln.contains(&unavail_pat));
         let mut os_avail_matches: Vec<(u32, u32)> = Vec::new();
         for aln in &avail_only {
-            if !aln.contains("unavailable")
-                && let Some((_, _, v)) = find_os_ver_token(aln, avail_os) {
+            if !aln.contains("unavailable") {
+                if let Some((_, _, v)) = find_os_ver_token(aln, avail_os) {
                     os_avail_matches.push(parse_ver_pair(&v));
+                
                 }
+            }
         }
 
         if has_unavail {
@@ -1118,29 +1123,32 @@ fn ensure_originally_defined_in_for_os(lines: Vec<String>, avail_os: &str) -> Ve
             os_avail_matches.push(parse_ver_pair(default_intro));
         }
 
-        if brace_depth > 0
-            && let Some(ext_idx) = ext_avail_line_idx
-                && find_os_ver_token(&out[ext_idx], avail_os).is_none()
-                    && out[ext_idx].contains(", *)")
-                {
+        if brace_depth > 0 {
+            if let Some(ext_idx) = ext_avail_line_idx {
+                if find_os_ver_token(&out[ext_idx], avail_os).is_none() && out[ext_idx].contains(", *)") {
                     out[ext_idx] = out[ext_idx].replacen(
                         ", *)",
                         &format!(", {avail_os} {default_intro}, *)"),
                         1,
                     );
+                
                 }
+            }
+        }
 
         let padded_intro = *os_avail_matches.iter().min().unwrap();
         let mut cleaned_block: Vec<String> = Vec::with_capacity(block.len() + 1);
         let mut kept_avail_os = false;
         for bln in block {
-            if let Some((_, _, o, v)) = parse_orig_defined_in(&bln)
-                && o == avail_os {
+            if let Some((_, _, o, v)) = parse_orig_defined_in(&bln) {
+                if o == avail_os {
                     if parse_ver_pair(v) <= padded_intro {
                         continue;
                     }
                     kept_avail_os = true;
+                
                 }
+            }
             cleaned_block.push(bln);
         }
         let mut block = cleaned_block;
@@ -1182,8 +1190,8 @@ fn strip_back_deployed(line: &str) -> String {
             .bytes()
             .take_while(|b| b.is_ascii_whitespace())
             .count();
-        if after + ws < line.len() && line.as_bytes()[after + ws] == b'('
-            && let Some(close_rel) = line[after + ws + 1..].find(')') {
+        if after + ws < line.len() && line.as_bytes()[after + ws] == b'(' {
+            if let Some(close_rel) = line[after + ws + 1..].find(')') {
                 let mut end = after + ws + 1 + close_rel + 1;
                 while end < line.len() && line.as_bytes()[end].is_ascii_whitespace() {
                     end += 1;
@@ -1191,7 +1199,9 @@ fn strip_back_deployed(line: &str) -> String {
                 out.push_str(&line[cursor..start]);
                 cursor = end;
                 continue;
+            
             }
+        }
         out.push_str(&line[cursor..after]);
         cursor = after;
     }
@@ -1234,8 +1244,8 @@ fn align_watch8_in_line(line: &str) -> String {
     for_each_available_attr(line, |inner| {
         if let Some((_, _, ios_v)) = find_os_ver_token(inner, "iOS") {
             let (ios_maj, ios_min, _) = ver_tuple(&ios_v);
-            if (17..=18).contains(&ios_maj)
-                && let Some((ws, we, wv)) = find_os_ver_token(inner, "watchOS") {
+            if (17..=18).contains(&ios_maj) {
+                if let Some((ws, we, wv)) = find_os_ver_token(inner, "watchOS") {
                     let (wmaj, _, _) = ver_tuple(&wv);
                     if (1..=8).contains(&wmaj) {
                         let new_wmaj = (ios_maj.saturating_sub(7)).max(10);
@@ -1245,23 +1255,32 @@ fn align_watch8_in_line(line: &str) -> String {
                         new_inner.push_str(&inner[we..]);
                         return format!("@available({new_inner})");
                     }
+                
                 }
+            }
         }
         format!("@available({inner})")
     })
 }
 
-#[optimize(speed)]
+fn starts_with_word(s: &str, prefix: &str) -> bool {
+    if let Some(rest) = s.strip_prefix(prefix) {
+        rest.is_empty() || !is_ident_char(rest.as_bytes()[0])
+    } else {
+        false
+    }
+}
+
 fn is_skipped_extension_header(line: &str, llvm_sys: &str) -> bool {
     let trimmed = line.trim_start();
-    if let Some(after_ext) = trimmed.strip_prefix("extension")
-        && after_ext.starts_with(|c: char| c.is_ascii_whitespace()) {
+    if let Some(after_ext) = trimmed.strip_prefix("extension") {
+        if after_ext.starts_with(|c: char| c.is_ascii_whitespace()) {
             let target = after_ext.trim_start();
-            if target.starts_with("NSControl.ControlSize")
-                || target.starts_with("Foundation.Process")
-                || target.starts_with("Foundation::Process")
-                || target.starts_with("XPC.XPCPeerRequirement")
-                || target.starts_with("XPC::XPCPeerRequirement")
+            if starts_with_word(target, "NSControl.ControlSize")
+                || starts_with_word(target, "Foundation.Process")
+                || starts_with_word(target, "Foundation::Process")
+                || starts_with_word(target, "XPC.XPCPeerRequirement")
+                || starts_with_word(target, "XPC::XPCPeerRequirement")
             {
                 return true;
             }
@@ -1281,7 +1300,9 @@ fn is_skipped_extension_header(line: &str, llvm_sys: &str) -> bool {
                     return true;
                 }
             }
+        
         }
+    }
 
     let hb = line.as_bytes();
     if llvm_sys == "xros" && xros_arview_ac().is_match(hb) {
@@ -1335,10 +1356,12 @@ fn is_swiftui_uiview_rep_extension(trimmed: &str) -> bool {
         rest = r;
     }
     for name in ["UIViewControllerRepresentable", "UIViewRepresentable"] {
-        if let Some(after) = rest.strip_prefix(name)
-            && (after.is_empty() || !is_ident_char(after.as_bytes()[0])) {
+        if let Some(after) = rest.strip_prefix(name) {
+            if after.is_empty() || !is_ident_char(after.as_bytes()[0]) {
                 return true;
+            
             }
+        }
     }
     false
 }
@@ -1360,7 +1383,6 @@ fn parse_swift_flags_line(line: &str) -> Option<(&str, &str)> {
 
 /// Rewrite a MacCatalyst/macOS `.swiftinterface` header for iOS, watchOS, tvOS,
 /// visionOS, or their Simulators. Output is strictly pure LF (`\n`).
-#[optimize(speed)]
 #[allow(clippy::too_many_arguments)]
 pub fn rewrite_swiftinterface_for_ios(
     content: &str,
@@ -1602,5 +1624,60 @@ mod tests {
         let xr = ensure_originally_defined_in_for_os(lines, "visionOS").join("\n");
         assert!(xr.contains("visionOS 1.0, *)"));
         assert!(xr.contains("@_originallyDefinedIn(module: \"SwiftUI\", visionOS 2.0)"));
+    }
+
+    #[test]
+    fn f31_word_boundary_preserves_process_info_while_stripping_process_and_xpc() {
+        let sample = "\
+// swift-interface-format-version: 1.0
+// swift-module-flags: -target arm64-apple-ios18.0-macabi -O
+import Swift
+extension Foundation::ProcessInfo {
+  public struct PowerStateDidChangeMessage : Swift.Sendable {}
+}
+extension Foundation.ProcessInfo {
+  public var thermalState: Swift.Int { get }
+}
+extension Foundation::Process {
+  public func run() throws
+}
+extension Foundation.Process {
+  public func terminate()
+}
+extension XPC::XPCPeerRequirement {
+  public var xpcFlag: Swift.Bool { get }
+}
+extension XPC::XPCPeerRequirementHelper {
+  public var keptHelper: Swift.Bool { get }
+}
+extension NSControl.ControlSize {
+  public var macControl: Swift.Int { get }
+}
+extension NSControl.ControlSizeStyle {
+  public var keptStyle: Swift.Int { get }
+}
+";
+        let out = rewrite_swiftinterface_for_ios(
+            sample,
+            "arm64",
+            "18.0",
+            false,
+            "13.0",
+            "ios",
+            "iOS",
+            "Foundation",
+        );
+        // Retained (must NOT match prefix without word boundary)
+        assert!(out.contains("extension Foundation::ProcessInfo {"));
+        assert!(out.contains("PowerStateDidChangeMessage"));
+        assert!(out.contains("extension Foundation.ProcessInfo {"));
+        assert!(out.contains("extension XPC::XPCPeerRequirementHelper {"));
+        assert!(out.contains("extension NSControl.ControlSizeStyle {"));
+        // Stripped (exact word match)
+        assert!(!out.contains("extension Foundation::Process {"));
+        assert!(!out.contains("extension Foundation.Process {"));
+        assert!(!out.contains("public func run() throws"));
+        assert!(!out.contains("extension XPC::XPCPeerRequirement {"));
+        assert!(!out.contains("extension NSControl.ControlSize {"));
     }
 }

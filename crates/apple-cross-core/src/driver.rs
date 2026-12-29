@@ -12,7 +12,7 @@
 //! - `memmap2`-accelerated multi-Rust `staticlib` (`>= 2` `.a` with `_rust_eh_personality`)
 //!   duplicate symbol `N_WEAK_DEF` (`0x0080`) weakening.
 
-use crate::constants::is_macos_only_framework;
+use crate::constants::{is_macos_only_framework, strip_verbatim_prefix_str};
 use crate::xcfw::{classify_apple_binary, extract_thin_archive_slice, is_fat_apple_binary, resolve_xcframework_slice};
 use aho_corasick::AhoCorasick;
 use memchr::{memchr, memmem};
@@ -38,7 +38,7 @@ const NON_RESPONSE_PREV_FLAGS: &[&str] = &[
 const DROPPED_FLAGS: &[&str] = &["-ld_classic", "-ld_new"];
 const PROBE_FLAGS: &[&str] = &["--version", "-v", "-V", "--help", "-h"];
 const LLVM_PREFERRED_VERSIONS: &[&str] = &["21", "20", "19", "18"];
-const DEFAULT_RSP_THRESHOLD_CHARS: usize = 7000;
+const DEFAULT_RSP_THRESHOLD_CHARS: usize = 24_000;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -146,6 +146,50 @@ pub struct DriverConfig {
     pub env: HashMap<String, String>,
 }
 
+impl DriverConfig {
+    /// Strip any Windows `\\?\` or `\\?\UNC\` verbatim prefix from path fields
+    /// so Clang `-isysroot`, `ld64.lld -syslibroot`, and `swiftc -sdk` never
+    /// receive extended-length prefixes (F32).
+    pub fn sanitize_windows_paths(&mut self) {
+        for field in [
+            &mut self.sdk_path,
+            &mut self.clang_rt_path,
+            &mut self.swift_macosx_dir,
+            &mut self.cxx_include_dir,
+            &mut self.clang_include_dir,
+            &mut self.clang_resource_dir,
+            &mut self.brew_sysroot_dir,
+            &mut self.brew_sysroot_arm64,
+            &mut self.brew_sysroot_x64,
+            &mut self.ld_bin_dir,
+            &mut self.bin_dir,
+            &mut self.compiler_path,
+            &mut self.linker_path,
+            &mut self.macosx_sdk,
+            &mut self.iphoneos_sdk,
+            &mut self.iphonesimulator_sdk,
+            &mut self.watchos_sdk,
+            &mut self.watchsimulator_sdk,
+            &mut self.appletvos_sdk,
+            &mut self.appletvsimulator_sdk,
+            &mut self.xros_sdk,
+            &mut self.xrsimulator_sdk,
+            &mut self.swift_lib_dir,
+            &mut self.clang_rt_osx,
+            &mut self.clang_rt_ios,
+            &mut self.clang_rt_iossim,
+            &mut self.ios_scene_bridge_obj,
+            &mut self.iossim_scene_bridge_obj,
+            &mut self.swiftc_exe,
+            &mut self.executable,
+        ] {
+            if field.starts_with(r"\\?\") {
+                *field = strip_verbatim_prefix_str(field);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct DryRunOutput {
     ok: bool,
@@ -183,7 +227,6 @@ impl Drop for TempGuard {
 }
 
 /// Parse response-file tokens portably (Windows backslash-safe & GNU quote-compatible).
-#[optimize(speed)]
 pub fn split_response_tokens(raw_text: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut cur = String::new();
@@ -195,11 +238,13 @@ pub fn split_response_tokens(raw_text: &str) -> Vec<String> {
         match quote {
             Some('"') => {
                 if ch == '\\' {
-                    if let Some(&nxt) = chars.peek()
-                        && (nxt == '\\' || nxt == '"') {
+                    if let Some(&nxt) = chars.peek() {
+                        if nxt == '\\' || nxt == '"' {
                             cur.push(chars.next().unwrap());
                             continue;
+                        
                         }
+                    }
                     cur.push(ch);
                 } else if ch == '"' {
                     quote = None;
@@ -243,7 +288,6 @@ pub fn split_response_tokens(raw_text: &str) -> Vec<String> {
 }
 
 /// Format a token safely for GNU/LLVM/ld64.lld `@responsefile` parsing (including Windows `\` escaping).
-#[optimize(speed)]
 pub fn format_response_token(token: &str) -> String {
     if token.is_empty() {
         return "\"\"".to_string();
@@ -419,14 +463,17 @@ fn find_ld64_lld_command(
             if matches!(pname, "ios-ld-bin" | "swift-darwin-tools") {
                 return true;
             }
-            if (parent.join(".ld64.lld-driver.py").is_file()
+            if parent.join(".ld64.lld-driver.py").is_file()
                 || parent.join(".ld-driver.py").is_file()
                 || parent.join(".ld64.lld.json").is_file()
-                || parent.join(".apple-cross-drivers.json").is_file())
-                && let Ok(cur) = env::current_exe()
-                    && fs::canonicalize(p).ok() == fs::canonicalize(cur).ok() {
+                || parent.join(".apple-cross-drivers.json").is_file() {
+                if let Ok(cur) = env::current_exe() {
+                    if fs::canonicalize(p).ok() == fs::canonicalize(cur).ok() {
                         return true;
+                    
                     }
+                }
+            }
         }
         false
     };
@@ -718,11 +765,11 @@ fn env_or_cfg(env_map: &HashMap<String, String>, keys: &[&str], fallback: &str) 
         if let Some(v) = env_map.get(k) {
             let t = v.trim();
             if !t.is_empty() {
-                return t.to_string();
+                return strip_verbatim_prefix_str(t);
             }
         }
     }
-    fallback.trim().to_string()
+    strip_verbatim_prefix_str(fallback.trim())
 }
 
 fn build_linker_context(
@@ -745,8 +792,8 @@ fn build_linker_context(
         &["APPLE_CLANG_RT_IOSSIM"],
         &cfg.clang_rt_iossim,
     );
-    if !clang_rt_osx.is_empty()
-        && let Some(rt_parent) = Path::new(&clang_rt_osx).parent() {
+    if !clang_rt_osx.is_empty() {
+        if let Some(rt_parent) = Path::new(&clang_rt_osx).parent() {
             if clang_rt_ios.is_empty() && rt_parent.join("libclang_rt.ios.a").is_file() {
                 clang_rt_ios = rt_parent
                     .join("libclang_rt.ios.a")
@@ -759,7 +806,9 @@ fn build_linker_context(
                     .to_string_lossy()
                     .into_owned();
             }
+        
         }
+    }
 
     let mut swift_lib_dir = env_or_cfg(
         env_map,
@@ -845,8 +894,8 @@ pub fn rewrite_path_token(token: &str, ctx: &LinkerContext) -> String {
     let mut s = token.to_string();
 
     // 1. /Applications/Xcode*.app/Contents/Developer/Platforms/<Plat>.platform/Developer/SDKs/<Name>.sdk(/rest)?
-    if s.contains("/Applications/Xcode") && s.contains(".platform/Developer/SDKs/")
-        && let Some(idx) = s.find("/Applications/Xcode") {
+    if s.contains("/Applications/Xcode") && s.contains(".platform/Developer/SDKs/") {
+        if let Some(idx) = s.find("/Applications/Xcode") {
             let end = token_end(&s, idx);
             let sub = &s[idx..end];
             if let Some(p_idx) = sub.find("/Contents/Developer/Platforms/") {
@@ -864,7 +913,9 @@ pub fn rewrite_path_token(token: &str, ctx: &LinkerContext) -> String {
                     }
                 }
             }
+        
         }
+    }
 
     // 2. /Library/Developer/CommandLineTools/SDKs/<Name>.sdk(/rest)?
     if let Some(idx) = s.find("/Library/Developer/CommandLineTools/SDKs/") {
@@ -944,10 +995,12 @@ fn is_response_file_arg(arg: &str, prev_arg: Option<&str>) -> bool {
     if !arg.starts_with('@') || arg.len() <= 1 {
         return false;
     }
-    if let Some(prev) = prev_arg
-        && NON_RESPONSE_PREV_FLAGS.contains(&prev) {
+    if let Some(prev) = prev_arg {
+        if NON_RESPONSE_PREV_FLAGS.contains(&prev) {
             return false;
+        
         }
+    }
     let cand = &arg[1..];
     if cand.starts_with("executable_path")
         || cand.starts_with("loader_path")
@@ -1078,8 +1131,8 @@ fn filter_f25_frameworks_recursive(
         let tok = &tokens[i];
         if tok.starts_with('@') && tok.len() > 1 && depth < 8 {
             let rsp_p = Path::new(&tok[1..]);
-            if rsp_p.is_file()
-                && let Ok(raw) = fs::read_to_string(rsp_p) {
+            if rsp_p.is_file() {
+                if let Ok(raw) = fs::read_to_string(rsp_p) {
                     let inner = split_response_tokens(&raw);
                     let (new_inner, inner_ch) =
                         filter_f25_frameworks_recursive(&inner, temps, depth + 1);
@@ -1099,7 +1152,9 @@ fn filter_f25_frameworks_recursive(
                             continue;
                         }
                     }
+                
                 }
+            }
         }
 
         if fw_flags.contains(&tok.as_str()) && i + 1 < tokens.len() {
@@ -1261,10 +1316,12 @@ fn expand_xcframeworks_and_thin_fat_archives(
             i += 2;
             continue;
         }
-        if let Some(dir) = tok.strip_prefix("-F")
-            && !dir.is_empty() {
+        if let Some(dir) = tok.strip_prefix("-F") {
+            if !dir.is_empty() {
                 framework_dirs.push(PathBuf::from(dir));
+            
             }
+        }
         i += 1;
     }
 
@@ -1283,8 +1340,8 @@ fn expand_xcframeworks_and_thin_fat_archives(
             let tok = &seq[idx];
             if tok.starts_with('@') && tok.len() > 1 && depth < 8 {
                 let rsp_p = Path::new(&tok[1..]);
-                if rsp_p.is_file()
-                    && let Ok(raw) = fs::read_to_string(rsp_p) {
+                if rsp_p.is_file() {
+                    if let Ok(raw) = fs::read_to_string(rsp_p) {
                         let inner = split_response_tokens(&raw);
                         let (new_inner, inner_ch) = rewrite_seq(
                             &inner,
@@ -1310,29 +1367,33 @@ fn expand_xcframeworks_and_thin_fat_archives(
                                 continue;
                             }
                         }
+                    
                     }
+                }
             }
             if tok == "-xcframework" && idx + 1 < seq.len() {
                 let xcfw = Path::new(&seq[idx + 1]);
-                if xcfw.is_dir()
-                    && let Ok(resolved) =
-                        resolve_xcframework_linker_args(xcfw, ctx, target_arch, temps)
-                    {
+                if xcfw.is_dir() {
+                    if let Ok(resolved) =
+                        resolve_xcframework_linker_args(xcfw, ctx, target_arch, temps) {
                         out.extend(resolved);
                         changed = true;
                         idx += 2;
                         continue;
+                    
                     }
+                }
             }
-            if tok.ends_with(".xcframework") && !tok.starts_with('-') && Path::new(tok).is_dir()
-                && let Ok(resolved) =
-                    resolve_xcframework_linker_args(Path::new(tok), ctx, target_arch, temps)
-                {
+            if tok.ends_with(".xcframework") && !tok.starts_with('-') && Path::new(tok).is_dir() {
+                if let Ok(resolved) =
+                    resolve_xcframework_linker_args(Path::new(tok), ctx, target_arch, temps) {
                     out.extend(resolved);
                     changed = true;
                     idx += 1;
                     continue;
+                
                 }
+            }
             if tok == "-framework" && idx + 1 < seq.len() {
                 let fw_name = &seq[idx + 1];
                 let mut replaced = false;
@@ -1355,15 +1416,16 @@ fn expand_xcframeworks_and_thin_fat_archives(
                 idx += 2;
                 continue;
             }
-            if tok.ends_with(".a") && !tok.starts_with('-') && Path::new(tok).is_file()
-                && let Some(thinned) =
-                    maybe_thin_static_archive(Path::new(tok), target_arch, temps)
-                {
+            if tok.ends_with(".a") && !tok.starts_with('-') && Path::new(tok).is_file() {
+                if let Some(thinned) =
+                    maybe_thin_static_archive(Path::new(tok), target_arch, temps) {
                     out.push(thinned.to_string_lossy().into_owned());
                     changed = true;
                     idx += 1;
                     continue;
+                
                 }
+            }
             out.push(tok.clone());
             idx += 1;
         }
@@ -1388,7 +1450,6 @@ fn rust_dup_runtime_ac() -> &'static AhoCorasick {
 }
 
 /// Set Mach-O `N_WEAK_DEF` (`0x0080`) on duplicate Rust runtime symbols in an `MH_OBJECT` buffer.
-#[optimize(speed)]
 pub fn weaken_rust_runtime_dups_in_macho_obj(buf: &mut [u8]) -> usize {
     if buf.len() < 32 {
         return 0;
@@ -1489,10 +1550,12 @@ fn weaken_rust_staticlib_archive_bytes(mut data: Vec<u8>) -> Option<Vec<u8>> {
             break;
         }
         let mut obj_start = body_start;
-        if let Some(ext) = name_field.strip_prefix("#1/")
-            && let Ok(ext_len) = ext.parse::<usize>() {
+        if let Some(ext) = name_field.strip_prefix("#1/") {
+            if let Ok(ext_len) = ext.parse::<usize>() {
                 obj_start = obj_start.saturating_add(ext_len);
+            
             }
+        }
         if obj_start + 32 <= body_end && &data[obj_start..obj_start + 4] == b"\xcf\xfa\xed\xfe" {
             total += weaken_rust_runtime_dups_in_macho_obj(&mut data[obj_start..body_end]);
         }
@@ -1509,7 +1572,6 @@ fn weaken_rust_staticlib_archive_bytes(mut data: Vec<u8>) -> Option<Vec<u8>> {
 /// Memory-mapped (`memmap2`) multi-Rust `staticlib` coalescer: detects `>= 2` `.a` archives
 /// containing `_rust_eh_personality` (across argv, `@rsp`, and `-filelist`) and weakens
 /// duplicate runtime symbols (`N_WEAK_DEF` = `0x0080`) in parallel temp copies.
-#[optimize(speed)]
 pub fn coalesce_duplicate_rust_staticlibs(
     tokens: &[String],
     temps: &mut TempGuard,
@@ -1660,22 +1722,24 @@ pub fn coalesce_duplicate_rust_staticlibs(
             i += 2;
             continue;
         }
-        if tok.starts_with('@') && tok.len() > 1 && Path::new(&tok[1..]).is_file()
-            && let Ok(raw) = fs::read_to_string(&tok[1..]) {
+        if tok.starts_with('@') && tok.len() > 1 && Path::new(&tok[1..]).is_file() {
+            if let Ok(raw) = fs::read_to_string(&tok[1..]) {
                 let inner = split_response_tokens(&raw);
                 let mut new_inner = Vec::with_capacity(inner.len());
                 let mut inner_changed = false;
                 let mut j = 0;
                 while j < inner.len() {
                     let it = &inner[j];
-                    if it == "-filelist" && j + 1 < inner.len()
-                        && let Some(new_fl) = rewrite_fl(Path::new(&inner[j + 1]), temps) {
+                    if it == "-filelist" && j + 1 < inner.len() {
+                        if let Some(new_fl) = rewrite_fl(Path::new(&inner[j + 1]), temps) {
                             new_inner.push("-filelist".to_string());
                             new_inner.push(new_fl);
                             inner_changed = true;
                             j += 2;
                             continue;
+                        
                         }
+                    }
                     if it.ends_with(".a") && !it.starts_with('-') && Path::new(it).is_file() {
                         let rp = fs::canonicalize(it).unwrap_or_else(|_| PathBuf::from(it));
                         if let Some(repl) = weakened_map.get(&rp) {
@@ -1703,7 +1767,9 @@ pub fn coalesce_duplicate_rust_staticlibs(
                         continue;
                     }
                 }
+            
             }
+        }
         if tok.ends_with(".a") && !tok.starts_with('-') && Path::new(tok).is_file() {
             let rp = fs::canonicalize(tok).unwrap_or_else(|_| PathBuf::from(tok));
             if let Some(repl) = weakened_map.get(&rp) {
@@ -1720,14 +1786,17 @@ pub fn coalesce_duplicate_rust_staticlibs(
 
 fn read_sdk_version_json(sdk_path: &Path, fallback: &str) -> String {
     let settings = sdk_path.join("SDKSettings.json");
-    if let Ok(raw) = fs::read_to_string(settings)
-        && let Ok(val) = serde_json::from_str::<Value>(&raw)
-            && let Some(v) = val.get("Version").and_then(|x| x.as_str()) {
+    if let Ok(raw) = fs::read_to_string(settings) {
+        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+            if let Some(v) = val.get("Version").and_then(|x| x.as_str()) {
                 let t = v.trim();
                 if !t.is_empty() {
                     return t.to_string();
                 }
+            
             }
+        }
+    }
     fallback.to_string()
 }
 
@@ -1914,9 +1983,9 @@ pub fn build_ld64_wrapper_args(
                 } else {
                     ctx.ios_scene_bridge_obj.clone()
                 };
-                if br_obj.is_empty()
-                    && let Some(mc_bin) = env_map.get("MACOS_CROSS_BIN").filter(|s| !s.trim().is_empty())
-                        && let Some(parent) = Path::new(mc_bin.trim()).parent() {
+                if br_obj.is_empty() {
+                    if let Some(mc_bin) = env_map.get("MACOS_CROSS_BIN").filter(|s| !s.trim().is_empty()) {
+                        if let Some(parent) = Path::new(mc_bin.trim()).parent() {
                             let cand = parent.join("ios-scene-bridge").join(format!(
                                 "apple_cross_scene_bridge_{}.o",
                                 if is_sim { "iossim" } else { "ios" }
@@ -1924,7 +1993,10 @@ pub fn build_ld64_wrapper_args(
                             if cand.is_file() {
                                 br_obj = cand.to_string_lossy().into_owned();
                             }
+                        
                         }
+                    }
+                }
                 if !br_obj.is_empty()
                     && Path::new(&br_obj).is_file()
                     && !inspected.iter().any(|t| t.contains("apple_cross_scene_bridge"))
@@ -1948,7 +2020,7 @@ pub fn build_ld64_wrapper_args(
     Ok((rewritten, ctx))
 }
 
-fn maybe_spill_rsp(
+pub fn maybe_spill_rsp(
     program: &str,
     prefix_unspilled: &[String],
     args: Vec<String>,
@@ -2168,10 +2240,12 @@ fn resolve_clang_driver_cmd(
                         .to_string(),
                 );
             } else {
-                if let Some(hdir) = sl.headers_dir
-                    && hdir.is_dir() {
+                if let Some(hdir) = sl.headers_dir {
+                    if hdir.is_dir() {
                         expanded_args.push(format!("-I{}", hdir.display()));
+                    
                     }
+                }
                 expanded_args.push(sl.library_path.to_string_lossy().into_owned());
             }
             continue;
@@ -2381,21 +2455,24 @@ pub fn load_driver_config(
 fn parse_driver_json(raw: &str, stem: &str) -> Result<DriverConfig, String> {
     let val: Value =
         serde_json::from_str(raw).map_err(|e| format!("Invalid driver config JSON: {e}"))?;
-    if val.get("mode").is_some() {
-        return serde_json::from_value(val)
-            .map_err(|e| format!("Failed decoding driver config for {stem:?}: {e}"));
-    }
-    if let Some(drivers) = val.get("drivers").and_then(|d| d.as_object())
-        && let Some(entry) = drivers.get(stem) {
-            return serde_json::from_value(entry.clone())
-                .map_err(|e| format!("Failed decoding drivers.{stem}: {e}"));
-        }
-    if let Some(obj) = val.as_object()
-        && let Some(entry) = obj.get(stem) {
-            return serde_json::from_value(entry.clone())
-                .map_err(|e| format!("Failed decoding {stem} config: {e}"));
-        }
-    Err(format!("Driver stem {stem:?} not found in JSON manifest"))
+    let mut cfg: DriverConfig = if val.get("mode").is_some() {
+        serde_json::from_value(val)
+            .map_err(|e| format!("Failed decoding driver config for {stem:?}: {e}"))?
+    } else if let Some(entry) = val
+        .get("drivers")
+        .and_then(|d| d.as_object())
+        .and_then(|d| d.get(stem))
+    {
+        serde_json::from_value(entry.clone())
+            .map_err(|e| format!("Failed decoding drivers.{stem}: {e}"))?
+    } else if let Some(entry) = val.as_object().and_then(|o| o.get(stem)) {
+        serde_json::from_value(entry.clone())
+            .map_err(|e| format!("Failed decoding {stem} config: {e}"))?
+    } else {
+        return Err(format!("Driver stem {stem:?} not found in JSON manifest"));
+    };
+    cfg.sanitize_windows_paths();
+    Ok(cfg)
 }
 
 pub fn run_driver_invocation(
@@ -2407,10 +2484,12 @@ pub fn run_driver_invocation(
     let cfg = load_driver_config(exe_dir, stem, explicit_config)?;
     let mut env_map: HashMap<String, String> = env::vars().collect();
     let wsl = is_wsl_env(&env_map);
-    if wsl
-        && let Some(p) = env_map.get("PATH").cloned() {
+    if wsl {
+        if let Some(p) = env_map.get("PATH").cloned() {
             env_map.insert("PATH".to_string(), sanitize_wsl_path(&p, true));
+        
         }
+    }
     // Clear Termux LD_PRELOAD if present
     if env_map
         .get("LD_PRELOAD")
@@ -2520,11 +2599,11 @@ pub fn run_driver_invocation(
         "swiftc" => {
             let mut has_target = false;
             let mut has_sdk = false;
-            let mut eff_sdk = cfg.sdk_path.clone();
+            let mut eff_sdk = strip_verbatim_prefix_str(&cfg.sdk_path);
             let mut prev_sdk = false;
             for tok in user_args {
                 if prev_sdk {
-                    eff_sdk = tok.clone();
+                    eff_sdk = strip_verbatim_prefix_str(tok);
                     prev_sdk = false;
                     continue;
                 }
@@ -2538,7 +2617,7 @@ pub fn run_driver_invocation(
                     .or_else(|| tok.strip_prefix("--sdk="))
                 {
                     has_sdk = true;
-                    eff_sdk = v.to_string();
+                    eff_sdk = strip_verbatim_prefix_str(v);
                 }
             }
             let mut payload = Vec::new();
@@ -2596,10 +2675,12 @@ pub fn run_driver_invocation(
 
     let mut cmd = Command::new(&program);
     cmd.args(&final_args);
-    if wsl
-        && let Some(p) = env_map.get("PATH") {
+    if wsl {
+        if let Some(p) = env_map.get("PATH") {
             cmd.env("PATH", p);
+        
         }
+    }
     if env::var("LD_PRELOAD")
         .is_ok_and(|v| v.contains("libtermux-exec"))
     {
@@ -2829,6 +2910,48 @@ mod tests {
         let stab_desc =
             u16::from_le_bytes(stab_obj[32 + 24 + 6..32 + 24 + 8].try_into().unwrap());
         assert_eq!(stab_desc, 0);
+
+        // 6. >24,000-char command line auto-spills to pure-LF @args.rsp and cleans up via TempGuard
+        let mut huge_args: Vec<String> = Vec::new();
+        for idx in 0..600 {
+            huge_args.push(format!(r"-IC:\work\deps\module_{idx:04}\include\headers"));
+        }
+        let mut temps_spill = TempGuard::new();
+        let spilled = maybe_spill_rsp("clang", &[], huge_args.clone(), &env_map, &mut temps_spill)
+            .unwrap();
+        assert_eq!(spilled.len(), 1);
+        assert!(spilled[0].starts_with('@'));
+        let rsp_file = PathBuf::from(&spilled[0][1..]);
+        assert!(rsp_file.is_file());
+        let rsp_bytes = fs::read(&rsp_file).unwrap();
+        assert!(!rsp_bytes.contains(&b'\r'), "spilled @rsp must be pure LF");
+        let parsed_back = split_response_tokens(std::str::from_utf8(&rsp_bytes).unwrap());
+        assert_eq!(parsed_back, huge_args);
+        drop(temps_spill);
+        assert!(!rsp_file.exists(), "TempGuard must clean up spilled @rsp");
+
+        // 7. F32: DriverConfig JSON and env_or_cfg strip Windows \\?\ and \\?\UNC\ verbatim prefixes
+        let raw_manifest = r#"{
+            "drivers": {
+                "ios-clang": {
+                    "mode": "ios-clang",
+                    "sdk_path": "\\\\?\\A:\\sdk\\iPhoneOS.sdk",
+                    "iphoneos_sdk": "\\\\?\\UNC\\server\\share\\iPhoneOS.sdk"
+                }
+            }
+        }"#;
+        let parsed_cfg = parse_driver_json(raw_manifest, "ios-clang").unwrap();
+        assert_eq!(parsed_cfg.sdk_path, r"A:\sdk\iPhoneOS.sdk");
+        assert_eq!(parsed_cfg.iphoneos_sdk, r"\\server\share\iPhoneOS.sdk");
+        let mut env_verbatim = HashMap::new();
+        env_verbatim.insert(
+            "IPHONEOS_SDKROOT".to_string(),
+            r"\\?\A:\sdk\iPhoneOS.sdk".to_string(),
+        );
+        assert_eq!(
+            env_or_cfg(&env_verbatim, &["IPHONEOS_SDKROOT"], ""),
+            r"A:\sdk\iPhoneOS.sdk"
+        );
 
         drop(temps3);
         drop(temps2);

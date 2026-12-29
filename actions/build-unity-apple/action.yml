@@ -1,0 +1,117 @@
+name: "Build Unity StandaloneOSX (.dmg) & Unity-iPhone IL2CPP (.ipa) Zero-Mac"
+author: "ShintoKosei"
+description: "Package Unity StandaloneOSX .app with Hardened Runtime to signed .dmg or compile Unity-iPhone IL2CPP to signed .ipa."
+
+inputs:
+  platform:
+    description: "Target Apple platform: 'macos' (StandaloneOSX .app -> .dmg) or 'ios' (Unity-iPhone IL2CPP export -> .ipa)."
+    required: false
+    default: "ios"
+  project-dir:
+    description: "Path to Unity StandaloneOSX .app bundle (macos) or Unity -buildTarget iOS export directory (ios)."
+    required: true
+  app-name:
+    description: "Optional application bundle name override (inferred from .app or Unity-iPhone project)."
+    required: false
+    default: ""
+  bundle-id:
+    description: "Optional CFBundleIdentifier override (inferred from Info.plist / project.pbxproj)."
+    required: false
+    default: ""
+  version:
+    description: "Optional CFBundleVersion build number."
+    required: false
+    default: "1"
+  short-version:
+    description: "Optional CFBundleShortVersionString marketing version."
+    required: false
+    default: "1.0.0"
+  min-macos-version:
+    description: "Minimum macOS deployment target for StandaloneOSX mode (default '13.0')."
+    required: false
+    default: "13.0"
+  min-ios-version:
+    description: "Minimum iOS deployment target for Unity-iPhone IL2CPP mode (default '16.0')."
+    required: false
+    default: "16.0"
+  jobs:
+    description: "Parallel compiler worker threads for Il2CppOutputProject compilation (default auto CPU count)."
+    required: false
+    default: "0"
+  use-pch:
+    description: "Precompile Clang PCH headers for Il2CppOutputProject and Classes compilation."
+    required: false
+    default: "true"
+  strip-symbols:
+    description: "Strip local symbols via llvm-strip -x before signing."
+    required: false
+    default: "true"
+  codesign-identity:
+    description: "Signing mode: 'adhoc' (default) or certificate signing with p12 credentials."
+    required: false
+    default: "adhoc"
+  p12-file:
+    description: "Optional path to PKCS#12 (.p12) signing certificate."
+    required: false
+    default: ""
+  p12-base64:
+    description: "Optional base64-encoded PKCS#12 (.p12) signing certificate."
+    required: false
+    default: ""
+  p12-password:
+    description: "Optional password protecting the .p12 certificate."
+    required: false
+    default: ""
+  windows-cert-thumbprint:
+    description: "Optional SHA-1 certificate thumbprint in Windows CurrentUser\\My certificate store."
+    required: false
+    default: ""
+  mobileprovision-file:
+    description: "Optional .mobileprovision file for iOS signing."
+    required: false
+    default: ""
+  mobileprovision-base64:
+    description: "Optional base64-encoded .mobileprovision for iOS signing."
+    required: false
+    default: ""
+  entitlements-path:
+    description: "Optional base XML entitlements plist (merged with Unity Hardened Runtime keys on macOS or F27-sanitized on iOS)."
+    required: false
+    default: ""
+  preserve-raw-entitlements:
+    description: "Retain raw iOS entitlements without F27 sanitization."
+    required: false
+    default: "false"
+  output-dir:
+    description: "Output directory for packaged .app, .dmg, or .ipa artifacts."
+    required: false
+    default: "dist-unity-apple"
+  dmg-out:
+    description: "Optional exact output path for signed macOS UDZO .dmg."
+    required: false
+    default: ""
+  ipa-out:
+    description: "Optional exact output path for signed iOS .ipa."
+    required: false
+    default: ""
+  check-linkage:
+    description: "Run deep verify_artifacts audit after packaging."
+    required: false
+    default: "true"
+
+outputs:
+  app-path:
+    description: "Path to the signed .app bundle."
+  dmg-path:
+    description: "Path to the signed macOS UDZO .dmg image (macos mode)."
+  ipa-path:
+    description: "Path to the signed iOS .ipa archive (ios mode)."
+  entitlements-path:
+    description: "Path to the emitted Unity Hardened Runtime or F27-sanitized entitlements plist."
+  compiled-units:
+    description: "Number of IL2CPP and Objective-C++ translation units compiled in ios mode."
+
+runs:
+  using: "node24"
+  main: "../../dist/build-unity-apple-main.mjs"
+  post: "../../dist/post.mjs"

@@ -13,8 +13,10 @@ Supports three packaging modes on Linux runners:
 from __future__ import annotations
 
 import base64
+import hashlib
 import importlib
 import inspect
+import json
 import os
 import sys
 import plistlib
@@ -29,7 +31,7 @@ import tempfile
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, Mapping, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 
 import src.common as _common
 from src.common import (
@@ -44,6 +46,7 @@ from src.common import (
     log_error,
     log_info,
     log_warn,
+    parse_info_plist_extra,
     register_scrub_path,
     resolve_local_cache_dir,
     run_cmd,
@@ -53,6 +56,10 @@ from src.common import (
 )
 from src.icns_gen import generate_icns
 from src.macho_align import align_bundle_machos
+from src.udif_dmg_writer import (
+    pack_macos_zip_with_virtual_symlinks,
+    plan_versioned_framework_virtual_symlinks,
+)
 from src.verify_artifacts import (
     FAT_MAGIC,
     FAT_MAGIC_64,
@@ -103,6 +110,7 @@ BUNDLE_TYPE_DEFAULTS: dict[str, tuple[str, str]] = {
     "app": (".app", "APPL"),
     "plugin": (".bundle", "BNDL"),
     "framework": (".framework", "FMWK"),
+    "binary": ("", "BIN "),
 }
 
 
@@ -111,7 +119,7 @@ def resolve_bundle_format(bundle_type: str = "app", bundle_extension: str = "") 
     btype = (bundle_type or "app").strip().lower()
     if btype not in BUNDLE_TYPE_DEFAULTS:
         raise ValueError(
-            f"Unsupported bundle-type {bundle_type!r}; expected one of: app, plugin, framework."
+            f"Unsupported bundle-type {bundle_type!r}; expected one of: app, plugin, framework, binary."
         )
     default_ext, pkg_type = BUNDLE_TYPE_DEFAULTS[btype]
     raw_ext = (bundle_extension or "").strip()
@@ -228,6 +236,9 @@ def resolve_appstore_env_credentials(environ: Mapping[str, str] | None = None) -
     return resolved
 
 
+DEFAULT_APPLE_TIMESTAMP_URL = "http://timestamp.apple.com/ts01"
+
+
 @dataclass(frozen=True)
 class SigningConfig:
     """Normalized signing and notarization configuration."""
@@ -236,9 +247,12 @@ class SigningConfig:
     p12_file: str = ""
     p12_base64: str = ""
     p12_password: str = ""
+    cert_sha1: str = ""
     windows_cert_thumbprint: str = ""
     entitlements_path: str = ""
     notarize: bool = False
+    notary_submission_id: str = ""
+    timestamp_url: str = ""
     asc_key_id: str = ""
     asc_issuer_id: str = ""
     asc_private_key: str = ""
@@ -937,15 +951,64 @@ def _is_bundle_main_executable(macho_path: Path, enclosing_bundle: Path) -> bool
     return False
 
 
+ELECTRON_V8_JIT_ENTITLEMENTS: dict[str, object] = {
+    "com.apple.security.cs.allow-jit": True,
+    "com.apple.security.cs.allow-unsigned-executable-memory": True,
+    "com.apple.security.cs.disable-library-validation": True,
+}
+
+_ELECTRON_HELPER_EXE_NAMES: frozenset[str] = frozenset(
+    {
+        "chrome_crashpad_handler",
+        "ShipIt",
+    }
+)
+
+
+def is_electron_app_bundle(app_bundle: Path) -> bool:
+    """Return True when `app_bundle` has an Electron macOS bundle layout."""
+    fw_dir = app_bundle / "Contents" / "Frameworks"
+    if not fw_dir.is_dir():
+        return False
+    if (fw_dir / "Electron Framework.framework").is_dir():
+        return True
+    for child in fw_dir.iterdir():
+        name_low = child.name.lower()
+        if child.is_dir() and "electron" in name_low and name_low.endswith(".framework"):
+            return True
+    helper_apps = discover_electron_helpers(app_bundle)
+    if len(helper_apps) >= 2 and any("renderer" in h.name.lower() or "gpu" in h.name.lower() for h in helper_apps):
+        return True
+    return False
+
+
+def discover_electron_helpers(app_bundle: Path) -> list[Path]:
+    """Return nested Electron Helper `.app` bundles (Helper, GPU, Renderer, Plugin) under Contents/Frameworks."""
+    fw_dir = app_bundle / "Contents" / "Frameworks"
+    if not fw_dir.is_dir():
+        return []
+    helpers: list[Path] = []
+    for child in sorted(fw_dir.iterdir(), key=lambda p: p.name):
+        if child.is_symlink() or not child.is_dir():
+            continue
+        if child.suffix.lower() == ".app" and "helper" in child.name.lower():
+            helpers.append(child)
+    return helpers
+
+
 def collect_sign_targets(app_bundle: Path) -> list[Path]:
     """Return all signing targets inside app_bundle in strict bottom-up (deepest-first) order.
 
     Order invariant:
-      1. Nested Mach-O binaries (`.dylib`, `.so`, framework binaries, helper binaries that are
-         not a bundle's own Contents/MacOS main executable) sorted deepest-first.
-      2. Nested bundles (`.framework`, `.plugin`, `.kext`, `.xpc`, `.appex`, `.app`) sorted
-         deepest-first (at equal depth: `.framework` before `.app`).
+      1. Nested Mach-O binaries (`.dylib`, `.so`, framework binaries, Electron `Libraries/*.dylib`
+         & `Helpers/chrome_crashpad_handler`, helper binaries that are not a bundle's own
+         Contents/MacOS main executable) sorted deepest-first.
+      2. Nested bundles (`.framework`, `.plugin`, `.kext`, `.xpc`, `.appex`, `.app` including
+         all 4 Electron Helper apps) sorted deepest-first (at equal depth: `.framework` before `.app`).
       3. Top-level `app_bundle` ALWAYS last, sealing all already-signed nested artifacts.
+      4. Flattened Windows NTFS shallow duplicates of Versioned `.framework` entries (which are
+         suppressed and replaced by virtual symlinks during DMG/ZIP packing) are skipped so only
+         canonical `Versions/<ver>/...` Mach-O payloads are signed.
     """
     root = app_bundle.resolve()
     if not root.is_dir():
@@ -956,13 +1019,33 @@ def collect_sign_targets(app_bundle: Path) -> list[Path]:
     for dup_app in prune_flattened_framework_duplicate_apps(root):
         log_info(f"Pruned flattened framework shallow duplicate before signing: {dup_app.relative_to(root)}")
 
+    _fw_vlinks, suppressed_rel_set = plan_versioned_framework_virtual_symlinks(root)
+
+    def _is_suppressed_path(p: Path) -> bool:
+        if not suppressed_rel_set:
+            return False
+        try:
+            rel = p.relative_to(root).as_posix()
+        except ValueError:
+            return False
+        if rel in suppressed_rel_set:
+            return True
+        parts = rel.split("/")
+        for idx in range(1, len(parts)):
+            if "/".join(parts[:idx]) in suppressed_rel_set:
+                return True
+        return False
+
     nested_bundles: list[Path] = []
     standalone_machos: list[Path] = []
 
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         current_dir = Path(dirpath)
-        dirnames[:] = [d for d in dirnames if not d.lower().endswith('.dsym')]
-        dirnames.sort()
+        dirnames[:] = [
+            d
+            for d in sorted(dirnames)
+            if not d.lower().endswith(".dsym") and not _is_suppressed_path(current_dir / d)
+        ]
         for dname in dirnames:
             dpath = current_dir / dname
             if dpath.is_symlink():
@@ -972,6 +1055,8 @@ def collect_sign_targets(app_bundle: Path) -> list[Path]:
 
         for fname in sorted(filenames):
             fpath = current_dir / fname
+            if _is_suppressed_path(fpath):
+                continue
             if fname.lower().endswith(".a") or not is_macho_file(fpath):
                 continue
             enclosing = _enclosing_bundle_for_file(fpath, root)
@@ -1047,6 +1132,290 @@ def _resolve_bundle_main_binary(bundle_path: Path) -> Path | None:
     return None
 
 
+def _normalize_cert_sha1(raw: str) -> str:
+    cleaned = re.sub(r"[\s:]+", "", str(raw or "")).lower()
+    if not cleaned:
+        return ""
+    if not re.fullmatch(r"[0-9a-f]{40}", cleaned):
+        raise ValueError(
+            f"Invalid cert-sha1 thumbprint {raw!r}; expected 40 hexadecimal characters."
+        )
+    return cleaned
+
+
+def _parse_pem_cert_blocks(pem_text: str) -> list[bytes]:
+    blocks: list[bytes] = []
+    for match in re.finditer(
+        r"-----BEGIN CERTIFICATE-----\s*(.*?)\s*-----END CERTIFICATE-----",
+        pem_text,
+        re.DOTALL,
+    ):
+        b64 = re.sub(r"\s+", "", match.group(1))
+        try:
+            blocks.append(base64.b64decode(b64))
+        except Exception:
+            continue
+    return blocks
+
+
+def inspect_p12_identities(
+    p12_path: str | Path,
+    *,
+    p12_password: str = "",
+    work_dir: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Inspect certificates/identities inside a PKCS#12 `.p12` bundle (Rust core + OpenSSL fallback)."""
+    src = Path(p12_path).resolve()
+    if not src.is_file():
+        raise FileNotFoundError(f"p12 file not found: {src}")
+
+    try:
+        from src.rust_core import run_rust_certs_inspect
+
+        rust_res = run_rust_certs_inspect(p12_path=src, password=p12_password)
+        if isinstance(rust_res, dict) and rust_res.get("ok") is True and isinstance(rust_res.get("identities"), list):
+            return list(rust_res["identities"])
+    except Exception:
+        pass
+
+    openssl_bin = which_linux_tool("openssl") or (shutil.which("openssl.exe") if os.name == "nt" else None)
+    if not openssl_bin:
+        return []
+
+    if work_dir is not None:
+        work_dir.mkdir(parents=True, exist_ok=True)
+    tmp_ctx = tempfile.TemporaryDirectory(
+        prefix="apple-cross-p12-insp-",
+        dir=str(work_dir) if work_dir is not None else None,
+    )
+    try:
+        tmp_dir = Path(tmp_ctx.name)
+        pw_file = _write_secret_file(tmp_dir / "pw.txt", p12_password.encode("utf-8"))
+        # Prefer client signing identities (`-clcerts`, matching Rust `certs-inspect`),
+        # trying default provider first, then `-legacy` for older RC2/3DES macOS .p12 exports.
+        pem_out = ""
+        for extra in (["-clcerts"], ["-clcerts", "-legacy"], [], ["-legacy"]):
+            res = subprocess.run(
+                [
+                    openssl_bin,
+                    "pkcs12",
+                    "-in",
+                    str(src),
+                    "-nokeys",
+                    "-passin",
+                    f"file:{pw_file}",
+                    *extra,
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if res.returncode == 0 and "BEGIN CERTIFICATE" in res.stdout:
+                pem_out = res.stdout
+                break
+
+        has_key = False
+        for extra in ([], ["-legacy"]):
+            kres = subprocess.run(
+                [
+                    openssl_bin,
+                    "pkcs12",
+                    "-in",
+                    str(src),
+                    "-nocerts",
+                    "-nodes",
+                    "-passin",
+                    f"file:{pw_file}",
+                    *extra,
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if kres.returncode == 0 and "PRIVATE KEY" in kres.stdout:
+                has_key = True
+                break
+
+        identities: list[dict[str, Any]] = []
+        for idx, der in enumerate(_parse_pem_cert_blocks(pem_out)):
+            sha1_hex = hashlib.sha1(der).hexdigest().lower()
+            cert_file = tmp_dir / f"cert_{idx}.der"
+            cert_file.write_bytes(der)
+            xres = subprocess.run(
+                [
+                    openssl_bin,
+                    "x509",
+                    "-inform",
+                    "DER",
+                    "-in",
+                    str(cert_file),
+                    "-noout",
+                    "-subject",
+                    "-enddate",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            subject = ""
+            not_after = ""
+            cn = ""
+            team_id = ""
+            if xres.returncode == 0:
+                for line in xres.stdout.splitlines():
+                    if line.startswith("subject="):
+                        subject = line.split("=", 1)[1].strip()
+                    elif line.startswith("notAfter="):
+                        not_after = line.split("=", 1)[1].strip()
+                m_cn = re.search(r"CN\s*=\s*([^,/]+)", subject)
+                if m_cn:
+                    cn = m_cn.group(1).strip()
+                m_ou = re.search(r"OU\s*=\s*([A-Z0-9]{10})\b", subject)
+                if m_ou:
+                    team_id = m_ou.group(1)
+            identities.append(
+                {
+                    "sha1": sha1_hex,
+                    "subject": subject,
+                    "cn": cn,
+                    "team_id": team_id,
+                    "not_after": not_after,
+                    "has_private_key": has_key,
+                }
+            )
+        return identities
+    finally:
+        tmp_ctx.cleanup()
+
+
+def select_p12_identity(
+    p12_path: str | Path,
+    *,
+    cert_sha1: str = "",
+    p12_password: str = "",
+    work_dir: Path | None = None,
+) -> tuple[Path, dict[str, Any] | None]:
+    """Validate and select a specific 40-char SHA-1 certificate identity from a `.p12` bundle."""
+    src = Path(p12_path).resolve()
+    wanted = _normalize_cert_sha1(cert_sha1)
+    if not wanted:
+        return src, None
+
+    identities = inspect_p12_identities(src, p12_password=p12_password, work_dir=work_dir)
+    if not identities:
+        raise ValueError(
+            f"Unable to inspect identities in {src} while selecting cert-sha1={wanted}"
+        )
+
+    matched = next((ident for ident in identities if str(ident.get("sha1", "")).lower() == wanted), None)
+    if matched is None:
+        avail = ", ".join(str(i.get("sha1", "")) for i in identities)
+        raise ValueError(
+            f"cert-sha1 {wanted} not found in {src.name}; available SHA-1 thumbprints: [{avail}]"
+        )
+
+    if len(identities) == 1:
+        return src, matched
+
+    # Multi-identity .p12: isolate the matched cert + matching key into a dedicated 0o600 .p12.
+    openssl_bin = which_linux_tool("openssl") or (shutil.which("openssl.exe") if os.name == "nt" else None)
+    if not openssl_bin or work_dir is None:
+        return src, matched
+
+    work_dir.mkdir(parents=True, exist_ok=True)
+    pw_file = _write_secret_file(work_dir / "select-p12.pass", p12_password.encode("utf-8"))
+    all_pem = ""
+    for extra in ([], ["-legacy"]):
+        res = subprocess.run(
+            [openssl_bin, "pkcs12", "-in", str(src), "-nodes", "-passin", f"file:{pw_file}", *extra],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode == 0 and "BEGIN CERTIFICATE" in res.stdout:
+            all_pem = res.stdout
+            break
+    if not all_pem:
+        return src, matched
+
+    selected_cert_pem = ""
+    for m in re.finditer(
+        r"-----BEGIN CERTIFICATE-----\s*.*?\s*-----END CERTIFICATE-----",
+        all_pem,
+        re.DOTALL,
+    ):
+        block = m.group(0)
+        b64 = re.sub(r"-----[^-]+-----|\s+", "", block)
+        try:
+            der = base64.b64decode(b64)
+        except Exception:
+            continue
+        if hashlib.sha1(der).hexdigest().lower() == wanted:
+            selected_cert_pem = block + "\n"
+            break
+
+    if not selected_cert_pem:
+        return src, matched
+
+    key_blocks = re.findall(
+        r"-----BEGIN [A-Z ]*PRIVATE KEY-----\s*.*?\s*-----END [A-Z ]*PRIVATE KEY-----",
+        all_pem,
+        re.DOTALL,
+    )
+    if not key_blocks:
+        return src, matched
+
+    cert_pem_path = _write_secret_file(work_dir / f"sel-{wanted[:8]}.crt.pem", selected_cert_pem.encode("utf-8"))
+    # Match the private key whose public key matches selected_cert_pem.
+    chosen_key_pem = key_blocks[0]
+    if len(key_blocks) > 1:
+        cpub = subprocess.run(
+            [openssl_bin, "x509", "-in", str(cert_pem_path), "-pubkey", "-noout"],
+            capture_output=True,
+            text=True,
+            check=False,
+        ).stdout.strip()
+        for idx, kb in enumerate(key_blocks):
+            kp = _write_secret_file(work_dir / f"cand-{idx}.key.pem", (kb + "\n").encode("utf-8"))
+            kpub = subprocess.run(
+                [openssl_bin, "pkey", "-in", str(kp), "-pubout"],
+                capture_output=True,
+                text=True,
+                check=False,
+            ).stdout.strip()
+            if cpub and kpub == cpub:
+                chosen_key_pem = kb
+                break
+
+    key_pem_path = _write_secret_file(work_dir / f"sel-{wanted[:8]}.key.pem", (chosen_key_pem + "\n").encode("utf-8"))
+    out_p12 = work_dir / f"selected-{wanted[:12]}.p12"
+    register_scrub_path(out_p12)
+    exp = subprocess.run(
+        [
+            openssl_bin,
+            "pkcs12",
+            "-export",
+            "-in",
+            str(cert_pem_path),
+            "-inkey",
+            str(key_pem_path),
+            "-out",
+            str(out_p12),
+            "-passout",
+            f"file:{pw_file}",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if exp.returncode == 0 and out_p12.is_file():
+        if os.name != "nt":
+            os.chmod(out_p12, stat.S_IRUSR | stat.S_IWUSR)
+        log_info(f"Selected PKCS#12 identity SHA-1 {wanted} from multi-identity {src.name}")
+        return out_p12, matched
+    return src, matched
+
+
 def _prepare_signing_credentials(
     cfg: SigningConfig, secrets_dir: Path
 ) -> tuple[Path | None, Path | None]:
@@ -1068,6 +1437,14 @@ def _prepare_signing_credentials(
         raise ValueError(
             "Developer ID signing requested (codesign-identity != 'adhoc') "
             "but neither p12-file nor p12-base64 was provided."
+        )
+
+    if cfg.cert_sha1.strip() and p12_path is not None:
+        p12_path, _matched = select_p12_identity(
+            p12_path,
+            cert_sha1=cfg.cert_sha1.strip(),
+            p12_password=cfg.p12_password,
+            work_dir=secrets_dir,
         )
 
     pw_path: Path | None = None
@@ -1097,6 +1474,19 @@ def sign_app_bundle(
 
     p12_path, pw_path = _prepare_signing_credentials(cfg, secrets_dir)
 
+    electron_app = is_electron_app_bundle(app_bundle)
+    electron_ent_path: Path | None = None
+    if electron_app and not cfg.entitlements_path.strip():
+        electron_ent_path = _write_secret_file(
+            secrets_dir / "electron-v8-jit.entitlements",
+            plistlib.dumps(ELECTRON_V8_JIT_ENTITLEMENTS, fmt=plistlib.FMT_XML, sort_keys=True),
+        )
+        helpers_found = discover_electron_helpers(app_bundle)
+        log_info(
+            f"Electron bundle detected ({len(helpers_found)} Helper app(s)); "
+            "auto-applying V8 JIT Hardened Runtime entitlements across Helpers, crashpad, and outer .app."
+        )
+
     try:
         for target in targets:
             cmd: list[str] = [rcodesign, "sign"]
@@ -1118,11 +1508,18 @@ def sign_app_bundle(
                 )
 
             is_entitleable = target.is_dir() and target.suffix.lower() in (".app", ".xpc", ".appex")
+            is_electron_helper_exe = (
+                electron_app
+                and target.is_file()
+                and (target.name in _ELECTRON_HELPER_EXE_NAMES or target.parent.name == "Helpers")
+            )
             if cfg.entitlements_path.strip() and is_entitleable:
                 ent_path = Path(cfg.entitlements_path).resolve()
                 if not ent_path.is_file():
                     raise FileNotFoundError(f"entitlements-path not found: {ent_path}")
-                cmd.extend(["--entitlements-xml-file", str(ent_path)])
+                cmd.extend(["--entitlements-xml-file", _common.format_rcodesign_entitlements_arg(ent_path)])
+            elif electron_ent_path is not None and (is_entitleable or is_electron_helper_exe):
+                cmd.extend(["--entitlements-xml-file", _common.format_rcodesign_entitlements_arg(electron_ent_path)])
 
             cmd.append(str(target))
             log_info(f"Signing ({'adhoc' if cfg.is_adhoc else 'Developer ID'}): {target.name}")
@@ -1195,12 +1592,59 @@ def _decode_private_key_pem(raw_key: str) -> bytes:
     return base64.b64decode(stripped)
 
 
-def notarize_artifact(artifact_path: Path, cfg: SigningConfig, work_dir: Path) -> None:
-    """Notarize and staple an artifact using rcodesign notary-submit --wait --staple."""
-    _mask_secret(cfg.asc_private_key)
-    if not cfg.notarize:
-        return
+def sign_dmg_artifact(
+    dmg_path: Path,
+    cfg: SigningConfig,
+    work_dir: Path,
+) -> bool:
+    """Sign an outer UDIF `.dmg` with Developer ID + RFC-3161 timestamp via `rcodesign`."""
     if cfg.is_adhoc:
+        return False
+
+    rcodesign = _find_tool(("rcodesign",), env_var="RCODESIGN_PATH")
+    secrets_dir = work_dir / "dmg-signing-secrets"
+    secrets_dir.mkdir(parents=True, exist_ok=True)
+    register_scrub_path(secrets_dir)
+
+    p12_path, pw_path = _prepare_signing_credentials(cfg, secrets_dir)
+    ts_url = cfg.timestamp_url.strip() or DEFAULT_APPLE_TIMESTAMP_URL
+    try:
+        cmd: list[str] = [rcodesign, "sign"]
+        if p12_path is not None:
+            cmd.extend(["--p12-file", str(p12_path)])
+            if pw_path is not None:
+                cmd.extend(["--p12-password-file", str(pw_path)])
+        elif cfg.windows_cert_thumbprint.strip():
+            cmd.extend(
+                [
+                    "--windows-store-name",
+                    "My",
+                    "--windows-store-sha1-fingerprint",
+                    cfg.windows_cert_thumbprint.strip(),
+                ]
+            )
+        if ts_url:
+            cmd.extend(["--timestamp-url", ts_url])
+        cmd.append(str(dmg_path))
+        log_info(f"Signing outer DMG with Developer ID + RFC-3161 timestamp: {dmg_path.name}")
+        run_cmd(cmd, env=_common.strip_rcodesign_figment_env())
+        return True
+    finally:
+        if secrets_dir.exists():
+            shutil.rmtree(secrets_dir, ignore_errors=True)
+
+
+def notarize_artifact(artifact_path: Path, cfg: SigningConfig, work_dir: Path) -> dict[str, str]:
+    """Notarize (or resume via `notary_submission_id`) and staple an artifact via `rcodesign`.
+
+    - Supports resumable polling via `cfg.notary_submission_id` (`rcodesign notary-wait`).
+    - Automatically skips `--staple` / `rcodesign staple` for `.zip` archives (Apple Notary
+      does not support stapling tickets directly onto `.zip` files).
+    """
+    _mask_secret(cfg.asc_private_key)
+    if not cfg.notarize and not cfg.notary_submission_id.strip():
+        return {"status": "skipped", "stapled": "false", "submission_id": ""}
+    if cfg.is_adhoc and not cfg.notary_submission_id.strip():
         raise ValueError(
             "Apple notarization requires a Developer ID certificate (p12-file/p12-base64); "
             "ad-hoc signed artifacts cannot be notarized."
@@ -1215,6 +1659,8 @@ def notarize_artifact(artifact_path: Path, cfg: SigningConfig, work_dir: Path) -
     notary_dir = work_dir / "notary-secrets"
     notary_dir.mkdir(parents=True, exist_ok=True)
     register_scrub_path(notary_dir)
+    is_zip = artifact_path.suffix.lower() == ".zip"
+    resume_id = cfg.notary_submission_id.strip()
 
     try:
         p8_path = _write_secret_file(
@@ -1240,19 +1686,46 @@ def notarize_artifact(artifact_path: Path, cfg: SigningConfig, work_dir: Path) -
         if os.name != "nt" and api_key_json.exists():
             os.chmod(api_key_json, stat.S_IRUSR | stat.S_IWUSR)
 
-        log_info(f"Submitting {artifact_path.name} to Apple Notary service (--wait --staple)")
-        run_cmd(
-            [
-                rcodesign,
-                "notary-submit",
-                "--api-key-path",
-                str(api_key_json),
-                "--wait",
-                "--staple",
-                str(artifact_path),
-            ],
-            env=_rc_env,
-        )
+        if resume_id:
+            log_info(f"Resuming Apple Notary submission {resume_id} for {artifact_path.name}")
+            run_cmd(
+                [
+                    rcodesign,
+                    "notary-wait",
+                    "--api-key-path",
+                    str(api_key_json),
+                    resume_id,
+                ],
+                env=_rc_env,
+            )
+            if not is_zip and artifact_path.exists():
+                log_info(f"Stapling notarization ticket onto {artifact_path.name}")
+                run_cmd([rcodesign, "staple", str(artifact_path)], env=_rc_env)
+            return {
+                "status": "resumed",
+                "submission_id": resume_id,
+                "stapled": "false" if is_zip else "true",
+            }
+
+        submit_cmd = [
+            rcodesign,
+            "notary-submit",
+            "--api-key-path",
+            str(api_key_json),
+            "--wait",
+        ]
+        if not is_zip:
+            submit_cmd.append("--staple")
+            log_info(f"Submitting {artifact_path.name} to Apple Notary service (--wait --staple)")
+        else:
+            log_info(f"Submitting {artifact_path.name} to Apple Notary service (--wait; staple skipped for .zip)")
+        submit_cmd.append(str(artifact_path))
+        run_cmd(submit_cmd, env=_rc_env)
+        return {
+            "status": "submitted",
+            "submission_id": "",
+            "stapled": "false" if is_zip else "true",
+        }
     finally:
         if notary_dir.exists():
             shutil.rmtree(notary_dir, ignore_errors=True)
@@ -1627,6 +2100,7 @@ def package_macos(
     jvm_arch: str = "arm64",
     icon_path: str = "",
     info_plist_path: str = "",
+    info_plist_extra: str | Mapping[str, object] = "",
     resources_dir: str = "",
     frameworks_dir: str = "",
     strip_symbols: bool = True,
@@ -1637,6 +2111,7 @@ def package_macos(
     dmg_out: str | Path = "",
     build_dmg: bool = True,
     build_pkg: bool = False,
+    channels: str = "",
     pkg_install_location: str = "/Applications",
     pkg_scripts_dir: str = "",
     installer_p12_file: str = "",
@@ -1665,6 +2140,27 @@ def package_macos(
     norm_btype, norm_bext, cf_pkg_type = resolve_bundle_format(bundle_type, bundle_extension)
     min_macos_version, _ = resolve_effective_min_macos_version(min_macos_version)
 
+    parsed_channels: list[str] = []
+    if channels.strip():
+        for ch_tok in re.split(r"[\s,]+", channels.strip()):
+            ch = ch_tok.strip().lower()
+            if not ch:
+                continue
+            if ch not in ("app-store", "developer-id"):
+                raise ValueError(
+                    f"Unsupported channel {ch_tok!r}; expected comma-separated 'app-store' and/or 'developer-id'."
+                )
+            if ch not in parsed_channels:
+                parsed_channels.append(ch)
+        if "developer-id" in parsed_channels:
+            build_dmg = True
+        if "app-store" in parsed_channels:
+            build_pkg = True
+        if parsed_channels == ["app-store"]:
+            build_dmg = False
+
+    extra_plist_dict = parse_info_plist_extra(info_plist_extra)
+
     cfg = SigningConfig() if signing_cfg is None else signing_cfg
     _asc_env = resolve_appstore_env_credentials()
     if any(_asc_env.values()):
@@ -1673,9 +2169,12 @@ def package_macos(
             p12_file=cfg.p12_file,
             p12_base64=cfg.p12_base64 or _asc_env["p12_base64"],
             p12_password=cfg.p12_password if cfg.p12_password != "" else _asc_env["p12_password"],
+            cert_sha1=cfg.cert_sha1,
             windows_cert_thumbprint=cfg.windows_cert_thumbprint,
             entitlements_path=cfg.entitlements_path,
             notarize=cfg.notarize,
+            notary_submission_id=cfg.notary_submission_id,
+            timestamp_url=cfg.timestamp_url,
             asc_key_id=cfg.asc_key_id or _asc_env["asc_key_id"],
             asc_issuer_id=cfg.asc_issuer_id or _asc_env["asc_issuer_id"],
             asc_private_key=cfg.asc_private_key or _asc_env["asc_private_key"],
@@ -1718,9 +2217,26 @@ def package_macos(
             return dst
         return staged_file
 
+    def _merge_extra_plist_into_bundle(bundle_dir: Path) -> None:
+        if not extra_plist_dict:
+            return
+        candidates = (
+            bundle_dir / "Contents" / "Info.plist",
+            bundle_dir / "Versions" / "A" / "Resources" / "Info.plist",
+            bundle_dir / "Resources" / "Info.plist",
+            bundle_dir / "Info.plist",
+        )
+        for cand in candidates:
+            if cand.is_file() and not cand.is_symlink():
+                data = plistlib.loads(cand.read_bytes())
+                if isinstance(data, dict):
+                    data.update(extra_plist_dict)
+                    cand.write_bytes(plistlib.dumps(data, fmt=plistlib.FMT_XML, sort_keys=True))
+                break
+
     def _assemble_target_bundle(binary_path: Path, dst_bundle: Path) -> Path:
         if norm_btype == "framework":
-            return assemble_framework_bundle(
+            out_b = assemble_framework_bundle(
                 binary_path=binary_path,
                 framework_bundle=dst_bundle,
                 framework_name=app_name,
@@ -1731,7 +2247,9 @@ def package_macos(
                 info_plist_path=info_plist_path,
                 resources_dir=resources_dir,
             )
-        return assemble_native_app_bundle(
+            _merge_extra_plist_into_bundle(out_b)
+            return out_b
+        out_b = assemble_native_app_bundle(
             binary_path=binary_path,
             app_bundle=dst_bundle,
             app_name=app_name,
@@ -1745,6 +2263,8 @@ def package_macos(
             frameworks_dir=frameworks_dir,
             package_type=cf_pkg_type,
         )
+        _merge_extra_plist_into_bundle(out_b)
+        return out_b
 
     try:
         has_bundle_inputs = bool(app_bundle or jvm_jars_dir or arm64_binary or x64_binary)
@@ -1788,6 +2308,7 @@ def package_macos(
                         break
             if strip_symbols:
                 strip_app_bundle_machos(dst_app)
+            _merge_extra_plist_into_bundle(dst_app)
             built_apps.append(("bundle", dst_app))
 
         elif jvm_jars_dir:
@@ -1821,7 +2342,7 @@ def package_macos(
                 built_apps.append((arch, dst_app))
 
         elif arm64_binary or x64_binary:
-            # Mode 1: Native Binary (separate thin by default, optional Universal fat)
+            # Mode 1: Native Binary (separate thin by default, optional Universal fat, or standalone CLI binary)
             staged_bins: dict[str, Path] = {}
             for arch_key, raw_path in (("arm64", arm64_binary), ("x64", x64_binary)):
                 if not raw_path:
@@ -1840,6 +2361,93 @@ def package_macos(
                 if strip_symbols:
                     strip_macho_binary(copied)
                 staged_bins[arch_key] = copied
+
+            if norm_btype == "binary":
+                # Zero-bundle <1s standalone Mach-O CLI binary signing & delivery mode.
+                rcodesign = _find_tool(("rcodesign",), env_var="RCODESIGN_PATH")
+                secrets_dir = work_dir / "binary-signing-secrets"
+                secrets_dir.mkdir(parents=True, exist_ok=True)
+                register_scrub_path(secrets_dir)
+                p12_path, pw_path = _prepare_signing_credentials(cfg, secrets_dir)
+                cli_targets: list[tuple[str, Path]] = []
+                if universal:
+                    if "arm64" not in staged_bins or "x64" not in staged_bins:
+                        raise ValueError("universal='true' requires both arm64-binary and x64-binary inputs.")
+                    uni_bin = lipo_universal_binary(staged_bins["arm64"], staged_bins["x64"], active_out_dir / f"{slug}{norm_bext}")
+                    cli_targets.append(("universal", uni_bin))
+                else:
+                    multi = len(staged_bins) > 1
+                    for arch_key in ("arm64", "x64"):
+                        if arch_key not in staged_bins:
+                            continue
+                        dst_bin = active_out_dir / (f"{slug}-{arch_key}{norm_bext}" if multi else f"{slug}{norm_bext}")
+                        shutil.copy2(staged_bins[arch_key], dst_bin)
+                        ensure_executable([dst_bin])
+                        cli_targets.append((arch_key, dst_bin))
+
+                delivered_bins: list[str] = []
+                try:
+                    for _v, bin_p in cli_targets:
+                        from src.macho_align import align_macho64_linkedit_stroff_file
+
+                        align_macho64_linkedit_stroff_file(bin_p)
+                        scmd: list[str] = [rcodesign, "sign"]
+                        if p12_path is not None:
+                            scmd.extend(["--p12-file", str(p12_path)])
+                            if pw_path is not None:
+                                scmd.extend(["--p12-password-file", str(pw_path)])
+                            scmd.extend(["--code-signature-flags", "runtime"])
+                        elif cfg.windows_cert_thumbprint.strip():
+                            scmd.extend(
+                                [
+                                    "--windows-store-name",
+                                    "My",
+                                    "--windows-store-sha1-fingerprint",
+                                    cfg.windows_cert_thumbprint.strip(),
+                                    "--code-signature-flags",
+                                    "runtime",
+                                ]
+                            )
+                        if cfg.entitlements_path.strip():
+                            scmd.extend([
+                                "--entitlements-xml-file",
+                                _common.format_rcodesign_entitlements_arg(Path(cfg.entitlements_path).resolve()),
+                            ])
+                        scmd.append(str(bin_p))
+                        run_cmd(scmd, env=_common.strip_rcodesign_figment_env())
+                        if check_linkage:
+                            va_mod = importlib.import_module("src.verify_artifacts")
+                            va_mod.verify_artifact_path(
+                                bin_p,
+                                require_signed=True,
+                                check_linkage=True,
+                                entitlements_path=cfg.entitlements_path.strip() or None,
+                            )
+                        delivered_bins.append(str(_deliver_aux_file(bin_p)))
+                finally:
+                    if secrets_dir.exists():
+                        shutil.rmtree(secrets_dir, ignore_errors=True)
+
+                outputs = {
+                    "app-path": delivered_bins[0] if delivered_bins else "",
+                    "app-paths": ",".join(delivered_bins),
+                    "binary-path": delivered_bins[0] if delivered_bins else "",
+                    "dmg-paths": "",
+                    "dmg-arm64-path": "",
+                    "dmg-x64-path": "",
+                    "dmg-universal-path": "",
+                    "dsym-paths": ",".join(dsym_paths),
+                    "pkg-paths": "",
+                    "xcframework-path": "",
+                    "xcframework-checksum": "",
+                    "homebrew-path": "",
+                    "updater-archive-paths": "",
+                    "channels-output": "",
+                }
+                for key, value in outputs.items():
+                    set_github_output(key, value)
+                log_info(f"Signed standalone Mach-O CLI binary ({len(delivered_bins)} file(s)).")
+                return outputs
 
             if universal:
                 if "arm64" not in staged_bins or "x64" not in staged_bins:
@@ -1945,7 +2553,10 @@ def package_macos(
                 staged_dmg = active_out_dir / f"{slug}-macos-{arch_label}.dmg"
                 create_dmg(app_path, staged_dmg, volume_name=app_name, work_dir=work_dir)
 
-                if cfg.notarize:
+                if not cfg.is_adhoc:
+                    sign_dmg_artifact(staged_dmg, cfg, work_dir)
+
+                if cfg.notarize or cfg.notary_submission_id.strip():
                     notarize_artifact(staged_dmg, cfg, work_dir)
 
                 final_dmg = finalize_dmg_destination(
@@ -2061,6 +2672,13 @@ def package_macos(
                 )
             homebrew_path = str(_deliver_aux_file(rb_out))
 
+        channel_artifacts: dict[str, list[str]] = {}
+        if parsed_channels:
+            if "developer-id" in parsed_channels:
+                channel_artifacts["developer-id"] = list(dmg_paths)
+            if "app-store" in parsed_channels:
+                channel_artifacts["app-store"] = list(pkg_paths)
+
         outputs = {
             "app-path": app_paths[0] if app_paths else "",
             "app-paths": ",".join(app_paths),
@@ -2074,6 +2692,7 @@ def package_macos(
             "xcframework-checksum": xcfw_checksum,
             "homebrew-path": homebrew_path,
             "updater-archive-paths": ",".join(updater_archive_paths),
+            "channels-output": json.dumps(channel_artifacts, sort_keys=True) if channel_artifacts else "",
         }
         for key, value in outputs.items():
             set_github_output(key, value)
@@ -2128,8 +2747,12 @@ def run() -> None:
         p12_file=get_input("p12-file", ""),
         p12_base64=p12_base64,
         p12_password=p12_password,
+        cert_sha1=get_input("cert-sha1", ""),
+        windows_cert_thumbprint=get_input("windows-cert-thumbprint", ""),
         entitlements_path=get_input("entitlements-path", ""),
         notarize=get_bool_input("notarize", False),
+        notary_submission_id=get_input("notary-submission-id", ""),
+        timestamp_url=get_input("timestamp-url", ""),
         asc_key_id=get_input("app-store-connect-key-id", "") or _asc_env["asc_key_id"],
         asc_issuer_id=get_input("app-store-connect-issuer-id", "") or _asc_env["asc_issuer_id"],
         asc_private_key=asc_private_key,
@@ -2156,6 +2779,7 @@ def run() -> None:
             jvm_arch=get_input("jvm-arch", "arm64"),
             icon_path=get_input("icon-path", ""),
             info_plist_path=get_input("info-plist-path", ""),
+            info_plist_extra=get_input("info-plist-extra", ""),
             resources_dir=get_input("resources-dir", ""),
             frameworks_dir=get_input("frameworks-dir", ""),
             strip_symbols=get_bool_input("strip-symbols", True),
@@ -2166,6 +2790,7 @@ def run() -> None:
             dmg_out=get_input("dmg-out", ""),
             build_dmg=get_bool_input("build-dmg", True),
             build_pkg=get_bool_input("build-pkg", False),
+            channels=get_input("channels", ""),
             pkg_install_location=get_input("pkg-install-location", "/Applications"),
             pkg_scripts_dir=get_input("pkg-scripts-dir", ""),
             installer_p12_file=get_input("installer-p12-file", ""),

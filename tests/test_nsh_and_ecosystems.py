@@ -95,6 +95,8 @@ def test_codesign_shim_sign_modes_and_flags(tmp_path: Path) -> None:
     assert parsed_adhoc.timestamp_mode == "none"
     assert parsed_adhoc.preserve_metadata == ["entitlements"]
 
+    from src.common import format_rcodesign_entitlements_arg
+
     cmd_adhoc = build_rcodesign_sign_command(
         parsed_adhoc, "MyApp.app", rcodesign_bin="/usr/local/bin/rcodesign", environ={}
     )
@@ -102,7 +104,7 @@ def test_codesign_shim_sign_modes_and_flags(tmp_path: Path) -> None:
         "/usr/local/bin/rcodesign",
         "sign",
         "--entitlements-xml-path",
-        str(ent_file),
+        format_rcodesign_entitlements_arg(ent_file),
         "MyApp.app",
     ]
     assert "--timestamp-url" not in cmd_adhoc
@@ -145,7 +147,7 @@ def test_codesign_shim_sign_modes_and_flags(tmp_path: Path) -> None:
         "--p12-password-file",
         str(pw),
         "--entitlements-xml-path",
-        str(ent_file),
+        format_rcodesign_entitlements_arg(ent_file),
         "--code-signature-flags",
         "runtime",
         "--binary-identifier",

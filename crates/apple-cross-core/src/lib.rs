@@ -4,8 +4,13 @@
 //! quantitative LRU cache garbage collection.
 
 pub mod cache_gc;
+pub mod certs;
 pub mod constants;
+pub mod doctor;
 pub mod driver;
+pub mod entitlements;
+pub mod fetch_range;
+pub mod framework_symlinks;
 pub mod macho;
 pub mod swiftinterface;
 pub mod synth_sdks;

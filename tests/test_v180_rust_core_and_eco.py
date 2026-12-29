@@ -408,7 +408,7 @@ def test_live_rust_core_roundtrip_or_clean_disable_fallback(tmp_path: Path, monk
     ver_out = subprocess.check_output([str(core_bin), "version"], text=True).strip()
     ver_doc = json.loads(ver_out.splitlines()[-1])
     assert ver_doc["ok"] is True
-    assert ver_doc["schema_version"] == 39
+    assert ver_doc["schema_version"] == 40
 
     # 2. multicall driver dry-run
     drv_dir = tmp_path / "drv"

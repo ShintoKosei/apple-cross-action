@@ -45,6 +45,8 @@ class XCFrameworkSlice:
     supported_platform: str
     supported_architectures: tuple[str, ...]
     supported_platform_variant: str | None = None
+    modulemap_path: Path | None = None
+    headers_dir: Path | None = None
 
 
 def _parse_arch_tokens(raw_archs: str) -> tuple[str, ...]:
@@ -88,15 +90,33 @@ def parse_slice_identifier(slice_id: str) -> tuple[str, tuple[str, ...], str | N
     return platform, archs, variant
 
 
+def _split_slice_path_and_attrs(raw_spec: str) -> tuple[str, dict[str, str]]:
+    """Split `/path/libfoo.a;modulemap=/path/m.modulemap;headers=/path/hdr` into (path, attrs)."""
+    parts = [seg.strip() for seg in raw_spec.split(";") if seg.strip()]
+    if not parts:
+        return ("", {})
+    base_path = parts[0]
+    attrs: dict[str, str] = {}
+    for seg in parts[1:]:
+        if "=" not in seg:
+            raise ValueError(
+                f"Invalid XCFramework slice suffix {seg!r} in {raw_spec!r}; expected 'modulemap=<path>' or 'headers=<path>'"
+            )
+        k, v = seg.split("=", 1)
+        attrs[k.strip().lower()] = v.strip()
+    return (base_path, attrs)
+
+
 def parse_xcframework_slices(
     slices: str | Mapping[str, str | Path] | Sequence[str | tuple[str, str | Path]],
 ) -> list[XCFrameworkSlice]:
-    """Parse JSON, comma/newline `slice_id=path` strings, mappings, or tuples into slices."""
-    pairs: list[tuple[str, str]] = []
+    """Parse JSON, comma/newline `slice_id=path[;modulemap=...][;headers=...]`, mappings, or tuples into slices."""
+    entries: list[tuple[str, str, dict[str, str]]] = []
 
     if isinstance(slices, Mapping):
         for k, v in slices.items():
-            pairs.append((str(k).strip(), str(v).strip()))
+            spath, attrs = _split_slice_path_and_attrs(str(v).strip())
+            entries.append((str(k).strip(), spath, attrs))
     elif isinstance(slices, str):
         raw = slices.strip()
         if not raw:
@@ -105,16 +125,32 @@ def parse_xcframework_slices(
             parsed = json.loads(raw)
             if isinstance(parsed, dict):
                 for k, v in parsed.items():
-                    pairs.append((str(k).strip(), str(v).strip()))
+                    if isinstance(v, dict):
+                        spath = str(v.get("path") or v.get("binary") or "").strip()
+                        attrs = {}
+                        if v.get("modulemap"):
+                            attrs["modulemap"] = str(v["modulemap"]).strip()
+                        if v.get("headers"):
+                            attrs["headers"] = str(v["headers"]).strip()
+                        entries.append((str(k).strip(), spath, attrs))
+                    else:
+                        spath, attrs = _split_slice_path_and_attrs(str(v).strip())
+                        entries.append((str(k).strip(), spath, attrs))
             elif isinstance(parsed, list):
                 for item in parsed:
                     if isinstance(item, dict):
                         sid = str(item.get("id") or item.get("slice_id") or "").strip()
                         spath = str(item.get("path") or item.get("binary") or "").strip()
-                        pairs.append((sid, spath))
+                        attrs = {}
+                        if item.get("modulemap"):
+                            attrs["modulemap"] = str(item["modulemap"]).strip()
+                        if item.get("headers"):
+                            attrs["headers"] = str(item["headers"]).strip()
+                        entries.append((sid, spath, attrs))
                     elif isinstance(item, str) and "=" in item:
-                        sid, spath = item.split("=", 1)
-                        pairs.append((sid.strip(), spath.strip()))
+                        sid, raw_val = item.split("=", 1)
+                        spath, attrs = _split_slice_path_and_attrs(raw_val.strip())
+                        entries.append((sid.strip(), spath, attrs))
                     else:
                         raise ValueError(f"Unsupported slice entry in JSON list: {item!r}")
             else:
@@ -128,12 +164,14 @@ def parse_xcframework_slices(
                     raise ValueError(
                         f"Invalid slice entry {entry!r}; expected 'slice_id=binary_path'"
                     )
-                sid, spath = entry.split("=", 1)
-                pairs.append((sid.strip(), spath.strip()))
+                sid, raw_val = entry.split("=", 1)
+                spath, attrs = _split_slice_path_and_attrs(raw_val.strip())
+                entries.append((sid.strip(), spath, attrs))
     else:
         for item in slices:
             if isinstance(item, tuple) and len(item) == 2:
-                pairs.append((str(item[0]).strip(), str(item[1]).strip()))
+                spath, attrs = _split_slice_path_and_attrs(str(item[1]).strip())
+                entries.append((str(item[0]).strip(), spath, attrs))
             elif isinstance(item, str):
                 entry = item.strip()
                 if not entry:
@@ -142,17 +180,18 @@ def parse_xcframework_slices(
                     raise ValueError(
                         f"Invalid slice entry {entry!r}; expected 'slice_id=binary_path'"
                     )
-                sid, spath = entry.split("=", 1)
-                pairs.append((sid.strip(), spath.strip()))
+                sid, raw_val = entry.split("=", 1)
+                spath, attrs = _split_slice_path_and_attrs(raw_val.strip())
+                entries.append((sid.strip(), spath, attrs))
             else:
                 raise ValueError(f"Unsupported slice item: {item!r}")
 
-    if not pairs:
+    if not entries:
         raise ValueError("At least one XCFramework slice is required")
 
     result: list[XCFrameworkSlice] = []
     seen_ids: set[str] = set()
-    for slice_id, raw_path in pairs:
+    for slice_id, raw_path, attrs in entries:
         if not slice_id or not raw_path:
             raise ValueError(f"Empty slice identifier or binary path in ({slice_id!r}, {raw_path!r})")
         if slice_id in seen_ids:
@@ -164,6 +203,20 @@ def parse_xcframework_slices(
             raise FileNotFoundError(
                 f"XCFramework slice binary/framework not found for {slice_id}: {src_path}"
             )
+        sl_mod: Path | None = None
+        if attrs.get("modulemap"):
+            sl_mod = Path(attrs["modulemap"])
+            if not sl_mod.is_file():
+                raise FileNotFoundError(
+                    f"XCFramework per-slice modulemap not found for {slice_id}: {sl_mod}"
+                )
+        sl_hdr: Path | None = None
+        if attrs.get("headers"):
+            sl_hdr = Path(attrs["headers"])
+            if not sl_hdr.is_dir():
+                raise FileNotFoundError(
+                    f"XCFramework per-slice headers dir not found for {slice_id}: {sl_hdr}"
+                )
         result.append(
             XCFrameworkSlice(
                 library_identifier=slice_id,
@@ -171,6 +224,8 @@ def parse_xcframework_slices(
                 supported_platform=platform,
                 supported_architectures=archs,
                 supported_platform_variant=variant,
+                modulemap_path=sl_mod,
+                headers_dir=sl_hdr,
             )
         )
     return result
@@ -312,6 +367,8 @@ def build_xcframework(
         slice_dir.mkdir(parents=True, exist_ok=True)
 
         headers_path_entry: str | None = None
+        eff_hdr = sl.headers_dir if sl.headers_dir is not None else hdr_src
+        eff_mod = sl.modulemap_path if sl.modulemap_path is not None else mod_src
 
         if sl.source_path.is_dir() and sl.source_path.suffix.lower() == ".framework":
             dst_fw = slice_dir / sl.source_path.name
@@ -319,35 +376,35 @@ def build_xcframework(
             library_path = sl.source_path.name
             binary_path = _detect_framework_binary_relpath(dst_fw)
 
-            if hdr_src is not None and not (dst_fw / "Headers").exists():
-                _copy_tree_preserve_symlinks(hdr_src, dst_fw / "Headers")
-            if mod_src is not None:
+            if eff_hdr is not None and not (dst_fw / "Headers").exists():
+                _copy_tree_preserve_symlinks(eff_hdr, dst_fw / "Headers")
+            if eff_mod is not None:
                 mod_dir = dst_fw / "Modules"
                 mod_dir.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(mod_src, mod_dir / "module.modulemap")
+                shutil.copy2(eff_mod, mod_dir / "module.modulemap")
         elif sl.source_path.is_file():
             dst_bin = slice_dir / sl.source_path.name
             shutil.copy2(sl.source_path, dst_bin)
             library_path = sl.source_path.name
             binary_path = sl.source_path.name
 
-            if hdr_src is not None:
+            if eff_hdr is not None:
                 dst_hdr = slice_dir / "Headers"
-                _copy_tree_preserve_symlinks(hdr_src, dst_hdr)
+                _copy_tree_preserve_symlinks(eff_hdr, dst_hdr)
                 headers_path_entry = "Headers"
-            if mod_src is not None:
+            if eff_mod is not None:
                 # Place module.modulemap in Modules/ and also inside Headers/ if Headers/ exists
                 # so both Clang header-search (`HeadersPath`) and Modules/ tooling find it.
                 mod_dir = slice_dir / "Modules"
                 mod_dir.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(mod_src, mod_dir / "module.modulemap")
+                shutil.copy2(eff_mod, mod_dir / "module.modulemap")
                 if headers_path_entry is not None:
-                    shutil.copy2(mod_src, slice_dir / "Headers" / "module.modulemap")
+                    shutil.copy2(eff_mod, slice_dir / "Headers" / "module.modulemap")
                 else:
                     # Ensure Headers/ also exists if modulemap was given without headers_dir
                     dst_hdr = slice_dir / "Headers"
                     dst_hdr.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(mod_src, dst_hdr / "module.modulemap")
+                    shutil.copy2(eff_mod, dst_hdr / "module.modulemap")
                     headers_path_entry = "Headers"
         else:
             raise ValueError(

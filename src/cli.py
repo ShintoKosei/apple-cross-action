@@ -10,6 +10,7 @@ from pathlib import Path
 
 from src.brew_deps import stage_brew_deps
 from src.common import (
+    emit_github_annotation,
     enforce_apple_sdk_license,
     get_bool_input,
     get_input,
@@ -57,6 +58,8 @@ def _maybe_check_signpost(*, has_native_inputs: bool = False) -> None:
 def run_setup() -> dict[str, str]:
     """Execute the `setup` action workflow: license gate, SDK staging, tools, and env exports."""
     accept_license = get_input("accept-apple-sdk-license", "false")
+    skip_sdk = get_bool_input("skip-sdk", False)
+    sdk_mode = get_input("sdk-mode", "full").strip().lower() or "full"
     local_sdk_path = get_input("local-sdk-path", "")
     sdk_cache_dir = get_input("sdk-cache-dir", "")
     sdk_archive_url = get_input("sdk-archive-url", "")
@@ -80,7 +83,42 @@ def run_setup() -> dict[str, str]:
     brew_deps = get_input("brew-deps", "")
     explicit_work_dir = get_input("work-dir", "")
 
-    enforce_apple_sdk_license(accept_license, local_sdk_path)
+    enforce_apple_sdk_license(
+        accept_license,
+        local_sdk_path,
+        skip_sdk=skip_sdk,
+        sdk_mode=sdk_mode,
+        sdk_archive_url=sdk_archive_url,
+    )
+
+    if skip_sdk:
+        log_info("skip-sdk='true' active: bypassing Apple SDK staging (<1s fast path).")
+        rc_existing = which_linux_tool("rcodesign") or ""
+        fast_outputs = {
+            "sdk-path": "",
+            "clang-rt-path": "",
+            "cmake-toolchain-arm64": "",
+            "cmake-toolchain-x64": "",
+            "meson-cross-arm64": "",
+            "meson-cross-x64": "",
+            "rcodesign-path": rc_existing,
+            "dmg-path": "",
+            "nsh-path": "",
+            "codesign-shim-path": "",
+            "ios-sdk-path": "",
+            "ios-simulator-sdk-path": "",
+            "clang-rt-ios-path": "",
+            "cmake-toolchain-ios-arm64": "",
+            "meson-cross-ios-arm64": "",
+            "watchos-sdk-path": "",
+            "tvos-sdk-path": "",
+            "visionos-sdk-path": "",
+            "skip-sdk": "true",
+            "sdk-mode": "skipped",
+        }
+        for key, val in fast_outputs.items():
+            set_github_output(key, val)
+        return fast_outputs
 
     effective_deployment_target, nsh_detected = resolve_effective_deployment_target(
         deployment_target,
@@ -98,7 +136,8 @@ def run_setup() -> dict[str, str]:
         if sdk_cache_dir.strip()
         else None
     )
-    install_apt_packages(tool_cache_dir=tool_cache_dir)
+    if sdk_mode != "minimal-stubs":
+        install_apt_packages(tool_cache_dir=tool_cache_dir)
 
     if tool_cache_dir is not None:
         os.environ["APPLE_CROSS_TOOL_CACHE"] = str(tool_cache_dir)
@@ -114,6 +153,8 @@ def run_setup() -> dict[str, str]:
         sdk_archive_url=sdk_archive_url,
         sdk_archive_sha256=sdk_archive_sha256,
         sdk_major_version=sdk_major_version,
+        sdk_mode=sdk_mode,
+        deployment_target=effective_deployment_target,
         sdk_cache_dir=sdk_cache_dir,
         enable_ios=enable_ios,
         ios_deployment_target=ios_deployment_target,
@@ -317,6 +358,11 @@ def run_verify() -> dict[str, object]:
     check_linkage = get_bool_input("check-linkage", True)
     check_nested = get_bool_input("check-nested", True)
     entitlements_path = get_input("entitlements-path", "") or None
+    require_authentic_ui = get_bool_input("require-authentic-ui", False)
+    ui_stack = get_input("ui-stack", "auto") or "auto"
+    raw_min_bytes = get_input("min-bytes", "").strip()
+    min_bytes = int(raw_min_bytes) if raw_min_bytes.isdigit() else None
+    ui_tree_path = get_input("ui-tree-path", "") or None
 
     summary = verify_mod.verify_artifact_path(
         target_path,
@@ -325,16 +371,106 @@ def run_verify() -> dict[str, object]:
         check_linkage=check_linkage,
         check_nested=check_nested,
         entitlements_path=entitlements_path,
+        require_authentic_ui=require_authentic_ui,
+        ui_stack=ui_stack,
+        min_bytes=min_bytes,
+        ui_tree_path=ui_tree_path,
     )
     log_info(f"Verification passed ({summary['format']}): {summary['path']}")
     return summary
+
+
+def run_doctor(
+    *,
+    project_dir: str | Path | None = None,
+    github_annotations: bool | None = None,
+) -> dict[str, object]:
+    """Run Rust-accelerated or pure-Python environment & project preflight diagnostics."""
+    import json
+    from src.host_adapter import collect_doctor_report
+    from src.rust_core import run_rust_doctor
+
+    eff_proj = Path(project_dir) if project_dir is not None else Path(
+        get_input("project-dir", "") or os.environ.get("GITHUB_WORKSPACE", "").strip() or os.getcwd()
+    )
+    eff_gh_ann = (
+        get_bool_input("github-annotations", False)
+        if github_annotations is None
+        else bool(github_annotations)
+    )
+
+    rust_report = run_rust_doctor(
+        project_dir=eff_proj if eff_proj.is_dir() else None,
+        github_annotations=eff_gh_ann,
+        json_output=True,
+    )
+    py_report = collect_doctor_report()
+    findings: list[dict[str, object]] = []
+    if isinstance(rust_report, dict) and isinstance(rust_report.get("findings"), list):
+        findings.extend(rust_report["findings"])
+    elif eff_proj.is_dir():
+        for ent_file in sorted(eff_proj.rglob("*.entitlements"))[:16]:
+            try:
+                txt = ent_file.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            if "aps-environment" in txt or "com.apple.developer.associated-domains" in txt:
+                findings.append(
+                    {
+                        "level": "warning",
+                        "file": str(ent_file),
+                        "line": 1,
+                        "message": "Cloud-portal entitlement detected; ad-hoc signing will auto-sanitize unless preserve-raw-entitlements='true'.",
+                    }
+                )
+        for wf_file in sorted((eff_proj / ".github" / "workflows").glob("*.yml"))[:16] if (eff_proj / ".github" / "workflows").is_dir() else []:
+            try:
+                wf_txt = wf_file.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            if "macos-cross-action" in wf_txt and "accept-apple-sdk-license" not in wf_txt and "skip-sdk" not in wf_txt:
+                findings.append(
+                    {
+                        "level": "warning",
+                        "file": str(wf_file),
+                        "line": 1,
+                        "message": "Workflow references apple-cross-action without explicit accept-apple-sdk-license or skip-sdk.",
+                    }
+                )
+
+    annotations: list[str] = []
+    if eff_gh_ann:
+        for item in findings:
+            ann = emit_github_annotation(
+                str(item.get("level") or "warning"),
+                str(item.get("message") or ""),
+                file=str(item.get("file") or ""),
+                line=int(item["line"]) if isinstance(item.get("line"), int) else None,
+                title=str(item.get("title") or "apple-cross doctor"),
+                emit=True,
+            )
+            annotations.append(ann)
+
+    combined: dict[str, object] = {
+        **py_report,
+        "project_dir": str(eff_proj),
+        "rust_doctor": rust_report,
+        "findings": findings,
+        "annotations": annotations,
+        "ok": True,
+    }
+    print(json.dumps(combined, indent=2, sort_keys=True))
+    return combined
 
 
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if not args:
         log_error(
-            "Missing mode argument. Expected one of: all, setup, setup-kotlin-native, package, verify"
+            "Missing mode argument. Expected one of: all, setup, setup-kotlin-native, "
+            "package, package-ipa, package-miniapp, build-xcodeproj, build-flutter-ios, "
+            "build-rn-ios, build-unity-apple, build-godot-apple, build-tauri-ios, "
+            "provision, upload-testflight, verify, doctor"
         )
         return 2
 
@@ -365,6 +501,37 @@ def main(argv: list[str] | None = None) -> int:
         mod = importlib.import_module("src.xcodeproj_builder")
         mod.run()
         return 0
+    if mode == "build-flutter-ios":
+        mod = importlib.import_module("src.flutter_ios_builder")
+        mod.run()
+        return 0
+    if mode == "build-rn-ios":
+        mod = importlib.import_module("src.rn_expo_ios_builder")
+        mod.run()
+        return 0
+    if mode == "build-unity-apple":
+        mod = importlib.import_module("src.unity_apple_builder")
+        mod.run()
+        return 0
+    if mode == "build-godot-apple":
+        mod = importlib.import_module("src.godot_apple_builder")
+        mod.run()
+        return 0
+    if mode == "build-tauri-ios":
+        mod = importlib.import_module("src.tauri_ios_builder")
+        mod.run()
+        return 0
+    if mode == "provision":
+        mod = importlib.import_module("src.asc_upload")
+        mod.run_provision()
+        return 0
+    if mode == "upload-testflight":
+        mod = importlib.import_module("src.asc_upload")
+        mod.run()
+        return 0
+    if mode == "doctor":
+        run_doctor()
+        return 0
     if mode == "verify":
         verify_mod = importlib.import_module("src.verify_artifacts")
         try:
@@ -375,7 +542,10 @@ def main(argv: list[str] | None = None) -> int:
             return 1
 
     log_error(
-        f"Unknown mode: {mode!r}. Expected one of: all, setup, setup-kotlin-native, package, verify"
+        f"Unknown mode: {mode!r}. Expected one of: all, setup, setup-kotlin-native, "
+        "package, package-ipa, package-miniapp, build-xcodeproj, build-flutter-ios, "
+        "build-rn-ios, build-unity-apple, build-godot-apple, build-tauri-ios, "
+        "provision, upload-testflight, verify, doctor"
     )
     return 2
 

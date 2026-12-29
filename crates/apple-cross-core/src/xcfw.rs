@@ -239,16 +239,20 @@ fn parse_xml_plist(xml: &str) -> Result<PlistVal, String> {
             while *pos < b.len() && b[*pos].is_ascii_whitespace() {
                 *pos += 1;
             }
-            if s[*pos..].starts_with("<!--")
-                && let Some(end) = s[*pos + 4..].find("-->") {
+            if s[*pos..].starts_with("<!--") {
+                if let Some(end) = s[*pos + 4..].find("-->") {
                     *pos += 4 + end + 3;
                     continue;
+                
                 }
-            if (s[*pos..].starts_with("<?") || s[*pos..].starts_with("<!"))
-                && let Some(end) = s[*pos..].find('>') {
+            }
+            if s[*pos..].starts_with("<?") || s[*pos..].starts_with("<!") {
+                if let Some(end) = s[*pos..].find('>') {
                     *pos += end + 1;
                     continue;
+                
                 }
+            }
             break;
         }
     }

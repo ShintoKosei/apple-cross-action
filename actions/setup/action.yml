@@ -7,6 +7,14 @@ inputs:
     description: "Must be set to 'true' to accept the Apple Xcode and Apple SDKs Agreement (https://www.apple.com/legal/sla/docs/xcode.pdf) before downloading Apple CLT SDK components."
     required: false
     default: "false"
+  skip-sdk:
+    description: "Set to 'true' to skip Apple SDK staging (<1s fast path for sign/package/verify-only jobs; zero Apple CDN fetch)."
+    required: false
+    default: "false"
+  sdk-mode:
+    description: "SDK staging mode: 'full' (default Apple CLT) or 'minimal-stubs' (Clean-Room zero-CDN minimal stubs)."
+    required: false
+    default: "full"
   sdk-archive-url:
     description: "Optional URL to a user-provided macOS SDK archive (.tar.gz, .tar.xz, or .tar.zst) instead of fetching from Apple Software Update."
     required: false

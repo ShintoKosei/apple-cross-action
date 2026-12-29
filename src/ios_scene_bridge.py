@@ -96,6 +96,7 @@ IOS_SCENE_BRIDGE_OBJC_SRC = r"""#import <Foundation/Foundation.h>
 
 @implementation __AppleCrossSceneBridgeDelegate {
     BOOL _acsbObservingWindows;
+    BOOL _acsbCreatedFallbackWindow;
 }
 
 - (void)_acsbBindWindow:(UIWindow *)win toScene:(UIWindowScene *)windowScene {
@@ -112,34 +113,71 @@ IOS_SCENE_BRIDGE_OBJC_SRC = r"""#import <Foundation/Foundation.h>
             cur.size.width != bounds.size.width || cur.size.height != bounds.size.height) {
             win.frame = bounds;
         }
+        if (win.rootViewController && win.rootViewController.view) {
+            win.rootViewController.view.frame = bounds;
+        }
     }
-    if (!self.window) {
+    if (!self.window || _acsbCreatedFallbackWindow) {
+        if (_acsbCreatedFallbackWindow && self.window && self.window != win) {
+            self.window.hidden = YES;
+        }
         self.window = win;
+        _acsbCreatedFallbackWindow = NO;
     }
     [win makeKeyAndVisible];
 }
 
-- (void)_acsbAttachWindowsToScene:(UIWindowScene *)windowScene {
+- (BOOL)_acsbAttachWindowsToScene:(UIWindowScene *)windowScene {
     if (!windowScene) {
-        return;
+        return NO;
     }
+    BOOL adopted = NO;
     UIApplication *app = [UIApplication sharedApplication];
     id<UIApplicationDelegate> appDel = app.delegate;
     if (appDel && [appDel respondsToSelector:@selector(window)]) {
         UIWindow *delWin = [appDel window];
         if (delWin) {
             [self _acsbBindWindow:delWin toScene:windowScene];
+            adopted = YES;
         }
     }
     NSArray<UIWindow *> *allWindows = app.windows;
     for (UIWindow *w in allWindows) {
+        if (w == self.window && _acsbCreatedFallbackWindow) {
+            continue;
+        }
         if (w.windowScene == nil || w.windowScene == windowScene) {
             [self _acsbBindWindow:w toScene:windowScene];
+            adopted = YES;
         }
+    }
+    if (self.window && !_acsbCreatedFallbackWindow) {
+        [self _acsbBindWindow:self.window toScene:windowScene];
+        adopted = YES;
+    }
+    return adopted;
+}
+
+- (void)_acsbEnsureFallbackWindowIfNeeded:(UIWindowScene *)windowScene {
+    if (!windowScene) {
+        return;
+    }
+    if ([self _acsbAttachWindowsToScene:windowScene]) {
+        return;
     }
     if (self.window) {
         [self _acsbBindWindow:self.window toScene:windowScene];
+        return;
     }
+    UIWindow *fallback = [[UIWindow alloc] initWithWindowScene:windowScene];
+    CGRect bounds = windowScene.coordinateSpace.bounds;
+    if (bounds.size.width > 0.0 && bounds.size.height > 0.0) {
+        fallback.frame = bounds;
+    }
+    fallback.rootViewController = [[UIViewController alloc] init];
+    self.window = fallback;
+    _acsbCreatedFallbackWindow = YES;
+    [fallback makeKeyAndVisible];
 }
 
 - (void)_acsbWindowDidBecomeVisible:(NSNotification *)note {
@@ -150,7 +188,10 @@ IOS_SCENE_BRIDGE_OBJC_SRC = r"""#import <Foundation/Foundation.h>
     id obj = note.object;
     if ([obj isKindOfClass:[UIWindow class]]) {
         UIWindow *win = (UIWindow *)obj;
-        if (win.windowScene == nil) {
+        if (win == self.window && _acsbCreatedFallbackWindow) {
+            return;
+        }
+        if (win.windowScene == nil || _acsbCreatedFallbackWindow) {
             [self _acsbBindWindow:win toScene:ws];
         }
     }
@@ -180,7 +221,7 @@ IOS_SCENE_BRIDGE_OBJC_SRC = r"""#import <Foundation/Foundation.h>
         __AppleCrossSceneBridgeDelegate *strongSelf = weakSelf;
         UIWindowScene *strongScene = weakScene;
         if (strongSelf && strongScene) {
-            [strongSelf _acsbAttachWindowsToScene:strongScene];
+            [strongSelf _acsbEnsureFallbackWindowIfNeeded:strongScene];
         }
     });
 }
@@ -373,6 +414,7 @@ def inspect_ios_binary_scene_profile(binary_path: str | Path) -> dict[str, Any]:
         "is_macho": False,
         "links_uikit": False,
         "links_swiftui": False,
+        "links_webkit": False,
         "has_bridge_class": False,
         "has_custom_scene_delegate": False,
         "custom_scene_delegate_names": [],
@@ -428,6 +470,8 @@ def inspect_ios_binary_scene_profile(binary_path: str | Path) -> dict[str, Any]:
                         profile["links_uikit"] = True
                     if "SwiftUI.framework/" in dep_path or dep_path.endswith("/SwiftUI"):
                         profile["links_swiftui"] = True
+                    if "WebKit.framework/" in dep_path or dep_path.endswith("/WebKit"):
+                        profile["links_webkit"] = True
                     if BRIDGE_DYLIB_BASENAME in dep_path:
                         profile["has_bridge_class"] = True
 

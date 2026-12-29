@@ -330,7 +330,7 @@ def build_rcodesign_sign_command(
             cmd.extend(["--p12-password-file", str(staged_pw)])
 
     if parsed.entitlements:
-        cmd.extend(["--entitlements-xml-path", parsed.entitlements])
+        cmd.extend(["--entitlements-xml-path", _common.format_rcodesign_entitlements_arg(parsed.entitlements)])
 
     for opt in parsed.options:
         cmd.extend(["--code-signature-flags", opt])

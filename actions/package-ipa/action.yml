@@ -41,6 +41,14 @@ inputs:
     description: "Optional custom Info.plist (auto-generated with standard iOS keys when omitted)."
     required: false
     default: ""
+  info-plist-extra:
+    description: "Optional extra Info.plist entries (JSON object or KEY=VALUE lines) merged into Info.plist."
+    required: false
+    default: ""
+  allow-local-networking:
+    description: "Set to 'true' to inject NSAppTransportSecurity.NSAllowsLocalNetworking=true for LAN/dev servers."
+    required: false
+    default: "false"
   privacy-manifest-path:
     description: "Optional custom PrivacyInfo.xcprivacy (auto-generated when omitted)."
     required: false
@@ -85,6 +93,10 @@ inputs:
     description: "Optional password protecting the .p12 certificate (passed via 0o600 file only)."
     required: false
     default: ""
+  cert-sha1:
+    description: "Optional 40-char SHA-1 thumbprint to select a specific identity from a multi-identity .p12."
+    required: false
+    default: ""
   windows-cert-thumbprint:
     description: "Optional SHA-1 certificate thumbprint in Windows CurrentUser\\My certificate store for native Windows rcodesign.exe signing."
     required: false
@@ -101,6 +113,10 @@ inputs:
     description: "Optional XML entitlements plist for outer .app signing and verification."
     required: false
     default: ""
+  preserve-raw-entitlements:
+    description: "Set to 'true' to keep cloud-portal entitlements untouched instead of auto-sanitizing for ad-hoc/profile signing."
+    required: false
+    default: "false"
   package-format:
     description: "Output package format: 'ipa' (default), 'tipa', or 'both'."
     required: false

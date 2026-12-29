@@ -52,7 +52,7 @@ _C_EXTS = frozenset({".c", ".m", ".s", ".S"})
 _CXX_EXTS = frozenset({".cc", ".cpp", ".cxx", ".mm"})
 
 _VAR_RE = re.compile(r"\$\(([^)]*)\)|\$\{([^}]*)\}")
-_XCCONFIG_INCLUDE_RE = re.compile(r'^\s*#include(\??)\s+"([^"]+)"\s*$')
+_XCCONFIG_INCLUDE_RE = re.compile(r'^\s*#include(\??)\s*(?:"([^"]+)"|<([^>]+)>)\s*$')
 _XCCONFIG_ASSIGN_RE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)(?:\[([^\]]*)\])?\s*=\s*(.*)$")
 
 
@@ -595,15 +595,62 @@ def _xcconfig_condition_matches(condition: str, *, platform: str, configuration:
     return True
 
 
+def _find_project_relative_file(
+    raw_rel: str,
+    project_root: Path | None,
+    *,
+    extra_roots: Sequence[Path] = (),
+    group_path_map: dict[str, Path] | None = None,
+) -> Path | None:
+    """Locate a project-relative `.xcconfig` or `.entitlements` file across group paths & subdirs."""
+    cleaned = str(raw_rel or "").strip().strip('"').strip("'")
+    if not cleaned:
+        return None
+    p = Path(cleaned)
+    if p.is_absolute() and p.is_file():
+        return p.resolve()
+
+    search_roots: list[Path] = [r for r in extra_roots if r is not None]
+    if project_root is not None:
+        search_roots.append(project_root)
+
+    for root in search_roots:
+        cand = (root / cleaned)
+        if cand.is_file():
+            return cand.resolve()
+
+    norm_suffix = cleaned.replace("\\", "/").lstrip("./")
+    if group_path_map:
+        for gp in group_path_map.values():
+            if not gp.is_file():
+                continue
+            gp_posix = gp.as_posix()
+            if gp_posix.endswith("/" + norm_suffix) or gp.name == norm_suffix:
+                return gp.resolve()
+
+    if project_root is not None and project_root.is_dir():
+        matches: list[Path] = []
+        target_name = Path(norm_suffix).name
+        for cand in sorted(project_root.rglob(target_name)):
+            if not cand.is_file():
+                continue
+            if cand.as_posix().endswith("/" + norm_suffix) or cand.name == norm_suffix:
+                matches.append(cand.resolve())
+        if matches:
+            return matches[0]
+    return None
+
+
 def parse_xcconfig(
     path: str | Path,
     *,
     platform: str = "ios",
     configuration: str = "Release",
     project_root: Path | None = None,
+    group_path_map: dict[str, Path] | None = None,
     _seen: set[Path] | None = None,
 ) -> dict[str, str]:
-    """Parse an `.xcconfig` file including nested `#include` directives, `$()` URLs, and `[sdk=...]`/`[config=...]`."""
+    """Parse an `.xcconfig` file including `#include`/`#include?` (`\"...\"` and `<...>`), `$()` URLs, and conditions."""
     cfg_path = Path(path).resolve()
     seen = set() if _seen is None else _seen
     if cfg_path in seen or not cfg_path.is_file():
@@ -619,19 +666,21 @@ def parse_xcconfig(
             continue
         inc = _XCCONFIG_INCLUDE_RE.match(line)
         if inc:
-            inc_rel = inc.group(2)
-            inc_path = (cfg_path.parent / inc_rel).resolve()
-            if not inc_path.is_file() and project_root is not None:
-                alt = (project_root / inc_rel).resolve()
-                if alt.is_file():
-                    inc_path = alt
-            if inc_path.is_file():
+            inc_rel = (inc.group(2) or inc.group(3) or "").strip()
+            inc_path = _find_project_relative_file(
+                inc_rel,
+                project_root,
+                extra_roots=(cfg_path.parent,),
+                group_path_map=group_path_map,
+            )
+            if inc_path is not None and inc_path.is_file():
                 settings.update(
                     parse_xcconfig(
                         inc_path,
                         platform=platform,
                         configuration=configuration,
                         project_root=project_root,
+                        group_path_map=group_path_map,
                         _seen=seen,
                     )
                 )
@@ -917,6 +966,7 @@ def _resolve_build_config(
     *,
     platform: str,
     base_settings: dict[str, str],
+    group_path_map: dict[str, Path] | None = None,
 ) -> dict[str, str]:
     if not config_list_id or config_list_id not in objects:
         return dict(base_settings)
@@ -937,36 +987,84 @@ def _resolve_build_config(
 
     merged = dict(base_settings)
     src_root = Path(merged.get("SRCROOT", "."))
+    eff_group_map = (
+        group_path_map
+        if group_path_map is not None
+        else _build_group_path_map(objects, src_root)
+    )
     base_ref_id = chosen.get("baseConfigurationReference")
     if isinstance(base_ref_id, str) and base_ref_id in objects:
-        xccfg_obj = objects[base_ref_id]
-        xccfg_path = str(xccfg_obj.get("path") or "").strip()
-        if xccfg_path:
-            cand = (src_root / xccfg_path).resolve()
-            if cand.is_file():
-                merged = _merge_build_settings(
-                    merged,
-                    parse_xcconfig(cand, platform=platform, configuration=configuration, project_root=src_root),
+        cand: Path | None = None
+        mapped = eff_group_map.get(base_ref_id)
+        if mapped is not None and mapped.is_file():
+            cand = mapped.resolve()
+        else:
+            xccfg_obj = objects[base_ref_id]
+            xccfg_path = str(xccfg_obj.get("path") or "").strip() if isinstance(xccfg_obj, dict) else ""
+            if xccfg_path:
+                cand = _find_project_relative_file(
+                    xccfg_path,
+                    src_root,
+                    group_path_map=eff_group_map,
                 )
+        if cand is not None and cand.is_file():
+            merged = _merge_build_settings(
+                merged,
+                parse_xcconfig(
+                    cand,
+                    platform=platform,
+                    configuration=configuration,
+                    project_root=src_root,
+                    group_path_map=eff_group_map,
+                ),
+            )
     anchor_id = chosen.get("baseConfigurationReferenceAnchor")
     rel_xccfg = str(chosen.get("baseConfigurationReferenceRelativePath") or "").strip()
     if rel_xccfg:
         anchor_dir = src_root
-        if isinstance(anchor_id, str) and anchor_id in objects:
-            a_obj = objects[anchor_id]
-            a_rel = str(a_obj.get("path") or "").strip() if isinstance(a_obj, dict) else ""
-            if a_rel:
-                anchor_dir = (src_root / a_rel).resolve()
-        cand = (anchor_dir / rel_xccfg).resolve()
-        if cand.is_file():
+        if isinstance(anchor_id, str):
+            mapped_anchor = eff_group_map.get(anchor_id)
+            if mapped_anchor is not None:
+                anchor_dir = mapped_anchor if mapped_anchor.is_dir() else mapped_anchor.parent
+            elif anchor_id in objects:
+                a_obj = objects[anchor_id]
+                a_rel = str(a_obj.get("path") or "").strip() if isinstance(a_obj, dict) else ""
+                if a_rel:
+                    anchor_dir = (src_root / a_rel).resolve()
+        cand = _find_project_relative_file(
+            rel_xccfg,
+            src_root,
+            extra_roots=(anchor_dir,),
+            group_path_map=eff_group_map,
+        )
+        if cand is not None and cand.is_file():
             merged = _merge_build_settings(
                 merged,
-                parse_xcconfig(cand, platform=platform, configuration=configuration, project_root=src_root),
+                parse_xcconfig(
+                    cand,
+                    platform=platform,
+                    configuration=configuration,
+                    project_root=src_root,
+                    group_path_map=eff_group_map,
+                ),
             )
 
     bs = chosen.get("buildSettings") or {}
     if isinstance(bs, dict):
         merged = _merge_build_settings(merged, bs, platform=platform, configuration=configuration)
+
+    # F27: Eagerly resolve nested $(VAR) references across xcconfig + pbxproj settings
+    # before Info.plist and .entitlements substitution so cross-file variables never blank out.
+    for _pass in range(4):
+        changed = False
+        for k, v in list(merged.items()):
+            if "$" in v and "$(inherited)" not in v:
+                exp = expand_build_setting(v, merged)
+                if exp and exp != v:
+                    merged[k] = exp
+                    changed = True
+        if not changed:
+            break
     return merged
 
 
@@ -2380,6 +2478,7 @@ def build_xcodeproj(
             configuration,
             platform=plat,
             base_settings=proj_defaults,
+            group_path_map=group_paths,
         )
         t_settings = _resolve_build_config(
             objects,
@@ -2387,6 +2486,7 @@ def build_xcodeproj(
             configuration,
             platform=plat,
             base_settings=proj_settings,
+            group_path_map=group_paths,
         )
 
         app_name = expand_build_setting(t_settings.get("PRODUCT_NAME", tname), t_settings).strip() or tname
@@ -2421,7 +2521,11 @@ def build_xcodeproj(
         codegen_dir = wd / "generated-sources"
         codegen_dir.mkdir(parents=True, exist_ok=True)
 
-        from src.swiftpm_dep_builder import SpmBuildArtifacts, build_xcodeproj_swiftpm_dependencies
+        from src.swiftpm_dep_builder import (
+            SpmBuildArtifacts,
+            build_xcodeproj_swiftpm_dependencies,
+            max_deployment_target,
+        )
 
         # 1. Resolve SwiftPM package dependencies (local & Package.resolved) per arch slice
         spm_by_arch: dict[str, SpmBuildArtifacts] = {}
@@ -2440,6 +2544,9 @@ def build_xcodeproj(
                 module_dir=mod_arch_dir,
             )
             spm_by_arch[sl_arch] = art
+            dep_floor = art.min_deployment_targets.get(plat, "")
+            if dep_floor:
+                eff_deploy = max_deployment_target(eff_deploy, dep_floor)
             for rbun in art.resource_bundles:
                 if rbun.is_dir():
                     shutil.copytree(rbun, res_stage / rbun.name, dirs_exist_ok=True)
@@ -2448,6 +2555,7 @@ def build_xcodeproj(
                     fw_stage_paths.append(str(dfw))
 
         # 2. Compile internal target dependencies (static libraries, dynamic frameworks, `.appex` PlugIns, AND companion Watch `.app`!)
+        extension_entitlements_map: dict[str, Path] = {}
         internal_static_libs_by_arch: dict[str, list[Path]] = {a: [] for a in arch_slices}
         for dep_obj in _collect_target_dependencies(objects, target_obj, platform=plat):
             dep_name = str(dep_obj.get("name") or "Dep")
@@ -2474,6 +2582,7 @@ def build_xcodeproj(
                 configuration,
                 platform=dep_plat,
                 base_settings={**proj_settings, "TARGET_NAME": dep_name, "PRODUCT_NAME": dep_name},
+                group_path_map=group_paths,
             )
             dep_prod_name = expand_build_setting(dep_settings.get("PRODUCT_NAME", dep_name), dep_settings).strip() or dep_name
             dep_deploy_key = {
@@ -2574,12 +2683,24 @@ def build_xcodeproj(
                 align_bundle_machos(watch_app_dir)
                 rcodesign_bin = which_linux_tool("rcodesign")
                 if rcodesign_bin:
+                    from src.common import format_rcodesign_entitlements_arg, strip_rcodesign_figment_env
+                    from src.package_ios import sanitize_entitlements_for_signing
+
                     w_ent_rel = expand_build_setting(dep_settings.get("CODE_SIGN_ENTITLEMENTS", ""), dep_settings).strip()
+                    w_ent_src = _find_project_relative_file(w_ent_rel, project_root, group_path_map=group_paths)
                     scmd = [rcodesign_bin, "sign"]
-                    if w_ent_rel and (project_root / w_ent_rel).is_file():
-                        scmd.extend(["--entitlements-xml-path", str((project_root / w_ent_rel).resolve())])
+                    if w_ent_src is not None and w_ent_src.is_file():
+                        w_ent_san = wd / f"sanitized-watch-{dep_prod_name}.entitlements"
+                        sanitize_entitlements_for_signing(
+                            w_ent_src,
+                            w_ent_san,
+                            mode="adhoc",
+                            bundle_id=w_bid,
+                            extra_vars=dep_settings,
+                        )
+                        scmd.extend(["--entitlements-xml-file", format_rcodesign_entitlements_arg(w_ent_san)])
                     scmd.append(str(watch_app_dir))
-                    run_cmd(scmd)
+                    run_cmd(scmd, env=strip_rcodesign_figment_env())
                 continue
 
             if is_appex:
@@ -2663,16 +2784,31 @@ def build_xcodeproj(
                 ext_plist_dest = (appex_dir / "Contents" / "Info.plist") if dep_plat == "macos" else (appex_dir / "Info.plist")
                 ext_plist_dest.write_bytes(plistlib.dumps(ext_plist, fmt=plistlib.FMT_XML, sort_keys=True))
 
+                from src.common import format_rcodesign_entitlements_arg, strip_rcodesign_figment_env
                 from src.macho_align import align_bundle_machos
+                from src.package_ios import sanitize_entitlements_for_signing
+
                 align_bundle_machos(appex_dir)
+                ext_ent_rel = expand_build_setting(dep_settings.get("CODE_SIGN_ENTITLEMENTS", ""), dep_settings).strip()
+                ext_ent_src = _find_project_relative_file(ext_ent_rel, project_root, group_path_map=group_paths)
+                ext_ent_san: Path | None = None
+                if ext_ent_src is not None and ext_ent_src.is_file():
+                    ext_ent_san = wd / f"sanitized-appex-{dep_prod_name}.entitlements"
+                    sanitize_entitlements_for_signing(
+                        ext_ent_src,
+                        ext_ent_san,
+                        mode="adhoc",
+                        bundle_id=ext_bid,
+                        extra_vars=dep_settings,
+                    )
+                    extension_entitlements_map[f"{dep_prod_name}.appex"] = ext_ent_san
                 rcodesign_bin = which_linux_tool("rcodesign")
                 if rcodesign_bin:
-                    ext_ent_rel = expand_build_setting(dep_settings.get("CODE_SIGN_ENTITLEMENTS", ""), dep_settings).strip()
                     sign_cmd = [rcodesign_bin, "sign"]
-                    if ext_ent_rel and (project_root / ext_ent_rel).is_file():
-                        sign_cmd.extend(["--entitlements-xml-path", str((project_root / ext_ent_rel).resolve())])
+                    if ext_ent_san is not None and ext_ent_san.is_file():
+                        sign_cmd.extend(["--entitlements-xml-file", format_rcodesign_entitlements_arg(ext_ent_san)])
                     sign_cmd.append(str(appex_dir))
-                    run_cmd(sign_cmd)
+                    run_cmd(sign_cmd, env=strip_rcodesign_figment_env())
                 continue
 
             if is_dyn_fw:
@@ -2899,7 +3035,23 @@ def build_xcodeproj(
     )
 
     if plat in ("ios", "watchos", "tvos", "visionos"):
-        from src.package_ios import package_ios
+        from src.package_ios import package_ios, sanitize_entitlements_for_signing
+
+        eff_ent_path = entitlements_path
+        if not eff_ent_path.strip():
+            raw_main_ent = expand_build_setting(t_settings.get("CODE_SIGN_ENTITLEMENTS", ""), t_settings).strip()
+            found_main_ent = _find_project_relative_file(raw_main_ent, project_root, group_path_map=locals().get("group_paths"))
+            if found_main_ent is not None and found_main_ent.is_file():
+                expanded_main_ent = wd / f"expanded-main-{app_name}.entitlements"
+                sanitize_entitlements_for_signing(
+                    found_main_ent,
+                    expanded_main_ent,
+                    mode="adhoc",
+                    bundle_id=eff_bundle_id,
+                    preserve_raw=True,
+                    extra_vars=t_settings,
+                )
+                eff_ent_path = str(expanded_main_ent)
 
         pkg_fmt = "both" if create_tipa else "ipa"
         res = package_ios(
@@ -2921,7 +3073,8 @@ def build_xcodeproj(
             windows_cert_thumbprint=windows_cert_thumbprint,
             mobileprovision_file=mobileprovision_file,
             mobileprovision_base64=mobileprovision_base64,
-            entitlements_path=entitlements_path,
+            entitlements_path=eff_ent_path,
+            extension_entitlements=locals().get("extension_entitlements_map") or None,
             package_format=pkg_fmt,
             output_dir=str(out_root),
             ipa_out=ipa_out,

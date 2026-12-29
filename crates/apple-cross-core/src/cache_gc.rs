@@ -2,7 +2,7 @@
 //! Hot Path 5: `apple-cross-core cache-gc`
 //!
 //! Cross-workspace quantitative LRU garbage collector for `shared-spm/` caches:
-//! - Detects actively locked cache units via OS file locks (`File::try_lock()`)
+//! - Detects actively locked cache units via OS file locks (`flock` / `LockFileEx`)
 //!   and optional live-PID lockfile metadata, skipping locked units safely
 //! - Computes per-unit recursive byte sizes in parallel with `rayon`
 //! - Evicts expired (`> max_unused_secs`) and over-quota (`> max_size_bytes`)
@@ -11,11 +11,176 @@
 
 use rayon::prelude::*;
 use serde::Serialize;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use walkdir::WalkDir;
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn flock(fd: i32, operation: i32) -> i32;
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct WinOverlapped {
+    internal: usize,
+    internal_high: usize,
+    offset: u32,
+    offset_high: u32,
+    h_event: *mut core::ffi::c_void,
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn LockFileEx(
+        h_file: *mut core::ffi::c_void,
+        dw_flags: u32,
+        dw_reserved: u32,
+        n_number_of_bytes_to_lock_low: u32,
+        n_number_of_bytes_to_lock_high: u32,
+        lp_overlapped: *mut WinOverlapped,
+    ) -> i32;
+    fn UnlockFileEx(
+        h_file: *mut core::ffi::c_void,
+        dw_reserved: u32,
+        n_number_of_bytes_to_lock_low: u32,
+        n_number_of_bytes_to_lock_high: u32,
+        lp_overlapped: *mut WinOverlapped,
+    ) -> i32;
+}
+
+/// Non-blocking OS exclusive file lock compatible with Rust 1.85+ (POSIX `flock` / Win32 `LockFileEx`).
+pub fn try_lock_exclusive(file: &File) -> std::io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        const LOCK_EX: i32 = 2;
+        const LOCK_NB: i32 = 4;
+        let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
+        if rc == 0 {
+            Ok(true)
+        } else {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::WouldBlock {
+                Ok(false)
+            } else {
+                Err(err)
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        const LOCKFILE_FAIL_IMMEDIATELY: u32 = 0x0000_0001;
+        const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002;
+        let mut ov = WinOverlapped {
+            internal: 0,
+            internal_high: 0,
+            offset: 0,
+            offset_high: 0,
+            h_event: core::ptr::null_mut(),
+        };
+        let ok = unsafe {
+            LockFileEx(
+                file.as_raw_handle(),
+                LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                0,
+                u32::MAX,
+                u32::MAX,
+                &mut ov,
+            )
+        };
+        if ok != 0 {
+            Ok(true)
+        } else {
+            let err = std::io::Error::last_os_error();
+            if matches!(err.raw_os_error(), Some(33) | Some(32))
+                || err.kind() == std::io::ErrorKind::WouldBlock
+            {
+                Ok(false)
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
+/// Blocking OS exclusive file lock compatible with Rust 1.85+.
+pub fn lock_exclusive(file: &File) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        const LOCK_EX: i32 = 2;
+        let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002;
+        let mut ov = WinOverlapped {
+            internal: 0,
+            internal_high: 0,
+            offset: 0,
+            offset_high: 0,
+            h_event: core::ptr::null_mut(),
+        };
+        let ok = unsafe {
+            LockFileEx(
+                file.as_raw_handle(),
+                LOCKFILE_EXCLUSIVE_LOCK,
+                0,
+                u32::MAX,
+                u32::MAX,
+                &mut ov,
+            )
+        };
+        if ok != 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+}
+
+/// Release an OS exclusive file lock compatible with Rust 1.85+.
+pub fn unlock_file(file: &File) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        const LOCK_UN: i32 = 8;
+        let rc = unsafe { flock(file.as_raw_fd(), LOCK_UN) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        let mut ov = WinOverlapped {
+            internal: 0,
+            internal_high: 0,
+            offset: 0,
+            offset_high: 0,
+            h_event: core::ptr::null_mut(),
+        };
+        let ok = unsafe { UnlockFileEx(file.as_raw_handle(), 0, u32::MAX, u32::MAX, &mut ov) };
+        if ok != 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct CacheGcConfig {
@@ -67,21 +232,26 @@ fn extract_pid_from_lock_text(text: &str) -> Option<u32> {
     if let Ok(pid) = trimmed.parse::<u32>() {
         return if pid > 0 { Some(pid) } else { None };
     }
-    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
-        && let Some(pid) = val.get("pid").and_then(|v| v.as_u64()) {
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        if let Some(pid) = val.get("pid").and_then(|v| v.as_u64()) {
             return if pid > 0 && pid <= u32::MAX as u64 {
                 Some(pid as u32)
             } else {
                 None
             };
+        
         }
+    }
     for line in trimmed.lines() {
         let l = line.trim();
-        if let Some(rest) = l.strip_prefix("pid=").or_else(|| l.strip_prefix("PID="))
-            && let Ok(pid) = rest.trim().parse::<u32>()
-                && pid > 0 {
+        if let Some(rest) = l.strip_prefix("pid=").or_else(|| l.strip_prefix("PID=")) {
+            if let Ok(pid) = rest.trim().parse::<u32>() {
+                if pid > 0 {
                     return Some(pid);
+                
                 }
+            }
+        }
     }
     None
 }
@@ -125,13 +295,13 @@ fn is_lock_file_active(lock_path: &Path) -> bool {
         return false;
     }
 
-    // 1. OS-level lock probe (handles fcntl.flock, msvcrt.locking, and Rust File::lock)
+    // 1. OS-level lock probe (handles fcntl.flock, msvcrt.locking, and Win32 LockFileEx)
     match OpenOptions::new().read(true).write(true).open(lock_path) {
-        Ok(fh) => match fh.try_lock() {
-            Ok(()) => {
-                let _ = fh.unlock();
+        Ok(fh) => match try_lock_exclusive(&fh) {
+            Ok(true) => {
+                let _ = unlock_file(&fh);
             }
-            Err(_) => return true,
+            Ok(false) | Err(_) => return true,
         },
         Err(e) => {
             // Sharing violation / permission denied while another process holds mandatory lock
@@ -149,11 +319,14 @@ fn is_lock_file_active(lock_path: &Path) -> bool {
     }
 
     // 2. Advisory PID check for lockfiles created without OS flock (e.g. O_EXCL PID lockfiles)
-    if let Ok(raw) = fs::read_to_string(lock_path)
-        && let Some(pid) = extract_pid_from_lock_text(&raw)
-            && is_pid_alive(pid) {
+    if let Ok(raw) = fs::read_to_string(lock_path) {
+        if let Some(pid) = extract_pid_from_lock_text(&raw) {
+            if is_pid_alive(pid) {
                 return true;
+            
             }
+        }
+    }
 
     false
 }
@@ -182,10 +355,12 @@ fn inspect_unit(cache_dir: &Path, entry_path: PathBuf) -> Option<CacheUnit> {
 
     if meta.is_dir() {
         let marker = entry_path.join(".last_used");
-        if marker.is_file()
-            && let Ok(mm) = fs::metadata(&marker).and_then(|m| m.modified()) {
+        if marker.is_file() {
+            if let Ok(mm) = fs::metadata(&marker).and_then(|m| m.modified()) {
                 explicit_last_used = Some(system_time_to_secs(mm));
+            
             }
+        }
         for inner_lock_name in [".lock", "build.lock"] {
             let ilp = entry_path.join(inner_lock_name);
             if !locked && ilp.is_file() && is_lock_file_active(&ilp) {
@@ -400,7 +575,7 @@ mod tests {
             .write(true)
             .open(&os_lock_path)
             .unwrap();
-        os_lock_file.lock().unwrap();
+        lock_exclusive(&os_lock_file).unwrap();
 
         // 4. Old PID-locked unit (6 days old, 2500 B + .lock bytes) -> MUST be skipped!
         let u_pid_locked = make_unit("unit-pid-locked", 2500, 6 * 86400);
@@ -444,7 +619,7 @@ mod tests {
         assert!(u_pid_locked.exists());
         assert!(u_fresh.exists());
 
-        let _ = os_lock_file.unlock();
+        let _ = unlock_file(&os_lock_file);
         drop(os_lock_file);
         let _ = fs::remove_dir_all(&tmp);
     }

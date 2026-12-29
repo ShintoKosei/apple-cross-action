@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import http.client
+import json
 import os
 import platform
 import posixpath
@@ -659,9 +660,23 @@ def register_scrub_path(path: str | Path) -> Path:
     return Path(abs_path)
 
 
-def enforce_apple_sdk_license(accept_value: str, local_sdk_path: str = "") -> None:
-    """Fail closed unless Apple SDK SLA acceptance is explicit or local-sdk-path is set."""
+def enforce_apple_sdk_license(
+    accept_value: str,
+    local_sdk_path: str = "",
+    *,
+    skip_sdk: bool = False,
+    sdk_mode: str = "full",
+    sdk_archive_url: str = "",
+) -> None:
+    """Fail closed unless Apple SDK SLA acceptance is explicit, local-sdk-path is set,
+    or a zero-Apple-CDN mode (`skip_sdk=True` or `sdk_mode='minimal-stubs'`) is active."""
     if str(local_sdk_path).strip():
+        return
+    norm_mode = str(sdk_mode or "full").strip().lower()
+    has_archive_url = bool(str(sdk_archive_url).strip())
+    if skip_sdk and not has_archive_url:
+        return
+    if norm_mode == "minimal-stubs" and not has_archive_url:
         return
     if str(accept_value).strip().lower() == "true":
         return
@@ -671,9 +686,99 @@ def enforce_apple_sdk_license(accept_value: str, local_sdk_path: str = "") -> No
         "Apple Command Line Tools SDK components.\n"
         f"Review the Apple Xcode and Apple SDKs Agreement at: {APPLE_SDK_SLA_URL}\n"
         "Set `accept-apple-sdk-license: 'true'` (or `--accept-apple-sdk-license` in local CLI) "
-        "if you accept these terms, or provide a pre-staged SDK directory via `local-sdk-path`."
+        "if you accept these terms, use `skip-sdk: 'true'` / `sdk-mode: 'minimal-stubs'` when "
+        "no Apple SDK download is required, or provide a pre-staged SDK directory via `local-sdk-path`."
     )
     raise SystemExit(1)
+
+
+def _escape_gh_cmd_data(value: str) -> str:
+    return value.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+def _escape_gh_cmd_prop(value: str) -> str:
+    return _escape_gh_cmd_data(value).replace(":", "%3A").replace(",", "%2C")
+
+
+def emit_github_annotation(
+    level: str,
+    message: str,
+    *,
+    file: str = "",
+    line: int | None = None,
+    col: int | None = None,
+    title: str = "",
+    emit: bool | None = None,
+) -> str:
+    """Format and optionally emit a GitHub Actions PR annotation (`::error ...::` / `::warning ...::`)."""
+    norm_level = level.strip().lower()
+    if norm_level not in ("error", "warning", "notice"):
+        norm_level = "warning"
+    props: list[str] = []
+    if file.strip():
+        props.append(f"file={_escape_gh_cmd_prop(file.strip())}")
+    if line is not None and int(line) > 0:
+        props.append(f"line={int(line)}")
+    if col is not None and int(col) > 0:
+        props.append(f"col={int(col)}")
+    if title.strip():
+        props.append(f"title={_escape_gh_cmd_prop(title.strip())}")
+    prop_str = (" " + ",".join(props)) if props else ""
+    formatted = f"::{norm_level}{prop_str}::{_escape_gh_cmd_data(str(message))}"
+    should_emit = is_github_actions() if emit is None else bool(emit)
+    if should_emit:
+        print(formatted, flush=True)
+    return formatted
+
+
+def parse_info_plist_extra(
+    raw: str | Mapping[str, object] | None,
+) -> dict[str, object]:
+    """Parse `info-plist-extra` from a JSON object string, Mapping, or `KEY=VALUE` lines."""
+    if raw is None:
+        return {}
+    if isinstance(raw, Mapping):
+        return {str(k): v for k, v in raw.items()}
+    text = str(raw).strip()
+    if not text:
+        return {}
+    if text.startswith("{"):
+        parsed = json.loads(text)
+        if not isinstance(parsed, dict):
+            raise ValueError("info-plist-extra JSON must be a top-level object")
+        return {str(k): v for k, v in parsed.items()}
+
+    result: dict[str, object] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "=" not in line:
+            raise ValueError(
+                f"Invalid info-plist-extra entry {line!r}; expected JSON object or KEY=VALUE lines"
+            )
+        key, raw_val = line.split("=", 1)
+        k = key.strip()
+        v = raw_val.strip()
+        if not k:
+            raise ValueError(f"Empty key in info-plist-extra entry {line!r}")
+        low = v.lower()
+        coerced: object
+        if low == "true":
+            coerced = True
+        elif low == "false":
+            coerced = False
+        elif v.startswith(("{", "[", '"')):
+            try:
+                coerced = json.loads(v)
+            except json.JSONDecodeError:
+                coerced = v
+        elif re.fullmatch(r"-?\d+", v):
+            coerced = int(v)
+        else:
+            coerced = v
+        result[k] = coerced
+    return result
 
 
 class _SafeAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -921,6 +1026,29 @@ def get_work_dir(
 
 
 _RCODESIGN_FIGMENT_CONFLICT_VARS = frozenset({"RCODESIGN_PATH", "RCODESIGN_BIN"})
+_WIN_DRIVE_ABS_RE = re.compile(r"^[A-Za-z]:[\\/]")
+
+
+def format_rcodesign_entitlements_arg(
+    path: str | Path,
+    *,
+    scope: str = "main",
+) -> str:
+    """Format an entitlements file path for `rcodesign sign --entitlements-xml-file`.
+
+    `rcodesign` parses scoped settings as `[<scope>:]<path>` by splitting on the first `:`.
+    On Windows, drive-letter paths such as `A:\\work\\app.entitlements` would otherwise be
+    parsed as scope `A` + path `\\work\\app.entitlements`. Prefixing `<scope>:` avoids this
+    while remaining idempotent and leaving POSIX paths unchanged.
+    """
+    raw = str(path).strip()
+    if not raw:
+        return raw
+    if _WIN_DRIVE_ABS_RE.match(raw):
+        return f"{scope}:{raw}"
+    if os.name == "nt" and len(raw) >= 2 and raw[0].isalpha() and raw[1] == ":":
+        return f"{scope}:{raw}"
+    return raw
 
 
 def strip_rcodesign_figment_env(

@@ -1,0 +1,35 @@
+name: "Unconditional Secret Shredder & Transient SDK Cleanup Guard"
+author: "ShintoKosei"
+description: "Zero-dependency Node 24 guard that securely overwrite-shreds Apple signing secrets and removes transient dirs."
+
+inputs:
+  secret-paths:
+    description: "Newline or comma-separated secret files or directories (.p12, .p8, .mobileprovision, .pass, .key, .pem) to overwrite-shred and unlink."
+    required: false
+    default: ""
+  transient-dirs:
+    description: "Newline or comma-separated transient SDK or working directories to recursively remove in the post step."
+    required: false
+    default: ""
+  scrub-manifest-path:
+    description: "Optional explicit scrub manifest path (defaults to RUNNER_TEMP/.macos-cross-scrub-paths)."
+    required: false
+    default: ""
+  shred-passes:
+    description: "Number of cryptographic random overwrite passes prior to the final zero pass (default '1')."
+    required: false
+    default: "1"
+
+outputs:
+  manifest-path:
+    description: "Resolved scrub manifest file path written for the unconditional post step."
+  registered-secret-count:
+    description: "Number of secret paths registered for overwrite-shredding."
+  registered-transient-count:
+    description: "Number of transient directories registered for recursive removal."
+
+runs:
+  using: "node24"
+  main: "../../dist/cleanup-main.mjs"
+  post: "../../dist/cleanup-post.mjs"
+  post-if: "always()"

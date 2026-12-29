@@ -54,6 +54,50 @@ class SpmBuildArtifacts:
     swift_objc_include_dirs: list[Path] = field(default_factory=list)
     swift_objc_modulemaps: list[Path] = field(default_factory=list)
     macro_plugin_executables: list[str] = field(default_factory=list)
+    min_deployment_targets: dict[str, str] = field(default_factory=dict)
+
+
+def _parse_deploy_version_tuple(version: str) -> tuple[int, ...]:
+    nums = [int(p) for p in re.findall(r"\d+", str(version or ""))]
+    return tuple(nums) if nums else (0,)
+
+
+def max_deployment_target(a: str, b: str) -> str:
+    """Return the higher Apple OS deployment target string between `a` and `b`."""
+    sa = str(a or "").strip()
+    sb = str(b or "").strip()
+    if not sa:
+        return sb
+    if not sb:
+        return sa
+    return sb if _parse_deploy_version_tuple(sb) > _parse_deploy_version_tuple(sa) else sa
+
+
+def resolve_manifest_platform_deployment_target(
+    manifest: dict[str, Any],
+    platform: str,
+    root_deploy: str,
+) -> str:
+    """Compute F29 upward deployment floor: `max(root_deploy, pkg_manifest_platform_deploy)`."""
+    norm_plat = platform.strip().lower()
+    aliases = {
+        "ios": {"ios", "iphoneos"},
+        "macos": {"macos", "macosx"},
+        "watchos": {"watchos"},
+        "tvos": {"tvos", "appletvos"},
+        "visionos": {"visionos", "xros"},
+        "xros": {"visionos", "xros"},
+    }.get(norm_plat, {norm_plat})
+
+    eff = root_deploy.strip()
+    for entry in manifest.get("platforms") or []:
+        if not isinstance(entry, dict):
+            continue
+        pname = str(entry.get("platformName") or entry.get("name") or "").strip().lower()
+        pver = str(entry.get("version") or "").strip()
+        if pname in aliases and pver:
+            eff = max_deployment_target(eff, pver)
+    return eff
 
 
 def _norm_repo_key(url_or_ident: str) -> str:
@@ -666,6 +710,7 @@ class _SpmWorkspaceBuilder:
         module_dir: Path,
     ) -> SpmBuildArtifacts:
         manifest = self.get_manifest(pkg_dir)
+        eff_deploy = resolve_manifest_platform_deployment_target(manifest, platform, deployment_target)
         target_names: list[str] = []
         for prod in manifest.get("products") or []:
             if str(prod.get("name") or "") == product_name:
@@ -679,12 +724,14 @@ class _SpmWorkspaceBuilder:
                     break
 
         combined = SpmBuildArtifacts()
+        if eff_deploy:
+            combined.min_deployment_targets[platform] = eff_deploy
         for tname in target_names:
             sub = self.build_target(
                 pkg_dir,
                 tname,
                 platform=platform,
-                deployment_target=deployment_target,
+                deployment_target=eff_deploy,
                 arch=arch,
                 module_dir=module_dir,
             )
@@ -701,11 +748,12 @@ class _SpmWorkspaceBuilder:
         arch: str,
         module_dir: Path,
     ) -> SpmBuildArtifacts:
-        cache_key = (str(pkg_dir.resolve()), target_name, platform, arch)
+        manifest = self.get_manifest(pkg_dir)
+        eff_deploy = resolve_manifest_platform_deployment_target(manifest, platform, deployment_target)
+        cache_key = (str(pkg_dir.resolve()), target_name, platform, arch, eff_deploy)
         if cache_key in self._built_targets:
             return self._built_targets[cache_key]
 
-        manifest = self.get_manifest(pkg_dir)
         pkg_name = str(manifest.get("name") or pkg_dir.name)
         tobj: dict[str, Any] | None = None
         for t in manifest.get("targets") or []:
@@ -719,6 +767,8 @@ class _SpmWorkspaceBuilder:
 
         ttype = str(tobj.get("type") or "regular")
         out = SpmBuildArtifacts()
+        if eff_deploy:
+            out.min_deployment_targets[platform] = eff_deploy
 
         if ttype == "macro":
             exe_p = _build_host_macro_executable(
@@ -747,7 +797,7 @@ class _SpmWorkspaceBuilder:
                         pkg_dir,
                         bn_name,
                         platform=platform,
-                        deployment_target=deployment_target,
+                        deployment_target=eff_deploy,
                         arch=arch,
                         module_dir=module_dir,
                     )
@@ -757,11 +807,13 @@ class _SpmWorkspaceBuilder:
                         dep_pkg,
                         bn_name,
                         platform=platform,
-                        deployment_target=deployment_target,
+                        deployment_target=eff_deploy,
                         arch=arch,
                         module_dir=module_dir,
                     )
                 _merge_artifacts(out, sub)
+                eff_deploy = max_deployment_target(eff_deploy, sub.min_deployment_targets.get(platform, ""))
+                out.min_deployment_targets[platform] = eff_deploy
             elif "target" in dep:
                 tn_name, tn_cond = dep["target"][0], dep["target"][1]
                 if not _condition_matches(tn_cond, platform=platform, configuration=self.configuration):
@@ -770,11 +822,13 @@ class _SpmWorkspaceBuilder:
                     pkg_dir,
                     tn_name,
                     platform=platform,
-                    deployment_target=deployment_target,
+                    deployment_target=eff_deploy,
                     arch=arch,
                     module_dir=module_dir,
                 )
                 _merge_artifacts(out, sub)
+                eff_deploy = max_deployment_target(eff_deploy, sub.min_deployment_targets.get(platform, ""))
+                out.min_deployment_targets[platform] = eff_deploy
             elif "product" in dep:
                 p_arr = dep["product"]
                 p_name = str(p_arr[0])
@@ -787,11 +841,13 @@ class _SpmWorkspaceBuilder:
                     dep_pkg,
                     p_name,
                     platform=platform,
-                    deployment_target=deployment_target,
+                    deployment_target=eff_deploy,
                     arch=arch,
                     module_dir=module_dir,
                 )
                 _merge_artifacts(out, sub)
+                eff_deploy = max_deployment_target(eff_deploy, sub.min_deployment_targets.get(platform, ""))
+                out.min_deployment_targets[platform] = eff_deploy
 
         # 2. Materialize this target
         if ttype == "binary":
@@ -1157,7 +1213,7 @@ class _SpmWorkspaceBuilder:
                 target_name=target_name,
                 platform=platform,
                 arch=eff_arch,
-                deployment_target=deployment_target,
+                deployment_target=eff_deploy,
                 swift_version=f"{_inferred_sv_key}|{_swiftc_banner}",
                 swift_flags=swift_flags,
                 c_flags=c_flags,
@@ -1251,7 +1307,7 @@ class _SpmWorkspaceBuilder:
 
             mod_cache = _resolve_swift_module_cache(platform)
             llvm_sys = "xros" if platform == "visionos" else platform
-            triple = f"{eff_arch}-apple-{llvm_sys}{deployment_target}"
+            triple = f"{eff_arch}-apple-{llvm_sys}{eff_deploy}"
             module_dir.mkdir(parents=True, exist_ok=True)
             swift_objc_dir.mkdir(parents=True, exist_ok=True)
             swift_obj = obj_dir / f"{safe_tgt}_swift.o"
@@ -1372,6 +1428,11 @@ def _merge_artifacts(dst: SpmBuildArtifacts, src: SpmBuildArtifacts) -> None:
         _add_unique(dst.linked_frameworks, s)
     for s in src.linked_libraries:
         _add_unique(dst.linked_libraries, s)
+    for plat_k, dep_v in src.min_deployment_targets.items():
+        dst.min_deployment_targets[plat_k] = max_deployment_target(
+            dst.min_deployment_targets.get(plat_k, ""),
+            dep_v,
+        )
     for p in src.resource_bundles:
         _add_unique(dst.resource_bundles, p)
     for p in src.swift_objc_include_dirs:

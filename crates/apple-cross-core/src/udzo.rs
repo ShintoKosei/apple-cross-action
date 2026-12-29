@@ -81,7 +81,6 @@ enum PlannedRun {
     Zero { start_iso: usize, count_iso: usize },
 }
 
-#[optimize(speed)]
 fn is_all_zero(slice: &[u8]) -> bool {
     let (prefix, aligned, suffix) = unsafe { slice.align_to::<u64>() };
     prefix.iter().all(|&b| b == 0)
@@ -89,7 +88,6 @@ fn is_all_zero(slice: &[u8]) -> bool {
         && suffix.iter().all(|&b| b == 0)
 }
 
-#[optimize(speed)]
 fn crc32_zeros(byte_count: usize) -> Crc32Hasher {
     static ZERO_64K: [u8; 65536] = [0u8; 65536];
     let mut hasher = Crc32Hasher::new();
@@ -280,7 +278,6 @@ fn deterministic_or_time_uuid(deterministic: bool) -> [u8; 16] {
     b
 }
 
-#[optimize(speed)]
 pub fn run_udzo_compress(cfg: &UdzoCompressConfig) -> Result<UdzoCompressReport, String> {
     let t0 = Instant::now();
     if !cfg.input.is_file() {
@@ -289,11 +286,13 @@ pub fn run_udzo_compress(cfg: &UdzoCompressConfig) -> Result<UdzoCompressReport,
             cfg.input.display()
         ));
     }
-    if let Some(parent) = cfg.output.parent()
-        && !parent.as_os_str().is_empty() {
+    if let Some(parent) = cfg.output.parent() {
+        if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("Failed creating output dir {}: {e}", parent.display()))?;
+        
         }
+    }
 
     let raw_title = if cfg.volume_name.trim().is_empty() {
         cfg.input
@@ -361,13 +360,15 @@ pub fn run_udzo_compress(cfg: &UdzoCompressConfig) -> Result<UdzoCompressReport,
     let flush_buf = |planned: &mut Vec<PlannedRun>,
                      b_start: &mut Option<usize>,
                      b_cnt: &mut usize| {
-        if let Some(st) = *b_start
-            && *b_cnt > 0 {
+        if let Some(st) = *b_start {
+            if *b_cnt > 0 {
                 planned.push(PlannedRun::Zlib {
                     start_iso: st,
                     count_iso: *b_cnt,
                 });
+            
             }
+        }
         *b_start = None;
         *b_cnt = 0;
     };
@@ -443,12 +444,11 @@ pub fn run_udzo_compress(cfg: &UdzoCompressConfig) -> Result<UdzoCompressReport,
     let has_any_zlib = planned
         .iter()
         .any(|r| matches!(r, PlannedRun::Zlib { .. }));
-    if !has_any_zlib && !planned.is_empty()
-        && let PlannedRun::Zero {
+    if !has_any_zlib && !planned.is_empty() {
+        if let PlannedRun::Zero {
             start_iso,
             count_iso,
-        } = planned[0]
-        {
+        } = planned[0] {
             let first_zlib = count_iso.min(DEFAULT_CHUNK_ISO_SECTORS);
             planned[0] = PlannedRun::Zlib {
                 start_iso,
@@ -463,7 +463,9 @@ pub fn run_udzo_compress(cfg: &UdzoCompressConfig) -> Result<UdzoCompressReport,
                     },
                 );
             }
+        
         }
+    }
 
     let level = Compression::new(cfg.compression_level.clamp(1, 9));
 

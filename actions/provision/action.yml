@@ -1,0 +1,89 @@
+name: "Provision Apple Profiles & Align Entitlements (Zero-Keychain)"
+author: "ShintoKosei"
+description: "Fetch or create Apple .mobileprovision profiles via App Store Connect API v1 and align embedded entitlements."
+
+inputs:
+  bundle-id:
+    description: "Target Apple CFBundleIdentifier (e.g. com.example.myapp)."
+    required: true
+  app-store-connect-key-id:
+    description: "App Store Connect API Key ID (falls back to APPSTORE_API_KEY_ID)."
+    required: false
+    default: ""
+  app-store-connect-issuer-id:
+    description: "App Store Connect API Issuer UUID (falls back to APPSTORE_ISSUER_ID)."
+    required: false
+    default: ""
+  app-store-connect-private-key:
+    description: "App Store Connect .p8 private key path, PEM text, or base64 PEM (falls back to APPSTORE_API_PRIVATE_KEY)."
+    required: false
+    default: ""
+  profile-type:
+    description: "ASC profileType: IOS_APP_STORE, IOS_APP_DEVELOPMENT, IOS_APP_ADHOC, MAC_APP_STORE, or MAC_APP_DIRECT."
+    required: false
+    default: "IOS_APP_STORE"
+  profile-name:
+    description: "Optional provisioning profile name filter or name for newly created profile."
+    required: false
+    default: ""
+  certificate-type:
+    description: "ASC certificateType when creating a new certificate (e.g. IOS_DISTRIBUTION, IOS_DEVELOPMENT)."
+    required: false
+    default: "IOS_DISTRIBUTION"
+  device-udid:
+    description: "Optional device UDID to register for Development or Ad-Hoc profiles."
+    required: false
+    default: ""
+  device-name:
+    description: "Optional device display name when registering device-udid."
+    required: false
+    default: "Apple Cross Device"
+  p12-password:
+    description: "Optional password for exported .p12 bundle when create-certificate is 'true'."
+    required: false
+    default: ""
+  reuse-existing-profile:
+    description: "Reuse an existing ACTIVE matching profile from v1/profiles before creating a new one."
+    required: false
+    default: "true"
+  create-certificate:
+    description: "Issue a fresh RSA keypair, CSR, signing certificate, and .p12 alongside the profile."
+    required: false
+    default: "false"
+  entitlements-in:
+    description: "Optional source .entitlements plist to expand and trim against profile whitelist."
+    required: false
+    default: ""
+  entitlements-out:
+    description: "Optional output path for the aligned XML entitlements plist."
+    required: false
+    default: ""
+  preserve-raw-entitlements:
+    description: "Retain un-trimmed entitlements keys instead of filtering to profile whitelist."
+    required: false
+    default: "false"
+  output-dir:
+    description: "Optional directory for materialized .mobileprovision and aligned entitlements (registered for post scrub)."
+    required: false
+    default: ""
+
+outputs:
+  mobileprovision-path:
+    description: "Path to the fetched or created .mobileprovision / .provisionprofile file."
+  entitlements-path:
+    description: "Path to the extracted and aligned XML entitlements plist."
+  team-id:
+    description: "Apple Developer TeamIdentifier extracted from the provisioning profile."
+  profile-uuid:
+    description: "UUID extracted from the provisioning profile."
+  profile-name:
+    description: "Profile Name extracted from the provisioning profile."
+  p12-path:
+    description: "Path to exported .p12 certificate when create-certificate is 'true'."
+  certificate-id:
+    description: "Issued ASC certificate resource ID when create-certificate is 'true'."
+
+runs:
+  using: "node24"
+  main: "../../dist/provision-main.mjs"
+  post: "../../dist/post.mjs"

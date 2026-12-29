@@ -1,0 +1,142 @@
+name: "Build Flutter iOS App to Signed .ipa (Zero-Mac)"
+author: "ShintoKosei"
+description: "Compile Flutter iOS apps (Release/Profile AOT or Debug JIT, SwiftPM/podspec/Cargokit) to signed .ipa without macOS."
+
+inputs:
+  project-dir:
+    description: "Path to the Flutter project root containing pubspec.yaml."
+    required: false
+    default: "."
+  flutter-sdk:
+    description: "Optional path to host Flutter SDK root (auto-detected from FLUTTER_ROOT or PATH when omitted)."
+    required: false
+    default: ""
+  build-mode:
+    description: "Flutter build mode: 'release' (AOT), 'profile' (AOT), or 'debug' (JIT kernel_blob.bin)."
+    required: false
+    default: "release"
+  target:
+    description: "Entry Dart file relative to project-dir (default 'lib/main.dart')."
+    required: false
+    default: "lib/main.dart"
+  app-name:
+    description: "Optional iOS app bundle name (inferred from ios/Runner/Info.plist or pubspec.yaml)."
+    required: false
+    default: ""
+  bundle-id:
+    description: "Optional CFBundleIdentifier override (inferred from ios/Runner project config when omitted)."
+    required: false
+    default: ""
+  version:
+    description: "Optional CFBundleVersion build number override."
+    required: false
+    default: ""
+  short-version:
+    description: "Optional CFBundleShortVersionString marketing version override."
+    required: false
+    default: ""
+  min-ios-version:
+    description: "Minimum iOS deployment target (default '16.0')."
+    required: false
+    default: "16.0"
+  ios-gen-snapshot:
+    description: "Optional path to a host-executable iOS ARM64 Dart AOT gen_snapshot binary."
+    required: false
+    default: ""
+  gen-snapshot-url:
+    description: "Optional HTTPS URL to download a prebuilt iOS ARM64 gen_snapshot archive or binary."
+    required: false
+    default: ""
+  gen-snapshot-sha256:
+    description: "Optional SHA-256 hex digest pinned for gen-snapshot-url or companion release asset."
+    required: false
+    default: ""
+  gen-snapshot-repo:
+    description: "Companion BSD-3-Clause GitHub repository hosting engine-pinned iOS gen_snapshot builds."
+    required: false
+    default: "ShintoKosei/dart-ios-gen-snapshot"
+  flutter-storage-base-url:
+    description: "Optional HTTPS Flutter artifact storage mirror base URL (defaults to official Google GCS)."
+    required: false
+    default: ""
+  tool-cache-dir:
+    description: "Optional persistent directory for caching Flutter.xcframework and gen_snapshot."
+    required: false
+    default: ""
+  dart-defines:
+    description: "Optional comma or newline-separated KEY=VALUE Dart compile-time defines."
+    required: false
+    default: ""
+  tree-shake-icons:
+    description: "Run host Flutter font-subset on icon fonts when available."
+    required: false
+    default: "true"
+  strip-symbols:
+    description: "Strip local symbols via llvm-strip -x before signing."
+    required: false
+    default: "true"
+  codesign-identity:
+    description: "Signing mode: 'adhoc' (default) or certificate signing with p12 credentials."
+    required: false
+    default: "adhoc"
+  p12-file:
+    description: "Optional path to PKCS#12 (.p12) iOS signing certificate."
+    required: false
+    default: ""
+  p12-base64:
+    description: "Optional base64-encoded PKCS#12 (.p12) certificate."
+    required: false
+    default: ""
+  p12-password:
+    description: "Optional password protecting the .p12 certificate."
+    required: false
+    default: ""
+  windows-cert-thumbprint:
+    description: "Optional SHA-1 certificate thumbprint in Windows CurrentUser\\My certificate store."
+    required: false
+    default: ""
+  mobileprovision-file:
+    description: "Optional .mobileprovision file embedded as embedded.mobileprovision."
+    required: false
+    default: ""
+  mobileprovision-base64:
+    description: "Optional base64-encoded .mobileprovision."
+    required: false
+    default: ""
+  entitlements-path:
+    description: "Optional XML entitlements plist for outer .app signing."
+    required: false
+    default: ""
+  output-dir:
+    description: "Output directory for packaged .app and .ipa artifacts."
+    required: false
+    default: "dist-flutter-ios"
+  ipa-out:
+    description: "Optional exact output path for the signed .ipa archive."
+    required: false
+    default: ""
+  check-linkage:
+    description: "Run deep verify_artifacts audit after packaging."
+    required: false
+    default: "true"
+
+outputs:
+  ipa-path:
+    description: "Path to the signed Flutter iOS .ipa archive."
+  app-path:
+    description: "Path to the assembled and signed Flutter <App>.app bundle."
+  engine-version:
+    description: "Flutter engine commit hash read from bin/internal/engine.version."
+  build-mode:
+    description: "Resolved Flutter build mode ('release', 'profile', or 'debug')."
+  flutter-xcframework-path:
+    description: "Path to the cached Flutter.xcframework directory."
+  app-framework-path:
+    description: "Path to the compiled App.framework directory."
+  plugins-count:
+    description: "Number of discovered iOS native plugins (SwiftPM, podspec, Cargokit)."
+
+runs:
+  using: "node24"
+  main: "../../dist/build-flutter-ios-main.mjs"
+  post: "../../dist/post.mjs"

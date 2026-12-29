@@ -26,6 +26,22 @@ inputs:
     description: "Optional entitlements .plist file to verify against embedded CSSLOT_ENTITLEMENTS (0xFADE7171) on every slice."
     required: false
     default: ""
+  require-authentic-ui:
+    description: "Enforce anti-stub UI authenticity gate (reject synthetic placeholders and verify real framework/runtime payload)."
+    required: false
+    default: "false"
+  ui-stack:
+    description: "Target UI stack for authenticity gate (auto, flutter, rn, expo, kmp, swiftui, uikit, dioxus)."
+    required: false
+    default: "auto"
+  min-bytes:
+    description: "Optional minimum binary/payload size in bytes when require-authentic-ui is enabled."
+    required: false
+    default: ""
+  ui-tree-path:
+    description: "Optional captured runtime UI hierarchy JSON/text dump to verify real runtime views."
+    required: false
+    default: ""
 
 runs:
   using: "node24"

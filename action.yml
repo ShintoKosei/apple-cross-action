@@ -12,6 +12,14 @@ inputs:
     description: "Must be set to 'true' to accept the Apple Xcode and Apple SDKs Agreement (https://www.apple.com/legal/sla/docs/xcode.pdf) before downloading Apple CLT SDK components."
     required: false
     default: "false"
+  skip-sdk:
+    description: "Set to 'true' to skip Apple SDK staging (<1s fast path for sign/package/verify-only jobs; never downloads Apple CDN)."
+    required: false
+    default: "false"
+  sdk-mode:
+    description: "SDK staging mode: 'full' (default Apple CLT) or 'minimal-stubs' (Clean-Room zero-CDN minimal stubs)."
+    required: false
+    default: "full"
   sdk-archive-url:
     description: "Optional URL to a user-provided macOS SDK archive (.tar.gz, .tar.xz, or .tar.zst) instead of fetching from Apple Software Update."
     required: false
@@ -133,7 +141,7 @@ inputs:
     required: false
     default: "13.0"
   bundle-type:
-    description: "Bundle type: 'app' (default), 'plugin' (MH_BUNDLE e.g. .vst3/.clap/.component/.plugin/.driver), or 'framework' (MH_DYLIB)."
+    description: "Bundle type: 'app' (default), 'plugin' (MH_BUNDLE e.g. .vst3/.clap/.component/.plugin/.driver), 'framework' (MH_DYLIB), or 'binary' (<1s CLI Mach-O signing)."
     required: false
     default: "app"
   bundle-extension:
@@ -192,6 +200,10 @@ inputs:
     description: "Optional custom Info.plist template path."
     required: false
     default: ""
+  info-plist-extra:
+    description: "Optional extra Info.plist entries (JSON object or KEY=VALUE lines) merged into the bundle Info.plist."
+    required: false
+    default: ""
   resources-dir:
     description: "Optional directory of extra resources to copy into Contents/Resources/."
     required: false
@@ -228,6 +240,10 @@ inputs:
     description: "Password for the PKCS#12 certificate."
     required: false
     default: ""
+  cert-sha1:
+    description: "Optional 40-char SHA-1 certificate thumbprint to select a specific identity from a multi-identity .p12."
+    required: false
+    default: ""
   windows-cert-thumbprint:
     description: "Optional SHA-1 certificate thumbprint in Windows CurrentUser\\My certificate store for native Windows rcodesign.exe signing."
     required: false
@@ -240,6 +256,14 @@ inputs:
     description: "Set to 'true' to submit signed artifacts for Apple notarization and staple via rcodesign."
     required: false
     default: "false"
+  notary-submission-id:
+    description: "Optional existing Apple Notary submission UUID to resume waiting/stapling without re-uploading."
+    required: false
+    default: ""
+  channels:
+    description: "Optional comma-separated distribution channels for single-build dual-channel export (e.g. 'app-store,developer-id')."
+    required: false
+    default: ""
   app-store-connect-key-id:
     description: "App Store Connect API Key ID for notarization."
     required: false

@@ -11,7 +11,7 @@
 //!   `_MACOS_ONLY_FRAMEWORKS` blocking, and `CSMAGIC_EMBEDDED_SIGNATURE` (`0xFADE0CC0`)
 //!   + `CodeDirectory` (`0xFADE0C02`) + optional `CSSLOT_ENTITLEMENTS` (`0xFADE7171`).
 
-use crate::constants::is_macos_only_framework;
+use crate::constants::{is_macos_only_framework, strip_verbatim_prefix};
 use memchr::memchr;
 use memmap2::Mmap;
 use rayon::prelude::*;
@@ -249,7 +249,6 @@ const DYLD_INFO_SPECS: &[(usize, usize, &str)] = &[
 
 /// Ensure a thin 64-bit Mach-O's `LC_SYMTAB.stroff` is 8-byte aligned.
 /// Returns `Ok(Some(updated_bytes))` if modified, `Ok(None)` if already aligned or skipped.
-#[optimize(speed)]
 pub fn align_thin_macho64_linkedit_stroff(data: &[u8]) -> Result<Option<Vec<u8>>, String> {
     let nbytes = data.len();
     if nbytes < 32 {
@@ -535,8 +534,8 @@ pub fn align_thin_macho64_linkedit_stroff(data: &[u8]) -> Result<Option<Vec<u8>>
     }
 
     // Re-align LC_CODE_SIGNATURE to 16 bytes with `cs_off >= stroff` guard
-    if let Some(cs_pos) = codesig_pos
-        && cs_size > 0 && cs_off >= stroff {
+    if let Some(cs_pos) = codesig_pos {
+        if cs_size > 0 && cs_off >= stroff {
             let cur_cs_off = read_u32(&buf, cs_pos + 8, be) as u64;
             if cur_cs_off % 16 != 0 {
                 let cs_pad = (16 - (cur_cs_off % 16)) % 16;
@@ -561,7 +560,9 @@ pub fn align_thin_macho64_linkedit_stroff(data: &[u8]) -> Result<Option<Vec<u8>>
                     }
                 }
             }
+        
         }
+    }
 
     let new_filesize = linkedit_filesize + total_added;
     let page_sz = page_size_for_cputype(cputype);
@@ -701,13 +702,15 @@ pub fn is_linked_macho_file(path: &Path) -> bool {
     if meta.file_type().is_symlink() || !meta.is_file() || meta.len() < 16 {
         return false;
     }
-    if let Some(ext) = path.extension().and_then(|s| s.to_str())
-        && matches!(
+    if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
+        if matches!(
             ext.to_ascii_lowercase().as_str(),
             "o" | "a" | "bc" | "class"
         ) {
             return false;
+        
         }
+    }
     let Ok(fh) = File::open(path) else {
         return false;
     };
@@ -937,6 +940,18 @@ pub struct MachoFileReport {
     pub slices: Vec<MachoSliceReport>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct AuthenticUiReport {
+    pub detected_stack: String,
+    pub requested_stack: String,
+    pub main_binary_bytes: u64,
+    pub engine_payload_bytes: u64,
+    pub has_flutter_framework: bool,
+    pub has_app_framework_or_kernel_blob: bool,
+    pub has_react_linkage: bool,
+    pub passed: bool,
+}
+
 #[derive(Debug, Serialize)]
 pub struct MachoVerifyReport {
     pub ok: bool,
@@ -944,6 +959,8 @@ pub struct MachoVerifyReport {
     pub verified_count: u64,
     pub files: Vec<MachoFileReport>,
     pub errors: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authentic_ui: Option<AuthenticUiReport>,
 }
 
 #[derive(Debug, Clone)]
@@ -959,6 +976,9 @@ pub struct MachoVerifyOptions {
     pub bundle_root: Option<PathBuf>,
     pub executable_dir: Option<PathBuf>,
     pub entitlements_path: Option<PathBuf>,
+    pub require_authentic_ui: bool,
+    pub ui_stack: String,
+    pub min_bytes: Option<u64>,
 }
 
 fn decode_packed_version(raw: u32) -> String {
@@ -976,7 +996,6 @@ fn read_lc_str(data: &[u8], cmd_pos: usize, cmdsize: usize, str_off: usize, labe
     Ok(String::from_utf8_lossy(&slice[..end]).into_owned())
 }
 
-#[optimize(speed)]
 fn inspect_superblob(
     data: &[u8],
     cs_abs_off: usize,
@@ -1103,7 +1122,6 @@ fn validate_linkedit_trailing(
     Ok(())
 }
 
-#[optimize(speed)]
 fn parse_thin_macho64(
     data: &[u8],
     slice_offset: usize,
@@ -1377,20 +1395,6 @@ fn parse_macho_file(
     }
 }
 
-fn strip_verbatim_prefix(p: PathBuf) -> PathBuf {
-    #[cfg(windows)]
-    {
-        let s = p.to_string_lossy();
-        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
-            return PathBuf::from(format!(r"\\{rest}"));
-        }
-        if let Some(rest) = s.strip_prefix(r"\\?\") {
-            return PathBuf::from(rest);
-        }
-    }
-    p
-}
-
 fn lex_normalize(p: &Path) -> PathBuf {
     let stripped = strip_verbatim_prefix(p.to_path_buf());
     let abs = if stripped.is_absolute() {
@@ -1511,14 +1515,16 @@ fn resolve_at_path(
         ));
     };
 
-    if let Some(root) = bundle_root
-        && !is_within_root(&resolved, root) {
+    if let Some(root) = bundle_root {
+        if !is_within_root(&resolved, root) {
             return Err(format!(
                 "{label}: {kind} {raw:?} resolves to {}, escaping bundle root {}",
                 resolved.display(),
                 root.display()
             ));
+        
         }
+    }
     Ok(resolved)
 }
 
@@ -1551,8 +1557,8 @@ fn check_f25_macos_only_framework_dep(
         return Ok(());
     }
     let prefix = "/System/Library/Frameworks/";
-    if let Some(rest) = dep.path.strip_prefix(prefix)
-        && let Some(fw_end) = rest.find(".framework/") {
+    if let Some(rest) = dep.path.strip_prefix(prefix) {
+        if let Some(fw_end) = rest.find(".framework/") {
             let fw_name = &rest[..fw_end];
             if is_macos_only_framework(fw_name) {
                 return Err(format!(
@@ -1561,7 +1567,9 @@ fn check_f25_macos_only_framework_dep(
                     dep.path
                 ));
             }
+        
         }
+    }
     Ok(())
 }
 
@@ -1654,14 +1662,16 @@ fn verify_linkage_for_slices(
                     }
                     for raw_cand in sub_cands {
                         let cand = canonicalize_lex(&raw_cand);
-                        if let Some(root) = bundle_root
-                            && !is_within_root(&cand, root) {
+                        if let Some(root) = bundle_root {
+                            if !is_within_root(&cand, root) {
                                 return Err(format!(
                                     "{label}: @rpath dependency {dep_path:?} resolves to {}, escaping bundle root {}",
                                     cand.display(),
                                     root.display()
                                 ));
+                            
                             }
+                        }
                         if cand.is_file() {
                             resolved_target = Some(cand);
                             break 'rp_loop;
@@ -1738,15 +1748,19 @@ fn locate_bundle_main_executable(bundle: &Path, machos: &[PathBuf]) -> Option<Pa
     ];
     let mut exec_name = String::new();
     for ip in info_cands {
-        if ip.is_file()
-            && let Ok(raw) = fs::read_to_string(&ip) {
+        if ip.is_file() {
+            if let Ok(raw) = fs::read_to_string(&ip) {
                 let kv = parse_simple_plist_kv(&raw);
-                if let Some(exe) = kv.get("CFBundleExecutable")
-                    && !exe.is_empty() {
+                if let Some(exe) = kv.get("CFBundleExecutable") {
+                    if !exe.is_empty() {
                         exec_name = exe.clone();
                         break;
+                    
                     }
+                }
+            
             }
+        }
     }
     if !exec_name.is_empty() {
         for cand in [
@@ -1835,8 +1849,8 @@ fn verify_one_macho_constraints(
                 sl.arch
             ));
         }
-        if let Some(ref allowed_fts) = opts.allowed_filetypes
-            && !allowed_fts.contains(&sl.filetype) {
+        if let Some(ref allowed_fts) = opts.allowed_filetypes {
+            if !allowed_fts.contains(&sl.filetype) {
                 return Err(format!(
                     "{} ({}): Mach-O filetype mismatch: got {} (0x{:x})",
                     path.display(),
@@ -1844,7 +1858,9 @@ fn verify_one_macho_constraints(
                     sl.filetype_name,
                     sl.filetype
                 ));
+            
             }
+        }
         if let Some(exp_map) = expected_ent {
             let Some(raw_ent) = ent_xml else {
                 return Err(format!(
@@ -1916,6 +1932,7 @@ pub fn run_macho_verify(opts: &MachoVerifyOptions) -> MachoVerifyReport {
                     verified_count: 0,
                     files,
                     errors: vec![e],
+                    authentic_ui: None,
                 };
             }
         },
@@ -1932,6 +1949,7 @@ pub fn run_macho_verify(opts: &MachoVerifyOptions) -> MachoVerifyReport {
                     verified_count: 0,
                     files,
                     errors: vec![format!("Failed reading entitlements {}: {e}", p.display())],
+                    authentic_ui: None,
                 };
             }
         },
@@ -1972,8 +1990,8 @@ pub fn run_macho_verify(opts: &MachoVerifyOptions) -> MachoVerifyReport {
             let bundle_root = canonicalize_lex(target);
 
             let mut main_rpaths: Vec<PathBuf> = Vec::new();
-            if opts.check_linkage
-                && let Some(ref me) = main_exe {
+            if opts.check_linkage {
+                if let Some(ref me) = main_exe {
                     match parse_macho_file(me, opts.strict_codesign) {
                         Ok((_, parsed)) => {
                             let sls: Vec<MachoSliceReport> =
@@ -1992,7 +2010,9 @@ pub fn run_macho_verify(opts: &MachoVerifyOptions) -> MachoVerifyReport {
                         }
                         Err(e) => errors.push(e),
                     }
+                
                 }
+            }
 
             let scan_list: Vec<PathBuf> = if opts.check_nested {
                 machos
@@ -2090,6 +2110,12 @@ pub fn run_macho_verify(opts: &MachoVerifyOptions) -> MachoVerifyReport {
         }
     }
 
+    let authentic_ui = if opts.require_authentic_ui {
+        Some(evaluate_authentic_ui(opts, &files, &mut errors))
+    } else {
+        None
+    };
+
     // Dedup errors while preserving order
     let mut seen_err = BTreeSet::new();
     errors.retain(|e| seen_err.insert(e.clone()));
@@ -2100,6 +2126,209 @@ pub fn run_macho_verify(opts: &MachoVerifyOptions) -> MachoVerifyReport {
         verified_count: files.len() as u64,
         files,
         errors,
+        authentic_ui,
+    }
+}
+
+fn evaluate_authentic_ui(
+    opts: &MachoVerifyOptions,
+    files: &[MachoFileReport],
+    errors: &mut Vec<String>,
+) -> AuthenticUiReport {
+    const RN_MIN_BYTES: u64 = 6 * 1024 * 1024;
+    const KMP_MIN_BYTES: u64 = 4 * 1024 * 1024;
+
+    let req_stack = {
+        let s = opts.ui_stack.trim().to_ascii_lowercase();
+        if s.is_empty() {
+            "auto".to_string()
+        } else {
+            s
+        }
+    };
+
+    let mut all_dylibs: Vec<String> = Vec::new();
+    let mut main_binary_bytes = 0u64;
+    let mut engine_payload_bytes = 0u64;
+    let mut stub_marker_hit = false;
+
+    for f in files {
+        let p = Path::new(&f.path);
+        let fsize = fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+        engine_payload_bytes = engine_payload_bytes.saturating_add(fsize);
+        let is_exec = f.slices.iter().any(|s| s.filetype == MH_EXECUTE);
+        if is_exec && fsize > main_binary_bytes {
+            main_binary_bytes = fsize;
+        }
+        for sl in &f.slices {
+            for dep in &sl.dylibs {
+                all_dylibs.push(dep.path.clone());
+            }
+        }
+        // Scan small binaries (< 2 MiB) for explicit synthetic stub markers
+        if fsize > 0 && fsize <= 2 * 1024 * 1024 {
+            if let Ok(bytes) = fs::read(p) {
+                if memchr::memmem::find(&bytes, b"__APPLE_CROSS_SYNTHETIC_STUB__").is_some()
+                    || memchr::memmem::find(&bytes, b"SYNTHETIC_STUB_APP").is_some()
+                {
+                    stub_marker_hit = true;
+                }
+            }
+        }
+    }
+    if main_binary_bytes == 0 {
+        main_binary_bytes = engine_payload_bytes;
+    }
+
+    let bundle_dir = opts
+        .paths
+        .iter()
+        .find(|p| p.is_dir())
+        .cloned()
+        .or_else(|| opts.bundle_root.clone());
+
+    let mut has_flutter_fw = false;
+    let mut has_app_fw_or_blob = false;
+    let mut has_main_jsbundle = false;
+    let mut has_react_fw = false;
+    let mut has_expo_fw = false;
+
+    if let Some(ref bdir) = bundle_dir {
+        let fl_bin = bdir.join("Frameworks/Flutter.framework/Flutter");
+        if fl_bin.is_file() && is_linked_macho_file(&fl_bin) {
+            has_flutter_fw = true;
+        }
+        let app_bin = bdir.join("Frameworks/App.framework/App");
+        let blob1 = bdir.join("Frameworks/App.framework/flutter_assets/kernel_blob.bin");
+        let blob2 = bdir.join("flutter_assets/kernel_blob.bin");
+        if (app_bin.is_file() && is_linked_macho_file(&app_bin))
+            || blob1.is_file()
+            || blob2.is_file()
+        {
+            has_app_fw_or_blob = true;
+        }
+        if bdir.join("main.jsbundle").is_file() {
+            has_main_jsbundle = true;
+        }
+        for cand in [
+            "Frameworks/React.framework/React",
+            "Frameworks/ReactCore.framework/ReactCore",
+            "Frameworks/hermes.framework/hermes",
+        ] {
+            if bdir.join(cand).is_file() {
+                has_react_fw = true;
+            }
+        }
+        if bdir.join("Frameworks/ExpoModulesCore.framework/ExpoModulesCore").is_file() {
+            has_expo_fw = true;
+        }
+    }
+
+    let links_flutter = all_dylibs
+        .iter()
+        .any(|d| d.contains("Flutter.framework/Flutter") || d.ends_with("/Flutter"));
+    let links_react = has_react_fw
+        || all_dylibs
+            .iter()
+            .any(|d| d.contains("React.framework") || d.contains("ReactCore") || d.contains("hermes.framework"));
+    let links_swiftui = all_dylibs.iter().any(|d| d.contains("SwiftUI.framework/"));
+    let links_uikit = all_dylibs.iter().any(|d| d.contains("UIKit.framework/"));
+
+    if links_flutter {
+        has_flutter_fw = has_flutter_fw || bundle_dir.is_none();
+    }
+
+    let detected_stack = if req_stack != "auto" {
+        req_stack.clone()
+    } else if has_flutter_fw || links_flutter {
+        "flutter".to_string()
+    } else if has_expo_fw {
+        "expo".to_string()
+    } else if links_react || has_main_jsbundle {
+        "rn".to_string()
+    } else if links_swiftui {
+        "swiftui".to_string()
+    } else if links_uikit {
+        "uikit".to_string()
+    } else {
+        "unknown".to_string()
+    };
+
+    let err_before = errors.len();
+    if stub_marker_hit {
+        errors.push("Authentic UI gate failed: synthetic stub marker detected in binary".to_string());
+    }
+    if files.is_empty() {
+        errors.push("Authentic UI gate failed: no Mach-O binaries verified".to_string());
+    }
+
+    if let Some(min_b) = opts.min_bytes {
+        if engine_payload_bytes < min_b {
+            errors.push(format!(
+                "Authentic UI gate failed: payload size {engine_payload_bytes} bytes is below --min-bytes {min_b}"
+            ));
+        }
+    }
+
+    match detected_stack.as_str() {
+        "flutter" => {
+            if !has_flutter_fw {
+                errors.push(
+                    "Authentic UI gate (flutter) failed: missing valid Frameworks/Flutter.framework/Flutter"
+                        .to_string(),
+                );
+            }
+            if bundle_dir.is_some() && !has_app_fw_or_blob {
+                errors.push(
+                    "Authentic UI gate (flutter) failed: missing Frameworks/App.framework/App or Debug kernel_blob.bin"
+                        .to_string(),
+                );
+            }
+        }
+        "rn" | "expo" => {
+            let floor = opts.min_bytes.unwrap_or(RN_MIN_BYTES).max(RN_MIN_BYTES);
+            if !links_react {
+                errors.push(format!(
+                    "Authentic UI gate ({detected_stack}) failed: missing React/ReactCore/hermes linkage or embedded framework"
+                ));
+            }
+            if engine_payload_bytes < floor {
+                errors.push(format!(
+                    "Authentic UI gate ({detected_stack}) failed: payload size {engine_payload_bytes} bytes < required {floor} bytes (6 MiB floor)"
+                ));
+            }
+        }
+        "kmp" => {
+            let floor = opts.min_bytes.unwrap_or(KMP_MIN_BYTES).max(KMP_MIN_BYTES);
+            if engine_payload_bytes < floor {
+                errors.push(format!(
+                    "Authentic UI gate (kmp) failed: payload size {engine_payload_bytes} bytes < required {floor} bytes (4 MiB floor)"
+                ));
+            }
+        }
+        "swiftui" if !links_swiftui => {
+            errors.push(
+                "Authentic UI gate (swiftui) failed: binary does not link SwiftUI.framework"
+                    .to_string(),
+            );
+        }
+        "uikit" | "dioxus" if !links_uikit => {
+            errors.push(format!(
+                "Authentic UI gate ({detected_stack}) failed: binary does not link UIKit.framework"
+            ));
+        }
+        _ => {}
+    }
+
+    AuthenticUiReport {
+        detected_stack,
+        requested_stack: req_stack,
+        main_binary_bytes,
+        engine_payload_bytes,
+        has_flutter_framework: has_flutter_fw,
+        has_app_framework_or_kernel_blob: has_app_fw_or_blob,
+        has_react_linkage: links_react,
+        passed: errors.len() == err_before,
     }
 }
 
@@ -2286,6 +2515,9 @@ mod tests {
             bundle_root: None,
             executable_dir: None,
             entitlements_path: None,
+            require_authentic_ui: false,
+            ui_stack: "auto".to_string(),
+            min_bytes: None,
         };
         let fail_rep = run_macho_verify(&opts);
         assert!(!fail_rep.ok);
@@ -2352,6 +2584,9 @@ mod tests {
             bundle_root: Some(jre_bundle.clone()),
             executable_dir: Some(jre_bundle.join("Contents/MacOS")),
             entitlements_path: None,
+            require_authentic_ui: false,
+            ui_stack: "auto".to_string(),
+            min_bytes: None,
         };
         let jre_rep = run_macho_verify(&jre_opts);
         assert!(jre_rep.ok, "jre errors: {:?}", jre_rep.errors);
@@ -2396,6 +2631,9 @@ mod tests {
             bundle_root: None,
             executable_dir: None,
             entitlements_path: None,
+            require_authentic_ui: false,
+            ui_stack: "auto".to_string(),
+            min_bytes: None,
         });
         assert!(uni_verify.ok, "uni errors: {:?}", uni_verify.errors);
         assert!(uni_verify.files[0].is_universal);
@@ -2470,9 +2708,81 @@ mod tests {
             bundle_root: None,
             executable_dir: None,
             entitlements_path: None,
+            require_authentic_ui: false,
+            ui_stack: "auto".to_string(),
+            min_bytes: None,
         });
         assert!(nested_rep.ok, "nested rpath errors: {:?}", nested_rep.errors);
         assert_eq!(nested_rep.verified_count, 2);
+
+        // 6. Authentic UI Gate: Flutter pass + RN size/linkage rejection
+        let fl_app = tmp.join("FlutterDemo.app");
+        fs::create_dir_all(fl_app.join("Frameworks/Flutter.framework")).unwrap();
+        fs::create_dir_all(fl_app.join("Frameworks/App.framework/flutter_assets")).unwrap();
+        let fl_exe = build_synthetic_macho64(
+            CPU_TYPE_ARM64,
+            PLATFORM_IOS,
+            0,
+            true,
+            0,
+            &["@rpath/Flutter.framework/Flutter"],
+            &["@executable_path/Frameworks"],
+        );
+        let fl_fw = build_synthetic_macho64(CPU_TYPE_ARM64, PLATFORM_IOS, 0, true, 0, &[], &[]);
+        fs::write(fl_app.join("FlutterDemo"), &fl_exe).unwrap();
+        fs::write(fl_app.join("Frameworks/Flutter.framework/Flutter"), &fl_fw).unwrap();
+        fs::write(
+            fl_app.join("Frameworks/App.framework/flutter_assets/kernel_blob.bin"),
+            b"KERNELBLOB",
+        )
+        .unwrap();
+        fs::write(
+            fl_app.join("Info.plist"),
+            "<plist><dict><key>CFBundleExecutable</key><string>FlutterDemo</string></dict></plist>",
+        )
+        .unwrap();
+
+        let fl_ok = run_macho_verify(&MachoVerifyOptions {
+            paths: vec![fl_app.clone()],
+            expected_archs: Some(vec!["arm64".to_string()]),
+            expected_platforms: Some(vec![PLATFORM_IOS]),
+            allowed_filetypes: None,
+            require_codesign: true,
+            strict_codesign: true,
+            check_linkage: true,
+            check_nested: true,
+            bundle_root: None,
+            executable_dir: None,
+            entitlements_path: None,
+            require_authentic_ui: true,
+            ui_stack: "flutter".to_string(),
+            min_bytes: None,
+        });
+        assert!(fl_ok.ok, "flutter authentic UI errors: {:?}", fl_ok.errors);
+        assert!(fl_ok.authentic_ui.as_ref().unwrap().passed);
+
+        // Requesting RN stack on tiny Flutter app must fail both React linkage & 6 MiB floor
+        let rn_fail = run_macho_verify(&MachoVerifyOptions {
+            paths: vec![fl_app],
+            expected_archs: Some(vec!["arm64".to_string()]),
+            expected_platforms: Some(vec![PLATFORM_IOS]),
+            allowed_filetypes: None,
+            require_codesign: true,
+            strict_codesign: true,
+            check_linkage: false,
+            check_nested: true,
+            bundle_root: None,
+            executable_dir: None,
+            entitlements_path: None,
+            require_authentic_ui: true,
+            ui_stack: "rn".to_string(),
+            min_bytes: None,
+        });
+        assert!(!rn_fail.ok);
+        assert!(rn_fail
+            .errors
+            .iter()
+            .any(|e| e.contains("Authentic UI gate (rn)")));
 
         let _ = fs::remove_dir_all(&tmp);
     }

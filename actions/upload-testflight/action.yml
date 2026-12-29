@@ -1,0 +1,103 @@
+name: "Upload iOS .ipa or macOS .pkg to TestFlight (Pure HTTPS ASC v1)"
+author: "ShintoKosei"
+description: "Concurrent chunked App Store Connect v1/buildUploads uploader for iOS .ipa and macOS .pkg with zero macOS tools."
+
+inputs:
+  artifact-path:
+    description: "Path to the signed iOS .ipa or macOS .pkg archive to upload."
+    required: true
+  platform:
+    description: "Target ASC platform: 'auto' (inferred from .ipa/.pkg), 'IOS', or 'MAC_OS'."
+    required: false
+    default: "auto"
+  app-id:
+    description: "Optional numeric App Store Connect App ID (auto-resolved from bundle-id when omitted)."
+    required: false
+    default: ""
+  bundle-id:
+    description: "Optional CFBundleIdentifier override (auto-extracted from .ipa or .pkg when omitted)."
+    required: false
+    default: ""
+  short-version:
+    description: "Optional CFBundleShortVersionString override."
+    required: false
+    default: ""
+  build-number:
+    description: "Optional CFBundleVersion override."
+    required: false
+    default: ""
+  auto-build-number:
+    description: "Auto-query ASC highest build number and apply GITHUB_RUN_ATTEMPT collision protection."
+    required: false
+    default: "false"
+  upload-id:
+    description: "Optional existing ASC buildUploads resource ID to resume an interrupted upload."
+    required: false
+    default: ""
+  app-store-connect-key-id:
+    description: "App Store Connect API Key ID (falls back to APPSTORE_API_KEY_ID)."
+    required: false
+    default: ""
+  app-store-connect-issuer-id:
+    description: "App Store Connect API Issuer UUID (falls back to APPSTORE_ISSUER_ID)."
+    required: false
+    default: ""
+  app-store-connect-private-key:
+    description: "App Store Connect .p8 private key path, PEM text, or base64 PEM (falls back to APPSTORE_API_PRIVATE_KEY)."
+    required: false
+    default: ""
+  concurrency:
+    description: "Maximum parallel chunk upload workers (default '4')."
+    required: false
+    default: "4"
+  max-retries:
+    description: "Maximum retry attempts per chunk or API call (default '5')."
+    required: false
+    default: "5"
+  wait-for-processing:
+    description: "Poll ASC build processing state until VALID before completing."
+    required: false
+    default: "true"
+  poll-timeout-seconds:
+    description: "Maximum seconds to wait for ASC build processing (default '900')."
+    required: false
+    default: "900"
+  poll-interval-seconds:
+    description: "Polling interval in seconds for ASC build processing (default '15')."
+    required: false
+    default: "15"
+  testflight-groups:
+    description: "Optional comma or newline-separated TestFlight beta group names or IDs to attach."
+    required: false
+    default: ""
+  whats-new:
+    description: "Optional TestFlight 'What to Test' changelog text or JSON locale map."
+    required: false
+    default: ""
+  locale:
+    description: "Default locale for plain-text whats-new notes (default 'en-US')."
+    required: false
+    default: "en-US"
+
+outputs:
+  upload-id:
+    description: "App Store Connect buildUploads resource ID (save to resume on retry)."
+  upload-file-id:
+    description: "App Store Connect buildUploadFiles resource ID."
+  build-id:
+    description: "App Store Connect build resource ID once processed."
+  build-number:
+    description: "Effective CFBundleVersion uploaded to App Store Connect."
+  processing-state:
+    description: "Final ASC build processing state (e.g. VALID, UPLOADED, COMPLETE)."
+  platform:
+    description: "Effective ASC platform ('IOS' or 'MAC_OS')."
+  sha256:
+    description: "SHA-256 hex digest of the uploaded artifact."
+  testflight-groups-attached:
+    description: "Comma-separated list of attached TestFlight beta group IDs."
+
+runs:
+  using: "node24"
+  main: "../../dist/upload-testflight-main.mjs"
+  post: "../../dist/post.mjs"

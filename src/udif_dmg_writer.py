@@ -41,10 +41,11 @@ import re
 import stat
 import struct
 import uuid
+import zipfile
 import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Iterator, Mapping, Sequence
+from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
 ISO_SECTOR_SIZE = 2048
 UDIF_SECTOR_SIZE = 512
@@ -779,17 +780,159 @@ class IsoRockRidgeImage:
             emitted += 1
 
 
+_VERSIONED_FRAMEWORK_CANONICAL_ENTRIES: tuple[str, ...] = (
+    "Resources",
+    "Helpers",
+    "Libraries",
+    "Headers",
+    "Modules",
+)
+
+
+def _norm_rel_posix(raw: str, *, strip_prefix: str = "") -> str:
+    cleaned = str(raw or "").replace("\\", "/").strip("/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    if strip_prefix and cleaned.startswith(strip_prefix + "/"):
+        cleaned = cleaned[len(strip_prefix) + 1 :]
+    return cleaned
+
+
+def plan_versioned_framework_virtual_symlinks(
+    app_bundle: str | Path,
+) -> tuple[list[VirtualSymlink], set[str]]:
+    """Plan virtual POSIX symlinks & suppressed flattened duplicates for Versioned `.framework` bundles.
+
+    Detects every `*.framework/Versions/<ver>` tree (preferring `A`, or a single non-`Current`
+    version directory) and emits virtual POSIX symlinks (`Versions/Current -> <ver>`,
+    `<Fw> -> Versions/Current/<Fw>`, `Resources -> Versions/Current/Resources`,
+    `Helpers -> Versions/Current/Helpers`, `Libraries -> Versions/Current/Libraries`, etc.)
+    without creating any symlink or NTFS reparse point on disk (`ReparsePoint == 0`).
+
+    Delegates to `apple-cross-core framework-symlinks` when available, with an identical
+    pure-Python fallback.
+    """
+    bundle_root = Path(app_bundle).resolve()
+    if not bundle_root.is_dir():
+        return ([], set())
+
+    try:
+        from src.rust_core import run_rust_framework_symlinks
+
+        rust_res = run_rust_framework_symlinks(root_dir=bundle_root)
+        if isinstance(rust_res, dict) and rust_res.get("ok") is True:
+            links: list[VirtualSymlink] = []
+            seen_rel: set[str] = set()
+            for item in rust_res.get("symlinks") or []:
+                if not isinstance(item, dict):
+                    continue
+                rp = _norm_rel_posix(str(item.get("rel_path") or ""), strip_prefix=bundle_root.name)
+                tgt = str(item.get("target") or "").strip()
+                if rp and tgt and rp not in seen_rel:
+                    seen_rel.add(rp)
+                    links.append(VirtualSymlink(rel_path=rp, target=tgt))
+            suppressed = {
+                _norm_rel_posix(str(s), strip_prefix=bundle_root.name)
+                for s in (rust_res.get("suppressed_paths") or [])
+                if _norm_rel_posix(str(s), strip_prefix=bundle_root.name)
+            }
+            links.sort(key=lambda v: v.rel_path)
+            return (links, suppressed)
+    except Exception:
+        pass
+
+    virtual_links: list[VirtualSymlink] = []
+    suppressed_paths: set[str] = set()
+    seen_rel: set[str] = set()
+
+    for dirpath, dirnames, _filenames in os.walk(bundle_root, followlinks=False):
+        dirnames.sort()
+        cur = Path(dirpath)
+        if cur.suffix.lower() != ".framework" or cur.is_symlink():
+            continue
+        versions_dir = cur / "Versions"
+        if not versions_dir.is_dir() or versions_dir.is_symlink():
+            continue
+
+        candidate_vers = sorted(
+            d.name
+            for d in versions_dir.iterdir()
+            if d.is_dir() and not d.is_symlink() and d.name != "Current"
+        )
+        if not candidate_vers:
+            continue
+        ver_name = "A" if "A" in candidate_vers else candidate_vers[0]
+        ver_dir = versions_dir / ver_name
+        fw_rel = cur.relative_to(bundle_root).as_posix()
+
+        cur_link_rel = f"{fw_rel}/Versions/Current"
+        if cur_link_rel not in seen_rel:
+            seen_rel.add(cur_link_rel)
+            virtual_links.append(VirtualSymlink(rel_path=cur_link_rel, target=ver_name))
+        cur_on_disk = versions_dir / "Current"
+        if (cur_on_disk.exists() or cur_on_disk.is_symlink()) and not cur_on_disk.is_symlink():
+            suppressed_paths.add(cur_link_rel)
+
+        leaf_candidates: list[str] = [cur.stem]
+        for cname in _VERSIONED_FRAMEWORK_CANONICAL_ENTRIES:
+            if cname not in leaf_candidates:
+                leaf_candidates.append(cname)
+
+        for leaf in leaf_candidates:
+            target_in_ver = ver_dir / leaf
+            if not (target_in_ver.exists() or target_in_ver.is_symlink()):
+                continue
+            leaf_rel = f"{fw_rel}/{leaf}"
+            if leaf_rel not in seen_rel:
+                seen_rel.add(leaf_rel)
+                virtual_links.append(
+                    VirtualSymlink(rel_path=leaf_rel, target=f"Versions/Current/{leaf}")
+                )
+            shallow_disk = cur / leaf
+            if (shallow_disk.exists() or shallow_disk.is_symlink()) and not shallow_disk.is_symlink():
+                suppressed_paths.add(leaf_rel)
+
+    virtual_links.sort(key=lambda v: v.rel_path)
+    return (virtual_links, suppressed_paths)
+
+
+def _is_rel_suppressed(rel_posix: str, suppressed_set: set[str]) -> bool:
+    if not suppressed_set:
+        return False
+    if rel_posix in suppressed_set:
+        return True
+    parts = rel_posix.split("/")
+    for idx in range(1, len(parts)):
+        if "/".join(parts[:idx]) in suppressed_set:
+            return True
+    return False
+
+
 def build_app_filesystem_tree(
     app_bundle: Path,
     *,
     include_applications_symlink: bool = True,
     extra_symlinks: Sequence[VirtualSymlink] = (),
+    restore_framework_symlinks: bool = True,
+    suppressed_rel_paths: Iterable[str] = (),
     deterministic: bool = True,
     executable_predicate: Callable[[Path], bool] = is_executable_payload,
 ) -> _FsNode:
     """Scan a `.app` directory into an `_FsNode` tree with virtual symlinks & normalized POSIX modes."""
     if not app_bundle.is_dir():
         raise FileNotFoundError(f"Application bundle directory does not exist: {app_bundle}")
+
+    bundle_root = app_bundle.resolve()
+    planned_fw_links: list[VirtualSymlink] = []
+    suppressed_set: set[str] = {
+        _norm_rel_posix(p, strip_prefix=bundle_root.name)
+        for p in suppressed_rel_paths
+        if _norm_rel_posix(p, strip_prefix=bundle_root.name)
+    }
+    if restore_framework_symlinks:
+        fw_links, fw_suppressed = plan_versioned_framework_virtual_symlinks(bundle_root)
+        planned_fw_links.extend(fw_links)
+        suppressed_set.update(fw_suppressed)
 
     next_inode = 1
 
@@ -828,6 +971,12 @@ def build_app_filesystem_tree(
         entries = sorted(os.scandir(host_dir), key=lambda e: e.name)
         for entry in entries:
             entry_path = Path(entry.path)
+            try:
+                rel_posix = entry_path.resolve().relative_to(bundle_root).as_posix() if not entry.is_symlink() else entry_path.relative_to(bundle_root).as_posix()
+            except ValueError:
+                rel_posix = ""
+            if rel_posix and _is_rel_suppressed(rel_posix, suppressed_set):
+                continue
             if entry.is_symlink():
                 link_target = os.readlink(entry_path)
                 dir_node.children.append(
@@ -861,9 +1010,13 @@ def build_app_filesystem_tree(
                 )
         return dir_node
 
-    root.children.append(_scan_dir(app_bundle, root))
+    root.children.append(_scan_dir(bundle_root, root))
 
-    virtual_links = list(extra_symlinks)
+    virtual_links: list[VirtualSymlink] = [
+        VirtualSymlink(rel_path=f"{bundle_root.name}/{v.rel_path}", target=v.target)
+        for v in planned_fw_links
+    ]
+    virtual_links.extend(extra_symlinks)
     if include_applications_symlink and not any(
         v.rel_path.strip("/") == "Applications" for v in virtual_links
     ):
@@ -1002,6 +1155,7 @@ def create_udzo_dmg(
     compression_level: int = 6,
     include_applications_symlink: bool = True,
     extra_symlinks: Sequence[VirtualSymlink] = (),
+    restore_framework_symlinks: bool = True,
     deterministic: bool = True,
 ) -> Path:
     """Create a compressed Apple UDIF `UDZO` `.dmg` purely in Python with zero external tools."""
@@ -1017,6 +1171,7 @@ def create_udzo_dmg(
         bundle_path,
         include_applications_symlink=include_applications_symlink,
         extra_symlinks=extra_symlinks,
+        restore_framework_symlinks=restore_framework_symlinks,
         deterministic=deterministic,
     )
     iso_image = IsoRockRidgeImage(volume_name=vol_title, root_node=root_tree, timestamp=ts)
@@ -1812,6 +1967,159 @@ def compress_raw_image_to_udzo(
         out_fh.write(koly)
 
     return out_path
+
+
+def pack_macos_zip_with_virtual_symlinks(
+    app_bundle: str | Path,
+    output_zip: str | Path,
+    *,
+    restore_framework_symlinks: bool = True,
+    deterministic: bool = True,
+    compression_level: int = 6,
+) -> dict[str, Any]:
+    """Pack a macOS `.app` into a `.zip` restoring Versioned `.framework` POSIX symlinks (`0o120777`)
+    and Mach-O `0o100755` executable bits entirely in memory (Windows NTFS `ReparsePoint == 0`).
+
+    Delegates to `apple-cross-core zip-pack` when available, with an identical pure-Python fallback.
+    """
+    bundle_root = Path(app_bundle).resolve()
+    if not bundle_root.is_dir():
+        raise FileNotFoundError(f"Application bundle directory does not exist: {bundle_root}")
+    out_zip = Path(output_zip)
+    out_zip.parent.mkdir(parents=True, exist_ok=True)
+
+    try:
+        from src.rust_core import run_rust_zip_pack
+
+        rust_res = run_rust_zip_pack(
+            input_dir=bundle_root,
+            output_zip=out_zip,
+            restore_framework_symlinks=restore_framework_symlinks,
+            deterministic=deterministic,
+            level=compression_level,
+        )
+        if isinstance(rust_res, dict) and rust_res.get("ok") is True and out_zip.is_file():
+            return rust_res
+    except Exception:
+        pass
+
+    virtual_map: dict[str, str] = {}
+    suppressed_set: set[str] = set()
+    if restore_framework_symlinks:
+        planned_links, suppressed_set = plan_versioned_framework_virtual_symlinks(bundle_root)
+        for v in planned_links:
+            virtual_map[v.rel_path] = v.target
+
+    top_name = bundle_root.name
+    zip_dt = (2026, 1, 1, 0, 0, 0) if deterministic else None
+    entry_count = 0
+    symlink_count = 0
+    suppressed_count = 0
+    written_arcs: set[str] = set()
+
+    def _make_info(arcname: str, *, mode: int, compress_type: int) -> zipfile.ZipInfo:
+        zi = zipfile.ZipInfo(arcname)
+        if zip_dt is not None:
+            zi.date_time = zip_dt
+        zi.create_system = 3  # Unix POSIX attributes
+        zi.compress_type = compress_type
+        zi.external_attr = mode << 16
+        return zi
+
+    with zipfile.ZipFile(
+        out_zip,
+        mode="w",
+        compression=zipfile.ZIP_DEFLATED,
+        compresslevel=max(1, min(9, int(compression_level))),
+    ) as zf:
+        root_arc = f"{top_name}/"
+        zf.writestr(_make_info(root_arc, mode=stat.S_IFDIR | 0o755, compress_type=zipfile.ZIP_STORED), b"")
+        written_arcs.add(root_arc)
+        entry_count += 1
+
+        for dirpath, dirnames, filenames in os.walk(bundle_root, followlinks=False):
+            cur = Path(dirpath)
+            dirnames.sort()
+            filenames.sort()
+
+            kept_dirs: list[str] = []
+            for dname in dirnames:
+                child = cur / dname
+                rel = child.relative_to(bundle_root).as_posix()
+                if _is_rel_suppressed(rel, suppressed_set):
+                    suppressed_count += 1
+                    continue
+                if rel in virtual_map:
+                    if not child.is_symlink():
+                        suppressed_count += 1
+                    continue
+                if child.is_symlink():
+                    target = os.readlink(child)
+                    arc = f"{top_name}/{rel}"
+                    zf.writestr(
+                        _make_info(arc, mode=0o120777, compress_type=zipfile.ZIP_STORED),
+                        target.encode("utf-8"),
+                    )
+                    written_arcs.add(arc)
+                    entry_count += 1
+                    symlink_count += 1
+                else:
+                    arc = f"{top_name}/{rel}/"
+                    zf.writestr(_make_info(arc, mode=stat.S_IFDIR | 0o755, compress_type=zipfile.ZIP_STORED), b"")
+                    written_arcs.add(arc)
+                    entry_count += 1
+                    kept_dirs.append(dname)
+            dirnames[:] = kept_dirs
+
+            for fname in filenames:
+                child = cur / fname
+                rel = child.relative_to(bundle_root).as_posix()
+                if _is_rel_suppressed(rel, suppressed_set):
+                    suppressed_count += 1
+                    continue
+                if rel in virtual_map:
+                    if not child.is_symlink():
+                        suppressed_count += 1
+                    continue
+                arc = f"{top_name}/{rel}"
+                if child.is_symlink():
+                    target = os.readlink(child)
+                    zf.writestr(
+                        _make_info(arc, mode=0o120777, compress_type=zipfile.ZIP_STORED),
+                        target.encode("utf-8"),
+                    )
+                    written_arcs.add(arc)
+                    entry_count += 1
+                    symlink_count += 1
+                else:
+                    perm = 0o755 if is_executable_payload(child) else 0o644
+                    zf.writestr(
+                        _make_info(arc, mode=stat.S_IFREG | perm, compress_type=zipfile.ZIP_DEFLATED),
+                        child.read_bytes(),
+                    )
+                    written_arcs.add(arc)
+                    entry_count += 1
+
+        for rel_path, target in sorted(virtual_map.items()):
+            arc = f"{top_name}/{rel_path}"
+            if arc in written_arcs:
+                continue
+            zf.writestr(
+                _make_info(arc, mode=0o120777, compress_type=zipfile.ZIP_STORED),
+                target.encode("utf-8"),
+            )
+            written_arcs.add(arc)
+            entry_count += 1
+            symlink_count += 1
+
+    return {
+        "ok": True,
+        "output": str(out_zip),
+        "entries": entry_count,
+        "symlinks": symlink_count,
+        "suppressed": suppressed_count,
+        "bytes": out_zip.stat().st_size,
+    }
 
 
 def main(argv: Sequence[str] | None = None) -> int:

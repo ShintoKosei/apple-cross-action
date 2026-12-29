@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! End-to-end CLI and `argv[0]` multicall integration tests for `apple-cross-core`.
 
+use apple_cross_core::cache_gc::{lock_exclusive, unlock_file};
 use serde_json::{json, Value};
 use std::fs::{self, File, OpenOptions};
 use std::path::PathBuf;
@@ -25,13 +26,14 @@ fn make_tmp_dir(tag: &str) -> PathBuf {
 }
 
 #[test]
-fn cli_version_reports_schema_39_and_all_subcommands() {
+fn cli_version_reports_schema_40_and_all_subcommands() {
     let out = Command::new(bin_path()).arg("version").output().unwrap();
     assert!(out.status.success());
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["ok"], true);
     assert_eq!(v["name"], "apple-cross-core");
-    assert_eq!(v["schema_version"], 39);
+    assert_eq!(v["version"], "1.8.9");
+    assert_eq!(v["schema_version"], 40);
     let subs: Vec<&str> = v["subcommands"]
         .as_array()
         .unwrap()
@@ -45,8 +47,14 @@ fn cli_version_reports_schema_39_and_all_subcommands() {
         "macho-verify",
         "udzo-compress",
         "cache-gc",
+        "entitlements-sanitize",
+        "certs-inspect",
+        "fetch-clt-range",
+        "doctor",
+        "framework-symlinks",
+        "zip-pack",
     ] {
-        assert!(subs.contains(&expected));
+        assert!(subs.contains(&expected), "missing subcommand {expected}");
     }
 }
 
@@ -198,7 +206,7 @@ fn cli_udzo_compress_and_cache_gc_and_synth_sdks() {
         .write(true)
         .open(cache.join("active-pkg.lock"))
         .unwrap();
-    lock_fh.lock().unwrap();
+    lock_exclusive(&lock_fh).unwrap();
 
     let gc_out = Command::new(bin_path())
         .args([
@@ -220,7 +228,7 @@ fn cli_udzo_compress_and_cache_gc_and_synth_sdks() {
     assert_eq!(gcv["reclaimed_bytes"], 5000);
     assert!(!cache.join("old-pkg").exists());
     assert!(cache.join("active-pkg").exists());
-    let _ = lock_fh.unlock();
+    let _ = unlock_file(&lock_fh);
     drop(lock_fh);
 
     // 3. synth-sdks CLI (single platform check)
@@ -250,7 +258,7 @@ fn cli_udzo_compress_and_cache_gc_and_synth_sdks() {
     assert!(s_out.status.success());
     let sv: Value = serde_json::from_slice(&s_out.stdout).unwrap();
     assert_eq!(sv["ok"], true);
-    assert_eq!(sv["schema_version"], 39);
+    assert_eq!(sv["schema_version"], 40);
     assert!(synth_out_root.join("iPhoneOS.sdk/SDKSettings.json").is_file());
     assert!(synth_out_root
         .join("iPhoneSimulator.sdk/SDKSettings.json")
@@ -512,6 +520,176 @@ fn cli_macho_align_and_verify_f24_and_f25() {
     let f25_json: Value = serde_json::from_slice(&v_f25.stdout).unwrap();
     assert_eq!(f25_json["ok"], false);
     assert!(f25_json["errors"][0].as_str().unwrap().contains("F25"));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cli_v200_entitlements_doctor_and_authentic_ui() {
+    let tmp = make_tmp_dir("v200-cli");
+
+    // 1. entitlements-sanitize CLI (adhoc mode)
+    let raw_ent = tmp.join("raw.entitlements");
+    let out_ent = tmp.join("sanitized.entitlements");
+    fs::write(
+        &raw_ent,
+        "<plist version=\"1.0\"><dict>\
+         <key>aps-environment</key><string>development</string>\
+         <key>com.apple.security.application-groups</key><array><string>group.$(CFBundleIdentifier)</string></array>\
+         <key>keychain-access-groups</key><array><string>$(AppIdentifierPrefix)$(PRODUCT_BUNDLE_IDENTIFIER)</string></array>\
+         </dict></plist>\n",
+    )
+    .unwrap();
+    let e_out = Command::new(bin_path())
+        .args([
+            "entitlements-sanitize",
+            "--input",
+            raw_ent.to_str().unwrap(),
+            "--output",
+            out_ent.to_str().unwrap(),
+            "--mode",
+            "adhoc",
+            "--bundle-id",
+            "io.element.elementx",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        e_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&e_out.stderr)
+    );
+    let ev: Value = serde_json::from_slice(&e_out.stdout).unwrap();
+    assert_eq!(ev["ok"], true);
+    assert_eq!(ev["application_groups"][0], "group.io.element.elementx");
+    assert_eq!(ev["keychain_access_groups"][0], "io.element.elementx");
+    assert!(ev["stripped_keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|k| k == "aps-environment"));
+
+    // 2. doctor CLI with --github-annotations --json
+    let proj = tmp.join("proj");
+    fs::create_dir_all(proj.join("ios")).unwrap();
+    fs::write(proj.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+    fs::write(
+        proj.join("ios/Info.plist"),
+        "<plist><dict><key>CFBundleIdentifier</key><string>$(PRODUCT_BUNDLE_IDENTIFIER)</string></dict></plist>\n",
+    )
+    .unwrap();
+    let d_out = Command::new(bin_path())
+        .args([
+            "doctor",
+            "--project-dir",
+            proj.to_str().unwrap(),
+            "--github-annotations",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(d_out.status.success());
+    let stdout_txt = String::from_utf8(d_out.stdout).unwrap();
+    assert!(stdout_txt.contains("::warning file=ios/Info.plist,line=1::"));
+    let last_line = stdout_txt.lines().last().unwrap();
+    let dv: Value = serde_json::from_str(last_line).unwrap();
+    assert_eq!(dv["ok"], true);
+    assert!(dv["warning_count"].as_u64().unwrap() >= 1);
+
+    // 3. macho-verify --require-authentic-ui CLI (rejects tiny UIKit binary when rn stack requested)
+    let bin = tmp.join("TinyApp");
+    fs::write(
+        &bin,
+        build_cli_test_macho64(2, 0, &["/System/Library/Frameworks/UIKit.framework/UIKit"]),
+    )
+    .unwrap();
+    let ui_ok = Command::new(bin_path())
+        .args([
+            "macho-verify",
+            bin.to_str().unwrap(),
+            "--platform",
+            "ios",
+            "--require-authentic-ui",
+            "--ui-stack",
+            "uikit",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ui_ok.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&ui_ok.stderr)
+    );
+    let uok: Value = serde_json::from_slice(&ui_ok.stdout).unwrap();
+    assert_eq!(uok["ok"], true);
+    assert_eq!(uok["authentic_ui"]["passed"], true);
+
+    let ui_fail = Command::new(bin_path())
+        .args([
+            "macho-verify",
+            bin.to_str().unwrap(),
+            "--platform",
+            "ios",
+            "--require-authentic-ui",
+            "--ui-stack",
+            "rn",
+            "--min-bytes",
+            "6291456",
+        ])
+        .output()
+        .unwrap();
+    assert!(!ui_fail.status.success());
+    let ufail: Value = serde_json::from_slice(&ui_fail.stdout).unwrap();
+    assert_eq!(ufail["ok"], false);
+    assert_eq!(ufail["authentic_ui"]["passed"], false);
+
+    // 4. framework-symlinks & zip-pack CLI
+    let app_dir = tmp.join("PackDemo.app");
+    let fw_ver_a = app_dir.join("Contents/Frameworks/Demo.framework/Versions/A");
+    fs::create_dir_all(app_dir.join("Contents/MacOS")).unwrap();
+    fs::create_dir_all(fw_ver_a.join("Resources")).unwrap();
+    let macho_stub = build_cli_test_macho64(1, 0, &[]);
+    fs::write(app_dir.join("Contents/MacOS/PackDemo"), &macho_stub).unwrap();
+    fs::write(fw_ver_a.join("Demo"), &macho_stub).unwrap();
+    fs::write(fw_ver_a.join("Resources/Info.plist"), "<plist><dict/></plist>\n").unwrap();
+    // Flattened duplicate to suppress
+    fs::write(app_dir.join("Contents/Frameworks/Demo.framework/Demo"), &macho_stub).unwrap();
+
+    let fs_out = Command::new(bin_path())
+        .args(["framework-symlinks", "--root", app_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(fs_out.status.success());
+    let fsv: Value = serde_json::from_slice(&fs_out.stdout).unwrap();
+    assert_eq!(fsv["ok"], true);
+    assert_eq!(fsv["symlinks"].as_array().unwrap().len(), 3);
+    assert_eq!(fsv["suppressed_paths"].as_array().unwrap().len(), 1);
+
+    let zip_p = tmp.join("PackDemo.zip");
+    let zp_out = Command::new(bin_path())
+        .args([
+            "zip-pack",
+            "--input",
+            app_dir.to_str().unwrap(),
+            "--output",
+            zip_p.to_str().unwrap(),
+            "--restore-framework-symlinks",
+            "--deterministic",
+            "--level",
+            "6",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        zp_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&zp_out.stderr)
+    );
+    let zpv: Value = serde_json::from_slice(&zp_out.stdout).unwrap();
+    assert_eq!(zpv["ok"], true);
+    assert_eq!(zpv["symlinks"], 3);
+    assert_eq!(zpv["suppressed"], 1);
+    assert!(zip_p.is_file());
 
     let _ = fs::remove_dir_all(&tmp);
 }

@@ -2,8 +2,15 @@
 //! `apple-cross-core` CLI & `< 0.3ms` `argv[0]` native multicall entrypoint.
 
 use apple_cross_core::cache_gc::{run_cache_gc, CacheGcConfig};
+use apple_cross_core::certs::{run_certs_inspect, CertsInspectConfig};
 use apple_cross_core::constants::{ENGINE_VERSION, SYNTHESIS_SCHEMA_VERSION};
+use apple_cross_core::doctor::{run_doctor, DoctorConfig};
 use apple_cross_core::driver::run_driver_invocation;
+use apple_cross_core::entitlements::{run_entitlements_sanitize, EntitlementsSanitizeConfig};
+use apple_cross_core::fetch_range::{run_fetch_clt_range, FetchRangeConfig};
+use apple_cross_core::framework_symlinks::{
+    run_zip_pack, scan_framework_symlinks, ZipPackConfig,
+};
 use apple_cross_core::macho::{
     run_macho_align, run_macho_verify, MachoVerifyOptions, EMBEDDED_APPLE_PLATFORMS, MH_BUNDLE,
     MH_DYLIB, MH_EXECUTE, MH_OBJECT, PLATFORM_BRIDGEOS, PLATFORM_DRIVERKIT, PLATFORM_IOS,
@@ -35,16 +42,20 @@ fn normalize_stem(p: &Path) -> String {
 fn resolve_invoked_stem_and_dir(argv0: &str) -> (String, PathBuf) {
     let argv_p = Path::new(argv0);
     let invoked_stem = normalize_stem(argv_p);
-    if let Some(parent) = argv_p.parent()
-        && !parent.as_os_str().is_empty() {
+    if let Some(parent) = argv_p.parent() {
+        if !parent.as_os_str().is_empty() {
             return (invoked_stem, parent.to_path_buf());
+        
         }
+    }
     if let Ok(cur_exe) = env::current_exe() {
         let cur_stem = normalize_stem(&cur_exe);
-        if cur_stem.eq_ignore_ascii_case(&invoked_stem)
-            && let Some(p) = cur_exe.parent() {
+        if cur_stem.eq_ignore_ascii_case(&invoked_stem) {
+            if let Some(p) = cur_exe.parent() {
                 return (invoked_stem, p.to_path_buf());
+            
             }
+        }
         // Search PATH when invoked as bare symlink name (e.g. `macos-arm64-clang`)
         if let Ok(raw_path) = env::var("PATH") {
             let sep = if cfg!(windows) { ';' } else { ':' };
@@ -79,10 +90,12 @@ fn emit_json_error(msg: &str) {
 }
 
 fn configure_threads(threads: Option<usize>) {
-    if let Some(n) = threads
-        && n > 0 {
+    if let Some(n) = threads {
+        if n > 0 {
             let _ = rayon::ThreadPoolBuilder::new().num_threads(n).build_global();
+        
         }
+    }
 }
 
 fn parse_platform_list(csv: &str) -> Result<Option<Vec<u32>>, String> {
@@ -393,6 +406,9 @@ fn cmd_macho_verify(args: &[String]) -> i32 {
     let mut bundle_root: Option<PathBuf> = None;
     let mut executable_dir: Option<PathBuf> = None;
     let mut entitlements_path: Option<PathBuf> = None;
+    let mut require_authentic_ui = false;
+    let mut ui_stack = "auto".to_string();
+    let mut min_bytes: Option<u64> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -471,6 +487,24 @@ fn cmd_macho_verify(args: &[String]) -> i32 {
                 entitlements_path = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
+            "--require-authentic-ui" => {
+                require_authentic_ui = true;
+                i += 1;
+            }
+            "--ui-stack" if i + 1 < args.len() => {
+                ui_stack = args[i + 1].clone();
+                i += 2;
+            }
+            "--min-bytes" if i + 1 < args.len() => match args[i + 1].parse::<u64>() {
+                Ok(n) => {
+                    min_bytes = Some(n);
+                    i += 2;
+                }
+                Err(_) => {
+                    emit_json_error("Invalid --min-bytes value");
+                    return 2;
+                }
+            },
             other if other.starts_with('-') => {
                 emit_json_error(&format!("Unknown macho-verify option: {other}"));
                 return 2;
@@ -507,6 +541,9 @@ fn cmd_macho_verify(args: &[String]) -> i32 {
         bundle_root,
         executable_dir,
         entitlements_path,
+        require_authentic_ui,
+        ui_stack,
+        min_bytes,
     };
 
     let rep = run_macho_verify(&opts);
@@ -688,6 +725,389 @@ fn cmd_cache_gc(args: &[String]) -> i32 {
     }
 }
 
+fn cmd_entitlements_sanitize(args: &[String]) -> i32 {
+    let mut input: Option<PathBuf> = None;
+    let mut output: Option<PathBuf> = None;
+    let mut mode: Option<String> = None;
+    let mut bundle_id = String::new();
+    let mut team_id = String::new();
+    let mut profile: Option<PathBuf> = None;
+    let mut preserve_raw = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--input" | "-i" if i + 1 < args.len() => {
+                input = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--output" | "-o" if i + 1 < args.len() => {
+                output = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--mode" if i + 1 < args.len() => {
+                mode = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--bundle-id" if i + 1 < args.len() => {
+                bundle_id = args[i + 1].clone();
+                i += 2;
+            }
+            "--team-id" if i + 1 < args.len() => {
+                team_id = args[i + 1].clone();
+                i += 2;
+            }
+            "--profile" if i + 1 < args.len() => {
+                profile = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--preserve-raw" => {
+                preserve_raw = true;
+                i += 1;
+            }
+            other => {
+                emit_json_error(&format!("Unknown entitlements-sanitize option: {other}"));
+                return 2;
+            }
+        }
+    }
+
+    let (Some(input), Some(output)) = (input, output) else {
+        emit_json_error("entitlements-sanitize requires --input <plist> --output <plist>");
+        return 2;
+    };
+    let effective_mode = mode.unwrap_or_else(|| {
+        if profile.is_some() {
+            "profile".to_string()
+        } else {
+            "adhoc".to_string()
+        }
+    });
+
+    match run_entitlements_sanitize(&EntitlementsSanitizeConfig {
+        input,
+        output,
+        mode: effective_mode,
+        bundle_id,
+        team_id,
+        profile,
+        preserve_raw,
+    }) {
+        Ok(rep) => {
+            println!("{}", serde_json::to_string(&rep).unwrap());
+            0
+        }
+        Err(e) => {
+            emit_json_error(&e);
+            1
+        }
+    }
+}
+
+fn cmd_certs_inspect(args: &[String]) -> i32 {
+    let mut p12: Option<PathBuf> = None;
+    let mut password = String::new();
+    let mut password_file: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--p12" if i + 1 < args.len() => {
+                p12 = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--password" if i + 1 < args.len() => {
+                password = args[i + 1].clone();
+                i += 2;
+            }
+            "--password-file" if i + 1 < args.len() => {
+                password_file = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            other => {
+                emit_json_error(&format!("Unknown certs-inspect option: {other}"));
+                return 2;
+            }
+        }
+    }
+
+    let Some(p12) = p12 else {
+        emit_json_error("certs-inspect requires --p12 <path>");
+        return 2;
+    };
+    if let Some(pf) = password_file {
+        match std::fs::read_to_string(&pf) {
+            Ok(raw) => {
+                password = raw.trim_end_matches(&['\r', '\n'][..]).to_string();
+            }
+            Err(e) => {
+                emit_json_error(&format!("Failed reading --password-file {}: {e}", pf.display()));
+                return 1;
+            }
+        }
+    }
+
+    match run_certs_inspect(&CertsInspectConfig { p12, password }) {
+        Ok(rep) => {
+            println!("{}", serde_json::to_string(&rep).unwrap());
+            0
+        }
+        Err(e) => {
+            emit_json_error(&e);
+            1
+        }
+    }
+}
+
+fn cmd_fetch_clt_range(args: &[String]) -> i32 {
+    let mut url: Option<String> = None;
+    let mut output: Option<PathBuf> = None;
+    let mut sha256: Option<String> = None;
+    let mut range_start: Option<u64> = None;
+    let mut range_end: Option<u64> = None;
+    let mut extract_prefixes: Vec<String> = Vec::new();
+    let mut fallback_full = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--url" if i + 1 < args.len() => {
+                url = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--output" | "-o" if i + 1 < args.len() => {
+                output = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--sha256" if i + 1 < args.len() => {
+                sha256 = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--range-start" if i + 1 < args.len() => match args[i + 1].parse::<u64>() {
+                Ok(n) => {
+                    range_start = Some(n);
+                    i += 2;
+                }
+                Err(_) => {
+                    emit_json_error("Invalid --range-start value");
+                    return 2;
+                }
+            },
+            "--range-end" if i + 1 < args.len() => match args[i + 1].parse::<u64>() {
+                Ok(n) => {
+                    range_end = Some(n);
+                    i += 2;
+                }
+                Err(_) => {
+                    emit_json_error("Invalid --range-end value");
+                    return 2;
+                }
+            },
+            "--extract-prefixes" if i + 1 < args.len() => {
+                for p in args[i + 1].split(',') {
+                    let t = p.trim();
+                    if !t.is_empty() {
+                        extract_prefixes.push(t.to_string());
+                    }
+                }
+                i += 2;
+            }
+            "--fallback-full" => {
+                fallback_full = true;
+                i += 1;
+            }
+            other => {
+                emit_json_error(&format!("Unknown fetch-clt-range option: {other}"));
+                return 2;
+            }
+        }
+    }
+
+    let (Some(url), Some(output)) = (url, output) else {
+        emit_json_error("fetch-clt-range requires --url <url> --output <path>");
+        return 2;
+    };
+
+    match run_fetch_clt_range(&FetchRangeConfig {
+        url,
+        output,
+        sha256,
+        range_start,
+        range_end,
+        extract_prefixes,
+        fallback_full,
+    }) {
+        Ok(rep) => {
+            println!("{}", serde_json::to_string(&rep).unwrap());
+            0
+        }
+        Err(e) => {
+            emit_json_error(&e);
+            1
+        }
+    }
+}
+
+fn cmd_doctor(args: &[String]) -> i32 {
+    let mut project_dir = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut github_annotations = false;
+    let mut _json_flag = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--project-dir" if i + 1 < args.len() => {
+                project_dir = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            "--github-annotations" => {
+                github_annotations = true;
+                i += 1;
+            }
+            "--json" => {
+                _json_flag = true;
+                i += 1;
+            }
+            other => {
+                emit_json_error(&format!("Unknown doctor option: {other}"));
+                return 2;
+            }
+        }
+    }
+
+    match run_doctor(&DoctorConfig {
+        project_dir,
+        github_annotations,
+    }) {
+        Ok(rep) => {
+            if github_annotations {
+                for ann in &rep.annotations {
+                    println!("{ann}");
+                }
+            }
+            println!("{}", serde_json::to_string(&rep).unwrap());
+            if rep.ok { 0 } else { 1 }
+        }
+        Err(e) => {
+            emit_json_error(&e);
+            1
+        }
+    }
+}
+
+fn cmd_framework_symlinks(args: &[String]) -> i32 {
+    let mut root: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--root" | "--input" if i + 1 < args.len() => {
+                root = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            other if other.starts_with('-') => {
+                emit_json_error(&format!("Unknown framework-symlinks option: {other}"));
+                return 2;
+            }
+            pos => {
+                if root.is_none() {
+                    root = Some(PathBuf::from(pos));
+                }
+                i += 1;
+            }
+        }
+    }
+    let Some(root) = root else {
+        emit_json_error("framework-symlinks requires --root <app_dir>");
+        return 2;
+    };
+    match scan_framework_symlinks(&root) {
+        Ok(rep) => {
+            println!("{}", serde_json::to_string(&rep).unwrap());
+            0
+        }
+        Err(e) => {
+            emit_json_error(&e);
+            1
+        }
+    }
+}
+
+fn cmd_zip_pack(args: &[String]) -> i32 {
+    let mut input: Option<PathBuf> = None;
+    let mut output: Option<PathBuf> = None;
+    let mut prefix: Option<String> = None;
+    let mut restore_framework_symlinks = false;
+    let mut deterministic = true;
+    let mut level = 6u32;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--input" | "-i" if i + 1 < args.len() => {
+                input = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--output" | "-o" if i + 1 < args.len() => {
+                output = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--prefix" if i + 1 < args.len() => {
+                prefix = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--restore-framework-symlinks" => {
+                restore_framework_symlinks = true;
+                i += 1;
+            }
+            "--deterministic" => {
+                deterministic = true;
+                i += 1;
+            }
+            "--no-deterministic" => {
+                deterministic = false;
+                i += 1;
+            }
+            "--level" if i + 1 < args.len() => match args[i + 1].parse::<u32>() {
+                Ok(n) if n <= 9 => {
+                    level = n;
+                    i += 2;
+                }
+                _ => {
+                    emit_json_error("Invalid --level value (expected 0..=9)");
+                    return 2;
+                }
+            },
+            other => {
+                emit_json_error(&format!("Unknown zip-pack option: {other}"));
+                return 2;
+            }
+        }
+    }
+
+    let (Some(input), Some(output)) = (input, output) else {
+        emit_json_error("zip-pack requires --input <app_dir> --output <zip_path>");
+        return 2;
+    };
+
+    match run_zip_pack(&ZipPackConfig {
+        input,
+        output,
+        prefix,
+        restore_framework_symlinks,
+        deterministic,
+        compression_level: level,
+    }) {
+        Ok(rep) => {
+            println!("{}", serde_json::to_string(&rep).unwrap());
+            0
+        }
+        Err(e) => {
+            emit_json_error(&e);
+            1
+        }
+    }
+}
+
 #[cfg(any(not(windows), test))]
 fn normalize_posix_exit_byte(code: i32) -> u8 {
     if code == 0 {
@@ -744,7 +1164,7 @@ fn main() -> ExitCode {
 
     if raw_args.len() < 2 {
         emit_json_error(
-            "Missing subcommand (expected version, synth-sdks, driver, macho-align, macho-verify, udzo-compress, or cache-gc)",
+            "Missing subcommand (expected version, synth-sdks, driver, macho-align, macho-verify, udzo-compress, cache-gc, entitlements-sanitize, certs-inspect, fetch-clt-range, doctor, framework-symlinks, or zip-pack)",
         );
         return ExitCode::from(2);
     }
@@ -764,7 +1184,13 @@ fn main() -> ExitCode {
                     "macho-align",
                     "macho-verify",
                     "udzo-compress",
-                    "cache-gc"
+                    "cache-gc",
+                    "entitlements-sanitize",
+                    "certs-inspect",
+                    "fetch-clt-range",
+                    "doctor",
+                    "framework-symlinks",
+                    "zip-pack"
                 ]
             });
             println!("{info}");
@@ -773,7 +1199,7 @@ fn main() -> ExitCode {
         "--help" | "-h" | "help" => {
             println!(
                 "apple-cross-core {ENGINE_VERSION} (schema={SYNTHESIS_SCHEMA_VERSION})\n\
-                 Subcommands: version, synth-sdks, driver, macho-align, macho-verify, udzo-compress, cache-gc"
+                 Subcommands: version, synth-sdks, driver, macho-align, macho-verify, udzo-compress, cache-gc, entitlements-sanitize, certs-inspect, fetch-clt-range, doctor, framework-symlinks, zip-pack"
             );
             0
         }
@@ -783,6 +1209,12 @@ fn main() -> ExitCode {
         "macho-verify" => cmd_macho_verify(rest),
         "udzo-compress" => cmd_udzo_compress(rest),
         "cache-gc" => cmd_cache_gc(rest),
+        "entitlements-sanitize" => cmd_entitlements_sanitize(rest),
+        "certs-inspect" => cmd_certs_inspect(rest),
+        "fetch-clt-range" => cmd_fetch_clt_range(rest),
+        "doctor" => cmd_doctor(rest),
+        "framework-symlinks" => cmd_framework_symlinks(rest),
+        "zip-pack" => cmd_zip_pack(rest),
         other => {
             emit_json_error(&format!("Unknown subcommand: {other}"));
             2

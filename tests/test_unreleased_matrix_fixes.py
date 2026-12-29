@@ -22,8 +22,8 @@ from src import (
 )
 
 
-def test_schema_version_is_39() -> None:
-    assert synthesize_ios_sdk._SYNTHESIS_SCHEMA_VERSION == 39
+def test_schema_version_is_40() -> None:
+    assert synthesize_ios_sdk._SYNTHESIS_SCHEMA_VERSION == 40
 
 
 def test_opengles_es1_es2_es3_headers_and_eagl_drawable_category(tmp_path: Path) -> None:

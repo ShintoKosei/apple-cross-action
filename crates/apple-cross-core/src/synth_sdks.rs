@@ -7,8 +7,9 @@
 //! Windows NTFS zero-`ReparsePoint` materialization, and 100% pure-LF `.tbd` writes.
 
 use crate::constants::{
-    build_clean_ddui_swiftinterface, is_macos_only_framework, is_prune_entire_macos_only_framework,
-    resolve_platform_spec, PlatformSpec, ALL_PLATFORM_SPECS, CLEAN_DDUI_TBD,
+    build_clean_ddui_swiftinterface, canonicalize_clean, is_macos_only_framework,
+    is_prune_entire_macos_only_framework, resolve_platform_spec, PlatformSpec, ALL_PLATFORM_SPECS,
+    CLEAN_DDUI_TBD,
     CLEAN_EAGL_DRAWABLE_H, CLEAN_EAGL_H, CLEAN_GLKVIEWCONTROLLER_H, CLEAN_GLKVIEW_H,
     CLEAN_OPENGLES_AVAIL_H, CLEAN_OPENGLES_BASE_SYMBOLS, CLEAN_OPENGLES_ES1_GLEXT_H,
     CLEAN_OPENGLES_ES1_GL_H, CLEAN_OPENGLES_ES2_GLEXT_H, CLEAN_OPENGLES_ES2_GL_H,
@@ -219,25 +220,31 @@ pub fn detect_flat_mode(override_opt: Option<bool>, probe_dir: Option<&Path>) ->
 
 fn read_macos_sdk_version(macos_sdk: &Path) -> String {
     let settings = macos_sdk.join("SDKSettings.json");
-    if settings.is_file()
-        && let Ok(raw) = fs::read_to_string(&settings)
-            && let Ok(val) = serde_json::from_str::<Value>(&raw)
-                && let Some(v) = val.get("Version").and_then(|x| x.as_str()) {
+    if settings.is_file() {
+        if let Ok(raw) = fs::read_to_string(&settings) {
+            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                if let Some(v) = val.get("Version").and_then(|x| x.as_str()) {
                     let trimmed = v.trim();
                     if !trimmed.is_empty() {
                         return trimmed.to_string();
                     }
+                
                 }
-    if let Some(name) = macos_sdk.file_name().and_then(|s| s.to_str())
-        && let Some(rest) = name.strip_prefix("MacOSX")
-            && let Some(ver) = rest.strip_suffix(".sdk")
-                && !ver.is_empty()
-                    && ver
+            }
+        }
+    }
+    if let Some(name) = macos_sdk.file_name().and_then(|s| s.to_str()) {
+        if let Some(rest) = name.strip_prefix("MacOSX") {
+            if let Some(ver) = rest.strip_suffix(".sdk") {
+                if !ver.is_empty() && ver
                         .bytes()
-                        .all(|b| b.is_ascii_digit() || b == b'.')
-                {
+                        .all(|b| b.is_ascii_digit() || b == b'.') {
                     return ver.to_string();
+                
                 }
+            }
+        }
+    }
     "15.0".to_string()
 }
 
@@ -450,7 +457,6 @@ fn collect_tree_into_map(
     }
 }
 
-#[optimize(speed)]
 fn parse_fw_angle_include(line: &str) -> Option<(&str, &str)> {
     let bytes = line.as_bytes();
     if memchr(b'#', bytes).is_none() || memchr(b'<', bytes).is_none() {
@@ -479,7 +485,6 @@ fn parse_fw_angle_include(line: &str) -> Option<(&str, &str)> {
     Some((pkg, sub))
 }
 
-#[optimize(speed)]
 fn build_shared_source_index(macos_sdk: &Path, flat_mode: bool) -> Result<SharedSourceIndex, String> {
     let src_sdk = fs::canonicalize(macos_sdk)
         .map_err(|e| format!("MacOSX.sdk directory not found ({}): {e}", macos_sdk.display()))?;
@@ -551,13 +556,12 @@ fn build_shared_source_index(macos_sdk: &Path, flat_mode: bool) -> Result<Shared
     // Mark already-present PrivateFrameworks
     for key in raw_map.keys() {
         let comps: Vec<_> = key.components().collect();
-        if comps.len() >= 4
-            && comps[0].as_os_str() == "System"
-            && comps[1].as_os_str() == "Library"
-            && comps[2].as_os_str() == "PrivateFrameworks"
-            && let Some(s) = comps[3].as_os_str().to_str() {
+        if comps.len() >= 4 && comps[0].as_os_str() == "System" && comps[1].as_os_str() == "Library" && comps[2].as_os_str() == "PrivateFrameworks" {
+            if let Some(s) = comps[3].as_os_str().to_str() {
                 bridged_priv_fws.insert(s.to_string());
+            
             }
+        }
     }
     for base in search_bases {
         if !base.is_dir() {
@@ -579,8 +583,8 @@ fn build_shared_source_index(macos_sdk: &Path, flat_mode: bool) -> Result<Shared
         for fw in fw_paths {
             let mut nested_dirs: Vec<PathBuf> = Vec::new();
             let direct_fw = fw.join("Frameworks");
-            if direct_fw.is_dir()
-                && let Ok(rd) = fs::read_dir(&direct_fw) {
+            if direct_fw.is_dir() {
+                if let Ok(rd) = fs::read_dir(&direct_fw) {
                     for e in rd.filter_map(|x| x.ok()) {
                         let p = e.path();
                         if p.is_dir()
@@ -591,14 +595,16 @@ fn build_shared_source_index(macos_sdk: &Path, flat_mode: bool) -> Result<Shared
                             nested_dirs.push(p);
                         }
                     }
+                
                 }
+            }
             let versions_dir = fw.join("Versions");
-            if versions_dir.is_dir()
-                && let Ok(vrd) = fs::read_dir(&versions_dir) {
+            if versions_dir.is_dir() {
+                if let Ok(vrd) = fs::read_dir(&versions_dir) {
                     for ve in vrd.filter_map(|x| x.ok()) {
                         let sub = ve.path().join("Frameworks");
-                        if sub.is_dir()
-                            && let Ok(srd) = fs::read_dir(&sub) {
+                        if sub.is_dir() {
+                            if let Ok(srd) = fs::read_dir(&sub) {
                                 for se in srd.filter_map(|x| x.ok()) {
                                     let p = se.path();
                                     if p.is_dir()
@@ -609,9 +615,13 @@ fn build_shared_source_index(macos_sdk: &Path, flat_mode: bool) -> Result<Shared
                                         nested_dirs.push(p);
                                     }
                                 }
+                            
                             }
+                        }
                     }
+                
                 }
+            }
             nested_dirs.sort();
             for nested in nested_dirs {
                 let Some(fw_dir_name) = nested.file_name().and_then(|s| s.to_str()) else {
@@ -633,8 +643,8 @@ fn build_shared_source_index(macos_sdk: &Path, flat_mode: bool) -> Result<Shared
                     );
                     // Ensure top-level <Name>.tbd exists in PrivateFrameworks/<Name>.framework/<Name>.tbd
                     let top_tbd_rel = dst_rel.join(format!("{fw_stem}.tbd"));
-                    if !raw_map.contains_key(&top_tbd_rel)
-                        && let Ok(vrd) = fs::read_dir(canon_nested.join("Versions")) {
+                    if !raw_map.contains_key(&top_tbd_rel) {
+                        if let Ok(vrd) = fs::read_dir(canon_nested.join("Versions")) {
                             let mut v_paths: Vec<_> =
                                 vrd.filter_map(|e| e.ok().map(|x| x.path())).collect();
                             v_paths.sort();
@@ -648,7 +658,9 @@ fn build_shared_source_index(macos_sdk: &Path, flat_mode: bool) -> Result<Shared
                                     break;
                                 }
                             }
+                        
                         }
+                    }
                 }
             }
         }
@@ -721,40 +733,49 @@ fn build_shared_source_index(macos_sdk: &Path, flat_mode: bool) -> Result<Shared
             "System/Library/SubFrameworks/",
             "System/Library/PrivateFrameworks/",
         ] {
-            if let Some(rest) = rel_str.strip_prefix(root_prefix)
-                && let Some(fw_end) = rest.find(".framework/") {
+            if let Some(rest) = rel_str.strip_prefix(root_prefix) {
+                if let Some(fw_end) = rest.find(".framework/") {
                     let fw_name = &rest[..fw_end];
                     known_fws.insert(fw_name.to_string());
                     let inside = &rest[fw_end + ".framework/".len()..];
                     for hp in ["Headers/", "PrivateHeaders/"] {
                         if let Some(sub) = inside.strip_prefix(hp) {
                             existing_headers.insert((fw_name.to_string(), sub.to_string()));
-                        } else if let Some(v_rest) = inside.strip_prefix("Versions/")
-                            && let Some(v_slash) = v_rest.find('/') {
+                        } else {
+                            if let Some(v_rest) = inside.strip_prefix("Versions/") {                            if let Some(v_slash) = v_rest.find('/') {
                                 let v_inside = &v_rest[v_slash + 1..];
                                 if let Some(sub) = v_inside.strip_prefix(hp) {
                                     existing_headers.insert((fw_name.to_string(), sub.to_string()));
                                 }
+                            
                             }
+                            }
+                        }
                     }
+                
                 }
-        }
-        if let Some(rest) = rel_str.strip_prefix("usr/include/")
-            && let Some(slash) = rest.find('/') {
-                existing_headers.insert((rest[..slash].to_string(), rest[slash + 1..].to_string()));
             }
+        }
+        if let Some(rest) = rel_str.strip_prefix("usr/include/") {
+            if let Some(slash) = rest.find('/') {
+                existing_headers.insert((rest[..slash].to_string(), rest[slash + 1..].to_string()));
+            
+            }
+        }
     }
     if !usr_include_indexed && src_inc.is_dir() {
         for ent in WalkDir::new(&src_inc).max_depth(3).follow_links(false) {
             let Ok(e) = ent else { continue };
-            if e.file_type().is_file()
-                && let Ok(rel) = e.path().strip_prefix(&src_inc) {
+            if e.file_type().is_file() {
+                if let Ok(rel) = e.path().strip_prefix(&src_inc) {
                     let rel_s = rel.to_string_lossy().replace('\\', "/");
                     if let Some(slash) = rel_s.find('/') {
                         existing_headers
                             .insert((rel_s[..slash].to_string(), rel_s[slash + 1..].to_string()));
                     }
+                
                 }
+            }
         }
     }
 
@@ -798,10 +819,8 @@ fn build_shared_source_index(macos_sdk: &Path, flat_mode: bool) -> Result<Shared
             let mut changed = false;
             let mut new_lines: Vec<String> = Vec::with_capacity(lines.len() + 4);
             for (idx, &ln) in lines.iter().enumerate() {
-                if let Some((pkg, sub)) = parse_fw_angle_include(ln)
-                    && known_fws.contains(pkg)
-                        && !existing_headers.contains(&(pkg.to_string(), sub.to_string()))
-                    {
+                if let Some((pkg, sub)) = parse_fw_angle_include(ln) {
+                    if known_fws.contains(pkg) && !existing_headers.contains(&(pkg.to_string(), sub.to_string())) {
                         let prev = if idx > 0 { lines[idx - 1].trim() } else { "" };
                         let guard = format!("__has_include(<{pkg}/{sub}>)");
                         if !prev.contains(&guard) {
@@ -811,7 +830,9 @@ fn build_shared_source_index(macos_sdk: &Path, flat_mode: bool) -> Result<Shared
                             changed = true;
                             continue;
                         }
+                    
                     }
+                }
                 new_lines.push(ln.to_string());
             }
             if changed {
@@ -865,14 +886,11 @@ fn should_skip_entry_for_platform(rel: &Path, spec: &PlatformSpec) -> bool {
         })
         .collect();
 
-    if comps.len() >= 4
-        && comps[0] == "System"
-        && comps[1] == "Library"
-        && matches!(
+    if comps.len() >= 4 && comps[0] == "System" && comps[1] == "Library" && matches!(
             comps[2],
             "Frameworks" | "SubFrameworks" | "PrivateFrameworks"
-        )
-        && let Some(fw_stem) = comps[3].strip_suffix(".framework") {
+        ) {
+        if let Some(fw_stem) = comps[3].strip_suffix(".framework") {
             if is_prune_entire_macos_only_framework(fw_stem) {
                 return true;
             }
@@ -898,7 +916,9 @@ fn should_skip_entry_for_platform(rel: &Path, spec: &PlatformSpec) -> bool {
                     return true;
                 }
             }
+        
         }
+    }
 
     if comps.len() >= 4 && comps[0] == "usr" && comps[1] == "lib" && comps[2] == "swift" {
         let leaf = comps[3];
@@ -908,15 +928,20 @@ fn should_skip_entry_for_platform(rel: &Path, spec: &PlatformSpec) -> bool {
         {
             return true;
         }
-        if let Some(mod_stem) = leaf.strip_suffix(".swiftmodule")
-            && is_macos_only_framework(mod_stem) {
+        if let Some(mod_stem) = leaf.strip_suffix(".swiftmodule") {
+            if is_macos_only_framework(mod_stem) {
                 return true;
+            
             }
-        if let Some(rest) = leaf.strip_prefix("libswift")
-            && let Some(fw_stem) = rest.strip_suffix(".tbd")
-                && is_macos_only_framework(fw_stem) {
+        }
+        if let Some(rest) = leaf.strip_prefix("libswift") {
+            if let Some(fw_stem) = rest.strip_suffix(".tbd") {
+                if is_macos_only_framework(fw_stem) {
                     return true;
+                
                 }
+            }
+        }
     }
 
     false
@@ -981,15 +1006,11 @@ fn inject_glkit_ios_views_stub(sdk_dir: &Path, llvm_sys: &str) -> std::io::Resul
         }
     }
     for cand in [fw.join("Versions/A/GLKit.tbd"), fw.join("GLKit.tbd")] {
-        if cand.is_file()
-            && !fs::symlink_metadata(&cand)
+        if cand.is_file() && !fs::symlink_metadata(&cand)
                 .map(|m| m.file_type().is_symlink())
-                .unwrap_or(false)
-            && let Ok(txt) = read_text_lossy(&cand)
-                && !txt.contains("GLKView,")
-                    && !txt.contains("GLKView ")
-                    && txt.contains("objc-classes:")
-                {
+                .unwrap_or(false) {
+            if let Ok(txt) = read_text_lossy(&cand) {
+                if !txt.contains("GLKView,") && !txt.contains("GLKView ") && txt.contains("objc-classes:") {
                     let updated = txt.replacen(
                         "objc-classes:    [ ",
                         "objc-classes:    [ GLKView, GLKViewController, ",
@@ -998,7 +1019,10 @@ fn inject_glkit_ios_views_stub(sdk_dir: &Path, llvm_sys: &str) -> std::io::Resul
                     if updated != txt {
                         write_lf_text(&cand, &updated)?;
                     }
+                
                 }
+            }
+        }
     }
     Ok(())
 }
@@ -1090,8 +1114,8 @@ fn materialize_dir_if_symlink(dir_path: &Path, sdk_dir: &Path, flat_mode: bool) 
         }
     }
     for anc in ancestors.into_iter().rev() {
-        if let Ok(meta) = fs::symlink_metadata(&anc)
-            && meta.file_type().is_symlink() {
+        if let Ok(meta) = fs::symlink_metadata(&anc) {
+            if meta.file_type().is_symlink() {
                 let target_dir = fs::canonicalize(&anc)?;
                 remove_path_any(&anc)?;
                 fs::create_dir_all(&anc)?;
@@ -1110,7 +1134,9 @@ fn materialize_dir_if_symlink(dir_path: &Path, sdk_dir: &Path, flat_mode: bool) 
                         }
                     }
                 }
+            
             }
+        }
     }
     Ok(())
 }
@@ -1156,19 +1182,18 @@ fn fix_visionos_header_availability_and_tbds(
         "System/Library/PrivateFrameworks/UIKitCore.framework/UIKitCore.tbd",
     ] {
         let tp = sdk_dir.join(rel);
-        if tp.is_file()
-            && !fs::symlink_metadata(&tp)
+        if tp.is_file() && !fs::symlink_metadata(&tp)
                 .map(|m| m.file_type().is_symlink())
-                .unwrap_or(false)
-            && let Ok(ttxt) = read_text_lossy(&tp) {
+                .unwrap_or(false) {
+            if let Ok(ttxt) = read_text_lossy(&tp) {
                 let to_add: Vec<&str> = VISIONOS_UIKIT_CLASSES
                     .iter()
                     .copied()
                     .filter(|c| !ttxt.contains(c))
                     .collect();
-                if !to_add.is_empty()
-                    && let Some(ridx) = ttxt.rfind("objc-classes:")
-                        && let Some(rel_b) = ttxt[ridx..].find("[ ") {
+                if !to_add.is_empty() {
+                    if let Some(ridx) = ttxt.rfind("objc-classes:") {
+                        if let Some(rel_b) = ttxt[ridx..].find("[ ") {
                             let bidx = ridx + rel_b + 2;
                             let mut patched = String::with_capacity(ttxt.len() + 256);
                             patched.push_str(&ttxt[..bidx]);
@@ -1176,14 +1201,19 @@ fn fix_visionos_header_availability_and_tbds(
                             patched.push_str(", ");
                             patched.push_str(&ttxt[bidx..]);
                             write_lf_text(&tp, &patched)?;
+                        
                         }
+                    }
+                }
+            
             }
+        }
     }
 
     // Inject visionOS SwiftUI & _RealityKit_SwiftUI TBD symbols
     let sui_tbd = sdk_dir.join("System/Library/Frameworks/SwiftUI.framework/SwiftUI.tbd");
-    if sui_tbd.is_file()
-        && let Ok(sui_txt) = read_text_lossy(&sui_tbd) {
+    if sui_tbd.is_file() {
+        if let Ok(sui_txt) = read_text_lossy(&sui_tbd) {
             let missing: Vec<String> = VISIONOS_SWIFTUI_TBD_SYMBOLS
                 .iter()
                 .filter(|&&s| !sui_txt.contains(s))
@@ -1194,12 +1224,14 @@ fn fix_visionos_header_availability_and_tbds(
                 let updated = sui_txt.replacen("symbols:         [ ", &inj, 1);
                 write_lf_text(&sui_tbd, &updated)?;
             }
+        
         }
+    }
     let rk_tbd = sdk_dir.join(
         "System/Library/Frameworks/_RealityKit_SwiftUI.framework/_RealityKit_SwiftUI.tbd",
     );
-    if rk_tbd.is_file()
-        && let Ok(rk_txt) = read_text_lossy(&rk_tbd) {
+    if rk_tbd.is_file() {
+        if let Ok(rk_txt) = read_text_lossy(&rk_tbd) {
             let missing: Vec<String> = VISIONOS_REALITYVIEW_TBD_SYMBOLS
                 .iter()
                 .filter(|&&s| !rk_txt.contains(s))
@@ -1210,7 +1242,9 @@ fn fix_visionos_header_availability_and_tbds(
                 let updated = rk_txt.replacen("symbols:         [ ", &inj, 1);
                 write_lf_text(&rk_tbd, &updated)?;
             }
+        
         }
+    }
     Ok(())
 }
 
@@ -1365,8 +1399,8 @@ fn enforce_f25_macos_only_framework_cleanup(sdk_dir: &Path, llvm_sys: &str) -> s
     }
 
     let usr_swift = sdk_dir.join("usr/lib/swift");
-    if usr_swift.is_dir()
-        && let Ok(rd) = fs::read_dir(&usr_swift) {
+    if usr_swift.is_dir() {
+        if let Ok(rd) = fs::read_dir(&usr_swift) {
             for ent in rd.filter_map(|e| e.ok()) {
                 let nm = ent.file_name();
                 let s = nm.to_string_lossy();
@@ -1382,7 +1416,9 @@ fn enforce_f25_macos_only_framework_cleanup(sdk_dir: &Path, llvm_sys: &str) -> s
                     let _ = remove_path_any(&ent.path());
                 }
             }
+        
         }
+    }
 
     if matches!(llvm_sys, "watchos" | "tvos") {
         let omits: &[&str] = if llvm_sys == "watchos" {
@@ -1421,9 +1457,9 @@ fn relax_embedded_c_unavailability(
         materialize_dir_if_symlink(&inc, sdk_dir, flat_mode)?;
         let intro_ver = if llvm_sys == "watchos" { "2.0" } else { "9.0" };
         let avail_int = inc.join("AvailabilityInternal.h");
-        if avail_int.exists()
-            && let Ok(resolved) = fs::canonicalize(&avail_int)
-                && let Ok(raw) = read_text_lossy(&resolved) {
+        if avail_int.exists() {
+            if let Ok(resolved) = fs::canonicalize(&avail_int) {
+                if let Ok(raw) = read_text_lossy(&resolved) {
                     let updated = raw
                         .replace(
                             &format!("{llvm_sys},unavailable"),
@@ -1436,25 +1472,31 @@ fn relax_embedded_c_unavailability(
                     if updated != raw {
                         write_lf_text(&avail_int, &updated)?;
                     }
+                
                 }
+            }
+        }
         let avail_h = inc.join("Availability.h");
-        if avail_h.exists()
-            && let Ok(resolved) = fs::canonicalize(&avail_h)
-                && let Ok(raw) = read_text_lossy(&resolved) {
+        if avail_h.exists() {
+            if let Ok(resolved) = fs::canonicalize(&avail_h) {
+                if let Ok(raw) = read_text_lossy(&resolved) {
                     let updated =
                         raw.replace(&format!("__OS_AVAILABILITY({llvm_sys},unavailable)"), "");
                     if updated != raw {
                         write_lf_text(&avail_h, &updated)?;
                     }
+                
                 }
+            }
+        }
     }
 
     if llvm_sys == "tvos" {
         let utp_h =
             sdk_dir.join("System/Library/Frameworks/UIKit.framework/Headers/UITargetedPreview.h");
-        if utp_h.exists()
-            && let Ok(resolved) = fs::canonicalize(&utp_h)
-                && let Ok(raw) = read_text_lossy(&resolved) {
+        if utp_h.exists() {
+            if let Ok(resolved) = fs::canonicalize(&utp_h) {
+                if let Ok(raw) = read_text_lossy(&resolved) {
                     let upd = raw.replace("tvos(17.0)", "tvos(13.0)");
                     if upd != raw {
                         if let Some(p) = utp_h.parent() {
@@ -1462,13 +1504,16 @@ fn relax_embedded_c_unavailability(
                         }
                         write_lf_text(&utp_h, &upd)?;
                     }
+                
                 }
+            }
+        }
         let avp_add = sdk_dir.join(
             "System/Library/Frameworks/AVKit.framework/Headers/AVPlayerItem+AVKitAdditions.h",
         );
-        if avp_add.exists()
-            && let Ok(resolved) = fs::canonicalize(&avp_add)
-                && let Ok(raw) = read_text_lossy(&resolved) {
+        if avp_add.exists() {
+            if let Ok(resolved) = fs::canonicalize(&avp_add) {
+                if let Ok(raw) = read_text_lossy(&resolved) {
                     let upd = raw
                         .replace(
                             "API_AVAILABLE(ios(12.2), visionos(1.0))",
@@ -1491,14 +1536,17 @@ fn relax_embedded_c_unavailability(
                             )?;
                         }
                     }
+                
                 }
+            }
+        }
     }
 
     let wcs_hdr =
         sdk_dir.join("System/Library/Frameworks/WatchConnectivity.framework/Headers/WCSession.h");
-    if wcs_hdr.exists()
-        && let Ok(resolved) = fs::canonicalize(&wcs_hdr)
-            && let Ok(raw) = read_text_lossy(&resolved) {
+    if wcs_hdr.exists() {
+        if let Ok(resolved) = fs::canonicalize(&wcs_hdr) {
+            if let Ok(raw) = read_text_lossy(&resolved) {
                 let target_wcs = "- (void)sessionDidBecomeInactive:(WCSession *)session";
                 if raw.contains(target_wcs)
                     && !raw.contains("@optional\n- (void)sessionDidBecomeInactive:")
@@ -1509,7 +1557,10 @@ fn relax_embedded_c_unavailability(
                     let upd = raw.replacen(target_wcs, &format!("@optional\n{target_wcs}"), 1);
                     write_lf_text(&wcs_hdr, &upd)?;
                 }
+            
             }
+        }
+    }
     Ok(())
 }
 
@@ -1532,8 +1583,8 @@ fn prune_duplicate_usr_swiftmodules(sdk_dir: &Path) -> std::io::Result<()> {
                     fw.join(format!("Modules/{stem}.swiftmodule")),
                 )
                 .is_ok();
-                if !has_mod
-                    && let Ok(vrd) = fs::read_dir(fw.join("Versions")) {
+                if !has_mod {
+                    if let Ok(vrd) = fs::read_dir(fw.join("Versions")) {
                         for ve in vrd.filter_map(|e| e.ok()) {
                             if fs::symlink_metadata(
                                 ve.path().join(format!("Modules/{stem}.swiftmodule")),
@@ -1544,7 +1595,9 @@ fn prune_duplicate_usr_swiftmodules(sdk_dir: &Path) -> std::io::Result<()> {
                                 break;
                             }
                         }
+                    
                     }
+                }
                 if has_mod {
                     fw_stems.insert(stem.to_string());
                 }
@@ -1556,16 +1609,20 @@ fn prune_duplicate_usr_swiftmodules(sdk_dir: &Path) -> std::io::Result<()> {
     }
 
     let usr_swift = sdk_dir.join("usr/lib/swift");
-    if usr_swift.is_dir()
-        && let Ok(rd) = fs::read_dir(&usr_swift) {
+    if usr_swift.is_dir() {
+        if let Ok(rd) = fs::read_dir(&usr_swift) {
             for ent in rd.filter_map(|e| e.ok()) {
                 let nm = ent.file_name();
-                if let Some(stem) = nm.to_str().and_then(|s| s.strip_suffix(".swiftmodule"))
-                    && fw_stems.contains(stem) {
+                if let Some(stem) = nm.to_str().and_then(|s| s.strip_suffix(".swiftmodule")) {
+                    if fw_stems.contains(stem) {
                         let _ = remove_path_any(&ent.path());
+                    
                     }
+                }
             }
+        
         }
+    }
 
     let priv_dir = sdk_dir.join("System/Library/PrivateFrameworks");
     if priv_dir.is_dir() {
@@ -1756,15 +1813,16 @@ fn pick_swiftinterface_source(
 
 fn framework_stem_for_path(swiftmod_dir: &Path) -> String {
     for anc in swiftmod_dir.ancestors() {
-        if let Some(name) = anc.file_name().and_then(|s| s.to_str())
-            && let Some(stem) = name.strip_suffix(".framework") {
+        if let Some(name) = anc.file_name().and_then(|s| s.to_str()) {
+            if let Some(stem) = name.strip_suffix(".framework") {
                 return stem.to_string();
+            
             }
+        }
     }
     String::new()
 }
 
-#[optimize(speed)]
 fn synthesize_swiftinterfaces_for_sdk(
     sdk_dir: &Path,
     spec: &PlatformSpec,
@@ -1837,10 +1895,13 @@ fn synthesize_swiftinterfaces_for_sdk(
                         framework_stem_for_path(&cand)
                     };
                     swiftmods.push((resolved_mod, fw_stem, in_usr_lib_swift));
-                } else if let Ok(meta) = fs::symlink_metadata(&cand)
-                    && meta.is_dir() && !meta.file_type().is_symlink() {
+                } else {
+                    if let Ok(meta) = fs::symlink_metadata(&cand) {                    if meta.is_dir() && !meta.file_type().is_symlink() {
                         stack.push(cand);
+                    
                     }
+                    }
+                }
             }
         }
     }
@@ -1933,10 +1994,12 @@ fn reexport_coreaudio_in_audio_swiftinterfaces(sdk_dir: &Path) -> u64 {
                 let p = ent.path();
                 let lname = ent.file_name().to_string_lossy().into_owned();
                 if lname.ends_with(".swiftmodule") {
-                    if let Ok(meta) = fs::symlink_metadata(&p)
-                        && (meta.is_file() || meta.file_type().is_symlink()) {
+                    if let Ok(meta) = fs::symlink_metadata(&p) {
+                        if meta.is_file() || meta.file_type().is_symlink() {
                             let _ = fs::remove_file(&p);
+                        
                         }
+                    }
                 } else if lname.ends_with(".swiftinterface") {
                     sifs.push(p);
                 }
@@ -2151,10 +2214,12 @@ fn write_sdk_settings_json(
 }
 
 fn deploy_for_spec(cfg: &SynthSdksConfig, spec: &PlatformSpec) -> String {
-    if let Some(ref ov) = cfg.deploy_override
-        && !ov.trim().is_empty() {
+    if let Some(ref ov) = cfg.deploy_override {
+        if !ov.trim().is_empty() {
             return ov.trim().to_string();
+        
         }
+    }
     match spec.llvm_sys {
         "ios" => cfg.ios_deploy.clone(),
         "watchos" => cfg.watchos_deploy.clone(),
@@ -2164,7 +2229,6 @@ fn deploy_for_spec(cfg: &SynthSdksConfig, spec: &PlatformSpec) -> String {
     }
 }
 
-#[optimize(speed)]
 fn synthesize_one_sdk(
     index: &SharedSourceIndex,
     spec: &PlatformSpec,
@@ -2182,9 +2246,9 @@ fn synthesize_one_sdk(
     );
     let marker = sdk_dir.join(SYNTH_MARKER_NAME);
 
-    if !force && marker.is_file() && sdk_dir.join("SDKSettings.json").is_file()
-        && let Ok(cur) = fs::read_to_string(&marker)
-            && cur == expected_marker {
+    if !force && marker.is_file() && sdk_dir.join("SDKSettings.json").is_file() {
+        if let Ok(cur) = fs::read_to_string(&marker) {
+            if cur == expected_marker {
                 let ogles_tbd =
                     sdk_dir.join("System/Library/Frameworks/OpenGLES.framework/OpenGLES.tbd");
                 let eagl_drw = sdk_dir
@@ -2204,7 +2268,7 @@ fn synthesize_one_sdk(
                 let _ = patch_uikit_uidevice_geometry_import(sdk_dir);
                 let _ = fix_visionos_header_availability_and_tbds(sdk_dir, spec.llvm_sys, flat_mode);
                 let _ = enforce_f25_macos_only_framework_cleanup(sdk_dir, spec.llvm_sys);
-                let canon = fs::canonicalize(sdk_dir).unwrap_or_else(|_| sdk_dir.to_path_buf());
+                let canon = canonicalize_clean(sdk_dir);
                 return Ok(SingleSdkSummary {
                     path: canon.to_string_lossy().into_owned(),
                     os_version: os_ver,
@@ -2214,7 +2278,10 @@ fn synthesize_one_sdk(
                     swiftinterfaces_written: 0,
                     files_written: 0,
                 });
+            
             }
+        }
+    }
 
     if sdk_dir.exists() || fs::symlink_metadata(sdk_dir).is_ok() {
         remove_path_any(sdk_dir)
@@ -2246,10 +2313,12 @@ fn synthesize_one_sdk(
 
     let mut parent_dirs: BTreeSet<PathBuf> = BTreeSet::new();
     for (rel, _) in &active {
-        if let Some(p) = rel.parent()
-            && !p.as_os_str().is_empty() {
+        if let Some(p) = rel.parent() {
+            if !p.as_os_str().is_empty() {
                 parent_dirs.insert(sdk_dir.join(p));
+            
             }
+        }
     }
     for dir in &parent_dirs {
         let _ = fs::create_dir_all(dir);
@@ -2314,7 +2383,7 @@ fn synthesize_one_sdk(
     write_lf_text(&marker, &expected_marker)
         .map_err(|e| format!("Failed writing synthesis marker: {e}"))?;
 
-    let canon = fs::canonicalize(sdk_dir).unwrap_or_else(|_| sdk_dir.to_path_buf());
+    let canon = canonicalize_clean(sdk_dir);
     Ok(SingleSdkSummary {
         path: canon.to_string_lossy().into_owned(),
         os_version: os_ver,
@@ -2408,7 +2477,7 @@ pub fn run_synth_sdks(cfg: &SynthSdksConfig) -> Result<SynthSdksReport, String> 
             };
             let deploy = deploy_for_spec(cfg, spec);
             let os_ver = derive_os_version(&macos_ver_quick, spec.llvm_sys);
-            let canon = fs::canonicalize(&sdk_dir).unwrap_or(sdk_dir);
+            let canon = canonicalize_clean(&sdk_dir);
             sdks.insert(
                 spec.plat_name.to_string(),
                 SingleSdkSummary {
@@ -2607,14 +2676,21 @@ mod tests {
 
         let report = run_synth_sdks(&cfg).unwrap();
         assert!(report.ok);
-        assert_eq!(report.schema_version, 39);
+        assert_eq!(report.schema_version, 40);
         assert_eq!(report.sdks.len(), 8);
+        for (plat, s) in &report.sdks {
+            assert!(
+                !s.path.starts_with(r"\\?\"),
+                "F32: cold synth-sdks leaked verbatim prefix for {plat}: {}",
+                s.path
+            );
+        }
 
         let ios_sdk = out_root.join("iPhoneOS.sdk");
         assert!(ios_sdk.join(SYNTH_MARKER_NAME).is_file());
         assert!(fs::read_to_string(ios_sdk.join(SYNTH_MARKER_NAME))
             .unwrap()
-            .contains("schema=39"));
+            .contains("schema=40"));
 
         // F25 assertions: ApplicationServices .tbd and Modules deleted; AppKit gone
         assert!(!ios_sdk
@@ -2684,11 +2760,18 @@ mod tests {
                 .unwrap();
         assert!(xr_uikit_tbd.contains("UIWindowSceneGeometryPreferencesVision"));
 
-        // Second warm call reuses cached schema=39 SDKs
+        // Second warm call reuses cached schema=40 SDKs without leaking \\?\ prefix
         let mut warm_cfg = cfg.clone();
         warm_cfg.force = false;
         let warm = run_synth_sdks(&warm_cfg).unwrap();
         assert!(warm.sdks.values().all(|s| s.reused));
+        for (plat, s) in &warm.sdks {
+            assert!(
+                !s.path.starts_with(r"\\?\"),
+                "F32: warm synth-sdks leaked verbatim prefix for {plat}: {}",
+                s.path
+            );
+        }
 
         let _ = fs::remove_dir_all(&tmp);
     }

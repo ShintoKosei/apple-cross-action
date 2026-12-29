@@ -303,7 +303,18 @@ def cmd_setup(args: argparse.Namespace) -> int:
         return 1
 
     accept_val = "true" if args.accept_apple_sdk_license else "false"
-    enforce_apple_sdk_license(accept_val, args.local_sdk_path)
+    skip_sdk = bool(getattr(args, "skip_sdk", False))
+    sdk_mode = str(getattr(args, "sdk_mode", "full") or "full").strip().lower()
+    enforce_apple_sdk_license(
+        accept_val,
+        args.local_sdk_path,
+        skip_sdk=skip_sdk,
+        sdk_mode=sdk_mode,
+        sdk_archive_url=args.sdk_archive_url,
+    )
+    if skip_sdk:
+        log_info("skip-sdk enabled: skipping Apple SDK staging (<1s fast path).")
+        return 0
 
     effective_deployment_target, nsh_detected = resolve_effective_deployment_target(
         args.deployment_target,
@@ -333,13 +344,16 @@ def cmd_setup(args: argparse.Namespace) -> int:
         tools_dir.mkdir(parents=True, exist_ok=True)
         env_dir.mkdir(parents=True, exist_ok=True)
 
-        install_apt_packages(tool_cache_dir=tools_dir)
+        if sdk_mode != "minimal-stubs":
+            install_apt_packages(tool_cache_dir=tools_dir)
         staged = stage_sdk(
             sdk_dir,
             local_sdk_path=args.local_sdk_path,
             sdk_archive_url=args.sdk_archive_url,
             sdk_archive_sha256=args.sdk_archive_sha256,
             sdk_major_version=args.sdk_major_version,
+            sdk_mode=sdk_mode,
+            deployment_target=effective_deployment_target,
             persist_cache=True,
             enable_ios=bool(getattr(args, "enable_ios", False)),
             ios_deployment_target=getattr(args, "ios_deployment_target", "16.0"),
@@ -952,6 +966,7 @@ def cmd_package(args: argparse.Namespace) -> int:
             "jvm-arch": args.jvm_arch,
             "icon-path": args.icon_path,
             "info-plist-path": args.info_plist_path,
+            "info-plist-extra": getattr(args, "info_plist_extra", ""),
             "resources-dir": args.resources_dir,
             "frameworks-dir": args.frameworks_dir,
             "strip-symbols": "false" if args.no_strip_symbols else "true",
@@ -960,9 +975,12 @@ def cmd_package(args: argparse.Namespace) -> int:
             "p12-file": args.p12_file,
             "p12-base64": args.p12_base64,
             "p12-password": args.p12_password,
+            "cert-sha1": getattr(args, "cert_sha1", ""),
             "windows-cert-thumbprint": getattr(args, "windows_cert_thumbprint", ""),
             "entitlements-path": args.entitlements_path,
             "notarize": "true" if args.notarize else "false",
+            "notary-submission-id": getattr(args, "notary_submission_id", ""),
+            "timestamp-url": getattr(args, "timestamp_url", ""),
             "app-store-connect-key-id": args.app_store_connect_key_id,
             "app-store-connect-issuer-id": args.app_store_connect_issuer_id,
             "app-store-connect-private-key": args.app_store_connect_private_key,
@@ -970,6 +988,7 @@ def cmd_package(args: argparse.Namespace) -> int:
             "dmg-out": args.dmg_out,
             "build-dmg": "false" if args.no_dmg else "true",
             "build-pkg": "true" if args.build_pkg else "false",
+            "channels": getattr(args, "channels", ""),
             "pkg-install-location": args.pkg_install_location,
             "pkg-scripts-dir": args.pkg_scripts_dir,
             "installer-p12-file": args.installer_p12_file,
@@ -1026,15 +1045,19 @@ def cmd_package_ipa(args: argparse.Namespace) -> int:
         frameworks_dir=args.frameworks_dir,
         bundles_dir=args.bundles_dir,
         scene_delegate_class=args.scene_delegate_class,
+        info_plist_extra=getattr(args, "info_plist_extra", ""),
+        allow_local_networking=bool(getattr(args, "allow_local_networking", False)),
         strip_symbols=not args.no_strip_symbols,
         extract_dsym=bool(args.extract_dsym),
         codesign_identity=args.codesign_identity,
         p12_file=args.p12_file,
         p12_base64=args.p12_base64,
         p12_password=args.p12_password,
+        cert_sha1=getattr(args, "cert_sha1", ""),
         mobileprovision_file=args.mobileprovision_file,
         mobileprovision_base64=args.mobileprovision_base64,
         entitlements_path=args.entitlements_path,
+        preserve_raw_entitlements=bool(getattr(args, "preserve_raw_entitlements", False)),
         package_format=args.package_format,
         output_dir=args.output_dir,
         ipa_out=args.ipa_out,
@@ -1161,6 +1184,10 @@ def cmd_verify(args: argparse.Namespace) -> int:
             check_linkage=bool(args.check_linkage),
             check_nested=bool(args.check_nested),
             entitlements_path=ent_path,
+            require_authentic_ui=bool(getattr(args, "require_authentic_ui", False)),
+            ui_stack=getattr(args, "ui_stack", "auto"),
+            min_bytes=getattr(args, "min_bytes", None),
+            ui_tree_path=getattr(args, "ui_tree", "") or None,
         )
     except verify_mod.VerificationError as exc:
         log_error(f"Verification failed: {exc}")
@@ -1173,7 +1200,9 @@ def cmd_verify(args: argparse.Namespace) -> int:
 
 def cmd_doctor(args: argparse.Namespace) -> int:
     """Inspect host capabilities (Linux, WSL2, Native Windows, Android Termux) and discovered tools."""
+    from src.common import emit_github_annotation
     from src.host_adapter import collect_doctor_report
+    from src.rust_core import run_rust_doctor
 
     cache_dir: Path | None = None
     try:
@@ -1181,7 +1210,17 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     except ValueError:
         cache_dir = None
 
+    proj_raw = str(getattr(args, "project_dir", "") or "").strip()
+    proj_dir = Path(os.path.abspath(proj_raw)) if proj_raw else None
+    gh_ann = bool(getattr(args, "github_annotations", False))
+
     report = collect_doctor_report(cache_dir=cache_dir)
+    rust_doc = run_rust_doctor(project_dir=proj_dir, github_annotations=gh_ann, json_output=True)
+    if isinstance(rust_doc, dict):
+        report["rust_doctor"] = rust_doc
+    if gh_ann:
+        for note in report.get("recommendations") or []:
+            emit_github_annotation("warning", str(note), title="apple-cross doctor", emit=True)
     if args.json:
         print(json.dumps(report, indent=2, sort_keys=True))
         return 0
@@ -1324,6 +1363,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--accept-apple-sdk-license",
         action="store_true",
         help="Accept the Apple Xcode and Apple SDKs Agreement before fetching Apple CLT SDK packages.",
+    )
+    p_setup.add_argument(
+        "--skip-sdk",
+        action="store_true",
+        help="Skip Apple SDK staging (<1s fast path for sign/package/verify-only jobs).",
+    )
+    p_setup.add_argument(
+        "--sdk-mode",
+        default="full",
+        choices=("full", "minimal-stubs"),
+        help="SDK staging mode: 'full' (default Apple CLT) or 'minimal-stubs' (Clean-Room zero-CDN stubs).",
     )
     p_setup.add_argument(
         "--cache-dir",
@@ -1481,6 +1531,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pkg.add_argument("--jvm-arch", default="arm64")
     p_pkg.add_argument("--icon-path", default="")
     p_pkg.add_argument("--info-plist-path", default="")
+    p_pkg.add_argument("--info-plist-extra", default="")
     p_pkg.add_argument("--resources-dir", default="")
     p_pkg.add_argument("--frameworks-dir", default="")
     p_pkg.add_argument("--no-strip-symbols", action="store_true")
@@ -1489,9 +1540,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_pkg.add_argument("--p12-file", default="")
     p_pkg.add_argument("--p12-base64", default="")
     p_pkg.add_argument("--p12-password", default="")
+    p_pkg.add_argument("--cert-sha1", default="")
     p_pkg.add_argument("--windows-cert-thumbprint", default="")
     p_pkg.add_argument("--entitlements-path", default="")
     p_pkg.add_argument("--notarize", action="store_true")
+    p_pkg.add_argument("--notary-submission-id", default="")
+    p_pkg.add_argument("--timestamp-url", default="")
     p_pkg.add_argument("--app-store-connect-key-id", default="")
     p_pkg.add_argument("--app-store-connect-issuer-id", default="")
     p_pkg.add_argument("--app-store-connect-private-key", default="")
@@ -1503,6 +1557,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_pkg.add_argument("--no-dmg", action="store_true")
     p_pkg.add_argument("--build-pkg", action="store_true")
+    p_pkg.add_argument("--channels", default="", help="Comma-separated distribution channels ('app-store,developer-id').")
     p_pkg.add_argument("--pkg-install-location", default="/Applications")
     p_pkg.add_argument("--pkg-scripts-dir", default="")
     p_pkg.add_argument("--installer-p12-file", default="")
@@ -1541,16 +1596,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_ipa.add_argument("--frameworks-dir", default="")
     p_ipa.add_argument("--bundles-dir", default="")
     p_ipa.add_argument("--scene-delegate-class", default="")
+    p_ipa.add_argument("--info-plist-extra", default="")
+    p_ipa.add_argument("--allow-local-networking", action="store_true")
     p_ipa.add_argument("--no-strip-symbols", action="store_true")
     p_ipa.add_argument("--extract-dsym", action="store_true")
     p_ipa.add_argument("--codesign-identity", default="adhoc")
     p_ipa.add_argument("--p12-file", default="")
     p_ipa.add_argument("--p12-base64", default="")
     p_ipa.add_argument("--p12-password", default="")
+    p_ipa.add_argument("--cert-sha1", default="")
     p_ipa.add_argument("--windows-cert-thumbprint", default="")
     p_ipa.add_argument("--mobileprovision-file", default="")
     p_ipa.add_argument("--mobileprovision-base64", default="")
     p_ipa.add_argument("--entitlements-path", default="")
+    p_ipa.add_argument("--preserve-raw-entitlements", action="store_true")
     p_ipa.add_argument("--package-format", default="ipa", choices=("ipa", "tipa", "both"))
     p_ipa.add_argument("--output-dir", default="dist-ios")
     p_ipa.add_argument("--ipa-out", default="")
@@ -1696,6 +1755,10 @@ def build_parser() -> argparse.ArgumentParser:
         default="",
         help="Optional entitlements .plist file to verify against embedded CSSLOT_ENTITLEMENTS (0xFADE7171).",
     )
+    p_verify.add_argument("--require-authentic-ui", action="store_true")
+    p_verify.add_argument("--ui-stack", default="auto")
+    p_verify.add_argument("--min-bytes", type=int, default=None)
+    p_verify.add_argument("--ui-tree", default="")
     p_verify.set_defaults(handler=cmd_verify)
 
     # --- doctor ---
@@ -1704,6 +1767,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Inspect multi-host capabilities (Linux, WSL2, Pure Native Windows, Android Termux) and discovered tools.",
     )
     p_doc.add_argument("--cache-dir", default=None)
+    p_doc.add_argument("--project-dir", default="")
+    p_doc.add_argument("--github-annotations", action="store_true")
     p_doc.add_argument("--json", action="store_true", help="Emit machine-readable JSON diagnostic report.")
     p_doc.set_defaults(handler=cmd_doctor)
 
@@ -1789,6 +1854,31 @@ def build_parser() -> argparse.ArgumentParser:
     p_side.add_argument("--install", action="store_true", help="Push .ipa to connected iOS/iPadOS device via pymobiledevice3/ideviceinstaller.")
     p_side.add_argument("--udid", default="", help="Optional target device UDID.")
     p_side.set_defaults(handler=_cmd_sideload)
+
+    def _lazy_run(module_name: str, func_name: str = "run"):
+        def _handler(_args: argparse.Namespace) -> int:
+            mod = importlib.import_module(module_name)
+            getattr(mod, func_name)()
+            return 0
+        return _handler
+
+    p_fl = sub.add_parser("build-flutter-ios", help="Build authentic zero-Mac Flutter iOS .ipa (via src.flutter_ios_builder).")
+    p_fl.set_defaults(handler=_lazy_run("src.flutter_ios_builder"))
+
+    p_rn = sub.add_parser("build-rn-ios", help="Build authentic zero-Mac React Native / Expo iOS .ipa (via src.rn_expo_ios_builder).")
+    p_rn.set_defaults(handler=_lazy_run("src.rn_expo_ios_builder"))
+
+    p_unity = sub.add_parser("build-unity-apple", help="Build/sign Unity StandaloneOSX .dmg or Unity-iPhone IL2CPP .ipa (via src.unity_apple_builder).")
+    p_unity.set_defaults(handler=_lazy_run("src.unity_apple_builder"))
+
+    p_godot = sub.add_parser("build-godot-apple", help="Build Godot 4 macOS Universal .dmg or iOS .ipa (via src.godot_apple_builder).")
+    p_godot.set_defaults(handler=_lazy_run("src.godot_apple_builder"))
+
+    p_tauri = sub.add_parser("build-tauri-ios", help="Build Tauri v2 iOS .ipa or macOS .dmg bypassing xcode-script (via src.tauri_ios_builder).")
+    p_tauri.set_defaults(handler=_lazy_run("src.tauri_ios_builder"))
+
+    p_tf = sub.add_parser("upload-testflight", help="Upload signed iOS .ipa to TestFlight / App Store Connect (via src.asc_upload).")
+    p_tf.set_defaults(handler=_lazy_run("src.asc_upload"))
 
     return parser
 

@@ -91,7 +91,6 @@ fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-#[optimize(speed)]
 fn has_dotted_arch_hint(content: &str) -> bool {
     let bytes = content.as_bytes();
     let n = bytes.len();
@@ -158,17 +157,19 @@ fn prune_tbd_v5_json(val: Value) -> Value {
                 match item {
                     Value::String(ref s) if is_unknown_tapi_target(s) => continue,
                     Value::Object(ref map) => {
-                        if let Some(Value::String(t)) = map.get("target")
-                            && is_unknown_tapi_target(t) {
+                        if let Some(Value::String(t)) = map.get("target") {
+                            if is_unknown_tapi_target(t) {
                                 continue;
+                            
                             }
+                        }
                         let had_targets = matches!(
                             map.get("targets"),
                             Some(Value::Array(arr)) if !arr.is_empty()
                         );
                         let pruned = prune_tbd_v5_json(item);
-                        if had_targets
-                            && let Value::Object(ref pm) = pruned {
+                        if had_targets {
+                            if let Value::Object(ref pm) = pruned {
                                 let empty_targets = match pm.get("targets") {
                                     Some(Value::Array(arr)) => arr.is_empty(),
                                     _ => true,
@@ -176,7 +177,9 @@ fn prune_tbd_v5_json(val: Value) -> Value {
                                 if empty_targets {
                                     continue;
                                 }
+                            
                             }
+                        }
                         kept.push(pruned);
                     }
                     other => kept.push(prune_tbd_v5_json(other)),
@@ -344,17 +347,21 @@ fn sanitize_tbd_yaml_document(doc_lines: &[&str]) -> Vec<String> {
     while idx < total {
         let line = doc_lines[idx];
 
-        if let Some((item_indent, target_val)) = parse_single_target_item(line)
-            && is_unknown_tapi_target(target_val) {
+        if let Some((item_indent, target_val)) = parse_single_target_item(line) {
+            if is_unknown_tapi_target(target_val) {
                 idx = skip_yaml_item_children(doc_lines, idx + 1, item_indent);
                 continue;
+            
             }
+        }
 
-        if let Some((_ind, _q, target_val)) = parse_block_target_item(line)
-            && target_val.contains('-') && is_unknown_tapi_target(target_val) {
+        if let Some((_ind, _q, target_val)) = parse_block_target_item(line) {
+            if target_val.contains('-') && is_unknown_tapi_target(target_val) {
                 idx += 1;
                 continue;
+            
             }
+        }
 
         if let Some((lead, key_part, rest)) = parse_flow_targets_start(line) {
             let mut end_idx = idx;
@@ -423,7 +430,6 @@ fn sanitize_tbd_yaml_document(doc_lines: &[&str]) -> Vec<String> {
     pruned
 }
 
-#[optimize(speed)]
 pub fn sanitize_tbd_content(content: &str) -> String {
     let normalized = if content.contains('\r') {
         content.replace("\r\n", "\n").replace('\r', "\n")
@@ -435,14 +441,16 @@ pub fn sanitize_tbd_content(content: &str) -> String {
         return normalized;
     }
 
-    if normalized.trim_start().starts_with('{')
-        && let Ok(parsed) = serde_json::from_str::<Value>(&normalized) {
+    if normalized.trim_start().starts_with('{') {
+        if let Ok(parsed) = serde_json::from_str::<Value>(&normalized) {
             let pruned = prune_tbd_v5_json(parsed);
             if let Ok(mut s) = serde_json::to_string_pretty(&pruned) {
                 s.push('\n');
                 return s;
             }
+        
         }
+    }
 
     let lines: Vec<&str> = normalized.lines().collect();
     let mut docs: Vec<Vec<&str>> = Vec::new();
@@ -477,7 +485,6 @@ pub fn sanitize_tbd_content(content: &str) -> String {
     out
 }
 
-#[optimize(speed)]
 pub fn strip_iossupport_and_flatten_versions(input: &str) -> String {
     let ac = iossupport_ac();
     let mut s = if ac.is_match(input) {
@@ -567,8 +574,8 @@ fn expand_tbd_json(val: Value) -> Value {
             let mut out = Map::with_capacity(map.len());
             for (k, v) in map {
                 if k == "targets" {
-                    if let Value::Array(ref arr) = v
-                        && arr.iter().all(|x| x.is_string()) {
+                    if let Value::Array(ref arr) = v {
+                        if arr.iter().all(|x| x.is_string()) {
                             let toks: Vec<String> = arr
                                 .iter()
                                 .filter_map(|x| x.as_str().map(|s| s.to_string()))
@@ -579,9 +586,11 @@ fn expand_tbd_json(val: Value) -> Value {
                                 .collect();
                             out.insert(k, Value::Array(expanded));
                             continue;
+                        
                         }
-                } else if k == "target_info"
-                    && let Value::Array(entries) = v {
+                    }
+                } else {
+                    if k == "target_info" {                    if let Value::Array(entries) = v {
                         let mut seen: HashSet<String> = HashSet::new();
                         for e in &entries {
                             if let Some(t) = e.get("target").and_then(|x| x.as_str()) {
@@ -601,19 +610,24 @@ fn expand_tbd_json(val: Value) -> Value {
                                 &[]
                             };
                             for &extra in extras {
-                                if seen.insert(extra.to_string())
-                                    && let Value::Object(mut obj) = e.clone() {
+                                if seen.insert(extra.to_string()) {
+                                    if let Value::Object(mut obj) = e.clone() {
                                         obj.insert(
                                             "target".to_string(),
                                             Value::String(extra.to_string()),
                                         );
                                         new_entries.push(Value::Object(obj));
+                                    
                                     }
+                                }
                             }
                         }
                         out.insert(k, Value::Array(new_entries));
                         continue;
+                    
                     }
+                    }
+                }
                 out.insert(k, expand_tbd_json(v));
             }
             Value::Object(out)
@@ -622,7 +636,6 @@ fn expand_tbd_json(val: Value) -> Value {
     }
 }
 
-#[optimize(speed)]
 fn expand_tbd_yaml(content: &str) -> String {
     let lines: Vec<&str> = content.lines().collect();
     let total = lines.len();
@@ -670,8 +683,8 @@ fn expand_tbd_yaml(content: &str) -> String {
                     j += 1;
                     continue;
                 }
-                if let Some((item_indent, quote, tok)) = parse_block_target_item(nxt)
-                    && item_indent.len() >= sec_indent {
+                if let Some((item_indent, quote, tok)) = parse_block_target_item(nxt) {
+                    if item_indent.len() >= sec_indent {
                         block_items.push((
                             item_indent.to_string(),
                             quote.to_string(),
@@ -680,7 +693,9 @@ fn expand_tbd_yaml(content: &str) -> String {
                         out.push(nxt.to_string());
                         j += 1;
                         continue;
+                    
                     }
+                }
                 break;
             }
             if !block_items.is_empty() {
@@ -710,7 +725,6 @@ fn expand_tbd_yaml(content: &str) -> String {
 
 /// Rewrite a macOS/MacCatalyst `.tbd` stub for iOS/watchOS/tvOS/visionOS & Simulator linking.
 /// Guaranteed strictly LF-only (`\n`).
-#[optimize(speed)]
 pub fn rewrite_tbd_for_ios(content: &str) -> String {
     let cleaned = sanitize_tbd_content(content);
     let cleaned = strip_iossupport_and_flatten_versions(&cleaned);
