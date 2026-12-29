@@ -556,10 +556,20 @@ def test_ashell_wasm_to_wasmkit_auto_fallback_and_env_override(
 
 
 def test_init_ashell_relay_config_and_cli_subcommands(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from src import cli as action_cli
     from src import local_cli
+
+    def _parse_cli_json_stdout(raw: str) -> tuple[list[str], dict[str, object]]:
+        masks: list[str] = []
+        json_lines: list[str] = []
+        for line in raw.splitlines():
+            if line.startswith("::add-mask::"):
+                masks.append(line)
+            else:
+                json_lines.append(line)
+        return masks, json.loads("\n".join(json_lines))
 
     home_dir = tmp_path / "ios-home"
     out = wasi.init_ashell_relay_config(home_dir=home_dir)
@@ -597,16 +607,22 @@ def test_init_ashell_relay_config_and_cli_subcommands(
     with pytest.raises(ValueError, match="whitespace-free"):
         wasi.init_ashell_relay_config(home_dir=home_dir, token="bad token with spaces", force=True)
 
+    # Drain any prior ::add-mask:: lines emitted under GITHUB_ACTIONS=true
+    capsys.readouterr()
+
     # CLI entrypoints: local_cli, action cli, and ashell_wasi_driver
     cli_out1 = tmp_path / "cli1" / ".relay.json"
     assert local_cli.main(["ashell-relay-init", "--output", str(cli_out1), "--port", "8766"]) == 0
-    parsed1 = json.loads(capsys.readouterr().out)
+    _masks1, parsed1 = _parse_cli_json_stdout(capsys.readouterr().out)
     assert parsed1["config"]["port"] == 8766
     assert len(parsed1["config"]["token"]) == 48
 
+    # Explicitly verify GitHub Actions ::add-mask:: log masking coexists with JSON output
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
     cli_out2 = tmp_path / "cli2" / ".relay.json"
     assert action_cli.main(["ashell-relay-init", "--output", str(cli_out2), "--bind", "127.0.0.1"]) == 0
-    parsed2 = json.loads(capsys.readouterr().out)
+    masks2, parsed2 = _parse_cli_json_stdout(capsys.readouterr().out)
+    assert f"::add-mask::{parsed2['config']['token']}" in masks2
     assert parsed2["config"]["enabled"] is True
     assert parsed2["config"]["mutualTLS"] is False
 
