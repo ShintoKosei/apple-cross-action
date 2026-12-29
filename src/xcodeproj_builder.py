@@ -17,6 +17,7 @@ import shlex
 import shutil
 import subprocess
 import xml.etree.ElementTree as ET
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -837,7 +838,7 @@ def sanitize_bundle_info_plists(
             continue
         if not isinstance(data, dict):
             continue
-        parent = pl_path.parent
+        parent = pl_path.parent.parent if pl_path.parent.name == "Contents" else pl_path.parent
         local_env = dict(expand_env)
         if parent.suffix.lower() == '.bundle':
             local_env.setdefault('PRODUCT_BUNDLE_PACKAGE_TYPE', 'BNDL')
@@ -1191,12 +1192,318 @@ def _collect_phase_files(
             if not _matches_platform_filter(str(bf.get("platformFilter") or ""), platform):
                 continue
             fref_id = bf.get("fileRef")
-            if isinstance(fref_id, str) and fref_id in group_paths:
-                p = group_paths[fref_id]
-                if p not in seen:
-                    seen.add(p)
-                    files.append(p)
+            if isinstance(fref_id, str):
+                fref_obj = objects.get(fref_id)
+                if isinstance(fref_obj, dict) and fref_obj.get("isa") == "PBXVariantGroup":
+                    for child_id in fref_obj.get("children") or []:
+                        if isinstance(child_id, str) and child_id in group_paths:
+                            cp = group_paths[child_id]
+                            if cp not in seen:
+                                seen.add(cp)
+                                files.append(cp)
+                    continue
+                if fref_id in group_paths:
+                    p = group_paths[fref_id]
+                    if p not in seen:
+                        seen.add(p)
+                        files.append(p)
     return files
+
+
+_MACOS_COPYFILES_SUBFOLDER_MAP: dict[int, str] = {
+    1: "",
+    6: "Contents/MacOS",
+    7: "Contents/Resources",
+    10: "Contents/Frameworks",
+    11: "Contents/SharedFrameworks",
+    12: "Contents/SharedSupport",
+    13: "Contents/PlugIns",
+    15: "Contents/Java",
+    16: "Contents",
+}
+
+_FLAT_COPYFILES_SUBFOLDER_MAP: dict[int, str] = {
+    1: "",
+    6: "",
+    7: "",
+    10: "Frameworks",
+    11: "SharedFrameworks",
+    12: "SharedSupport",
+    13: "PlugIns",
+    15: "Java",
+    16: "",
+}
+
+
+def _is_truthy_build_setting(raw: str | None) -> bool:
+    return str(raw or "").strip().lower() in ("1", "yes", "true", "on")
+
+
+def resolve_copy_files_destination(
+    dst_subfolder_spec: int | str,
+    dst_path: str,
+    *,
+    platform: str = "macos",
+    settings: dict[str, str] | None = None,
+) -> Path:
+    """Resolve a `PBXCopyFilesBuildPhase` (`dstSubfolderSpec`, `dstPath`) to a safe bundle-relative Path."""
+    try:
+        spec_int = int(str(dst_subfolder_spec).strip())
+    except (TypeError, ValueError):
+        spec_int = 1
+
+    expanded_dst = expand_build_setting(str(dst_path or ""), settings) if settings else str(dst_path or "")
+    norm_dst = expanded_dst.strip().replace("\\", "/")
+    if norm_dst.startswith("/") or re.match(r"^[A-Za-z]:", norm_dst):
+        raise XcodeprojBuildError(f"Refusing absolute PBXCopyFilesBuildPhase dstPath: {dst_path!r}")
+    parts = [seg for seg in norm_dst.split("/") if seg and seg != "."]
+    if any(seg == ".." for seg in parts):
+        raise XcodeprojBuildError(f"Refusing path-traversal PBXCopyFilesBuildPhase dstPath: {dst_path!r}")
+
+    is_mac = platform == "macos"
+    sub_map = _MACOS_COPYFILES_SUBFOLDER_MAP if is_mac else _FLAT_COPYFILES_SUBFOLDER_MAP
+    base_rel = sub_map.get(spec_int, "")
+    # For macOS spec 16 (Products/wrapper-relative), avoid doubling `Contents/Contents/...`
+    if is_mac and spec_int == 16 and parts and parts[0] == "Contents":
+        base_rel = ""
+    combined_parts = [*(seg for seg in base_rel.split("/") if seg), *parts]
+    return Path(*combined_parts) if combined_parts else Path(".")
+
+
+def stage_copy_files_build_phases(
+    objects: dict[str, Any],
+    target_obj: dict[str, Any],
+    group_paths: dict[str, Path],
+    *,
+    built_artifacts: Mapping[str, Path],
+    bundle_overlay_root: Path,
+    platform: str = "macos",
+    settings: dict[str, str] | None = None,
+) -> list[Path]:
+    """Parse and stage all `PBXCopyFilesBuildPhase` entries (both built target products and regular files)."""
+    staged: list[Path] = []
+    root_resolved = bundle_overlay_root.resolve()
+    root_resolved.mkdir(parents=True, exist_ok=True)
+
+    for phase_id in target_obj.get("buildPhases") or []:
+        phase = objects.get(phase_id)
+        if not isinstance(phase, dict) or phase.get("isa") != "PBXCopyFilesBuildPhase":
+            continue
+        dst_rel_dir = resolve_copy_files_destination(
+            phase.get("dstSubfolderSpec", 1),
+            str(phase.get("dstPath") or ""),
+            platform=platform,
+            settings=settings,
+        )
+        dst_dir = (root_resolved / dst_rel_dir).resolve()
+        try:
+            dst_dir.relative_to(root_resolved)
+        except ValueError as exc:
+            raise XcodeprojBuildError(f"PBXCopyFilesBuildPhase destination escapes bundle: {dst_rel_dir}") from exc
+
+        for bf_id in phase.get("files") or []:
+            bf = objects.get(bf_id)
+            if not isinstance(bf, dict):
+                continue
+            if not _matches_platform_filter(str(bf.get("platformFilter") or ""), platform):
+                continue
+            fref_id = str(bf.get("fileRef") or bf.get("productRef") or "").strip()
+            if not fref_id:
+                continue
+
+            src_path: Path | None = built_artifacts.get(fref_id)
+            if src_path is None:
+                fref_obj = objects.get(fref_id)
+                if isinstance(fref_obj, dict):
+                    for hint in (
+                        str(fref_obj.get("path") or "").strip(),
+                        str(fref_obj.get("name") or "").strip(),
+                        Path(str(fref_obj.get("path") or "")).name,
+                        Path(str(fref_obj.get("name") or "")).name,
+                    ):
+                        if hint and hint in built_artifacts:
+                            src_path = built_artifacts[hint]
+                            break
+            if src_path is None and fref_id in group_paths:
+                cand = group_paths[fref_id]
+                if cand.exists():
+                    src_path = cand
+            if src_path is None or not src_path.exists():
+                continue
+
+            dst_dir.mkdir(parents=True, exist_ok=True)
+            dst_item = dst_dir / src_path.name
+            if src_path.is_dir():
+                shutil.copytree(src_path, dst_item, dirs_exist_ok=True)
+                staged.append(dst_item)
+            elif src_path.is_file():
+                shutil.copy2(src_path, dst_item)
+                is_exec_bit = os.name != "nt" and bool(src_path.stat().st_mode & 0o111)
+                is_macho_hdr = False
+                try:
+                    with src_path.open("rb") as fh:
+                        hdr = fh.read(4)
+                    is_macho_hdr = hdr in (
+                        b"\xcf\xfa\xed\xfe",
+                        b"\xfe\xed\xfa\xcf",
+                        b"\xca\xfe\xba\xbe",
+                        b"\xca\xfe\xba\xbf",
+                    )
+                except OSError:
+                    pass
+                if is_exec_bit or is_macho_hdr:
+                    ensure_executable([dst_item])
+                staged.append(dst_item)
+    return staged
+
+
+def _prepare_embedded_info_plist(
+    settings: dict[str, str],
+    *,
+    project_root: Path,
+    group_paths: dict[str, Path],
+    work_dir: Path,
+    prod_name: str,
+    bundle_id: str,
+    version: str,
+    short_version: str,
+) -> Path | None:
+    """When `CREATE_INFOPLIST_SECTION_IN_BINARY` is enabled and `INFOPLIST_FILE` exists, expand all `$(...)`
+    placeholders into a pure-LF temporary plist suitable for `-sectcreate __TEXT __info_plist`."""
+    if not _is_truthy_build_setting(settings.get("CREATE_INFOPLIST_SECTION_IN_BINARY", "")):
+        return None
+    raw_info = expand_build_setting(settings.get("INFOPLIST_FILE", ""), settings).strip()
+    if not raw_info:
+        return None
+    src_plist = _find_project_relative_file(raw_info, project_root, group_path_map=group_paths)
+    if src_plist is None or not src_plist.is_file():
+        return None
+    parsed = plistlib.loads(src_plist.read_bytes())
+    if not isinstance(parsed, dict):
+        return None
+    expand_env = {
+        "DEVELOPMENT_LANGUAGE": "en",
+        "DEVELOPMENT_TEAM": "",
+        **settings,
+        "EXECUTABLE_NAME": prod_name,
+        "PRODUCT_NAME": prod_name,
+        "PRODUCT_BUNDLE_IDENTIFIER": bundle_id,
+        "MARKETING_VERSION": short_version,
+        "CURRENT_PROJECT_VERSION": version,
+    }
+    cleaned = finalize_info_plist_placeholders(
+        parsed,
+        expand_env,
+        default_short_version=short_version,
+        default_version=version,
+        default_bundle_id=bundle_id,
+    )
+    safe_stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", prod_name) or "tool"
+    out_plist = work_dir / f"embedded-info-{safe_stem}.plist"
+    out_plist.parent.mkdir(parents=True, exist_ok=True)
+    xml_bytes = plistlib.dumps(cleaned, fmt=plistlib.FMT_XML, sort_keys=True).replace(b"\r\n", b"\n")
+    out_plist.write_bytes(xml_bytes)
+    return out_plist
+
+
+_APPINTENT_DECL_RE = re.compile(
+    r"\b(?:struct|class|actor)\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>]+>)?\s*:\s*([^{]+)\{",
+    re.MULTILINE,
+)
+_APPINTENT_PROTOCOLS = (
+    "AppIntent",
+    "WidgetConfigurationIntent",
+    "ControlConfigurationIntent",
+    "SetValueIntent",
+    "OpenIntent",
+    "AudioPlaybackIntent",
+    "ForegroundContinuableIntent",
+)
+_APPINTENT_TITLE_RE = re.compile(
+    r"static\s+(?:let|var)\s+title\s*(?::\s*[^=]+)?=\s*\"([^\"]+)\""
+)
+_APPINTENT_PARAM_RE = re.compile(
+    r"@Parameter(?:\s*\([^)]*\))?\s*(?:public\s+|internal\s+|private\s+)?var\s+([A-Za-z_][A-Za-z0-9_]*)"
+)
+
+
+def generate_appintents_metadata(
+    swift_sources: Sequence[Path],
+    res_stage: Path,
+    *,
+    module_name: str,
+    bundle_id: str = "",
+) -> Path | None:
+    """Synthesize `Metadata.appintents/{version.json,extract.actionsdata}` when Swift sources import `AppIntents`."""
+    has_import = False
+    actions: dict[str, dict[str, Any]] = {}
+    safe_mod = re.sub(r"[^A-Za-z0-9_]", "_", module_name) or "App"
+
+    for sf in swift_sources:
+        if not sf.is_file() or sf.suffix.lower() not in _SWIFT_EXTS:
+            continue
+        text = sf.read_text(encoding="utf-8", errors="ignore")
+        if not re.search(r"^\s*import\s+AppIntents\b", text, re.MULTILINE):
+            continue
+        has_import = True
+        for m in _APPINTENT_DECL_RE.finditer(text):
+            type_name = m.group(1)
+            conformances = [c.strip().split(".")[-1] for c in m.group(2).split(",")]
+            matched_protos = [p for p in _APPINTENT_PROTOCOLS if p in conformances]
+            if not matched_protos:
+                continue
+            # Extract struct body up to matching closing brace
+            start_idx = m.end()
+            depth = 1
+            pos = start_idx
+            while pos < len(text) and depth > 0:
+                ch = text[pos]
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                pos += 1
+            body = text[start_idx : max(start_idx, pos - 1)]
+            tm = _APPINTENT_TITLE_RE.search(body)
+            title_str = tm.group(1) if tm else type_name
+            params = [
+                {"name": pm.group(1), "isOptional": True}
+                for pm in _APPINTENT_PARAM_RE.finditer(body)
+            ]
+            ident = f"{safe_mod}.{type_name}"
+            actions[ident] = {
+                "identifier": ident,
+                "title": {"key": title_str},
+                "mangledTypeName": ident,
+                "protocols": matched_protos,
+                "isDiscoverable": True,
+                "parameters": params,
+            }
+
+    if not has_import:
+        return None
+
+    meta_dir = res_stage / "Metadata.appintents"
+    meta_dir.mkdir(parents=True, exist_ok=True)
+    version_payload = {
+        "toolsVersion": "16.0.0",
+        "version": "3.0",
+    }
+    actions_payload = {
+        "actions": actions,
+        "entities": {},
+        "enums": {},
+        "queries": {},
+        "autoShortcuts": [],
+        "bundleIdentifier": bundle_id,
+    }
+    (meta_dir / "version.json").write_bytes(
+        (json.dumps(version_payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    )
+    (meta_dir / "extract.actionsdata").write_bytes(
+        (json.dumps(actions_payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    )
+    return meta_dir
 
 
 _OPAQUE_BUNDLE_EXTS = frozenset(
@@ -1730,6 +2037,7 @@ def _compile_mixed_and_swift(
     extra_system_frameworks: list[str] | None = None,
     extra_linked_libraries: list[str] | None = None,
     extra_link_inputs: list[Path] | None = None,
+    extra_linker_flags: list[str] | None = None,
     extra_macro_plugins: list[str] | None = None,
 ) -> Path:
     def _which_cross_wrapper(stem: str) -> str | None:
@@ -1937,7 +2245,8 @@ def _compile_mixed_and_swift(
     else:
         if (os.cpu_count() or 1) > 1:
             cmd.extend(["-num-threads", str(int(os.environ.get("APPLE_CROSS_SWIFT_THREADS", "") or min(os.cpu_count() or 4, 8)))])
-        has_at_main = any(
+        has_main_swift = any(sf.name.lower() == "main.swift" for sf in swift_files)
+        has_at_main = (not has_main_swift) and any(
             "@main" in sf.read_text(encoding="utf-8", errors="ignore")
             or "@UIApplicationMain" in sf.read_text(encoding="utf-8", errors="ignore")
             or "@NSApplicationMain" in sf.read_text(encoding="utf-8", errors="ignore")
@@ -1954,6 +2263,8 @@ def _compile_mixed_and_swift(
         cmd.extend(["-Xlinker", "-rpath", "-Xlinker", rpath])
 
     for lf in other_ld_flags:
+        cmd.extend(["-Xlinker", lf])
+    for lf in extra_linker_flags or []:
         cmd.extend(["-Xlinker", lf])
 
     if swift_static_obj is None:
@@ -2554,9 +2865,30 @@ def build_xcodeproj(
                 if str(dfw) not in fw_stage_paths:
                     fw_stage_paths.append(str(dfw))
 
-        # 2. Compile internal target dependencies (static libraries, dynamic frameworks, `.appex` PlugIns, AND companion Watch `.app`!)
+        # 2. Compile internal target dependencies (tools, static libraries, dynamic frameworks, `.appex` PlugIns, AND companion Watch `.app`!)
         extension_entitlements_map: dict[str, Path] = {}
         internal_static_libs_by_arch: dict[str, list[Path]] = {a: [] for a in arch_slices}
+        built_dep_artifacts: dict[str, Path] = {}
+
+        def _register_built_artifact(
+            d_obj: dict[str, Any],
+            d_name: str,
+            d_prod_name: str,
+            artifact_path: Path,
+        ) -> None:
+            dep_tid = _find_object_id(objects, d_obj)
+            prod_ref_id = str(d_obj.get("productReference") or "").strip()
+            keys = [dep_tid, prod_ref_id, d_name, d_prod_name, artifact_path.name]
+            if prod_ref_id and isinstance(objects.get(prod_ref_id), dict):
+                pr_obj = objects[prod_ref_id]
+                for field_k in ("path", "name"):
+                    val = str(pr_obj.get(field_k) or "").strip()
+                    if val:
+                        keys.append(val)
+                        keys.append(Path(val).name)
+            for k in keys:
+                if k:
+                    built_dep_artifacts[k] = artifact_path
         for dep_obj in _collect_target_dependencies(objects, target_obj, platform=plat):
             dep_name = str(dep_obj.get("name") or "Dep")
             dep_prod_type = str(dep_obj.get("productType") or "")
@@ -2619,7 +2951,82 @@ def build_xcodeproj(
 
             is_appex = any(k in dep_prod_type for k in ("app-extension", "widgetkit-extension", "extensionkit-extension"))
             is_dyn_fw = dep_prod_type == "com.apple.product-type.framework"
+            is_tool = dep_prod_type == "com.apple.product-type.tool"
             is_companion_watch_app = ("application" in dep_prod_type and dep_plat == "watchos" and plat == "ios")
+            if is_tool:
+                dep_assets = _process_target_assets_and_codegen(
+                    sources=dep_sources,
+                    resources=dep_resources,
+                    res_stage=wd / f"tool-res-{dep_prod_name}",
+                    codegen_dir=codegen_dir / f"tool_{dep_name}",
+                    platform=dep_plat,
+                    module_name=dep_prod_name,
+                    project_root=project_root,
+                    launch_sb_setting="",
+                    icon_out_dir=wd,
+                )
+                tool_bid = (
+                    expand_build_setting(dep_settings.get("PRODUCT_BUNDLE_IDENTIFIER", ""), dep_settings).strip()
+                    or f"{eff_bundle_id}.{re.sub(r'[^A-Za-z0-9.-]+', '-', dep_prod_name).strip('-').lower() or 'tool'}"
+                )
+                tool_extra_ld: list[str] = []
+                emb_plist = _prepare_embedded_info_plist(
+                    dep_settings,
+                    project_root=project_root,
+                    group_paths=group_paths,
+                    work_dir=wd,
+                    prod_name=dep_prod_name,
+                    bundle_id=tool_bid,
+                    version=eff_version,
+                    short_version=eff_short_version,
+                )
+                if emb_plist is not None:
+                    tool_extra_ld.extend(["-sectcreate", "__TEXT", "__info_plist", str(emb_plist)])
+
+                tool_slices: list[Path] = []
+                for sl_arch in dep_arch_slices:
+                    d_spm = dep_spm_by_arch[sl_arch]
+                    sl_out = wd / f"tool-{dep_prod_name}.{sl_arch}"
+                    _compile_mixed_and_swift(
+                        sources=dep_assets["sources"],
+                        frameworks=dep_fws,
+                        module_name=dep_prod_name,
+                        output_bin=sl_out,
+                        platform=dep_plat,
+                        deployment_target=dep_eff_deploy,
+                        arch=sl_arch,
+                        settings=dep_settings,
+                        project_root=project_root,
+                        work_dir=wd,
+                        emit_static_lib=False,
+                        module_search_dirs=[modules_root / f"{dep_plat}-{sl_arch}"],
+                        extra_include_dirs=d_spm.include_dirs,
+                        extra_modulemaps=d_spm.modulemap_files,
+                        extra_framework_dirs=d_spm.framework_search_dirs,
+                        extra_system_frameworks=[*dep_assets["extra_frameworks"], *d_spm.linked_frameworks],
+                        extra_linked_libraries=d_spm.linked_libraries,
+                        extra_link_inputs=(
+                            d_spm.static_archives
+                            if dep_plat != plat
+                            else [
+                                *internal_static_libs_by_arch[sl_arch],
+                                *(a for a in d_spm.static_archives if a not in internal_static_libs_by_arch[sl_arch]),
+                            ]
+                        ),
+                        extra_linker_flags=tool_extra_ld,
+                        extra_macro_plugins=d_spm.macro_plugin_executables,
+                    )
+                    tool_slices.append(sl_out)
+                tools_stage_dir = wd / "built-tools"
+                tools_stage_dir.mkdir(parents=True, exist_ok=True)
+                final_tool_bin = tools_stage_dir / dep_prod_name
+                if len(tool_slices) == 2:
+                    _fuse_macho_universal(tool_slices[0], tool_slices[1], final_tool_bin)
+                else:
+                    shutil.copy2(tool_slices[0], final_tool_bin)
+                ensure_executable([final_tool_bin])
+                _register_built_artifact(dep_obj, dep_name, dep_prod_name, final_tool_bin)
+                continue
             if is_companion_watch_app:
                 watch_app_dir = res_stage / "Watch" / f"{dep_prod_name}.app"
                 watch_app_dir.mkdir(parents=True, exist_ok=True)
@@ -2794,14 +3201,32 @@ def build_xcodeproj(
                 ext_ent_san: Path | None = None
                 if ext_ent_src is not None and ext_ent_src.is_file():
                     ext_ent_san = wd / f"sanitized-appex-{dep_prod_name}.entitlements"
+                    ext_team = expand_build_setting(dep_settings.get("DEVELOPMENT_TEAM", ""), dep_settings).strip()
+                    ext_team_prefix = "" if codesign_identity.strip().lower() == "adhoc" else (f"{ext_team}." if ext_team else "")
                     sanitize_entitlements_for_signing(
                         ext_ent_src,
                         ext_ent_san,
                         mode="adhoc",
                         bundle_id=ext_bid,
-                        extra_vars=dep_settings,
+                        preserve_raw=(dep_plat == "macos"),
+                        extra_vars={**dep_settings, "TeamIdentifierPrefix": ext_team_prefix},
                     )
                     extension_entitlements_map[f"{dep_prod_name}.appex"] = ext_ent_san
+                generate_appintents_metadata(
+                    dep_assets["sources"],
+                    appex_res_dir,
+                    module_name=dep_prod_name,
+                    bundle_id=ext_bid,
+                )
+                stage_copy_files_build_phases(
+                    objects,
+                    dep_obj,
+                    group_paths,
+                    built_artifacts=built_dep_artifacts,
+                    bundle_overlay_root=appex_dir,
+                    platform=dep_plat,
+                    settings=dep_settings,
+                )
                 rcodesign_bin = which_linux_tool("rcodesign")
                 if rcodesign_bin:
                     sign_cmd = [rcodesign_bin, "sign"]
@@ -2809,6 +3234,7 @@ def build_xcodeproj(
                         sign_cmd.extend(["--entitlements-xml-file", format_rcodesign_entitlements_arg(ext_ent_san)])
                     sign_cmd.append(str(appex_dir))
                     run_cmd(sign_cmd, env=strip_rcodesign_figment_env())
+                _register_built_artifact(dep_obj, dep_name, dep_prod_name, appex_dir)
                 continue
 
             if is_dyn_fw:
@@ -2872,6 +3298,7 @@ def build_xcodeproj(
                 (fw_bundle / "Info.plist").write_bytes(plistlib.dumps(fw_plist, fmt=plistlib.FMT_XML, sort_keys=True))
                 fw_stage_paths.append(str(fw_bundle))
                 frameworks.append(fw_bundle)
+                _register_built_artifact(dep_obj, dep_name, dep_prod_name, fw_bundle)
                 continue
 
             # Static library dependency
@@ -2962,6 +3389,27 @@ def build_xcodeproj(
         if not sources:
             raise XcodeprojBuildError(f"Target {tname!r} has no Swift/C/ObjC source files.")
 
+        generate_appintents_metadata(
+            sources,
+            res_stage,
+            module_name=app_name,
+            bundle_id=eff_bundle_id,
+        )
+
+        main_extra_ld: list[str] = []
+        main_emb_plist = _prepare_embedded_info_plist(
+            t_settings,
+            project_root=project_root,
+            group_paths=group_paths,
+            work_dir=wd,
+            prod_name=app_name,
+            bundle_id=eff_bundle_id,
+            version=eff_version,
+            short_version=eff_short_version,
+        )
+        if main_emb_plist is not None:
+            main_extra_ld.extend(["-sectcreate", "__TEXT", "__info_plist", str(main_emb_plist)])
+
         built_slices: list[Path] = []
         for sl_arch in arch_slices:
             m_spm = spm_by_arch[sl_arch]
@@ -2984,9 +3432,41 @@ def build_xcodeproj(
                 extra_system_frameworks=[*asset_out["extra_frameworks"], *m_spm.linked_frameworks],
                 extra_linked_libraries=m_spm.linked_libraries,
                 extra_link_inputs=[*m_spm.static_archives, *internal_static_libs_by_arch[sl_arch]],
+                extra_linker_flags=main_extra_ld,
                 extra_macro_plugins=m_spm.macro_plugin_executables,
             )
             built_slices.append(sl_bin)
+
+        bundle_overlay_dir: Path | None = None
+        if plat == "macos":
+            bundle_overlay_dir = wd / "bundle-overlay"
+            bundle_overlay_dir.mkdir(parents=True, exist_ok=True)
+            stage_copy_files_build_phases(
+                objects,
+                target_obj,
+                group_paths,
+                built_artifacts=built_dep_artifacts,
+                bundle_overlay_root=bundle_overlay_dir,
+                platform=plat,
+                settings=t_settings,
+            )
+            mac_plugins_stage = wd / "macos-plugins"
+            if mac_plugins_stage.is_dir():
+                plugins_dst = bundle_overlay_dir / "Contents" / "PlugIns"
+                for appex_src in sorted(mac_plugins_stage.glob("*.appex")):
+                    if appex_src.is_dir() and not (plugins_dst / appex_src.name).exists():
+                        plugins_dst.mkdir(parents=True, exist_ok=True)
+                        shutil.copytree(appex_src, plugins_dst / appex_src.name, dirs_exist_ok=True)
+        else:
+            stage_copy_files_build_phases(
+                objects,
+                target_obj,
+                group_paths,
+                built_artifacts=built_dep_artifacts,
+                bundle_overlay_root=res_stage,
+                platform=plat,
+                settings=t_settings,
+            )
 
         built_bin = wd / f"{app_name}-{plat}"
         if len(built_slices) == 2:
@@ -3093,7 +3573,46 @@ def build_xcodeproj(
             "altstore-source-path": str(res.get("altstore-source-path", "")),
         }
 
+    from src.package_ios import sanitize_entitlements_for_signing
     from src.package_macos import SigningConfig, package_macos
+
+    mac_overlay_arg = ""
+    _overlay_cand = locals().get("bundle_overlay_dir")
+    if isinstance(_overlay_cand, Path) and _overlay_cand.is_dir():
+        sanitize_bundle_info_plists(
+            _overlay_cand,
+            {
+                "DEVELOPMENT_LANGUAGE": "en",
+                "DEVELOPMENT_TEAM": "",
+                **t_settings,
+                "MARKETING_VERSION": eff_short_version,
+                "CURRENT_PROJECT_VERSION": eff_version,
+                "PRODUCT_BUNDLE_IDENTIFIER": eff_bundle_id,
+            },
+            default_short_version=eff_short_version,
+            default_version=eff_version,
+            default_bundle_id=eff_bundle_id,
+        )
+        if any(_overlay_cand.rglob("*")):
+            mac_overlay_arg = str(_overlay_cand)
+
+    eff_mac_ent_path = entitlements_path
+    if not eff_mac_ent_path.strip():
+        raw_mac_ent = expand_build_setting(t_settings.get("CODE_SIGN_ENTITLEMENTS", ""), t_settings).strip()
+        found_mac_ent = _find_project_relative_file(raw_mac_ent, project_root, group_path_map=locals().get("group_paths"))
+        if found_mac_ent is not None and found_mac_ent.is_file():
+            expanded_mac_ent = wd / f"sanitized-main-macos-{app_name}.entitlements"
+            dev_team = expand_build_setting(t_settings.get("DEVELOPMENT_TEAM", ""), t_settings).strip()
+            team_prefix = "" if codesign_identity.strip().lower() == "adhoc" else (f"{dev_team}." if dev_team else "")
+            sanitize_entitlements_for_signing(
+                found_mac_ent,
+                expanded_mac_ent,
+                mode="adhoc",
+                bundle_id=eff_bundle_id,
+                preserve_raw=True,
+                extra_vars={**t_settings, "TeamIdentifierPrefix": team_prefix},
+            )
+            eff_mac_ent_path = str(expanded_mac_ent)
 
     is_uni = len(built_slices) == 2
     mac_arm_bin = str(built_slices[0]) if is_uni else (str(built_bin) if arch != "x86_64" else "")
@@ -3111,6 +3630,8 @@ def build_xcodeproj(
         info_plist_path=info_plist_path,
         resources_dir=str(res_stage),
         frameworks_dir=",".join(fw_stage_paths),
+        bundle_root_overlay_dir=mac_overlay_arg,
+        extension_entitlements=locals().get("extension_entitlements_map") or None,
         strip_symbols=strip_symbols,
         check_linkage=check_linkage,
         signing_cfg=SigningConfig(
@@ -3119,7 +3640,7 @@ def build_xcodeproj(
             p12_base64=p12_base64,
             p12_password=p12_password,
             windows_cert_thumbprint=windows_cert_thumbprint,
-            entitlements_path=entitlements_path,
+            entitlements_path=eff_mac_ent_path,
         ),
         output_dir=str(out_root),
         dmg_out=dmg_out,

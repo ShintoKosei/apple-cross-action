@@ -1637,12 +1637,135 @@ def _resolve_rcodesign_tool() -> str:
         raise
 
 
+def _extract_macho64_slice_info_plist_bundle_id(raw: bytes, slice_off: int, slice_size: int) -> str:
+    if slice_off < 0 or slice_size < 32 or slice_off + slice_size > len(raw):
+        return ""
+    magic = struct.unpack_from("<I", raw, slice_off)[0]
+    if magic != 0xFEEDFACF:
+        return ""
+    ncmds = struct.unpack_from("<I", raw, slice_off + 16)[0]
+    pos = slice_off + 32
+    end = slice_off + slice_size
+    for _ in range(ncmds):
+        if pos + 8 > end:
+            break
+        cmd, cmdsize = struct.unpack_from("<II", raw, pos)
+        if cmdsize < 8 or pos + cmdsize > end:
+            break
+        # LC_SEGMENT_64 (0x19)
+        if cmd == 0x19 and cmdsize >= 72:
+            segname = raw[pos + 8 : pos + 24].split(b"\x00", 1)[0]
+            if segname == b"__TEXT":
+                nsects = struct.unpack_from("<I", raw, pos + 64)[0]
+                sec_pos = pos + 72
+                for _s in range(nsects):
+                    if sec_pos + 80 > pos + cmdsize:
+                        break
+                    sectname = raw[sec_pos : sec_pos + 16].split(b"\x00", 1)[0]
+                    if sectname == b"__info_plist":
+                        sec_size = struct.unpack_from("<Q", raw, sec_pos + 40)[0]
+                        sec_off = struct.unpack_from("<I", raw, sec_pos + 48)[0]
+                        abs_off = slice_off + sec_off
+                        if sec_size > 0 and abs_off + sec_size <= end:
+                            plist_raw = raw[abs_off : abs_off + sec_size]
+                            try:
+                                parsed = plistlib.loads(plist_raw)
+                                if isinstance(parsed, dict):
+                                    bid = str(parsed.get("CFBundleIdentifier") or "").strip()
+                                    if bid:
+                                        return bid
+                            except Exception:
+                                m = re.search(
+                                    rb"<key>\s*CFBundleIdentifier\s*</key>\s*<string>\s*([^<\s]+)\s*</string>",
+                                    plist_raw,
+                                )
+                                if m:
+                                    return m.group(1).decode("utf-8", errors="ignore").strip()
+                    sec_pos += 80
+        pos += cmdsize
+    return ""
+
+
+def _extract_macho_embedded_info_plist_bundle_id(path: Path) -> str:
+    """Extract CFBundleIdentifier from an embedded `__TEXT,__info_plist` section in a thin 64-bit or Universal2 Mach-O."""
+    try:
+        if not path.is_file() or path.is_symlink():
+            return ""
+        raw = path.read_bytes()
+    except OSError:
+        return ""
+    if len(raw) < 32:
+        return ""
+    magic_be = struct.unpack_from(">I", raw, 0)[0]
+    if magic_be == 0xCAFEBABE:
+        nfat = struct.unpack_from(">I", raw, 4)[0]
+        if nfat > 32 or 8 + nfat * 20 > len(raw):
+            return ""
+        for i in range(nfat):
+            _ct, _cst, s_off, s_sz, _al = struct.unpack_from(">IIIII", raw, 8 + i * 20)
+            bid = _extract_macho64_slice_info_plist_bundle_id(raw, s_off, s_sz)
+            if bid:
+                return bid
+        return ""
+    if magic_be == 0xCAFEBABF:
+        nfat = struct.unpack_from(">I", raw, 4)[0]
+        if nfat > 32 or 8 + nfat * 32 > len(raw):
+            return ""
+        for i in range(nfat):
+            _ct, _cst, s_off, s_sz, _al, _res = struct.unpack_from(">IIQQII", raw, 8 + i * 32)
+            bid = _extract_macho64_slice_info_plist_bundle_id(raw, s_off, s_sz)
+            if bid:
+                return bid
+        return ""
+    return _extract_macho64_slice_info_plist_bundle_id(raw, 0, len(raw))
+
+
+def _apply_bundle_root_overlay(bundle_dir: Path, overlay_dir: str | Path) -> list[Path]:
+    """Merge an overlay directory (e.g. Contents/Helpers, Contents/Library/LaunchDaemons, Contents/PlugIns) into bundle_dir."""
+    raw = str(overlay_dir or "").strip()
+    if not raw:
+        return []
+    src_root = Path(raw).resolve()
+    if not src_root.is_dir():
+        return []
+    copied: list[Path] = []
+    bundle_resolved = bundle_dir.resolve()
+    for cur_dir, _dirnames, filenames in os.walk(src_root, followlinks=False):
+        cur_p = Path(cur_dir)
+        rel_dir = cur_p.relative_to(src_root)
+        dst_dir = (bundle_resolved / rel_dir).resolve()
+        try:
+            dst_dir.relative_to(bundle_resolved)
+        except ValueError as exc:
+            raise ValueError(f"Bundle overlay path escapes target bundle: {rel_dir}") from exc
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        for fname in sorted(filenames):
+            src_file = cur_p / fname
+            if src_file.is_symlink() or not src_file.is_file():
+                continue
+            dst_file = dst_dir / fname
+            shutil.copy2(src_file, dst_file)
+            if is_macho_file(dst_file) or (os.name != "nt" and bool(src_file.stat().st_mode & 0o111)):
+                ensure_executable([dst_file])
+            copied.append(dst_file)
+    return copied
+
+
 def sign_app_bundle(
     app_bundle: Path,
     cfg: SigningConfig,
     work_dir: Path,
+    *,
+    extension_entitlements: Mapping[str, Path | str] | None = None,
 ) -> list[Path]:
-    """Sign an .app bundle bottom-up using built-in codesign-adhoc (ad-hoc) or rcodesign."""
+    """Sign an .app bundle bottom-up using built-in codesign-adhoc (ad-hoc) or rcodesign.
+
+    Main `cfg.entitlements_path` applies strictly to the top-level `app_bundle` so nested
+    `.appex`/`.xpc`/`.app` bundles retain their own entitlements via `extension_entitlements`
+    (while Electron auto V8 JIT behavior remains unchanged when no explicit main entitlements are set).
+    Standalone bare Mach-O binaries automatically inherit embedded `__TEXT,__info_plist`
+    `CFBundleIdentifier` when present.
+    """
     from src.rust_core import run_rust_codesign_adhoc
 
     allow_rust_adhoc = cfg.is_adhoc and (run_cmd is _common.run_cmd)
@@ -1672,8 +1795,25 @@ def sign_app_bundle(
             "auto-applying V8 JIT Hardened Runtime entitlements across Helpers, crashpad, and outer .app."
         )
 
+    ext_ent_lookup: dict[str, Path] = {}
+    if extension_entitlements:
+        for raw_k, raw_v in extension_entitlements.items():
+            if not str(raw_v or "").strip():
+                continue
+            vp = Path(str(raw_v)).resolve()
+            if not vp.is_file():
+                raise FileNotFoundError(f"extension entitlements file not found for {raw_k!r}: {vp}")
+            k_norm = str(raw_k).strip().replace("\\", "/")
+            if k_norm:
+                ext_ent_lookup[k_norm.lower()] = vp
+                ext_ent_lookup[Path(k_norm).name.lower()] = vp
+                ext_ent_lookup[Path(k_norm).stem.lower()] = vp
+
+    resolved_root = app_bundle.resolve()
     try:
         for target in targets:
+            resolved_target = target.resolve()
+            is_root_bundle = resolved_target == resolved_root
             is_entitleable = target.is_dir() and target.suffix.lower() in (".app", ".xpc", ".appex")
             is_electron_helper_exe = (
                 electron_app
@@ -1681,17 +1821,37 @@ def sign_app_bundle(
                 and (target.name in _ELECTRON_HELPER_EXE_NAMES or target.parent.name == "Helpers")
             )
             effective_ent: Path | None = None
-            if cfg.entitlements_path.strip() and is_entitleable:
-                ent_path = Path(cfg.entitlements_path).resolve()
-                if not ent_path.is_file():
-                    raise FileNotFoundError(f"entitlements-path not found: {ent_path}")
-                effective_ent = ent_path
-            elif electron_ent_path is not None and (is_entitleable or is_electron_helper_exe):
+            if is_root_bundle:
+                if cfg.entitlements_path.strip() and is_entitleable:
+                    ent_path = Path(cfg.entitlements_path).resolve()
+                    if not ent_path.is_file():
+                        raise FileNotFoundError(f"entitlements-path not found: {ent_path}")
+                    effective_ent = ent_path
+                elif electron_ent_path is not None and is_entitleable:
+                    effective_ent = electron_ent_path
+            elif is_entitleable:
+                try:
+                    rel_key = resolved_target.relative_to(resolved_root).as_posix().lower()
+                except ValueError:
+                    rel_key = ""
+                matched_ext = (
+                    ext_ent_lookup.get(rel_key)
+                    or ext_ent_lookup.get(target.name.lower())
+                    or ext_ent_lookup.get(target.stem.lower())
+                )
+                if matched_ext is not None:
+                    effective_ent = matched_ext
+                elif electron_ent_path is not None:
+                    effective_ent = electron_ent_path
+            elif electron_ent_path is not None and is_electron_helper_exe:
                 effective_ent = electron_ent_path
+
+            embedded_bid = _extract_macho_embedded_info_plist_bundle_id(target) if target.is_file() else ""
 
             if allow_rust_adhoc:
                 rust_res = run_rust_codesign_adhoc(
                     target,
+                    identifier=embedded_bid,
                     entitlements_xml_file=str(effective_ent) if effective_ent is not None else "",
                     hardened_runtime=False,
                     deep=False,
@@ -1720,6 +1880,8 @@ def sign_app_bundle(
                     ]
                 )
 
+            if embedded_bid:
+                cmd.extend(["--binary-identifier", embedded_bid])
             if effective_ent is not None:
                 cmd.extend(["--entitlements-xml-file", _common.format_rcodesign_entitlements_arg(effective_ent)])
 
@@ -2315,6 +2477,8 @@ def package_macos(
     info_plist_extra: str | Mapping[str, object] = "",
     resources_dir: str = "",
     frameworks_dir: str = "",
+    bundle_root_overlay_dir: str = "",
+    extension_entitlements: Mapping[str, Path | str] | None = None,
     strip_symbols: bool = True,
     extract_dsym: bool = False,
     check_linkage: bool = True,
@@ -2476,6 +2640,8 @@ def package_macos(
             package_type=cf_pkg_type,
         )
         _merge_extra_plist_into_bundle(out_b)
+        if bundle_root_overlay_dir.strip():
+            _apply_bundle_root_overlay(out_b, bundle_root_overlay_dir)
         return out_b
 
     try:
@@ -2522,6 +2688,8 @@ def package_macos(
                         break
             if strip_symbols:
                 strip_app_bundle_machos(dst_app)
+            if bundle_root_overlay_dir.strip():
+                _apply_bundle_root_overlay(dst_app, bundle_root_overlay_dir)
             _merge_extra_plist_into_bundle(dst_app)
             built_apps.append(("bundle", dst_app))
 
@@ -2718,7 +2886,15 @@ def package_macos(
         dmg_by_arch: dict[str, str] = {}
 
         for variant, app_path in built_apps:
-            sign_app_bundle(app_path, cfg, work_dir)
+            if extension_entitlements:
+                sign_app_bundle(
+                    app_path,
+                    cfg,
+                    work_dir,
+                    extension_entitlements=extension_entitlements,
+                )
+            else:
+                sign_app_bundle(app_path, cfg, work_dir)
             verified = verify_app_bundle(
                 app_path,
                 expected_platform=PLATFORM_MACOS,

@@ -15,10 +15,12 @@ import concurrent.futures
 import hashlib
 import json
 import os
+import plistlib
 import re
 import shutil
 import stat
 import subprocess
+import tempfile
 import urllib.request
 import zipfile
 from dataclasses import dataclass, field
@@ -32,6 +34,13 @@ from src.xcframework_resolver import resolve_xcframework_slice
 _SWIFT_EXTS = frozenset({".swift"})
 _C_EXTS = frozenset({".c", ".m", ".s", ".S"})
 _CXX_EXTS = frozenset({".cc", ".cpp", ".cxx", ".mm"})
+
+_SWIFT_BUNDLE_MODULE_RE = re.compile(r"\bBundle\.module\b|\bbundle\s*:\s*\.module\b")
+_IMPLICIT_SPM_RESOURCE_DIR_EXTS = frozenset({".lproj", ".xcassets", ".xcdatamodeld"})
+_IMPLICIT_SPM_RESOURCE_FILE_EXTS = frozenset({".xcstrings", ".storyboard", ".xib"})
+_IMPLICIT_SPM_LOOSE_STRING_EXTS = frozenset({".strings", ".stringsdict"})
+_PRESERVED_BUNDLE_DIR_EXTS = frozenset({".bundle", ".xcdatamodeld", ".mlmodelc", ".mlpackage"})
+_SHARED_SPM_CACHE_SCHEMA = 2
 
 _CRAWLER_UA = (
     "Mozilla/5.0 (compatible; Google-Agent; "
@@ -379,6 +388,403 @@ def _synthesize_bundle_module_swift(pkg_name: str, target_name: str) -> str:
         "    }()\n"
         "}\n"
     )
+
+
+def _swift_source_uses_bundle_module(text: str) -> bool:
+    """Detect SwiftPM `Bundle.module` or shorthand `bundle: .module` usage in Swift source text."""
+    return bool(_SWIFT_BUNDLE_MODULE_RE.search(text))
+
+
+def _resolve_default_localization(manifest: dict[str, Any]) -> str:
+    """Resolve `defaultLocalization` from a SwiftPM dump-package manifest (defaults to `'en'`)."""
+    raw = manifest.get("defaultLocalization")
+    if isinstance(raw, dict):
+        raw = raw.get("tag") or raw.get("_0") or ""
+    loc = str(raw or "").strip()
+    return loc or "en"
+
+
+def _path_in_excluded(cand: Path, excluded_abs: set[Path]) -> bool:
+    if not excluded_abs:
+        return False
+    try:
+        rc = cand.resolve()
+    except OSError:
+        rc = cand
+    for ex in excluded_abs:
+        if rc == ex or ex in rc.parents:
+            return True
+    return False
+
+
+def _discover_implicit_spm_resources(
+    t_dir: Path,
+    *,
+    excluded_abs: set[Path] | None = None,
+) -> list[Path]:
+    """Auto-discover SwiftPM implicit target resources without explicit `resources:` rules.
+
+    Matches SwiftPM conventions while skipping `exclude:` entries and hidden files/directories:
+    `*.lproj`, `*.xcassets`, `*.xcstrings`, `*.storyboard`, `*.xib`, `*.xcdatamodeld`, and
+    loose `.strings`/`.stringsdict` files outside `*.lproj`.
+    """
+    if not t_dir.is_dir():
+        return []
+    root = t_dir.resolve()
+    excluded: set[Path] = set()
+    for p in excluded_abs or set():
+        try:
+            excluded.add(p.resolve())
+        except OSError:
+            excluded.add(p)
+
+    discovered: list[Path] = []
+    for cur_str, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames.sort()
+        filenames.sort()
+        cur = Path(cur_str)
+
+        kept_dirs: list[str] = []
+        for dname in dirnames:
+            if dname.startswith("."):
+                continue
+            dpath = (cur / dname).resolve()
+            if _path_in_excluded(dpath, excluded):
+                continue
+            dlow = dname.lower()
+            if dlow.endswith(".docc"):
+                continue
+            if any(dlow.endswith(ext) for ext in _IMPLICIT_SPM_RESOURCE_DIR_EXTS):
+                discovered.append(dpath)
+                continue
+            kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
+
+        for fname in filenames:
+            if fname.startswith("."):
+                continue
+            fpath = (cur / fname).resolve()
+            if _path_in_excluded(fpath, excluded):
+                continue
+            ext = fpath.suffix.lower()
+            if ext in _IMPLICIT_SPM_RESOURCE_FILE_EXTS:
+                discovered.append(fpath)
+            elif ext in _IMPLICIT_SPM_LOOSE_STRING_EXTS:
+                try:
+                    rel_parts = fpath.relative_to(root).parts
+                except ValueError:
+                    rel_parts = (fname,)
+                if not any(part.lower().endswith(".lproj") for part in rel_parts[:-1]):
+                    discovered.append(fpath)
+    return discovered
+
+
+def _parse_spm_resource_rule(rr: Any) -> tuple[str, str, str | None] | None:
+    """Parse one `swift package dump-package` target resource entry into `(path, kind, localization)`."""
+    if not isinstance(rr, dict) or not rr.get("path"):
+        return None
+    rel_path = str(rr["path"]).strip()
+    if not rel_path:
+        return None
+    rule_raw = rr.get("rule")
+    localization: str | None = None
+    if isinstance(rule_raw, str):
+        kind = "copy" if rule_raw.strip().lower() == "copy" else "process"
+    elif isinstance(rule_raw, dict):
+        if "copy" in rule_raw:
+            kind = "copy"
+        else:
+            kind = "process"
+            proc_cfg = rule_raw.get("process")
+            if isinstance(proc_cfg, dict):
+                loc_val = str(proc_cfg.get("localization") or "").strip()
+                if loc_val:
+                    localization = loc_val
+    else:
+        kind = "process"
+    return (rel_path, kind, localization)
+
+
+def _copy_tree_filtered(
+    src_dir: Path,
+    dst_dir: Path,
+    *,
+    excluded_abs: set[Path] | None = None,
+) -> int:
+    """Copy `src_dir` into `dst_dir` preserving nested subdirectories, skipping hidden/excluded entries."""
+    if not src_dir.is_dir():
+        return 0
+    src_root = src_dir.resolve()
+    excluded = {p.resolve() for p in (excluded_abs or set())}
+    copied = 0
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    for cur_str, dirnames, filenames in os.walk(src_root, followlinks=False):
+        dirnames.sort()
+        filenames.sort()
+        cur = Path(cur_str)
+        kept: list[str] = []
+        for dname in dirnames:
+            if dname.startswith("."):
+                continue
+            dpath = (cur / dname).resolve()
+            if _path_in_excluded(dpath, excluded):
+                continue
+            kept.append(dname)
+        dirnames[:] = kept
+
+        rel_dir = cur.relative_to(src_root)
+        target_dir = dst_dir if rel_dir == Path(".") else (dst_dir / rel_dir)
+        target_dir.mkdir(parents=True, exist_ok=True)
+        for fname in filenames:
+            if fname.startswith("."):
+                continue
+            fpath = (cur / fname).resolve()
+            if _path_in_excluded(fpath, excluded) or not fpath.is_file():
+                continue
+            shutil.copy2(fpath, target_dir / fname)
+            copied += 1
+    return copied
+
+
+def _write_spm_resource_bundle_info_plist(
+    rbundle: Path,
+    *,
+    pkg_name: str,
+    target_name: str,
+    default_localization: str = "en",
+) -> Path:
+    """Write standard `Info.plist` metadata into a SwiftPM `<Pkg>_<Target>.bundle`."""
+    bundle_name = f"{pkg_name}_{target_name}"
+    eff_loc = str(default_localization or "").strip() or "en"
+    safe_pkg_id = re.sub(r"[^A-Za-z0-9-]", "-", pkg_name).strip("-") or "package"
+    safe_tgt_id = re.sub(r"[^A-Za-z0-9-]", "-", target_name).strip("-") or "target"
+    plist_data = {
+        "CFBundleDevelopmentRegion": eff_loc,
+        "CFBundleIdentifier": f"{safe_pkg_id}.{safe_tgt_id}.resources",
+        "CFBundleInfoDictionaryVersion": "6.0",
+        "CFBundleName": bundle_name,
+        "CFBundlePackageType": "BNDL",
+    }
+    plist_path = rbundle / "Info.plist"
+    rbundle.mkdir(parents=True, exist_ok=True)
+    plist_path.write_bytes(plistlib.dumps(plist_data, fmt=plistlib.FMT_XML, sort_keys=True))
+    return plist_path
+
+
+def _compile_spm_xcassets_list(
+    xcassets_dirs: list[Path],
+    rbundle: Path,
+    *,
+    pkg_name: str,
+    target_name: str,
+    platform: str,
+) -> None:
+    """Compile one or more `.xcassets` catalogs into `rbundle / 'Assets.car'` with clear diagnostics."""
+    if not xcassets_dirs:
+        return
+    from src.xcassets_compiler import compile_xcassets
+
+    unique_dirs: list[Path] = []
+    seen: set[Path] = set()
+    for xcd in xcassets_dirs:
+        rx = xcd.resolve()
+        if rx not in seen and rx.is_dir():
+            seen.add(rx)
+            unique_dirs.append(rx)
+    if not unique_dirs:
+        return
+
+    def _run_one(src_catalog: Path, label: str) -> None:
+        try:
+            xc_res = compile_xcassets(src_catalog, rbundle, platform=platform)
+        except Exception as exc:
+            log_warn(f"Failed to compile SwiftPM xcassets {label} for {pkg_name}/{target_name}: {exc}")
+            return
+        car_p = str((xc_res or {}).get("assets_car_path") or "").strip()
+        if car_p and Path(car_p).is_file():
+            log_info(f"Compiled SwiftPM xcassets {label} -> {car_p} ({pkg_name}/{target_name})")
+        else:
+            log_warn(
+                f"SwiftPM xcassets {label} for {pkg_name}/{target_name} produced no Assets.car entries "
+                "(catalog empty or contains no compilable image/color/data/symbol sets)"
+            )
+
+    if len(unique_dirs) == 1:
+        _run_one(unique_dirs[0], unique_dirs[0].name)
+        return
+
+    with tempfile.TemporaryDirectory(prefix="spm-xcassets-") as tmp_dir:
+        merged = Path(tmp_dir) / "Merged.xcassets"
+        merged.mkdir(parents=True, exist_ok=True)
+        for idx, xcd in enumerate(unique_dirs):
+            for child in sorted(xcd.iterdir()):
+                if child.name.startswith("."):
+                    continue
+                if child.is_dir():
+                    dst_child = merged / child.name
+                    if dst_child.exists():
+                        dst_child = merged / f"{idx}_{child.name}"
+                    shutil.copytree(child, dst_child, dirs_exist_ok=True)
+                elif child.is_file() and child.name == "Contents.json" and not (merged / "Contents.json").exists():
+                    shutil.copy2(child, merged / "Contents.json")
+        labels = ", ".join(d.name for d in unique_dirs)
+        _run_one(merged, f"[{labels}]")
+
+
+def _stage_spm_resource_bundle(
+    rbundle: Path,
+    *,
+    t_dir: Path,
+    pkg_name: str,
+    target_name: str,
+    res_rules: list[Any],
+    implicit_resources: list[Path],
+    excluded_abs: set[Path] | None = None,
+    default_localization: str = "en",
+    platform: str = "macos",
+) -> Path:
+    """Stage explicit `res_rules` and implicit SwiftPM resources into `rbundle` preserving hierarchy."""
+    from src.xcassets_compiler import compile_xcstrings
+
+    if rbundle.exists():
+        shutil.rmtree(rbundle)
+    rbundle.mkdir(parents=True, exist_ok=True)
+
+    t_root = t_dir.resolve()
+    excluded = {p.resolve() for p in (excluded_abs or set())}
+    eff_loc = str(default_localization or "").strip() or "en"
+    xcassets_dirs: list[Path] = []
+
+    def _stage_xcstrings_file(src_file: Path, fallback_dst: Path) -> None:
+        try:
+            written = compile_xcstrings(src_file, rbundle)
+            if written:
+                return
+            log_warn(f"SwiftPM xcstrings {src_file.name} ({pkg_name}/{target_name}) produced no .strings outputs; copying raw catalog")
+        except Exception as exc:
+            log_warn(f"Failed to compile SwiftPM xcstrings {src_file} ({pkg_name}/{target_name}): {exc}; copying raw catalog")
+        fallback_dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src_file, fallback_dst)
+
+    def _stage_processed_dir(dir_path: Path) -> None:
+        droot = dir_path.resolve()
+        dlow = droot.name.lower()
+        if dlow.endswith(".lproj"):
+            _copy_tree_filtered(droot, rbundle / droot.name, excluded_abs=excluded)
+            return
+        if dlow.endswith(".xcassets"):
+            xcassets_dirs.append(droot)
+            return
+        if any(dlow.endswith(ext) for ext in _PRESERVED_BUNDLE_DIR_EXTS):
+            _copy_tree_filtered(droot, rbundle / droot.name, excluded_abs=excluded)
+            return
+
+        for cur_str, dirnames, filenames in os.walk(droot, followlinks=False):
+            dirnames.sort()
+            filenames.sort()
+            cur = Path(cur_str)
+            kept: list[str] = []
+            for dname in dirnames:
+                if dname.startswith("."):
+                    continue
+                dpath = (cur / dname).resolve()
+                if _path_in_excluded(dpath, excluded):
+                    continue
+                sub_low = dname.lower()
+                if sub_low.endswith(".lproj"):
+                    _copy_tree_filtered(dpath, rbundle / dname, excluded_abs=excluded)
+                    continue
+                if sub_low.endswith(".xcassets"):
+                    xcassets_dirs.append(dpath)
+                    continue
+                if any(sub_low.endswith(ext) for ext in _PRESERVED_BUNDLE_DIR_EXTS):
+                    rel_bundle = dpath.relative_to(droot)
+                    _copy_tree_filtered(dpath, rbundle / rel_bundle, excluded_abs=excluded)
+                    continue
+                kept.append(dname)
+            dirnames[:] = kept
+
+            for fname in filenames:
+                if fname.startswith("."):
+                    continue
+                fpath = (cur / fname).resolve()
+                if _path_in_excluded(fpath, excluded) or not fpath.is_file():
+                    continue
+                rel_file = fpath.relative_to(droot)
+                dst_file = rbundle / rel_file
+                if fpath.suffix.lower() == ".xcstrings":
+                    _stage_xcstrings_file(fpath, dst_file)
+                else:
+                    dst_file.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(fpath, dst_file)
+
+    # 1. Explicit SwiftPM `resources:` rules (`.copy(...)` and `.process(...)`)
+    for rr in res_rules:
+        parsed = _parse_spm_resource_rule(rr)
+        if parsed is None:
+            continue
+        rel_p, rule_kind, rule_loc = parsed
+        rp = (t_root / rel_p).resolve()
+        if not rp.exists() or _path_in_excluded(rp, excluded):
+            continue
+        if rule_kind == "copy":
+            if rp.is_file():
+                shutil.copy2(rp, rbundle / rp.name)
+            elif rp.is_dir():
+                _copy_tree_filtered(rp, rbundle / rp.name, excluded_abs=excluded)
+        else:
+            if rp.is_dir():
+                _stage_processed_dir(rp)
+            elif rp.is_file():
+                if rp.suffix.lower() == ".xcstrings":
+                    _stage_xcstrings_file(rp, rbundle / rp.name)
+                elif rule_loc and rule_loc.lower() == "default":
+                    dst_loc = rbundle / f"{eff_loc}.lproj" / rp.name
+                    dst_loc.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(rp, dst_loc)
+                elif rule_loc and rule_loc.lower() == "base":
+                    dst_loc = rbundle / "Base.lproj" / rp.name
+                    dst_loc.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(rp, dst_loc)
+                else:
+                    shutil.copy2(rp, rbundle / rp.name)
+
+    # 2. Implicit SwiftPM resources discovered in `t_dir`
+    for imp in implicit_resources:
+        rp = imp.resolve()
+        if not rp.exists() or _path_in_excluded(rp, excluded):
+            continue
+        if rp.is_dir():
+            _stage_processed_dir(rp)
+        elif rp.is_file():
+            try:
+                rel_imp = rp.relative_to(t_root)
+            except ValueError:
+                rel_imp = Path(rp.name)
+            dst_imp = rbundle / rel_imp
+            if rp.suffix.lower() == ".xcstrings":
+                _stage_xcstrings_file(rp, dst_imp)
+            else:
+                dst_imp.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(rp, dst_imp)
+
+    # 3. Compile any `.xcassets` catalogs into `rbundle / "Assets.car"`
+    _compile_spm_xcassets_list(
+        xcassets_dirs,
+        rbundle,
+        pkg_name=pkg_name,
+        target_name=target_name,
+        platform=platform,
+    )
+
+    # 4. Write standard resource bundle Info.plist
+    _write_spm_resource_bundle_info_plist(
+        rbundle,
+        pkg_name=pkg_name,
+        target_name=target_name,
+        default_localization=eff_loc,
+    )
+    return rbundle
 
 
 _CLEAN_COMPILER_PLUGIN_SWIFT = r"""@_spi(PluginMessage) private import SwiftCompilerPluginMessageHandling
@@ -967,7 +1373,8 @@ class _SpmWorkspaceBuilder:
                         _add_unique(out.linked_libraries, lib_val)
 
         # Collect source files respecting `exclude` and `sources`
-        excluded_abs = {(t_dir / str(ex)).resolve() for ex in (tobj.get("exclude") or [])}
+        target_exclude_abs = {(t_dir / str(ex)).resolve() for ex in (tobj.get("exclude") or [])}
+        excluded_abs = set(target_exclude_abs)
         res_rules = tobj.get("resources") or []
         for rr in res_rules:
             if isinstance(rr, dict) and rr.get("path"):
@@ -1092,22 +1499,28 @@ class _SpmWorkspaceBuilder:
                 mm_file.write_text(mm_body, encoding="utf-8")
                 _add_unique(out.modulemap_files, mm_file)
 
-        # Stage SwiftPM resource bundle & Bundle.module / SWIFTPM_MODULE_BUNDLE accessor if needed
+        # Discover implicit SwiftPM resources & stage Bundle.module / SWIFTPM_MODULE_BUNDLE accessor
+        default_localization = _resolve_default_localization(manifest)
+        implicit_resources = _discover_implicit_spm_resources(t_dir, excluded_abs=excluded_abs)
+        has_declared_or_implicit_resources = bool(res_rules) or bool(implicit_resources)
         objc_files = [cf for cf in [*c_files, *cxx_files] if cf.suffix.lower() in (".m", ".mm")]
         needs_swift_bundle = any(
-            "Bundle.module" in sf.read_text(encoding="utf-8", errors="ignore") for sf in swift_files
+            _swift_source_uses_bundle_module(sf.read_text(encoding="utf-8", errors="ignore"))
+            for sf in swift_files
         )
         needs_objc_bundle = any(
             "SWIFTPM_MODULE_BUNDLE" in of.read_text(encoding="utf-8", errors="ignore") for of in objc_files
         )
-        if bool(res_rules) or needs_swift_bundle or needs_objc_bundle:
+        has_resource_bundle = has_declared_or_implicit_resources or needs_swift_bundle or needs_objc_bundle
+        rbundle: Path | None = None
+        if has_resource_bundle:
             gen_dir = self.work_dir / "spm-generated" / f"{pkg_dir.name}_{target_name}"
             gen_dir.mkdir(parents=True, exist_ok=True)
             if swift_files:
                 acc_file = gen_dir / "resource_bundle_accessor.swift"
                 acc_file.write_text(_synthesize_bundle_module_swift(pkg_name, target_name), encoding="utf-8")
                 swift_files.append(acc_file)
-            if objc_files and (bool(res_rules) or needs_objc_bundle):
+            if objc_files and (has_declared_or_implicit_resources or needs_objc_bundle):
                 acc_h = gen_dir / "resource_bundle_accessor.h"
                 acc_m = gen_dir / "resource_bundle_accessor.m"
                 h_txt, m_txt = _synthesize_objc_bundle_accessor(pkg_name, target_name)
@@ -1117,17 +1530,6 @@ class _SpmWorkspaceBuilder:
                 c_flags.extend(["-include", str(acc_h)])
 
             rbundle = self.work_dir / "spm-resource-bundles" / f"{pkg_name}_{target_name}.bundle"
-            rbundle.mkdir(parents=True, exist_ok=True)
-            for rr in res_rules:
-                if isinstance(rr, dict) and rr.get("path"):
-                    rp = (t_dir / str(rr["path"])).resolve()
-                    if rp.is_file():
-                        shutil.copy2(rp, rbundle / rp.name)
-                    elif rp.is_dir():
-                        for sub_item in sorted(rp.rglob("*")):
-                            if sub_item.is_file() and not any(p.startswith(".") for p in sub_item.relative_to(rp).parts):
-                                shutil.copy2(sub_item, rbundle / sub_item.name)
-            _add_unique(out.resource_bundles, rbundle)
 
         # Compile C/C++/ObjC and/or Swift into static archive
         eff_arch = "x86_64" if (platform == "macos" and arch == "x86_64") else "arm64"
@@ -1143,7 +1545,7 @@ class _SpmWorkspaceBuilder:
         clang_c = which_linux_tool(f"{w_prefix}-clang")
         clang_cxx = which_linux_tool(f"{w_prefix}-clang++")
         ar_bin = which_linux_tool("llvm-ar") or which_linux_tool("llvm-ar-19") or which_linux_tool("ar")
-        if not ar_bin:
+        if (swift_files or c_files or cxx_files) and not ar_bin:
             raise RuntimeError("Missing llvm-ar / ar for SwiftPM static archive creation")
 
         safe_pkg = re.sub(r"[^A-Za-z0-9_]", "_", pkg_dir.name)
@@ -1188,11 +1590,14 @@ class _SpmWorkspaceBuilder:
         swift_mod_ok = (not swift_files) or (
             (module_dir / f"{safe_tgt}.swiftmodule").is_file() and swift_objc_mm.is_file()
         )
-        if done_marker.is_file() and lib_out.is_file() and swift_mod_ok:
+        rbundle_ok = (rbundle is None) or (rbundle.is_dir() and (rbundle / "Info.plist").is_file())
+        if done_marker.is_file() and lib_out.is_file() and swift_mod_ok and rbundle_ok:
             if swift_files and swift_objc_mm.is_file():
                 _add_unique(out.swift_objc_include_dirs, swift_objc_root)
                 _add_unique(out.swift_objc_include_dirs, swift_objc_dir)
                 _add_unique(out.swift_objc_modulemaps, swift_objc_mm)
+            if rbundle is not None:
+                _add_unique(out.resource_bundles, rbundle)
             _add_unique(out.static_archives, lib_out)
             self._built_targets[cache_key] = out
             return out
@@ -1208,6 +1613,12 @@ class _SpmWorkspaceBuilder:
                 out=out,
                 c_flags=c_flags,
             )
+            _resource_cache_files = _collect_target_cache_resource_files(
+                t_dir=t_dir,
+                res_rules=res_rules,
+                implicit_resources=implicit_resources,
+                excluded_abs=target_exclude_abs,
+            )
             _u_key = compute_spm_target_cache_key(
                 pkg_name=pkg_name,
                 target_name=target_name,
@@ -1219,6 +1630,10 @@ class _SpmWorkspaceBuilder:
                 c_flags=c_flags,
                 source_files=[*swift_files, *c_files, *cxx_files],
                 extra_files=_extra_cache_files,
+                resource_files=_resource_cache_files,
+                resource_root=t_dir,
+                resource_rules=res_rules,
+                default_localization=default_localization,
             )
             shared_unit_dir = shared_spm_root / f"{safe_pkg}_{safe_tgt}_{platform}_{eff_arch}_{_u_key}"
             with _SharedUnitLock(shared_spm_root / f"{shared_unit_dir.name}.lock"):
@@ -1233,10 +1648,25 @@ class _SpmWorkspaceBuilder:
                     swift_objc_hdr=swift_objc_hdr,
                     swift_objc_mm=swift_objc_mm,
                     out=out,
+                    resource_bundle_dst=rbundle,
                 ):
                     log_info(f"Reused shared-spm cached target {pkg_name}/{target_name} ({_u_key[:10]})")
                     self._built_targets[cache_key] = out
                     return out
+
+        if rbundle is not None:
+            _stage_spm_resource_bundle(
+                rbundle,
+                t_dir=t_dir,
+                pkg_name=pkg_name,
+                target_name=target_name,
+                res_rules=res_rules,
+                implicit_resources=implicit_resources,
+                excluded_abs=target_exclude_abs,
+                default_localization=default_localization,
+                platform=platform,
+            )
+            _add_unique(out.resource_bundles, rbundle)
 
         obj_files: list[Path] = []
         if c_files or cxx_files:
@@ -1402,6 +1832,7 @@ class _SpmWorkspaceBuilder:
                         safe_tgt=safe_tgt,
                         swift_files=swift_files,
                         swift_objc_hdr=swift_objc_hdr,
+                        resource_bundle=rbundle,
                     )
 
         self._built_targets[cache_key] = out
@@ -1601,6 +2032,59 @@ def _collect_target_cache_extra_files(
     return extras
 
 
+def _collect_target_cache_resource_files(
+    *,
+    t_dir: Path,
+    res_rules: list[Any],
+    implicit_resources: list[Path],
+    excluded_abs: set[Path] | None = None,
+) -> list[Path]:
+    """Collect all explicit and implicit SwiftPM resource input files for shared-spm cache hashing."""
+    t_root = t_dir.resolve()
+    excluded = {p.resolve() for p in (excluded_abs or set())}
+    collected: list[Path] = []
+    seen: set[Path] = set()
+
+    def _add_file(fp: Path) -> None:
+        if not fp.is_file():
+            return
+        rp = fp.resolve()
+        if _path_in_excluded(rp, excluded) or rp in seen:
+            return
+        seen.add(rp)
+        collected.append(rp)
+
+    def _add_entry(entry: Path) -> None:
+        if not entry.exists():
+            return
+        rp = entry.resolve()
+        if _path_in_excluded(rp, excluded):
+            return
+        if rp.is_file():
+            _add_file(rp)
+            return
+        if rp.is_dir():
+            for cur_str, dirnames, filenames in os.walk(rp, followlinks=False):
+                dirnames.sort()
+                filenames.sort()
+                cur = Path(cur_str)
+                dirnames[:] = [
+                    d for d in dirnames
+                    if not d.startswith(".") and not _path_in_excluded((cur / d).resolve(), excluded)
+                ]
+                for fn in filenames:
+                    if not fn.startswith("."):
+                        _add_file(cur / fn)
+
+    for rr in res_rules:
+        parsed = _parse_spm_resource_rule(rr)
+        if parsed is not None:
+            _add_entry(t_root / parsed[0])
+    for imp in implicit_resources:
+        _add_entry(imp)
+    return sorted(collected, key=lambda p: p.as_posix())
+
+
 def compute_spm_target_cache_key(
     *,
     pkg_name: str,
@@ -1613,11 +2097,16 @@ def compute_spm_target_cache_key(
     c_flags: list[str],
     source_files: list[Path],
     extra_files: list[Path] | None = None,
+    resource_files: list[Path] | None = None,
+    resource_root: Path | None = None,
+    resource_rules: list[Any] | None = None,
+    default_localization: str = "",
 ) -> str:
-    """Compute a deterministic content + toolchain + flags SHA-256 cache key for an SPM target."""
+    """Compute a deterministic content + toolchain + flags + resources SHA-256 cache key for an SPM target."""
     h = hashlib.sha256()
     meta = json.dumps(
         {
+            "cache_schema": _SHARED_SPM_CACHE_SCHEMA,
             "pkg": pkg_name,
             "target": target_name,
             "platform": platform,
@@ -1626,6 +2115,8 @@ def compute_spm_target_cache_key(
             "swift_version": swift_version,
             "swift_flags": sorted(swift_flags),
             "c_flags": sorted(c_flags),
+            "default_localization": str(default_localization or ""),
+            "resource_rules": resource_rules or [],
         },
         sort_keys=True,
     )
@@ -1635,6 +2126,23 @@ def compute_spm_target_cache_key(
         h.update(f"{fp.parent.name}/{fp.name}".encode("utf-8") + b"\x00")
         try:
             h.update(fp.read_bytes())
+        except OSError:
+            pass
+        h.update(b"\x00")
+
+    res_root_resolved = resource_root.resolve() if resource_root is not None else None
+    all_res = sorted({p.resolve() for p in (resource_files or []) if p.is_file()}, key=lambda x: x.as_posix())
+    for rfp in all_res:
+        if res_root_resolved is not None:
+            try:
+                rel_key = rfp.relative_to(res_root_resolved).as_posix()
+            except ValueError:
+                rel_key = f"{rfp.parent.name}/{rfp.name}"
+        else:
+            rel_key = f"{rfp.parent.name}/{rfp.name}"
+        h.update(b"RES\x00" + rel_key.encode("utf-8") + b"\x00")
+        try:
+            h.update(rfp.read_bytes())
         except OSError:
             pass
         h.update(b"\x00")
@@ -1847,11 +2355,25 @@ def _restore_from_shared_spm_unit(
     swift_objc_hdr: Path,
     swift_objc_mm: Path,
     out: SpmBuildArtifacts,
+    resource_bundle_dst: Path | None = None,
 ) -> bool:
     if not ((unit_dir / ".complete").is_file() and (unit_dir / "lib.a").is_file()):
         return False
+    schema_file = unit_dir / ".schema"
+    if not schema_file.is_file():
+        return False
+    try:
+        if int(schema_file.read_text(encoding="utf-8").strip()) != _SHARED_SPM_CACHE_SCHEMA:
+            return False
+    except (OSError, ValueError):
+        return False
     if swift_files and not (unit_dir / "swiftmodule" / f"{safe_tgt}.swiftmodule").is_file():
         return False
+    cached_rb: Path | None = None
+    if resource_bundle_dst is not None:
+        cached_rb = unit_dir / "resource-bundle" / resource_bundle_dst.name
+        if not (cached_rb.is_dir() and (cached_rb / "Info.plist").is_file()):
+            return False
     lib_out.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(unit_dir / "lib.a", lib_out)
     if swift_files:
@@ -1875,6 +2397,12 @@ def _restore_from_shared_spm_unit(
         _add_unique(out.swift_objc_include_dirs, swift_objc_root)
         _add_unique(out.swift_objc_include_dirs, swift_objc_dir)
         _add_unique(out.swift_objc_modulemaps, swift_objc_mm)
+    if resource_bundle_dst is not None and cached_rb is not None:
+        if resource_bundle_dst.exists():
+            shutil.rmtree(resource_bundle_dst)
+        resource_bundle_dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(cached_rb, resource_bundle_dst, dirs_exist_ok=True)
+        _add_unique(out.resource_bundles, resource_bundle_dst)
     (unit_dir / ".last_used").write_text(f"{os.getpid()}\n", encoding="utf-8")
     (lib_out.with_suffix(".done")).write_text("ok\n", encoding="utf-8")
     _add_unique(out.static_archives, lib_out)
@@ -1889,6 +2417,7 @@ def _save_to_shared_spm_unit(
     safe_tgt: str,
     swift_files: list[Path],
     swift_objc_hdr: Path,
+    resource_bundle: Path | None = None,
 ) -> None:
     if not lib_out.is_file():
         return
@@ -1905,8 +2434,16 @@ def _save_to_shared_spm_unit(
         so_dst.mkdir(parents=True, exist_ok=True)
         if swift_objc_hdr.is_file():
             shutil.copy2(swift_objc_hdr, so_dst / swift_objc_hdr.name)
-    (unit_dir / ".last_used").write_text(f"{os.getpid()}\n", encoding="utf-8")
-    (unit_dir / ".complete").write_text("ok\n", encoding="utf-8")
+    if resource_bundle is not None and resource_bundle.is_dir():
+        rb_root = unit_dir / "resource-bundle"
+        rb_dst = rb_root / resource_bundle.name
+        if rb_dst.exists():
+            shutil.rmtree(rb_dst)
+        rb_root.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(resource_bundle, rb_dst, dirs_exist_ok=True)
+    (unit_dir / ".schema").write_text(f"{_SHARED_SPM_CACHE_SCHEMA}\n", encoding="utf-8", newline="\n")
+    (unit_dir / ".last_used").write_text(f"{os.getpid()}\n", encoding="utf-8", newline="\n")
+    (unit_dir / ".complete").write_text("ok\n", encoding="utf-8", newline="\n")
 
 
 def build_xcodeproj_swiftpm_dependencies(

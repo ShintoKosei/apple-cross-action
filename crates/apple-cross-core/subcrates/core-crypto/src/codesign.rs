@@ -629,6 +629,179 @@ impl PreparedSignatureBlobs {
 }
 
 // ---------------------------------------------------------------------------
+// Embedded `__TEXT,__info_plist` Extraction (Thin 64-bit & Universal2 Fat)
+// ---------------------------------------------------------------------------
+
+const MAX_EMBEDDED_INFO_PLIST_BYTES: u64 = 16 * 1024 * 1024;
+
+fn extract_macho64_slice_info_plist(slice: &[u8]) -> Option<Vec<u8>> {
+    if slice.len() < 32 {
+        return None;
+    }
+    let raw_magic = u32::from_le_bytes(slice[0..4].try_into().ok()?);
+    let be = match raw_magic {
+        MH_MAGIC_64 => false,
+        MH_CIGAM_64 => true,
+        _ => return None,
+    };
+
+    let ncmds = read_u32(slice, 16, be);
+    let sizeofcmds = read_u32(slice, 20, be) as usize;
+    let cmd_end = 32usize.checked_add(sizeofcmds)?;
+    if cmd_end > slice.len() {
+        return None;
+    }
+
+    let mut pos = 32usize;
+    for _ in 0..ncmds {
+        if pos.checked_add(8)? > cmd_end {
+            return None;
+        }
+        let cmd = read_u32(slice, pos, be);
+        let cmdsize = read_u32(slice, pos + 4, be) as usize;
+        if cmdsize < 8 || pos.checked_add(cmdsize)? > cmd_end {
+            return None;
+        }
+
+        if cmd == LC_SEGMENT_64 && cmdsize >= 72 {
+            let seg_raw = &slice[pos + 8..pos + 24];
+            let seg_end = seg_raw.iter().position(|&b| b == 0).unwrap_or(16);
+            let segname = std::str::from_utf8(&seg_raw[..seg_end]).unwrap_or("");
+            if segname == "__TEXT" {
+                let nsects = read_u32(slice, pos + 64, be) as usize;
+                let max_sects = (cmdsize - 72) / 80;
+                for s in 0..nsects.min(max_sects) {
+                    let soff = pos + 72 + s * 80;
+                    let sect_raw = &slice[soff..soff + 16];
+                    let sect_end = sect_raw.iter().position(|&b| b == 0).unwrap_or(16);
+                    let sectname = std::str::from_utf8(&sect_raw[..sect_end]).unwrap_or("");
+                    let sseg_raw = &slice[soff + 16..soff + 32];
+                    let sseg_end = sseg_raw.iter().position(|&b| b == 0).unwrap_or(16);
+                    let ssegname = std::str::from_utf8(&sseg_raw[..sseg_end]).unwrap_or("");
+                    if sectname == "__info_plist" && (ssegname == "__TEXT" || ssegname.is_empty()) {
+                        let sect_size = read_u64(slice, soff + 40, be);
+                        let sect_offset = read_u32(slice, soff + 48, be) as u64;
+                        if sect_size == 0
+                            || sect_offset == 0
+                            || sect_size > MAX_EMBEDDED_INFO_PLIST_BYTES
+                        {
+                            return None;
+                        }
+                        let start = usize::try_from(sect_offset).ok()?;
+                        let size = usize::try_from(sect_size).ok()?;
+                        let end = start.checked_add(size)?;
+                        if end <= slice.len() {
+                            return Some(slice[start..end].to_vec());
+                        }
+                        return None;
+                    }
+                }
+            }
+        }
+        pos += cmdsize;
+    }
+    None
+}
+
+/// Extract the raw `__TEXT,__info_plist` section bytes embedded in a thin 64-bit
+/// Mach-O (`0xFEEDFACF` / `0xCFFAEDFE`) or Universal2 Fat (`0xCAFEBABE` / `0xCAFEBABF`)
+/// binary, with strict bounds checking on headers, slices, and section ranges.
+pub fn extract_macho_embedded_info_plist(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() < 8 || &data[..8] == AR_MAGIC {
+        return None;
+    }
+    let be_magic = u32::from_be_bytes(data[0..4].try_into().ok()?);
+    let le_magic = u32::from_le_bytes(data[0..4].try_into().ok()?);
+
+    if matches!(be_magic, FAT_MAGIC | FAT_MAGIC_64) || matches!(le_magic, FAT_MAGIC | FAT_MAGIC_64)
+    {
+        let (fat_be, is_fat64) = if matches!(be_magic, FAT_MAGIC | FAT_MAGIC_64) {
+            (true, be_magic == FAT_MAGIC_64)
+        } else {
+            (false, le_magic == FAT_MAGIC_64)
+        };
+        let nfat = read_u32(data, 4, fat_be) as usize;
+        if nfat == 0 || nfat > 64 {
+            return None;
+        }
+        let entry_sz = if is_fat64 { 32usize } else { 20usize };
+        let header_end = 8usize.checked_add(nfat.checked_mul(entry_sz)?)?;
+        if header_end > data.len() {
+            return None;
+        }
+        for idx in 0..nfat {
+            let eoff = 8 + idx * entry_sz;
+            let (sl_off, sl_sz) = if is_fat64 {
+                (read_u64(data, eoff + 8, fat_be), read_u64(data, eoff + 16, fat_be))
+            } else {
+                (
+                    read_u32(data, eoff + 8, fat_be) as u64,
+                    read_u32(data, eoff + 12, fat_be) as u64,
+                )
+            };
+            let sl_end = sl_off.checked_add(sl_sz)?;
+            if sl_end > data.len() as u64 {
+                continue;
+            }
+            let start = usize::try_from(sl_off).ok()?;
+            let end = usize::try_from(sl_end).ok()?;
+            if let Some(plist) = extract_macho64_slice_info_plist(&data[start..end]) {
+                return Some(plist);
+            }
+        }
+        return None;
+    }
+
+    extract_macho64_slice_info_plist(data)
+}
+
+fn unescape_xml_entities_simple(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+}
+
+/// Extract `<key>CFBundleIdentifier</key><string>...</string>` from raw XML
+/// plist bytes (for example from `__TEXT,__info_plist`).
+pub fn extract_plist_bundle_identifier(plist_bytes: &[u8]) -> Option<String> {
+    let last = plist_bytes.iter().rposition(|&b| b != 0)?;
+    let trimmed_bytes = &plist_bytes[..=last];
+    let text = std::str::from_utf8(trimmed_bytes).ok()?;
+    if let Ok(val) = parse_xml_plist(text) {
+        if let Some(bid) = val
+            .dict_get("CFBundleIdentifier")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            return Some(bid);
+        }
+    }
+
+    // Fallback XML tag scan so plists containing tags outside the entitlements
+    // subset (e.g. `<data>`, `<date>`, `<real>`) still resolve CFBundleIdentifier.
+    let key_tag = "<key>CFBundleIdentifier</key>";
+    let mut rest = text;
+    while let Some(pos) = rest.find(key_tag) {
+        let after_key = rest[pos + key_tag.len()..].trim_start();
+        if let Some(after_open) = after_key.strip_prefix("<string>") {
+            if let Some(close_pos) = after_open.find("</string>") {
+                let raw_val = after_open[..close_pos].trim();
+                let decoded = unescape_xml_entities_simple(raw_val);
+                let final_val = decoded.trim().to_string();
+                if !final_val.is_empty() {
+                    return Some(final_val);
+                }
+            }
+        }
+        rest = &rest[pos + key_tag.len()..];
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
 // Thin 64-bit & Universal2 Fat Mach-O Signing
 // ---------------------------------------------------------------------------
 
@@ -1624,12 +1797,26 @@ fn sign_bundle_recursive(
             if already_signed.contains(&canon) {
                 continue;
             }
-            let ident = lm
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("dylib")
-                .to_string();
-            let info = sign_single_binary_file(&lm, &ident, None, None, None, hardened_runtime)?;
+            let embedded_info = fs::read(&lm)
+                .ok()
+                .and_then(|b| extract_macho_embedded_info_plist(&b));
+            let embedded_bid = embedded_info
+                .as_deref()
+                .and_then(extract_plist_bundle_identifier);
+            let ident = embedded_bid.unwrap_or_else(|| {
+                lm.file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("dylib")
+                    .to_string()
+            });
+            let info = sign_single_binary_file(
+                &lm,
+                &ident,
+                embedded_info.as_deref(),
+                None,
+                None,
+                hardened_runtime,
+            )?;
             signed_targets.push(info);
             already_signed.insert(canon);
         }
@@ -1749,12 +1936,19 @@ pub fn run_codesign_adhoc(cfg: &CodesignAdhocConfig) -> Result<CodesignAdhocRepo
                 cfg.target_path.display()
             ));
         }
+        let embedded_info = fs::read(&cfg.target_path)
+            .ok()
+            .and_then(|b| extract_macho_embedded_info_plist(&b));
+        let embedded_bid = embedded_info
+            .as_deref()
+            .and_then(extract_plist_bundle_identifier);
         let ident = cfg
             .identifier
             .as_deref()
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string())
+            .or(embedded_bid)
             .unwrap_or_else(|| {
                 cfg.target_path
                     .file_name()
@@ -1765,7 +1959,7 @@ pub fn run_codesign_adhoc(cfg: &CodesignAdhocConfig) -> Result<CodesignAdhocRepo
         let info = sign_single_binary_file(
             &cfg.target_path,
             &ident,
-            None,
+            embedded_info.as_deref(),
             None,
             ent_xml.as_deref(),
             cfg.hardened_runtime,
@@ -2209,6 +2403,252 @@ mod tests {
         assert!(cr.contains("<key>symlink</key>\n\t\t\t<string>Versions/Current/Electron Framework</string>"));
         assert!(cr.contains("<key>Frameworks/Electron Framework.framework/Resources</key>"));
         assert!(cr.contains("<key>symlink</key>\n\t\t\t<string>Versions/Current/Resources</string>"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    fn build_unsigned_macho64_with_info_plist(cputype: u32, info_plist: &[u8]) -> Vec<u8> {
+        let mut cmds: Vec<u8> = Vec::new();
+        let text_file_size = 0x4000u64;
+        let le_fileoff = text_file_size;
+        let plist_off = 0x1200usize;
+        assert!(plist_off + info_plist.len() <= text_file_size as usize);
+
+        // LC_SEGMENT_64(__TEXT) with 2 sections: __text and __info_plist
+        let mut c_text = vec![0u8; 72 + 160];
+        write_u32(&mut c_text, 0, LC_SEGMENT_64, false);
+        write_u32(&mut c_text, 4, (72 + 160) as u32, false);
+        c_text[8..14].copy_from_slice(b"__TEXT");
+        write_u64(&mut c_text, 24, 0x1_0000_0000, false);
+        write_u64(&mut c_text, 32, text_file_size, false);
+        write_u64(&mut c_text, 40, 0, false);
+        write_u64(&mut c_text, 48, text_file_size, false);
+        write_u32(&mut c_text, 64, 2, false); // nsects
+        // Section 0: __text
+        c_text[72..78].copy_from_slice(b"__text");
+        c_text[88..94].copy_from_slice(b"__TEXT");
+        write_u64(&mut c_text, 72 + 40, 0x100, false);
+        write_u32(&mut c_text, 72 + 48, 0x1000, false);
+        // Section 1: __info_plist
+        let s1 = 72 + 80;
+        c_text[s1..s1 + 12].copy_from_slice(b"__info_plist");
+        c_text[s1 + 16..s1 + 22].copy_from_slice(b"__TEXT");
+        write_u64(&mut c_text, s1 + 40, info_plist.len() as u64, false);
+        write_u32(&mut c_text, s1 + 48, plist_off as u32, false);
+        cmds.extend_from_slice(&c_text);
+
+        // LC_BUILD_VERSION (macOS 14.0)
+        let mut c_bv = vec![0u8; 24];
+        write_u32(&mut c_bv, 0, 0x32, false);
+        write_u32(&mut c_bv, 4, 24, false);
+        write_u32(&mut c_bv, 8, 1, false); // PLATFORM_MACOS
+        write_u32(&mut c_bv, 12, 0x000E_0000, false);
+        write_u32(&mut c_bv, 16, 0x000E_0000, false);
+        cmds.extend_from_slice(&c_bv);
+
+        let symoff = le_fileoff as usize;
+        let stroff = symoff + 16;
+        let strtab = b"\x00_main\x00";
+        let le_filesize = (stroff - symoff) + strtab.len();
+        let page_sz = page_size_for_cputype(cputype);
+
+        // LC_SEGMENT_64(__LINKEDIT)
+        let mut c_le = vec![0u8; 72];
+        write_u32(&mut c_le, 0, LC_SEGMENT_64, false);
+        write_u32(&mut c_le, 4, 72, false);
+        c_le[8..18].copy_from_slice(b"__LINKEDIT");
+        write_u64(&mut c_le, 24, 0x1_0000_0000 + text_file_size, false);
+        write_u64(&mut c_le, 32, align_up(le_filesize as u64, page_sz), false);
+        write_u64(&mut c_le, 40, le_fileoff, false);
+        write_u64(&mut c_le, 48, le_filesize as u64, false);
+        cmds.extend_from_slice(&c_le);
+
+        // LC_SYMTAB
+        let mut c_sym = vec![0u8; 24];
+        write_u32(&mut c_sym, 0, LC_SYMTAB, false);
+        write_u32(&mut c_sym, 4, 24, false);
+        write_u32(&mut c_sym, 8, symoff as u32, false);
+        write_u32(&mut c_sym, 12, 1, false);
+        write_u32(&mut c_sym, 16, stroff as u32, false);
+        write_u32(&mut c_sym, 20, strtab.len() as u32, false);
+        cmds.extend_from_slice(&c_sym);
+
+        let total_len = (le_fileoff as usize) + le_filesize;
+        let mut buf = vec![0u8; total_len];
+        write_u32(&mut buf, 0, MH_MAGIC_64, false);
+        write_u32(&mut buf, 4, cputype, false);
+        write_u32(&mut buf, 8, 0, false);
+        write_u32(&mut buf, 12, MH_EXECUTE, false);
+        write_u32(&mut buf, 16, 4, false);
+        write_u32(&mut buf, 20, cmds.len() as u32, false);
+        buf[32..32 + cmds.len()].copy_from_slice(&cmds);
+        buf[plist_off..plist_off + info_plist.len()].copy_from_slice(info_plist);
+        buf[stroff..stroff + strtab.len()].copy_from_slice(strtab);
+        buf
+    }
+
+    fn inspect_codedir_ident_and_info_slot(slice_bytes: &[u8]) -> (String, [u8; 32]) {
+        let layout = parse_macho64_layout(slice_bytes).unwrap();
+        let sb = &slice_bytes
+            [layout.codesig_off as usize..(layout.codesig_off + layout.codesig_size) as usize];
+        let count = read_u32(sb, 8, true) as usize;
+        for idx in 0..count {
+            let slot = read_u32(sb, 12 + idx * 8, true);
+            let boff = read_u32(sb, 16 + idx * 8, true) as usize;
+            if slot == CSSLOT_CODEDIRECTORY {
+                let cd_len = read_u32(sb, boff + 4, true) as usize;
+                let cd = &sb[boff..boff + cd_len];
+                let hash_offset = read_u32(cd, 16, true) as usize;
+                let ident_offset = read_u32(cd, 20, true) as usize;
+                let n_special = read_u32(cd, 24, true) as usize;
+                assert!(n_special >= 1, "expected CD_INFO_SLOT (-1) to be present");
+                let nul = cd[ident_offset..].iter().position(|&b| b == 0).unwrap();
+                let ident = std::str::from_utf8(&cd[ident_offset..ident_offset + nul])
+                    .unwrap()
+                    .to_string();
+                let mut info_hash = [0u8; 32];
+                info_hash.copy_from_slice(&cd[hash_offset - 32..hash_offset]);
+                return (ident, info_hash);
+            }
+        }
+        panic!("CodeDirectory blob not found in signed Mach-O slice");
+    }
+
+    #[test]
+    fn codesign_extracts_embedded_info_plist_identifier_and_info_slot_for_thin_universal_and_nested_helpers() {
+        let tmp = std::env::temp_dir().join(format!(
+            "apple-cross-codesign-infoplist-{}-{}",
+            core_macho::constants::safe_process_id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let helper_plist = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+            <plist version=\"1.0\"><dict>\n\
+            <key>CFBundleIdentifier</key><string>io.github.oenderg.percolate.helper</string>\n\
+            <key>CFBundleName</key><string>percolate-helper</string>\n\
+            </dict></plist>\n";
+        let cli_plist = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+            <plist version=\"1.0\"><dict>\n\
+            <key>CFBundleIdentifier</key><string>io.github.oenderg.percolate.cli</string>\n\
+            </dict></plist>\n";
+
+        // 1. Thin 64-bit Mach-O standalone binary with embedded __TEXT,__info_plist
+        let thin_bytes = build_unsigned_macho64_with_info_plist(CPU_TYPE_ARM64, helper_plist);
+        assert_eq!(
+            extract_macho_embedded_info_plist(&thin_bytes).as_deref(),
+            Some(helper_plist.as_slice())
+        );
+        assert_eq!(
+            extract_plist_bundle_identifier(helper_plist).as_deref(),
+            Some("io.github.oenderg.percolate.helper")
+        );
+
+        let thin_path = tmp.join("percolate-helper");
+        fs::write(&thin_path, &thin_bytes).unwrap();
+        let rep_thin = run_codesign_adhoc(&CodesignAdhocConfig {
+            target_path: thin_path.clone(),
+            identifier: None,
+            hardened_runtime: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(rep_thin.ok);
+        assert_eq!(
+            rep_thin.signed_targets[0].identifier,
+            "io.github.oenderg.percolate.helper"
+        );
+        let signed_thin = fs::read(&thin_path).unwrap();
+        let (cd_ident, cd_info_hash) = inspect_codedir_ident_and_info_slot(&signed_thin);
+        assert_eq!(cd_ident, "io.github.oenderg.percolate.helper");
+        assert_ne!(cd_info_hash, [0u8; 32]);
+        assert_eq!(cd_info_hash, sha256_bytes(helper_plist));
+
+        // 2. Universal2 Fat Mach-O standalone binary with embedded __TEXT,__info_plist
+        let s_arm64 = build_unsigned_macho64_with_info_plist(CPU_TYPE_ARM64, cli_plist);
+        let s_x64 = build_unsigned_macho64_with_info_plist(CPU_TYPE_X86_64, cli_plist);
+        let fat_bytes = build_universal_fat((CPU_TYPE_ARM64, &s_arm64), (CPU_TYPE_X86_64, &s_x64));
+        assert_eq!(
+            extract_macho_embedded_info_plist(&fat_bytes).as_deref(),
+            Some(cli_plist.as_slice())
+        );
+
+        let fat_path = tmp.join("percolate");
+        fs::write(&fat_path, &fat_bytes).unwrap();
+        let rep_fat = run_codesign_adhoc(&CodesignAdhocConfig {
+            target_path: fat_path.clone(),
+            identifier: None,
+            hardened_runtime: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(rep_fat.ok);
+        assert!(rep_fat.signed_targets[0].is_universal);
+        assert_eq!(rep_fat.signed_targets[0].slices, 2);
+        assert_eq!(
+            rep_fat.signed_targets[0].identifier,
+            "io.github.oenderg.percolate.cli"
+        );
+        let signed_fat = fs::read(&fat_path).unwrap();
+        for idx in 0..2 {
+            let eoff = 8 + idx * 20;
+            let sl_off = read_u32(&signed_fat, eoff + 8, true) as usize;
+            let sl_sz = read_u32(&signed_fat, eoff + 12, true) as usize;
+            let (s_ident, s_info_hash) =
+                inspect_codedir_ident_and_info_slot(&signed_fat[sl_off..sl_off + sl_sz]);
+            assert_eq!(s_ident, "io.github.oenderg.percolate.cli");
+            assert_ne!(s_info_hash, [0u8; 32]);
+            assert_eq!(s_info_hash, sha256_bytes(cli_plist));
+        }
+
+        // 3. Nested loose Mach-O helpers inside an `.app` bundle (Contents/MacOS/percolate-helper & Contents/Helpers/percolate)
+        let app_dir = tmp.join("Percolate.app");
+        fs::create_dir_all(app_dir.join("Contents/MacOS")).unwrap();
+        fs::create_dir_all(app_dir.join("Contents/Helpers")).unwrap();
+        fs::write(
+            app_dir.join("Contents/Info.plist"),
+            "<plist version=\"1.0\"><dict>\
+             <key>CFBundleIdentifier</key><string>io.github.oenderg.percolate</string>\
+             <key>CFBundleExecutable</key><string>Percolate</string>\
+             </dict></plist>\n",
+        )
+        .unwrap();
+        fs::write(
+            app_dir.join("Contents/MacOS/Percolate"),
+            build_unsigned_macho64(CPU_TYPE_ARM64, MH_EXECUTE, 0),
+        )
+        .unwrap();
+        fs::write(app_dir.join("Contents/MacOS/percolate-helper"), &thin_bytes).unwrap();
+        fs::write(app_dir.join("Contents/Helpers/percolate"), &fat_bytes).unwrap();
+
+        let rep_app = run_codesign_adhoc(&CodesignAdhocConfig {
+            target_path: app_dir.clone(),
+            identifier: None,
+            hardened_runtime: true,
+            deep: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(rep_app.ok);
+        assert_eq!(rep_app.signed_targets.len(), 3);
+        let idents: Vec<&str> = rep_app
+            .signed_targets
+            .iter()
+            .map(|t| t.identifier.as_str())
+            .collect();
+        assert!(idents.contains(&"io.github.oenderg.percolate"));
+        assert!(idents.contains(&"io.github.oenderg.percolate.helper"));
+        assert!(idents.contains(&"io.github.oenderg.percolate.cli"));
+
+        // 4. Out-of-bounds __info_plist offset/size must fail closed to None
+        let mut corrupt = thin_bytes.clone();
+        // __info_plist section header starts at 32 (mach_header_64) + 72 (segment) + 80 (sect 0) = 184
+        write_u64(&mut corrupt, 184 + 40, 0x9999_9999, false);
+        assert!(extract_macho_embedded_info_plist(&corrupt).is_none());
 
         let _ = fs::remove_dir_all(&tmp);
     }
