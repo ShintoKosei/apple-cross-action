@@ -732,7 +732,8 @@ def test_maven_artifact_download_falls_back_on_http_429_and_uses_gradle_cache(
 def test_descending_llvm_probe_and_konan_os_min_sdk_version(tmp_path: Path):
     bin_dir = tmp_path / "llvm-multi"
     bin_dir.mkdir()
-    for tool_name in ("llvm-strip-18", "llvm-strip-21", "ld64.lld-18", "ld64.lld-21"):
+    _ext = ".exe" if skn.os.name == "nt" else ""
+    for tool_name in (f"llvm-strip-18{_ext}", f"llvm-strip-21{_ext}", f"ld64.lld-18{_ext}", f"ld64.lld-21{_ext}"):
         f = bin_dir / tool_name
         f.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         if skn.os.name != "nt":
@@ -740,12 +741,12 @@ def test_descending_llvm_probe_and_konan_os_min_sdk_version(tmp_path: Path):
 
     # Ensure LLVM 21 beats LLVM 18 in descending probe.
     found_strip = skn._find_llvm_tool_descending("llvm-strip", path=str(bin_dir), is_wsl=False)
-    assert found_strip is not None and Path(found_strip).name == "llvm-strip-21"
+    assert found_strip is not None and Path(found_strip).name.lower() == f"llvm-strip-21{_ext}"
 
     # Ensure Swift's bundled ld64.lld is skipped when a real LLVM ld64.lld exists.
     swift_bin = tmp_path / "swift-bin"
     swift_bin.mkdir()
-    for name in ("swift", "ld64.lld"):
+    for name in (f"swift{_ext}", f"ld64.lld{_ext}"):
         p = swift_bin / name
         p.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         if skn.os.name != "nt":

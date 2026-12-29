@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sys
+
 import dataclasses
 import os
 import shlex
@@ -20,6 +22,12 @@ from src.fetch_apple_clt import SDKStageResult
 from src.host_adapter import posix_bash_shebang
 
 _WSL_PATH_SANITIZE_LINES: tuple[str, ...] = (
+    'case "${LD_PRELOAD:-}" in',
+    '  *libtermux-exec*) unset LD_PRELOAD ;;',
+    'esac',
+    'if [ -z "${GOROOT:-}" ] && [ -n "${PREFIX:-}" ] && [ -d "${PREFIX}/lib/go/src" ]; then',
+    '  export GOROOT="${PREFIX}/lib/go"',
+    'fi',
     'if [ -n "${WSL_DISTRO_NAME:-}${WSL_INTEROP:-}" ] || [ -e /proc/sys/fs/binfmt_misc/WSLInterop ]; then',
     '  _mc_path=""',
     '  IFS=":" read -r -a _mc_entries <<< "${PATH:-}"',
@@ -550,16 +558,21 @@ def _render_clang_wrapper(
         '  COMMON_ARGS+=("-isysroot" "$SDK")',
         "fi",
         'COMMON_ARGS+=("-iframework" "$SDK/System/Library/Frameworks")',
+        "_APPLIED_RES_DIR=0",
         'if [ -n "$CLANG_RES_DIR" ] && [ -d "$CLANG_RES_DIR/include" ]; then',
         '  if [ ! -f "$CLANG_RES_DIR/.origin_resource_dir" ] || [ "$("$COMPILER" -print-resource-dir 2>/dev/null || true)" = "$(tr -d "\r\n" < "$CLANG_RES_DIR/.origin_resource_dir")" ]; then',
         '    COMMON_ARGS+=("-resource-dir" "$CLANG_RES_DIR")',
+        "    _APPLIED_RES_DIR=1",
         "  fi",
         "fi",
         'if [ -n "$CXX_INC" ] && [ -d "$CXX_INC" ]; then',
         '  COMMON_ARGS+=("-idirafter" "$CXX_INC")',
         "fi",
         'if [ -n "$CLANG_INC" ] && [ -d "$CLANG_INC" ]; then',
-        '  COMMON_ARGS+=("-idirafter" "$CLANG_INC")',
+        '  _HOST_RES="$("$COMPILER" -print-resource-dir 2>/dev/null || true)"',
+        '  if [ "$_APPLIED_RES_DIR" -eq 1 ] || [ -z "$_HOST_RES" ] || [ ! -f "$_HOST_RES/include/stdarg.h" ]; then',
+        '    COMMON_ARGS+=("-idirafter" "$CLANG_INC")',
+        "  fi",
         "fi",
         'if [ -n "$BREW_SYSROOT" ] && [ -d "$BREW_SYSROOT/include" ]; then',
         '  COMMON_ARGS+=("-isystem" "$BREW_SYSROOT/include")',
@@ -704,13 +717,15 @@ def _render_go_wrapper(
     cgo_cflags = (
         f"-isysroot {sdk_path} "
         f"-mmacosx-version-min={deployment_target} "
-        f"-iframework {sdk_path / 'System' / 'Library' / 'Frameworks'}"
+        f"-iframework {sdk_path / 'System' / 'Library' / 'Frameworks'} "
+        "-Wno-overriding-option"
     )
     cgo_ldflags_parts = [
         f"-isysroot {sdk_path}",
         f"-mmacosx-version-min={deployment_target}",
         f"-F{sdk_path / 'System' / 'Library' / 'Frameworks'}",
         f"-L{sdk_path / 'usr' / 'lib'}",
+        "-Wno-overriding-option",
     ]
     if swift_macosx_dir and swift_macosx_dir.is_dir():
         cgo_ldflags_parts.append(f"-L{swift_macosx_dir}")
@@ -745,6 +760,8 @@ def _render_go_wrapper(
         'case "$SUBCMD" in',
         "  build|install|run|test)",
         "    shift",
+        "    _GO_IS_WIN=0",
+        '    case "$(uname -s 2>/dev/null || echo "${OS:-}")" in MINGW*|MSYS*|CYGWIN*|Windows_NT) _GO_IS_WIN=1 ;; esac',
         "    NEW_ARGS=()",
         "    FOUND_LDFLAGS=0",
         "    END_OF_FLAGS=0",
@@ -763,19 +780,17 @@ def _render_go_wrapper(
         "          FOUND_LDFLAGS=1",
         '          flag_key="${arg%%=*}"',
         '          flag_val="${arg#*=}"',
-        '          case " $flag_val " in',
-        '            *" -w "*) NEW_ARGS+=("$arg") ;;',
-        '            *) NEW_ARGS+=("${flag_key}=${flag_val:+${flag_val} }-w") ;;',
-        "          esac ;;",
+        '          case " $flag_val " in *" -w "*) ;; *) flag_val="${flag_val:+${flag_val} }-w" ;; esac',
+        '          if [ "$_GO_IS_WIN" -eq 1 ]; then case " $flag_val " in *" -B "*|*" -B="*) ;; *) flag_val="${flag_val:+${flag_val} }-B none" ;; esac; fi',
+        '          NEW_ARGS+=("${flag_key}=${flag_val}") ;;',
         "        -ldflags|--ldflags)",
         "          FOUND_LDFLAGS=1",
         '          if [ "$#" -gt 0 ]; then',
         '            flag_val="$1"',
         "            shift",
-        '            case " $flag_val " in',
-        '              *" -w "*) NEW_ARGS+=("$arg" "$flag_val") ;;',
-        '              *) NEW_ARGS+=("$arg" "${flag_val:+${flag_val} }-w") ;;',
-        "            esac",
+        '            case " $flag_val " in *" -w "*) ;; *) flag_val="${flag_val:+${flag_val} }-w" ;; esac',
+        '            if [ "$_GO_IS_WIN" -eq 1 ]; then case " $flag_val " in *" -B "*|*" -B="*) ;; *) flag_val="${flag_val:+${flag_val} }-B none" ;; esac; fi',
+        '            NEW_ARGS+=("$arg" "$flag_val")',
         "          else",
         '            NEW_ARGS+=("$arg")',
         "          fi ;;",
@@ -784,7 +799,8 @@ def _render_go_wrapper(
         "      esac",
         "    done",
         '    if [ "$FOUND_LDFLAGS" -eq 0 ]; then',
-        '      exec go "$SUBCMD" "-ldflags=-w" "${NEW_ARGS[@]}"',
+        '      if [ "$_GO_IS_WIN" -eq 1 ]; then _GO_WFLAGS="-w -B none"; else _GO_WFLAGS="-w"; fi',
+        '      exec go "$SUBCMD" "-ldflags=${_GO_WFLAGS}" "${NEW_ARGS[@]}"',
         "    else",
         '      exec go "$SUBCMD" "${NEW_ARGS[@]}"',
         "    fi ;;",
@@ -1048,16 +1064,25 @@ def _create_llvm_tool_symlinks(bin_dir: Path) -> None:
     if os.name == "nt":
         win_tools = discover_windows_tools()
         multicall_fallbacks = {
-            "ld64.lld": "lld",
-            "llvm-strip": "llvm-objcopy",
-            "llvm-install-name-tool": "llvm-objcopy",
-            "llvm-ranlib": "llvm-ar",
+            "ld64.lld": ("ld.lld", "lld"),
+            "llvm-strip": ("llvm-objcopy",),
+            "llvm-install-name-tool": ("llvm-objcopy",),
+            "llvm-ranlib": ("llvm-ar",),
         }
         for stem in stems:
-            target = find_llvm_tool(stem) or win_tools.get(stem)
-            if not target and stem in multicall_fallbacks:
-                fb_stem = multicall_fallbacks[stem]
-                target = find_llvm_tool(fb_stem) or win_tools.get(fb_stem)
+            cands: list[str] = []
+            for probe_stem in (stem, *multicall_fallbacks.get(stem, ())):
+                for hit in (find_llvm_tool(probe_stem), win_tools.get(probe_stem)):
+                    if not hit:
+                        continue
+                    hp = Path(hit)
+                    if not hp.is_file():
+                        continue
+                    inner = hp.parent / f"{hp.stem}-bin" / hp.name
+                    eff = str(inner) if inner.is_file() else str(hp)
+                    if eff not in cands:
+                        cands.append(eff)
+            target = cands[0] if cands else None
             if not target:
                 continue
             dst_exe = bin_dir / f"{stem}.exe"
@@ -1219,16 +1244,21 @@ def _render_ios_clang_wrapper(
         '  COMMON_ARGS+=("-isysroot" "$SDK")',
         "fi",
         'COMMON_ARGS+=("-iframework" "$SDK/System/Library/Frameworks")',
+        "_APPLIED_RES_DIR=0",
         'if [ -n "$CLANG_RES_DIR" ] && [ -d "$CLANG_RES_DIR/include" ]; then',
         '  if [ ! -f "$CLANG_RES_DIR/.origin_resource_dir" ] || [ "$("$COMPILER" -print-resource-dir 2>/dev/null || true)" = "$(tr -d "\r\n" < "$CLANG_RES_DIR/.origin_resource_dir")" ]; then',
         '    COMMON_ARGS+=("-resource-dir" "$CLANG_RES_DIR")',
+        "    _APPLIED_RES_DIR=1",
         "  fi",
         "fi",
         'if [ -n "$CXX_INC" ] && [ -d "$CXX_INC" ]; then',
         '  COMMON_ARGS+=("-idirafter" "$CXX_INC")',
         "fi",
         'if [ -n "$CLANG_INC" ] && [ -d "$CLANG_INC" ]; then',
-        '  COMMON_ARGS+=("-idirafter" "$CLANG_INC")',
+        '  _HOST_RES="$("$COMPILER" -print-resource-dir 2>/dev/null || true)"',
+        '  if [ "$_APPLIED_RES_DIR" -eq 1 ] || [ -z "$_HOST_RES" ] || [ ! -f "$_HOST_RES/include/stdarg.h" ]; then',
+        '    COMMON_ARGS+=("-idirafter" "$CLANG_INC")',
+        "  fi",
         "fi",
         'if [ "$IS_COMPILE_ONLY" -eq 1 ]; then',
         '  exec "$COMPILER" "${COMMON_ARGS[@]}" "${EXPANDED_ARGS[@]}"',
@@ -1257,12 +1287,14 @@ def _render_ios_go_wrapper(
     cgo_cflags = (
         f"-isysroot {sdk_path} "
         f"-miphoneos-version-min={ios_deployment_target} "
-        f"-iframework {sdk_path / 'System' / 'Library' / 'Frameworks'}"
+        f"-iframework {sdk_path / 'System' / 'Library' / 'Frameworks'} "
+        "-Wno-overriding-option"
     )
     cgo_ldflags = (
         f"-isysroot {sdk_path} "
         f"-F{sdk_path / 'System' / 'Library' / 'Frameworks'} "
-        f"-L{sdk_path / 'usr' / 'lib'}"
+        f"-L{sdk_path / 'usr' / 'lib'} "
+        "-Wno-overriding-option"
     )
     lines = [
         posix_bash_shebang(),
@@ -1289,7 +1321,8 @@ def _render_ios_go_wrapper(
         'case "$SUBCMD" in',
         "  build|install|run|test)",
         "    shift",
-        '    exec go "$SUBCMD" "-ldflags=-w" "$@" ;;',
+        '    case "$(uname -s 2>/dev/null || echo "${OS:-}")" in MINGW*|MSYS*|CYGWIN*|Windows_NT) _GO_WFLAGS="-w -B none" ;; *) _GO_WFLAGS="-w" ;; esac',
+        '    exec go "$SUBCMD" "-ldflags=${_GO_WFLAGS}" "$@" ;;',
         "  *)",
         '    exec go "$@" ;;',
         "esac",
@@ -1698,6 +1731,7 @@ def export_toolchain_env(
         "SDKROOT": str(staged.sdk_path),
         "MACOSX_SDKROOT": str(staged.sdk_path),
         "MACOSX_DEPLOYMENT_TARGET": deployment_target,
+        "BASH_ENV": "",
         "APPLE_CLANG_RT_OSX": str(staged.clang_rt_path) if staged.clang_rt_path else "",
         "CMAKE_TOOLCHAIN_MACOS_ARM64": str(cmake_arm64),
         "CMAKE_TOOLCHAIN_MACOS_X86_64": str(cmake_x64),
@@ -1727,6 +1761,10 @@ def export_toolchain_env(
         "_PYTHON_HOST_PLATFORM_ARM64": f"macosx-{deployment_target}-arm64",
         "_PYTHON_HOST_PLATFORM_X86_64": f"macosx-{deployment_target}-x86_64",
     }
+    if host.is_termux and host.termux_prefix and not os.environ.get("GOROOT", "").strip():
+        termux_goroot = host.termux_prefix / "lib" / "go"
+        if (termux_goroot / "src").is_dir():
+            env_vars["GOROOT"] = str(termux_goroot)
     if nsh_detected:
         env_vars["MACOS_CROSS_NSH_DETECTED"] = "true"
     if staged.swift_macosx_dir:
@@ -1905,6 +1943,44 @@ def export_toolchain_env(
             f"--target=arm64-apple-ios{ios_deployment_target} "
             f"-isysroot {staged.iphoneos_sdk_path} -iframework {ios_fw_dir}"
         )
+        from src.ios_scene_bridge import compile_ios_scene_bridge_artifacts
+
+        bridge_dir = work_dir / "ios-scene-bridge"
+        bridge_env = dict(os.environ)
+        bridge_env["MACOS_CROSS_BIN"] = str(bin_dir)
+        sep = ";" if os.name == "nt" else ":"
+        bridge_env["PATH"] = f"{bin_dir}{sep}{bridge_env.get('PATH', '')}"
+        if os.name == "nt" and (bin_dir / "ld64.lld.exe").is_file():
+            bridge_env["LD64_LLD_BIN"] = str(bin_dir / "ld64.lld.exe")
+        if staged.clang_rt_ios_path:
+            bridge_env["APPLE_CLANG_RT_IOS"] = str(staged.clang_rt_ios_path)
+        if staged.clang_rt_iossim_path:
+            bridge_env["APPLE_CLANG_RT_IOSSIM"] = str(staged.clang_rt_iossim_path)
+        ios_br_obj, ios_br_dylib = compile_ios_scene_bridge_artifacts(
+            sdk_path=staged.iphoneos_sdk_path,
+            is_sim=False,
+            deployment_target=ios_deployment_target,
+            clang_wrapper=ios_wrappers["ios-arm64-clang"],
+            out_dir=bridge_dir,
+            env=bridge_env,
+        )
+        sim_br_obj, sim_br_dylib = compile_ios_scene_bridge_artifacts(
+            sdk_path=staged.iphonesimulator_sdk_path or staged.iphoneos_sdk_path,
+            is_sim=True,
+            deployment_target=ios_deployment_target,
+            clang_wrapper=ios_wrappers["ios-sim-arm64-clang"],
+            out_dir=bridge_dir,
+            env=bridge_env,
+        )
+        if ios_br_obj:
+            env_vars["APPLE_CROSS_IOS_SCENE_BRIDGE_OBJ"] = str(ios_br_obj)
+        if ios_br_dylib:
+            env_vars["APPLE_CROSS_IOS_SCENE_BRIDGE_DYLIB"] = str(ios_br_dylib)
+        if sim_br_obj:
+            env_vars["APPLE_CROSS_IOSSIM_SCENE_BRIDGE_OBJ"] = str(sim_br_obj)
+        if sim_br_dylib:
+            env_vars["APPLE_CROSS_IOSSIM_SCENE_BRIDGE_DYLIB"] = str(sim_br_dylib)
+
         env_vars.update(
             {
                 "IPHONEOS_DEPLOYMENT_TARGET": ios_deployment_target,
@@ -1993,6 +2069,10 @@ def export_toolchain_env(
                 env_vars[dev_rt_env] = str(dev_rt_p)
             if sim_rt_p:
                 env_vars[sim_rt_env] = str(sim_rt_p)
+            env_vars[f"ZIG_{prefix_label.upper()}_SDK_ARGS"] = (
+                f"-isysroot {dev_sdk} -F{dev_sdk / 'System' / 'Library' / 'Frameworks'} "
+                f"-L{dev_sdk / 'usr' / 'lib'}"
+            )
             fam_wrappers: dict[str, Path] = {}
             for w_label, is_cxx, is_sim, sdk_p, rt_p, s_env, r_env in (
                 (f"{prefix_label}-arm64-clang", False, False, dev_sdk, dev_rt_p, dev_sdk_env, dev_rt_env),
@@ -2065,6 +2145,47 @@ def export_toolchain_env(
             ensure_executable([p for p in fam_wrappers.values() if p.suffix != ".exe"])
             wrappers.update(fam_wrappers)
 
+    # Emit Apple build-tool compatibility shims (libtool, lipo, xcrun, xcodebuild) on non-Darwin hosts
+    if sys.platform != "darwin" and not host.is_windows:
+        repo_root_q = shlex.quote(str(Path(__file__).resolve().parent.parent))
+        py_bin_q = shlex.quote(sys.executable or "python3")
+        xb_p = bin_dir / "xcodebuild"
+        xb_p.write_text(
+            f"{posix_bash_shebang()}\nPYTHONPATH={repo_root_q}:${{PYTHONPATH:-}} exec {py_bin_q} -m src.xcodebuild_shim \"$@\"\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        xc_p = bin_dir / "xcrun"
+        xc_p.write_text(
+            f"{posix_bash_shebang()}\nPYTHONPATH={repo_root_q}:${{PYTHONPATH:-}} exec {py_bin_q} -m src.xcodebuild_shim --xcrun-mode \"$@\"\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        lt_bin = find_llvm_tool("llvm-libtool-darwin")
+        shimmed_bins = [xb_p, xc_p]
+        if lt_bin:
+            lt_p = bin_dir / "libtool"
+            lt_p.write_text(
+                f"{posix_bash_shebang()}\nexec {shlex.quote(lt_bin)} \"$@\"\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            shimmed_bins.append(lt_p)
+            wrappers["libtool"] = lt_p
+        lp_bin = find_llvm_tool("llvm-lipo")
+        if lp_bin:
+            lp_p = bin_dir / "lipo"
+            lp_p.write_text(
+                f"{posix_bash_shebang()}\nexec {shlex.quote(lp_bin)} \"$@\"\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            shimmed_bins.append(lp_p)
+            wrappers["lipo"] = lp_p
+        ensure_executable(shimmed_bins)
+        wrappers["xcodebuild"] = xb_p
+        wrappers["xcrun"] = xc_p
+
     if brew_sysroot_arm64 is not None:
         pc_arm64 = ":".join(
             str(d)
@@ -2091,11 +2212,128 @@ def export_toolchain_env(
         env_vars["PKG_CONFIG_SYSROOT_DIR_X86_64"] = str(brew_sysroot_x64)
         env_vars["PKG_CONFIG_LIBDIR_X86_64"] = pc_x64
 
+    rust_bin_dir: Path | None = None
+    try:
+        import json as _json
+        from src.rust_core import get_rust_core_binary, install_rust_multicall_driver
+
+        _host_clang = os.environ.get("MACOS_CROSS_CLANG", "").strip() or (find_llvm_tool("clang") or "")
+        _host_clangxx = os.environ.get("MACOS_CROSS_CLANGXX", "").strip() or (find_llvm_tool("clang++") or "")
+        _host_ld64 = os.environ.get("LD64_LLD_BIN", "").strip() or (find_llvm_tool("ld64.lld") or "")
+        if host.is_windows and (not _host_clang or not _host_ld64):
+            from src.host_adapter import discover_windows_tools as _dwt
+
+            _wt = _dwt()
+            _host_clang = _host_clang or _wt.get("clang", "")
+            _host_clangxx = _host_clangxx or _wt.get("clang++", "")
+            _host_ld64 = _host_ld64 or str(bin_dir / "ld64.lld.exe" if (bin_dir / "ld64.lld.exe").is_file() else _wt.get("ld64.lld", ""))
+        _driver_cfgs: dict[str, dict[str, object]] = {}
+        for _lbl, _arch, _is_cxx, _brew in (
+            ("macos-arm64-clang", "arm64", False, brew_sysroot_arm64),
+            ("macos-arm64-clang++", "arm64", True, brew_sysroot_arm64),
+            ("macos-x64-clang", "x86_64", False, brew_sysroot_x64),
+            ("macos-x64-clang++", "x86_64", True, brew_sysroot_x64),
+        ):
+            _driver_cfgs[_lbl] = {
+                "mode": "macos-clang",
+                "arch": _arch,
+                "is_cxx": _is_cxx,
+                "compiler_path": _host_clangxx if _is_cxx else _host_clang,
+                "sdk_path": str(staged.sdk_path),
+                "deployment_target": deployment_target,
+                "swift_macosx_dir": str(staged.swift_macosx_dir) if staged.swift_macosx_dir else "",
+                "clang_rt_path": str(staged.clang_rt_path) if staged.clang_rt_path else "",
+                "cxx_include_dir": str(staged.cxx_include_dir) if (_is_cxx and staged.cxx_include_dir) else "",
+                "clang_include_dir": str(staged.clang_include_dir) if staged.clang_include_dir else "",
+                "clang_resource_dir": str(clang_res_dir) if clang_res_dir else "",
+                "brew_sysroot_dir": str(_brew) if _brew else "",
+                "bin_dir": str(bin_dir),
+            }
+        _driver_cfgs["macos-ld64"] = {
+            "mode": "macos-ld64",
+            "linker_path": _host_ld64,
+            "sdk_path": str(staged.sdk_path),
+            "swift_macosx_dir": str(staged.swift_macosx_dir) if staged.swift_macosx_dir else "",
+            "clang_rt_path": str(staged.clang_rt_path) if staged.clang_rt_path else "",
+            "brew_sysroot_arm64": str(brew_sysroot_arm64) if brew_sysroot_arm64 else "",
+            "brew_sysroot_x64": str(brew_sysroot_x64) if brew_sysroot_x64 else "",
+            "bin_dir": str(bin_dir),
+        }
+        _ld64_wrap_cfg: dict[str, object] = {
+            "mode": "ld64-wrapper",
+            "linker_path": _host_ld64,
+            "macosx_sdk": str(staged.sdk_path),
+            "iphoneos_sdk": str(staged.iphoneos_sdk_path) if staged.iphoneos_sdk_path else "",
+            "iphonesimulator_sdk": str(staged.iphonesimulator_sdk_path) if staged.iphonesimulator_sdk_path else "",
+            "watchos_sdk": str(staged.watchos_sdk_path) if staged.watchos_sdk_path else "",
+            "watchsimulator_sdk": str(staged.watchsimulator_sdk_path) if staged.watchsimulator_sdk_path else "",
+            "appletvos_sdk": str(staged.appletvos_sdk_path) if staged.appletvos_sdk_path else "",
+            "appletvsimulator_sdk": str(staged.appletvsimulator_sdk_path) if staged.appletvsimulator_sdk_path else "",
+            "xros_sdk": str(staged.xros_sdk_path) if staged.xros_sdk_path else "",
+            "xrsimulator_sdk": str(staged.xrsimulator_sdk_path) if staged.xrsimulator_sdk_path else "",
+            "swift_lib_dir": str(staged.swift_macosx_dir) if staged.swift_macosx_dir else "",
+            "clang_rt_osx": str(staged.clang_rt_path) if staged.clang_rt_path else "",
+            "clang_rt_ios": str(staged.clang_rt_ios_path) if staged.clang_rt_ios_path else "",
+            "clang_rt_iossim": str(staged.clang_rt_iossim_path) if staged.clang_rt_iossim_path else "",
+            "ios_scene_bridge_obj": env_vars.get("APPLE_CROSS_IOS_SCENE_BRIDGE_OBJ", ""),
+            "iossim_scene_bridge_obj": env_vars.get("APPLE_CROSS_IOSSIM_SCENE_BRIDGE_OBJ", ""),
+        }
+        if staged.iphoneos_sdk_path:
+            _ios_ld_d = work_dir / "ios-ld-bin"
+            for _lbl, _is_cxx, _is_sim, _sdk_p, _rt_p in (
+                ("ios-arm64-clang", False, False, staged.iphoneos_sdk_path, staged.clang_rt_ios_path),
+                ("ios-arm64-clang++", True, False, staged.iphoneos_sdk_path, staged.clang_rt_ios_path),
+                ("ios-sim-arm64-clang", False, True, staged.iphonesimulator_sdk_path or staged.iphoneos_sdk_path, staged.clang_rt_iossim_path),
+                ("ios-sim-arm64-clang++", True, True, staged.iphonesimulator_sdk_path or staged.iphoneos_sdk_path, staged.clang_rt_iossim_path),
+            ):
+                _driver_cfgs[_lbl] = {
+                    "mode": "ios-clang",
+                    "arch": "arm64",
+                    "is_cxx": _is_cxx,
+                    "is_sim": _is_sim,
+                    "compiler_path": _host_clangxx if _is_cxx else _host_clang,
+                    "sdk_path": str(_sdk_p),
+                    "deployment_target": ios_deployment_target,
+                    "clang_rt_path": str(_rt_p) if _rt_p else "",
+                    "cxx_include_dir": str(staged.cxx_include_dir) if (_is_cxx and staged.cxx_include_dir) else "",
+                    "clang_include_dir": str(staged.clang_include_dir) if staged.clang_include_dir else "",
+                    "clang_resource_dir": str(clang_res_dir) if clang_res_dir else "",
+                    "ld_bin_dir": str(_ios_ld_d),
+                    "bin_dir": str(bin_dir),
+                }
+        (bin_dir / ".apple-cross-drivers.json").write_text(
+            _json.dumps({"drivers": _driver_cfgs}, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        _core_bin = get_rust_core_binary()
+        if _core_bin is not None:
+            env_vars["APPLE_CROSS_RUST_CORE_BIN"] = str(_core_bin)
+            rust_bin_dir = work_dir / "rust-bin"
+            rust_bin_dir.mkdir(parents=True, exist_ok=True)
+            rust_ios_ld_dir: Path | None = None
+            if staged.iphoneos_sdk_path:
+                rust_ios_ld_dir = work_dir / "rust-ios-ld-bin"
+                rust_ios_ld_dir.mkdir(parents=True, exist_ok=True)
+                install_rust_multicall_driver(rust_ios_ld_dir, "ld64.lld", _ld64_wrap_cfg, binary=_core_bin)
+                install_rust_multicall_driver(rust_bin_dir, "ld64.lld", _ld64_wrap_cfg, binary=_core_bin)
+                env_vars["APPLE_CROSS_RUST_IOS_LD_BIN"] = str(rust_ios_ld_dir)
+            for _stem, _dcfg in _driver_cfgs.items():
+                _rust_dcfg = dict(_dcfg)
+                if rust_ios_ld_dir is not None and _rust_dcfg.get("mode") == "ios-clang":
+                    _rust_dcfg["ld_bin_dir"] = str(rust_ios_ld_dir)
+                install_rust_multicall_driver(rust_bin_dir, _stem, _rust_dcfg, binary=_core_bin)
+            env_vars["APPLE_CROSS_RUST_BIN"] = str(rust_bin_dir)
+    except Exception:
+        rust_bin_dir = None
+
     if write_github_files:
         for key, val in env_vars.items():
             append_github_env(key, val)
 
         append_github_path(bin_dir)
+        if rust_bin_dir is not None and rust_bin_dir.is_dir():
+            append_github_path(rust_bin_dir)
         if host.is_windows:
             from src.host_adapter import discover_windows_tools
 

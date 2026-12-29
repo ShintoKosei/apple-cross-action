@@ -47,7 +47,9 @@ INTERCEPTED_MACRO_MODULES: tuple[str, ...] = (
 
 _VAR_DECL_RE = re.compile(
     r"(?:^|\s)(public|package|internal|fileprivate|private)?\s*"
-    r"(?:static\s+)?var\s+(`?[A-Za-z_][A-Za-z0-9_]*`?)\s*:\s*([^=\{]+?)(?:\s*=\s*(.+))?$",
+    r"(?:static\s+)?var\s+(`?[A-Za-z_][A-Za-z0-9_]*`?)"
+    r"(?:\s*:\s*([^=\{\n]+?))?"
+    r"(?:\s*=\s*(.+))?$",
     re.DOTALL,
 )
 
@@ -105,8 +107,10 @@ def parse_entry_var_decl(decl_source: str) -> tuple[str, str, str, str | None] |
         return None
     access = (m.group(1) or "").strip()
     ident = m.group(2).strip()
-    type_str = m.group(3).strip()
+    type_str = (m.group(3) or "").strip()
     default_expr = m.group(4).strip() if m.group(4) is not None else None
+    if not type_str and not default_expr:
+        return None
     if default_expr is not None:
         # Trim trailing accessor block if present
         if default_expr.endswith("}") and "{" in default_expr:
@@ -139,7 +143,8 @@ def expand_entry_macro(
             [
                 {
                     "severity": "error",
-                    "message": "@Entry requires an explicit type annotation on a 'var' declaration",
+                    "position": {"fileName": "", "offset": 0},
+                    "message": "@Entry requires a type annotation or default value on a 'var' declaration",
                     "highlights": [],
                     "notes": [],
                     "fixIts": [],
@@ -163,10 +168,16 @@ def expand_entry_macro(
                 [],
             )
         eff_default = default_expr if (default_expr is not None and default_expr != "") else "nil"
+        if type_str:
+            key_body = f"    static var defaultValue: {type_str} {{ {eff_default} }}\n"
+        elif re.match(r"^(?:true|false|-?\d+(?:\.\d+)?|\".*\"|nil)$", eff_default):
+            key_body = f"    static let defaultValue = {eff_default}\n"
+        else:
+            key_body = f"    nonisolated(unsafe) static let defaultValue = {eff_default}\n"
         return (
             [
                 f"private struct {key_name}: {protocol_name} {{\n"
-                f"    static var defaultValue: {type_str} {{ {eff_default} }}\n"
+                f"{key_body}"
                 f"}}"
             ],
             [],

@@ -21,7 +21,7 @@ from src.common import log_info
 from src.fetch_apple_clt import sanitize_tbd_content
 
 _SYNTH_MARKER = ".macos-cross-ios-synth-v1"
-_SYNTHESIS_SCHEMA_VERSION = 37
+_SYNTHESIS_SCHEMA_VERSION = 39
 _VISIONOS_SWIFTUI_TBD_SYMBOLS: tuple[str, ...] = ("_$s7SwiftUI11UnitPoint3DV2eeoiySbAC_ACtFZ", "_$s7SwiftUI11UnitPoint3DV4hash4intoys6HasherVz_tF", "_$s7SwiftUI11UnitPoint3DV9hashValueSivg", "_$s7SwiftUI11UnitPoint3DV9hashValueSivpMV", "_$s7SwiftUI11UnitPoint3DVMa", "_$s7SwiftUI11UnitPoint3DVMn", "_$s7SwiftUI11UnitPoint3DVN", "_$s7SwiftUI11UnitPoint3DVSHAAMc", "_$s7SwiftUI11UnitPoint3DVSHAAWP", "_$s7SwiftUI11UnitPoint3DVSQAAMc", "_$s7SwiftUI11UnitPoint3DVSQAAWP", "_$s7SwiftUI18PreviewWindowStyleV2eeoiySbAC_ACtFZ", "_$s7SwiftUI18PreviewWindowStyleVMa", "_$s7SwiftUI18PreviewWindowStyleVMn", "_$s7SwiftUI18PreviewWindowStyleVN", "_$s7SwiftUI18PreviewWindowStyleVSQAAMc", "_$s7SwiftUI18PreviewWindowStyleVSQAAWP", "_$s7SwiftUI21VolumetricWindowStyleVAA0dE0AAMc", "_$s7SwiftUI21VolumetricWindowStyleVAA0dE0AAWP", "_$s7SwiftUI21VolumetricWindowStyleVMa", "_$s7SwiftUI21VolumetricWindowStyleVMn", "_$s7SwiftUI21VolumetricWindowStyleVN", "_$s7SwiftUI26GlassBackgroundDisplayModeV2eeoiySbAC_ACtFZ", "_$s7SwiftUI26GlassBackgroundDisplayModeVMa", "_$s7SwiftUI26GlassBackgroundDisplayModeVMn", "_$s7SwiftUI26GlassBackgroundDisplayModeVN", "_$s7SwiftUI26GlassBackgroundDisplayModeVSQAAMc", "_$s7SwiftUI26GlassBackgroundDisplayModeVSQAAWP", "_$s7SwiftUI24PhysicalMetricsConverterVMa", "_$s7SwiftUI24PhysicalMetricsConverterVMn", "_$s7SwiftUI24PhysicalMetricsConverterVN", "_$s7SwiftUI15RotateGesture3DV5ValueV2eeoiySbAE_AEtFZ", "_$s7SwiftUI15RotateGesture3DV5ValueVMa", "_$s7SwiftUI15RotateGesture3DV5ValueVMn", "_$s7SwiftUI15RotateGesture3DV5ValueVN", "_$s7SwiftUI15RotateGesture3DV5ValueVSQAAMc", "_$s7SwiftUI15RotateGesture3DV5ValueVSQAAWP", "_$s7SwiftUI15RotateGesture3DVAA7GestureAAMc", "_$s7SwiftUI15RotateGesture3DVAA7GestureAAWP", "_$s7SwiftUI15RotateGesture3DVMa", "_$s7SwiftUI15RotateGesture3DVMn", "_$s7SwiftUI15RotateGesture3DVN", "_$s7SwiftUI16MagnifyGesture3DV5ValueV2eeoiySbAE_AEtFZ", "_$s7SwiftUI16MagnifyGesture3DV5ValueVMa", "_$s7SwiftUI16MagnifyGesture3DV5ValueVMn", "_$s7SwiftUI16MagnifyGesture3DV5ValueVN", "_$s7SwiftUI16MagnifyGesture3DV5ValueVSQAAMc", "_$s7SwiftUI16MagnifyGesture3DV5ValueVSQAAWP", "_$s7SwiftUI16MagnifyGesture3DVAA7GestureAAMc", "_$s7SwiftUI16MagnifyGesture3DVAA7GestureAAWP", "_$s7SwiftUI16MagnifyGesture3DVMa", "_$s7SwiftUI16MagnifyGesture3DVMn", "_$s7SwiftUI16MagnifyGesture3DVN",)
 _VISIONOS_REALITYVIEW_TBD_SYMBOLS: tuple[str, ...] = ("_$s19_RealityKit_SwiftUI0A11ViewContentV02arE12DebugOptions0aB06ARViewC0iJ0VvM", "_$s19_RealityKit_SwiftUI0A11ViewContentV02arE12DebugOptions0aB06ARViewC0iJ0Vvg", "_$s19_RealityKit_SwiftUI0A11ViewContentV02arE12DebugOptions0aB06ARViewC0iJ0VvpMV", "_$s19_RealityKit_SwiftUI0A11ViewContentV02arE12DebugOptions0aB06ARViewC0iJ0Vvs", "_$s19_RealityKit_SwiftUI0A11ViewContentV11environmentAA0aE11EnvironmentVvM", "_$s19_RealityKit_SwiftUI0A11ViewContentV11environmentAA0aE11EnvironmentVvg", "_$s19_RealityKit_SwiftUI0A11ViewContentV11environmentAA0aE11EnvironmentVvpMV", "_$s19_RealityKit_SwiftUI0A11ViewContentV11environmentAA0aE11EnvironmentVvs", "_$s19_RealityKit_SwiftUI0A11ViewContentV12cameraTarget0aB06EntityCSgvM", "_$s19_RealityKit_SwiftUI0A11ViewContentV12cameraTarget0aB06EntityCSgvg", "_$s19_RealityKit_SwiftUI0A11ViewContentV12cameraTarget0aB06EntityCSgvpMV", "_$s19_RealityKit_SwiftUI0A11ViewContentV12cameraTarget0aB06EntityCSgvs", "_$s19_RealityKit_SwiftUI0A11ViewContentV13audioListener0aB06EntityCSgvM", "_$s19_RealityKit_SwiftUI0A11ViewContentV13audioListener0aB06EntityCSgvg", "_$s19_RealityKit_SwiftUI0A11ViewContentV13audioListener0aB06EntityCSgvpMV", "_$s19_RealityKit_SwiftUI0A11ViewContentV13audioListener0aB06EntityCSgvs", "_$s19_RealityKit_SwiftUI0A11ViewContentV14getLayerHandles6UInt32VyF", "_$s19_RealityKit_SwiftUI0A11ViewContentV16renderingEffectsAA0ae9RenderingI0VvM", "_$s19_RealityKit_SwiftUI0A11ViewContentV16renderingEffectsAA0ae9RenderingI0Vvg", "_$s19_RealityKit_SwiftUI0A11ViewContentV16renderingEffectsAA0ae9RenderingI0VvpMV", "_$s19_RealityKit_SwiftUI0A11ViewContentV16renderingEffectsAA0ae9RenderingI0Vvs", "_$s19_RealityKit_SwiftUI0A11ViewContentV17displayTargetCubeSbvM", "_$s19_RealityKit_SwiftUI0A11ViewContentV17displayTargetCubeSbvg", "_$s19_RealityKit_SwiftUI0A11ViewContentV17displayTargetCubeSbvpMV", "_$s19_RealityKit_SwiftUI0A11ViewContentV17displayTargetCubeSbvs", "_$s19_RealityKit_SwiftUI0A11ViewContentV22_proto_debugOptions_v10aB06ARViewC05DebugJ0VvM", "_$s19_RealityKit_SwiftUI0A11ViewContentV22_proto_debugOptions_v10aB06ARViewC05DebugJ0Vvg", "_$s19_RealityKit_SwiftUI0A11ViewContentV22_proto_debugOptions_v10aB06ARViewC05DebugJ0VvpMV", "_$s19_RealityKit_SwiftUI0A11ViewContentV22_proto_debugOptions_v10aB06ARViewC05DebugJ0Vvs", "_$s19_RealityKit_SwiftUI0A11ViewContentV3ray7through2in2tos5SIMD3VySfG6origin_AJ9directiontSgSo7CGPointV_xq_t0cD023CoordinateSpaceProtocolRz0A10Foundation0apQ0R_r0_lF", "_$s19_RealityKit_SwiftUI0A11ViewContentV4BodyV4bodyQrvg", "_$s19_RealityKit_SwiftUI0A11ViewContentV4BodyV4bodyQrvpMV", "_$s19_RealityKit_SwiftUI0A11ViewContentV4BodyV4bodyQrvpQOMQ", "_$s19_RealityKit_SwiftUI0A11ViewContentV4BodyVMa", "_$s19_RealityKit_SwiftUI0A11ViewContentV4BodyVMn", "_$s19_RealityKit_SwiftUI0A11ViewContentV4BodyVy_xG0cD00E0AAMc", "_$s19_RealityKit_SwiftUI0A11ViewContentV6cameraAA0aeF0VvM", "_$s19_RealityKit_SwiftUI0A11ViewContentV6cameraAA0aeF0Vvg", "_$s19_RealityKit_SwiftUI0A11ViewContentV6cameraAA0aeF0VvpMV", "_$s19_RealityKit_SwiftUI0A11ViewContentV6cameraAA0aeF0Vvs", "_$s19_RealityKit_SwiftUI0A11ViewContentV6entity2at2in0aB06EntityCSgSo7CGPointV_xt0cD023CoordinateSpaceProtocolRzlF", "_$s19_RealityKit_SwiftUI0A11ViewContentV7animate4body10completionyyyXE_yycSgtF", "_$s19_RealityKit_SwiftUI0A11ViewContentV7hitTest5point2in5query4maskSay0aB016CollisionCastHitVGSo7CGPointV_xAI0nO9QueryTypeOAI0N5GroupVt0cD023CoordinateSpaceProtocolRzlF", "_$s19_RealityKit_SwiftUI0A11ViewContentV7project5point2toSo7CGPointVSgs5SIMD3VySfG_xt0cD023CoordinateSpaceProtocolRzlF", "_$s19_RealityKit_SwiftUI0A11ViewContentV8entities2at2inSay0aB06EntityCGSo7CGPointV_xt0cD023CoordinateSpaceProtocolRzlF", "_$s19_RealityKit_SwiftUI0A11ViewContentV8entitiesAA0aE16EntityCollectionVvM", "_$s19_RealityKit_SwiftUI0A11ViewContentV8entitiesAA0aE16EntityCollectionVvg", "_$s19_RealityKit_SwiftUI0A11ViewContentV8entitiesAA0aE16EntityCollectionVvpMV", "_$s19_RealityKit_SwiftUI0A11ViewContentV8entitiesAA0aE16EntityCollectionVvs", "_$s19_RealityKit_SwiftUI0A11ViewContentV8snapshot9saveToHDR10completionySb_ySo7UIImageCSgctF", "_$s19_RealityKit_SwiftUI0A11ViewContentV9subscribe2to2on13componentType_0A10Foundation17EventSubscriptionVxm_0aB00N6Source_pSgAK9Component_pXpSgyxctAK0N0RzlF", "_$s19_RealityKit_SwiftUI0A11ViewContentV9unproject_4from2to9ontoPlanes5SIMD3VySfGSgSo7CGPointV_xq_So13simd_float4x4at0cD023CoordinateSpaceProtocolRz0A10Foundation0aqR0R_r0_lF", "_$s19_RealityKit_SwiftUI0A11ViewContentVAA0A25CoordinateSpaceProjectingAAMc", "_$s19_RealityKit_SwiftUI0A11ViewContentVAA0A25CoordinateSpaceProjectingAAWP", "_$s19_RealityKit_SwiftUI0A11ViewContentVAA0aeF8ProtocolAAMc", "_$s19_RealityKit_SwiftUI0A11ViewContentVAA0aeF8ProtocolAAWP", "_$s19_RealityKit_SwiftUI0A11ViewContentVAA0aeG8ProtocolAAMc", "_$s19_RealityKit_SwiftUI0A11ViewContentVAA0aeG8ProtocolAAWP", "_$s19_RealityKit_SwiftUI0A11ViewContentVMa", "_$s19_RealityKit_SwiftUI0A11ViewContentVMn", "_$s19_RealityKit_SwiftUI0A11ViewContentVN", "_$s19_RealityKit_SwiftUI0A19ViewContentProtocolPAAE3addyy0aB06EntityCF", "_$s19_RealityKit_SwiftUI0A22ViewDefaultPlaceholderVMn", "_$s19_RealityKit_SwiftUI0A4ViewV4make6update11placeholderACyAA0aE7ContentV4BodyVy_qd__GGyAHzYaYbScMYcc_yAHzScMYccSgqd__yXEtcAKRsz0cD00E0Rd__lufC", "_$s19_RealityKit_SwiftUI0A4ViewV4make6updateACyAA0aE7ContentV4BodyVy_AA0aE18DefaultPlaceholderVGGyAGzYaYbScMYcc_yAGzScMYccSgtcALRszrlufC", "_$s19_RealityKit_SwiftUI0A4ViewVMn", "_$s19_RealityKit_SwiftUI0A4ViewVyxG0cD00E0AAMc",)
 
@@ -163,27 +163,40 @@ _PLATFORM_ALIASES: dict[str, str] = {
     "visionossimulator": "xrsimulator",
 }
 
-_MACOS_ONLY_FRAMEWORKS = frozenset(
-    {
-        "AppKit",
-        "Cocoa",
-        "Carbon",
-        "ApplicationServices",
-        "Automator",
-        "FinderSync",
-        "InputMethodKit",
-        "PreferencePanes",
-        "ScriptingBridge",
-        "ServiceManagement",
-        "Virtualization",
-        "ScreenSaver",
-        "OpenDirectory",
-        "Quartz",
-        "Tcl",
-        "Tk",
-        "TWAIN",
-    }
-)
+_MACOS_ONLY_FRAMEWORKS: frozenset[str] = frozenset({
+    "AppKit",
+    "AppleScriptKit",
+    "AppleScriptObjC",
+    "ApplicationServices",
+    "Automator",
+    "Carbon",
+    "Cocoa",
+    "Collaboration",
+    "CoreWLAN",
+    "DiscRecording",
+    "DiscRecordingUI",
+    "DiskArbitration",
+    "DVDPlayback",
+    "ExceptionHandling",
+    "FinderSync",
+    "GLUT",
+    "InputMethodKit",
+    "InstallerPlugins",
+    "OpenDirectory",
+    "OSAKit",
+    "PreferencePanes",
+    "Quartz",
+    "ScreenSaver",
+    "ScriptingBridge",
+    "SecurityInterface",
+    "SecurityUI",
+    "ServiceManagement",
+    "SyncServices",
+    "Virtualization",
+    "Tcl",
+    "Tk",
+    "TWAIN",
+})
 _SWIFT_FLAGS_LINE_RE = re.compile(r"^(\s*//\s*swift-module-flags(?:-ignorable)?:)(.*)$")
 _SWIFT_TARGET_ANY_RE = re.compile(
     r"(-target(?:\s+|=))[A-Za-z0-9_.]+-apple-(ios|macos|macosx|tvos|watchos|xros)([0-9]+(?:\.[0-9]+)*)?(-macabi|-simulator)?\b"
@@ -268,6 +281,7 @@ _CLEAN_EAGL_DRAWABLE_H = """\
 #define __OPENGLES_EAGL_DRAWABLE_H__
 
 #import <Foundation/Foundation.h>
+#import <OpenGLES/EAGL.h>
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -280,6 +294,13 @@ FOUNDATION_EXPORT NSString *const kEAGLDrawablePropertyColorFormat;
 FOUNDATION_EXPORT NSString *const kEAGLColorFormatRGBA8;
 FOUNDATION_EXPORT NSString *const kEAGLColorFormatRGB565;
 FOUNDATION_EXPORT NSString *const kEAGLColorFormatSRGBA8;
+
+@interface EAGLContext (EAGLContextDrawableAdditions)
+- (BOOL)renderbufferStorage:(NSUInteger)target fromDrawable:(nullable id<EAGLDrawable>)drawable;
+- (BOOL)presentRenderbuffer:(NSUInteger)target;
+- (BOOL)presentRenderbuffer:(NSUInteger)target atTime:(CFTimeInterval)presentationTime;
+- (BOOL)presentRenderbuffer:(NSUInteger)target afterMinimumDuration:(CFTimeInterval)duration;
+@end
 
 NS_ASSUME_NONNULL_END
 
@@ -668,9 +689,17 @@ def _link_or_copy(
             return
         _remove_path(dst)
     dst.parent.mkdir(parents=True, exist_ok=True)
-    from src.host_adapter import is_flat_sdk_requested
-
-    use_sym = (os.name != "nt") and ((not is_flat_sdk_requested()) if allow_symlinks is None else allow_symlinks)
+    if os.name == "nt":
+        if src.is_file():
+            shutil.copyfile(src, dst)
+        elif src.is_dir():
+            shutil.copytree(src, dst, symlinks=False, dirs_exist_ok=True, copy_function=shutil.copyfile)
+        return
+    if allow_symlinks is None:
+        from src.host_adapter import is_flat_sdk_requested
+        use_sym = not is_flat_sdk_requested()
+    else:
+        use_sym = allow_symlinks
     if use_sym:
         try:
             os.symlink(src, dst)
@@ -706,6 +735,9 @@ def _mirror_tree_for_ios(
     """Mirror src_root into dst_root with real dirs, leaf symlinks, and rewritten .tbd files."""
     if not src_root.is_dir():
         return
+    from src.host_adapter import is_flat_sdk_requested
+    _is_nt = os.name == "nt"
+    _allow_sym = (not _is_nt) and (not is_flat_sdk_requested())
     dst_root.mkdir(parents=True, exist_ok=True)
     for cur_str, dirnames, filenames in os.walk(src_root, followlinks=False):
         cur = Path(cur_str)
@@ -735,9 +767,7 @@ def _mirror_tree_for_ios(
                             resolved_dir, dst_sub, prefer_overwrite=prefer_overwrite
                         )
                         continue
-                from src.host_adapter import is_flat_sdk_requested
-
-                if os.name != "nt" and not is_flat_sdk_requested():
+                if _allow_sym:
                     try:
                         os.symlink(link_target, dst_sub)
                         continue
@@ -769,15 +799,13 @@ def _mirror_tree_for_ios(
                             try:
                                 original = resolved_file.read_text(encoding="utf-8", errors="surrogateescape")
                                 rewritten = rewrite_tbd_for_ios(original)
-                                dst_file.write_text(rewritten, encoding="utf-8", errors="surrogateescape")
+                                dst_file.write_text(rewritten, encoding="utf-8", errors="surrogateescape", newline="\n")
                                 continue
                             except OSError:
                                 pass
                         _link_or_copy(resolved_file, dst_file, prefer_overwrite=prefer_overwrite)
                         continue
-                from src.host_adapter import is_flat_sdk_requested
-
-                if os.name != "nt" and not is_flat_sdk_requested():
+                if _allow_sym:
                     try:
                         os.symlink(link_target, dst_file)
                         continue
@@ -792,11 +820,15 @@ def _mirror_tree_for_ios(
                                 rewrite_tbd_for_ios(orig_tbd),
                                 encoding="utf-8",
                                 errors="surrogateescape",
+                                newline="\n",
                             )
                             continue
                         except OSError:
                             pass
-                    shutil.copy2(resolved, dst_file)
+                    if _is_nt:
+                        shutil.copyfile(resolved, dst_file)
+                    else:
+                        shutil.copy2(resolved, dst_file)
                 continue
 
             if fname.endswith(".tbd"):
@@ -807,11 +839,17 @@ def _mirror_tree_for_ios(
                 try:
                     original = src_file.read_text(encoding="utf-8", errors="surrogateescape")
                     rewritten = rewrite_tbd_for_ios(original)
-                    dst_file.write_text(rewritten, encoding="utf-8", errors="surrogateescape")
+                    dst_file.write_text(rewritten, encoding="utf-8", errors="surrogateescape", newline="\n")
                 except OSError:
                     continue
+            elif _is_nt:
+                if os.path.lexists(dst_file):
+                    if not prefer_overwrite:
+                        continue
+                    _remove_path(dst_file)
+                shutil.copyfile(src_file, dst_file)
             else:
-                _link_or_copy(src_file, dst_file, prefer_overwrite=prefer_overwrite)
+                _link_or_copy(src_file, dst_file, prefer_overwrite=prefer_overwrite, allow_symlinks=_allow_sym)
 
 
 def _normalize_private_framework_tbd(fw_dir: Path) -> None:
@@ -832,7 +870,7 @@ def _normalize_private_framework_tbd(fw_dir: Path) -> None:
                     f"/System/Library/PrivateFrameworks/{fw_name}.framework/{fw_name}",
                     rewritten,
                 )
-                tbd_path.write_text(rewritten, encoding="utf-8", errors="surrogateescape")
+                tbd_path.write_text(rewritten, encoding="utf-8", errors="surrogateescape", newline="\n")
                 break
         return
     try:
@@ -851,7 +889,7 @@ def _normalize_private_framework_tbd(fw_dir: Path) -> None:
         )
         if tbd_path.is_symlink():
             tbd_path.unlink()
-        tbd_path.write_text(rewritten, encoding="utf-8", errors="surrogateescape")
+        tbd_path.write_text(rewritten, encoding="utf-8", errors="surrogateescape", newline="\n")
     except OSError:
         return
 
@@ -892,7 +930,7 @@ def _bridge_umbrella_subframework_headers(sdk_dir: Path) -> None:
     fdir = sdk_dir / "System" / "Library" / "Frameworks"
     if not fdir.is_dir():
         return
-    for umbrella_name in ("CoreServices", "ApplicationServices"):
+    for umbrella_name in ("CoreServices",):
         umb = fdir / f"{umbrella_name}.framework"
         sub_fws_dir = umb / "Frameworks"
         umb_hdrs = umb / "Headers"
@@ -958,10 +996,10 @@ def _link_subframeworks(sdk_dir: Path) -> None:
 _CLEAN_OPENGLES_GLTYPES_H = """\
 #ifndef _APPLE_CROSS_OPENGLES_GLTYPES_H_
 #define _APPLE_CROSS_OPENGLES_GLTYPES_H_
+#include <stdint.h>
 #if __has_include(<OpenGL/gltypes.h>)
 #include <OpenGL/gltypes.h>
 #else
-#include <stdint.h>
 typedef uint32_t GLenum;
 typedef uint8_t GLboolean;
 typedef uint32_t GLbitfield;
@@ -972,11 +1010,27 @@ typedef int32_t GLsizei;
 typedef uint8_t GLubyte;
 typedef uint16_t GLushort;
 typedef uint32_t GLuint;
+typedef void GLvoid;
+typedef char GLchar;
 typedef float GLfloat;
 typedef float GLclampf;
 typedef int32_t GLfixed;
+typedef uint16_t GLhalf;
+typedef int64_t GLint64;
+typedef uint64_t GLuint64;
+typedef struct __GLsync *GLsync;
 typedef intptr_t GLintptr;
 typedef intptr_t GLsizeiptr;
+#endif
+typedef int32_t GLclampx;
+#ifndef GL_APIENTRY
+#define GL_APIENTRY
+#endif
+#ifndef GL_APIENTRYP
+#define GL_APIENTRYP GL_APIENTRY *
+#endif
+#ifndef GL_APICALL
+#define GL_APICALL extern
 #endif
 #endif
 """
@@ -991,19 +1045,1193 @@ _CLEAN_OPENGLES_AVAIL_H = """\
 #endif
 """
 
-_CLEAN_OPENGLES_GL_H = """\
-#ifndef _APPLE_CROSS_OPENGLES_GL_H_
-#define _APPLE_CROSS_OPENGLES_GL_H_
+_CLEAN_OPENGLES_ES1_GL_H = """\
+#ifndef _APPLE_CROSS_OPENGLES_ES1_GL_H_
+#define _APPLE_CROSS_OPENGLES_ES1_GL_H_
 #include <OpenGLES/gltypes.h>
-#if __has_include(<OpenGL/gl3.h>)
-#include <OpenGL/gl3.h>
+#if __has_include(<OpenGL/gl.h>)
+#include <OpenGL/gl.h>
 #endif
-#ifndef GL_TEXTURE_2D
+#ifdef __cplusplus
+extern "C" {
+#endif
+#define GL_VERSION_ES_CM_1_0 1
+#define GL_VERSION_ES_CL_1_0 1
+#define GL_VERSION_ES_CM_1_1 1
+#define GL_VERSION_ES_CL_1_1 1
+#ifndef GL_FALSE
+#define GL_FALSE 0
+#define GL_TRUE 1
+#endif
+#ifndef GL_STACK_OVERFLOW
+#define GL_STACK_OVERFLOW 0x0503
+#endif
+#ifndef GL_STACK_UNDERFLOW
+#define GL_STACK_UNDERFLOW 0x0504
+#endif
+#ifndef GL_MODELVIEW
+#define GL_MODELVIEW 0x1700
+#define GL_PROJECTION 0x1701
+#define GL_TEXTURE 0x1702
+#endif
+#ifndef GL_LUMINANCE
+#define GL_LUMINANCE 0x1909
+#define GL_LUMINANCE_ALPHA 0x190A
+#endif
+#ifndef GL_VERTEX_ARRAY
+#define GL_VERTEX_ARRAY 0x8074
+#define GL_NORMAL_ARRAY 0x8075
+#define GL_COLOR_ARRAY 0x8076
+#define GL_TEXTURE_COORD_ARRAY 0x8078
+#endif
+#ifndef GL_MODULATE
+#define GL_MODULATE 0x2100
+#define GL_DECAL 0x2101
+#define GL_TEXTURE_ENV_MODE 0x2200
+#define GL_TEXTURE_ENV_COLOR 0x2201
+#define GL_TEXTURE_ENV 0x2300
+#endif
+#ifndef GL_CLAMP_TO_EDGE
+#define GL_CLAMP_TO_EDGE 0x812F
+#endif
+extern void glAlphaFuncx(GLenum func, GLclampx ref);
+extern void glClearColorx(GLclampx red, GLclampx green, GLclampx blue, GLclampx alpha);
+extern void glClearDepthf(GLclampf depth);
+extern void glClearDepthx(GLclampx depth);
+extern void glClipPlanef(GLenum plane, const GLfloat *equation);
+extern void glClipPlanex(GLenum plane, const GLfixed *equation);
+extern void glColor4f(GLfloat red, GLfloat green, GLfloat blue, GLfloat alpha);
+extern void glColor4ub(GLubyte red, GLubyte green, GLubyte blue, GLubyte alpha);
+extern void glColor4x(GLfixed red, GLfixed green, GLfixed blue, GLfixed alpha);
+extern void glColorPointer(GLint size, GLenum type, GLsizei stride, const GLvoid *pointer);
+extern void glDepthRangef(GLclampf zNear, GLclampf zFar);
+extern void glDepthRangex(GLclampx zNear, GLclampx zFar);
+extern void glDisableClientState(GLenum array);
+extern void glEnableClientState(GLenum array);
+extern void glFogx(GLenum pname, GLfixed param);
+extern void glFogxv(GLenum pname, const GLfixed *params);
+extern void glFrustumf(GLfloat left, GLfloat right, GLfloat bottom, GLfloat top, GLfloat zNear, GLfloat zFar);
+extern void glFrustumx(GLfixed left, GLfixed right, GLfixed bottom, GLfixed top, GLfixed zNear, GLfixed zFar);
+extern void glGetClipPlanef(GLenum pname, GLfloat *equation);
+extern void glGetClipPlanex(GLenum pname, GLfixed *equation);
+extern void glGetFixedv(GLenum pname, GLfixed *params);
+extern void glGetLightxv(GLenum light, GLenum pname, GLfixed *params);
+extern void glGetMaterialxv(GLenum face, GLenum pname, GLfixed *params);
+extern void glGetTexEnvxv(GLenum env, GLenum pname, GLfixed *params);
+extern void glGetTexParameterxv(GLenum target, GLenum pname, GLfixed *params);
+extern void glLightModelx(GLenum pname, GLfixed param);
+extern void glLightModelxv(GLenum pname, const GLfixed *params);
+extern void glLightx(GLenum light, GLenum pname, GLfixed param);
+extern void glLightxv(GLenum light, GLenum pname, const GLfixed *params);
+extern void glLineWidthx(GLfixed width);
+extern void glLoadIdentity(void);
+extern void glLoadMatrixf(const GLfloat *m);
+extern void glLoadMatrixx(const GLfixed *m);
+extern void glMaterialx(GLenum face, GLenum pname, GLfixed param);
+extern void glMaterialxv(GLenum face, GLenum pname, const GLfixed *params);
+extern void glMatrixMode(GLenum mode);
+extern void glMultMatrixf(const GLfloat *m);
+extern void glMultMatrixx(const GLfixed *m);
+extern void glMultiTexCoord4f(GLenum target, GLfloat s, GLfloat t, GLfloat r, GLfloat q);
+extern void glMultiTexCoord4x(GLenum target, GLfixed s, GLfixed t, GLfixed r, GLfixed q);
+extern void glNormal3f(GLfloat nx, GLfloat ny, GLfloat nz);
+extern void glNormal3x(GLfixed nx, GLfixed ny, GLfixed nz);
+extern void glNormalPointer(GLenum type, GLsizei stride, const GLvoid *pointer);
+extern void glOrthof(GLfloat left, GLfloat right, GLfloat bottom, GLfloat top, GLfloat zNear, GLfloat zFar);
+extern void glOrthox(GLfixed left, GLfixed right, GLfixed bottom, GLfixed top, GLfixed zNear, GLfixed zFar);
+extern void glPointParameterx(GLenum pname, GLfixed param);
+extern void glPointParameterxv(GLenum pname, const GLfixed *params);
+extern void glPointSize(GLfloat size);
+extern void glPointSizex(GLfixed size);
+extern void glPolygonOffsetx(GLfixed factor, GLfixed units);
+extern void glPopMatrix(void);
+extern void glPushMatrix(void);
+extern void glRotatef(GLfloat angle, GLfloat x, GLfloat y, GLfloat z);
+extern void glRotatex(GLfixed angle, GLfixed x, GLfixed y, GLfixed z);
+extern void glSampleCoveragex(GLclampx value, GLboolean invert);
+extern void glScalef(GLfloat x, GLfloat y, GLfloat z);
+extern void glScalex(GLfixed x, GLfixed y, GLfixed z);
+extern void glShadeModel(GLenum mode);
+extern void glTexCoordPointer(GLint size, GLenum type, GLsizei stride, const GLvoid *pointer);
+extern void glTexEnvf(GLenum target, GLenum pname, GLfloat param);
+extern void glTexEnvfv(GLenum target, GLenum pname, const GLfloat *params);
+extern void glTexEnvi(GLenum target, GLenum pname, GLint param);
+extern void glTexEnviv(GLenum target, GLenum pname, const GLint *params);
+extern void glTexEnvx(GLenum target, GLenum pname, GLfixed param);
+extern void glTexEnvxv(GLenum target, GLenum pname, const GLfixed *params);
+extern void glTexParameterx(GLenum target, GLenum pname, GLfixed param);
+extern void glTexParameterxv(GLenum target, GLenum pname, const GLfixed *params);
+extern void glTranslatef(GLfloat x, GLfloat y, GLfloat z);
+extern void glTranslatex(GLfixed x, GLfixed y, GLfixed z);
+extern void glVertexPointer(GLint size, GLenum type, GLsizei stride, const GLvoid *pointer);
+#ifdef __cplusplus
+}
+#endif
+#endif
+"""
+
+_CLEAN_OPENGLES_ES1_GLEXT_H = """\
+#ifndef _APPLE_CROSS_OPENGLES_ES1_GLEXT_H_
+#define _APPLE_CROSS_OPENGLES_ES1_GLEXT_H_
+#include <OpenGLES/ES1/gl.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+#define GL_OES_blend_equation_separate 1
+#define GL_OES_blend_func_separate 1
+#define GL_OES_blend_subtract 1
+#define GL_OES_draw_texture 1
+#define GL_OES_framebuffer_object 1
+#define GL_EXT_blend_minmax 1
+#define GL_EXT_texture_format_BGRA8888 1
+#ifndef GL_FUNC_ADD_OES
+#define GL_FUNC_ADD_OES 0x8006
+#define GL_FUNC_SUBTRACT_OES 0x800A
+#define GL_FUNC_REVERSE_SUBTRACT_OES 0x800B
+#endif
+#ifndef GL_MIN_EXT
+#define GL_MIN_EXT 0x8007
+#define GL_MAX_EXT 0x8008
+#endif
+#ifndef GL_BGRA_EXT
+#define GL_BGRA_EXT 0x80E1
+#endif
+#ifndef GL_BGRA
+#define GL_BGRA 0x80E1
+#endif
+#ifndef GL_TEXTURE_CROP_RECT_OES
+#define GL_TEXTURE_CROP_RECT_OES 0x8B9D
+#endif
+#ifndef GL_FRAMEBUFFER_OES
+#define GL_FRAMEBUFFER_OES 0x8D40
+#define GL_RENDERBUFFER_OES 0x8D41
+#define GL_RGBA4_OES 0x8056
+#define GL_RGB5_A1_OES 0x8057
+#define GL_RGB565_OES 0x8D62
+#define GL_DEPTH_COMPONENT16_OES 0x81A5
+#define GL_DEPTH_COMPONENT24_OES 0x81A6
+#define GL_DEPTH24_STENCIL8_OES 0x88F0
+#define GL_RENDERBUFFER_WIDTH_OES 0x8D42
+#define GL_RENDERBUFFER_HEIGHT_OES 0x8D43
+#define GL_RENDERBUFFER_INTERNAL_FORMAT_OES 0x8D44
+#define GL_COLOR_ATTACHMENT0_OES 0x8CE0
+#define GL_DEPTH_ATTACHMENT_OES 0x8D00
+#define GL_STENCIL_ATTACHMENT_OES 0x8D20
+#define GL_FRAMEBUFFER_COMPLETE_OES 0x8CD5
+#define GL_FRAMEBUFFER_BINDING_OES 0x8CA6
+#define GL_RENDERBUFFER_BINDING_OES 0x8CA7
+#endif
+extern void glBlendEquationOES(GLenum mode);
+extern void glBlendEquationSeparateOES(GLenum modeRGB, GLenum modeAlpha);
+extern void glBlendFuncSeparateOES(GLenum srcRGB, GLenum dstRGB, GLenum srcAlpha, GLenum dstAlpha);
+extern void glDrawTexsOES(GLshort x, GLshort y, GLshort z, GLshort width, GLshort height);
+extern void glDrawTexiOES(GLint x, GLint y, GLint z, GLint width, GLint height);
+extern void glDrawTexxOES(GLfixed x, GLfixed y, GLfixed z, GLfixed width, GLfixed height);
+extern void glDrawTexsvOES(const GLshort *coords);
+extern void glDrawTexivOES(const GLint *coords);
+extern void glDrawTexxvOES(const GLfixed *coords);
+extern void glDrawTexfOES(GLfloat x, GLfloat y, GLfloat z, GLfloat width, GLfloat height);
+extern void glDrawTexfvOES(const GLfloat *coords);
+extern GLboolean glIsRenderbufferOES(GLuint renderbuffer);
+extern void glBindRenderbufferOES(GLenum target, GLuint renderbuffer);
+extern void glDeleteRenderbuffersOES(GLsizei n, const GLuint *renderbuffers);
+extern void glGenRenderbuffersOES(GLsizei n, GLuint *renderbuffers);
+extern void glRenderbufferStorageOES(GLenum target, GLenum internalformat, GLsizei width, GLsizei height);
+extern void glGetRenderbufferParameterivOES(GLenum target, GLenum pname, GLint *params);
+extern GLboolean glIsFramebufferOES(GLuint framebuffer);
+extern void glBindFramebufferOES(GLenum target, GLuint framebuffer);
+extern void glDeleteFramebuffersOES(GLsizei n, const GLuint *framebuffers);
+extern void glGenFramebuffersOES(GLsizei n, GLuint *framebuffers);
+extern GLenum glCheckFramebufferStatusOES(GLenum target);
+extern void glFramebufferRenderbufferOES(GLenum target, GLenum attachment, GLenum renderbuffertarget, GLuint renderbuffer);
+extern void glFramebufferTexture2DOES(GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level);
+extern void glGetFramebufferAttachmentParameterivOES(GLenum target, GLenum attachment, GLenum pname, GLint *params);
+extern void glGenerateMipmapOES(GLenum target);
+#ifdef __cplusplus
+}
+#endif
+#endif
+"""
+
+_CLEAN_OPENGLES_ES2_GL_H = """\
+#ifndef _APPLE_CROSS_OPENGLES_ES2_GL_H_
+#define _APPLE_CROSS_OPENGLES_ES2_GL_H_
+#include <OpenGLES/gltypes.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+#define GL_ES_VERSION_2_0 1
+#define GL_DEPTH_BUFFER_BIT 0x00000100
+#define GL_STENCIL_BUFFER_BIT 0x00000400
+#define GL_COLOR_BUFFER_BIT 0x00004000
+#define GL_FALSE 0
+#define GL_TRUE 1
+#define GL_NONE 0
+#define GL_NO_ERROR 0
+#define GL_ZERO 0
+#define GL_ONE 1
+#define GL_POINTS 0x0000
+#define GL_LINES 0x0001
+#define GL_LINE_LOOP 0x0002
+#define GL_LINE_STRIP 0x0003
+#define GL_TRIANGLES 0x0004
+#define GL_TRIANGLE_STRIP 0x0005
+#define GL_TRIANGLE_FAN 0x0006
+#define GL_SRC_COLOR 0x0300
+#define GL_ONE_MINUS_SRC_COLOR 0x0301
+#define GL_SRC_ALPHA 0x0302
+#define GL_ONE_MINUS_SRC_ALPHA 0x0303
+#define GL_DST_ALPHA 0x0304
+#define GL_ONE_MINUS_DST_ALPHA 0x0305
+#define GL_DST_COLOR 0x0306
+#define GL_ONE_MINUS_DST_COLOR 0x0307
+#define GL_SRC_ALPHA_SATURATE 0x0308
+#define GL_FUNC_ADD 0x8006
+#define GL_BLEND_EQUATION 0x8009
+#define GL_BLEND_EQUATION_RGB 0x8009
+#define GL_BLEND_EQUATION_ALPHA 0x883D
+#define GL_FUNC_SUBTRACT 0x800A
+#define GL_FUNC_REVERSE_SUBTRACT 0x800B
+#define GL_BLEND_DST_RGB 0x80C8
+#define GL_BLEND_SRC_RGB 0x80C9
+#define GL_BLEND_DST_ALPHA 0x80CA
+#define GL_BLEND_SRC_ALPHA 0x80CB
+#define GL_CONSTANT_COLOR 0x8001
+#define GL_ONE_MINUS_CONSTANT_COLOR 0x8002
+#define GL_CONSTANT_ALPHA 0x8003
+#define GL_ONE_MINUS_CONSTANT_ALPHA 0x8004
+#define GL_BLEND_COLOR 0x8005
+#define GL_ARRAY_BUFFER 0x8892
+#define GL_ELEMENT_ARRAY_BUFFER 0x8893
+#define GL_ARRAY_BUFFER_BINDING 0x8894
+#define GL_ELEMENT_ARRAY_BUFFER_BINDING 0x8895
+#define GL_STREAM_DRAW 0x88E0
+#define GL_STATIC_DRAW 0x88E4
+#define GL_DYNAMIC_DRAW 0x88E8
+#define GL_BUFFER_SIZE 0x8764
+#define GL_BUFFER_USAGE 0x8765
+#define GL_CURRENT_VERTEX_ATTRIB 0x8626
+#define GL_FRONT 0x0404
+#define GL_BACK 0x0405
+#define GL_FRONT_AND_BACK 0x0408
 #define GL_TEXTURE_2D 0x0DE1
-#endif
-#ifndef GL_TEXTURE_CUBE_MAP
+#define GL_CULL_FACE 0x0B44
+#define GL_BLEND 0x0BE2
+#define GL_DITHER 0x0BD0
+#define GL_STENCIL_TEST 0x0B90
+#define GL_DEPTH_TEST 0x0B71
+#define GL_SCISSOR_TEST 0x0C11
+#define GL_POLYGON_OFFSET_FILL 0x8037
+#define GL_SAMPLE_ALPHA_TO_COVERAGE 0x809E
+#define GL_SAMPLE_COVERAGE 0x80A0
+#define GL_INVALID_ENUM 0x0500
+#define GL_INVALID_VALUE 0x0501
+#define GL_INVALID_OPERATION 0x0502
+#define GL_OUT_OF_MEMORY 0x0505
+#define GL_INVALID_FRAMEBUFFER_OPERATION 0x0506
+#define GL_CW 0x0900
+#define GL_CCW 0x0901
+#define GL_LINE_WIDTH 0x0B21
+#define GL_ALIASED_POINT_SIZE_RANGE 0x846D
+#define GL_ALIASED_LINE_WIDTH_RANGE 0x846E
+#define GL_CULL_FACE_MODE 0x0B45
+#define GL_FRONT_FACE 0x0B46
+#define GL_DEPTH_RANGE 0x0B70
+#define GL_DEPTH_WRITEMASK 0x0B72
+#define GL_DEPTH_CLEAR_VALUE 0x0B73
+#define GL_DEPTH_FUNC 0x0B74
+#define GL_STENCIL_CLEAR_VALUE 0x0B91
+#define GL_STENCIL_FUNC 0x0B92
+#define GL_STENCIL_FAIL 0x0B94
+#define GL_STENCIL_PASS_DEPTH_FAIL 0x0B95
+#define GL_STENCIL_PASS_DEPTH_PASS 0x0B96
+#define GL_STENCIL_REF 0x0B97
+#define GL_STENCIL_VALUE_MASK 0x0B93
+#define GL_STENCIL_WRITEMASK 0x0B98
+#define GL_STENCIL_BACK_FUNC 0x8800
+#define GL_STENCIL_BACK_FAIL 0x8801
+#define GL_STENCIL_BACK_PASS_DEPTH_FAIL 0x8802
+#define GL_STENCIL_BACK_PASS_DEPTH_PASS 0x8803
+#define GL_STENCIL_BACK_REF 0x8CA3
+#define GL_STENCIL_BACK_VALUE_MASK 0x8CA4
+#define GL_STENCIL_BACK_WRITEMASK 0x8CA5
+#define GL_VIEWPORT 0x0BA2
+#define GL_SCISSOR_BOX 0x0C10
+#define GL_COLOR_CLEAR_VALUE 0x0C22
+#define GL_COLOR_WRITEMASK 0x0C23
+#define GL_UNPACK_ALIGNMENT 0x0CF5
+#define GL_PACK_ALIGNMENT 0x0D05
+#define GL_MAX_TEXTURE_SIZE 0x0D33
+#define GL_MAX_VIEWPORT_DIMS 0x0D3A
+#define GL_SUBPIXEL_BITS 0x0D50
+#define GL_RED_BITS 0x0D52
+#define GL_GREEN_BITS 0x0D53
+#define GL_BLUE_BITS 0x0D54
+#define GL_ALPHA_BITS 0x0D55
+#define GL_DEPTH_BITS 0x0D56
+#define GL_STENCIL_BITS 0x0D57
+#define GL_POLYGON_OFFSET_UNITS 0x2A00
+#define GL_POLYGON_OFFSET_FACTOR 0x8038
+#define GL_TEXTURE_BINDING_2D 0x8069
+#define GL_SAMPLE_BUFFERS 0x80A8
+#define GL_SAMPLES 0x80A9
+#define GL_SAMPLE_COVERAGE_VALUE 0x80AA
+#define GL_SAMPLE_COVERAGE_INVERT 0x80AB
+#define GL_NUM_COMPRESSED_TEXTURE_FORMATS 0x86A2
+#define GL_COMPRESSED_TEXTURE_FORMATS 0x86A3
+#define GL_DONT_CARE 0x1100
+#define GL_FASTEST 0x1101
+#define GL_NICEST 0x1102
+#define GL_GENERATE_MIPMAP_HINT 0x8192
+#define GL_BYTE 0x1400
+#define GL_UNSIGNED_BYTE 0x1401
+#define GL_SHORT 0x1402
+#define GL_UNSIGNED_SHORT 0x1403
+#define GL_INT 0x1404
+#define GL_UNSIGNED_INT 0x1405
+#define GL_FLOAT 0x1406
+#define GL_FIXED 0x140C
+#define GL_DEPTH_COMPONENT 0x1902
+#define GL_ALPHA 0x1906
+#define GL_RGB 0x1907
+#define GL_RGBA 0x1908
+#define GL_LUMINANCE 0x1909
+#define GL_LUMINANCE_ALPHA 0x190A
+#define GL_UNSIGNED_SHORT_4_4_4_4 0x8033
+#define GL_UNSIGNED_SHORT_5_5_5_1 0x8034
+#define GL_UNSIGNED_SHORT_5_6_5 0x8363
+#define GL_FRAGMENT_SHADER 0x8B30
+#define GL_VERTEX_SHADER 0x8B31
+#define GL_MAX_VERTEX_ATTRIBS 0x8869
+#define GL_MAX_VERTEX_UNIFORM_VECTORS 0x8DFB
+#define GL_MAX_VARYING_VECTORS 0x8DFC
+#define GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS 0x8B4D
+#define GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS 0x8B4C
+#define GL_MAX_TEXTURE_IMAGE_UNITS 0x8872
+#define GL_MAX_FRAGMENT_UNIFORM_VECTORS 0x8DFD
+#define GL_SHADER_TYPE 0x8B4F
+#define GL_DELETE_STATUS 0x8B80
+#define GL_LINK_STATUS 0x8B82
+#define GL_VALIDATE_STATUS 0x8B83
+#define GL_ATTACHED_SHADERS 0x8B85
+#define GL_ACTIVE_UNIFORMS 0x8B86
+#define GL_ACTIVE_UNIFORM_MAX_LENGTH 0x8B87
+#define GL_ACTIVE_ATTRIBUTES 0x8B89
+#define GL_ACTIVE_ATTRIBUTE_MAX_LENGTH 0x8B8A
+#define GL_SHADING_LANGUAGE_VERSION 0x8B8C
+#define GL_CURRENT_PROGRAM 0x8B8D
+#define GL_NEVER 0x0200
+#define GL_LESS 0x0201
+#define GL_EQUAL 0x0202
+#define GL_LEQUAL 0x0203
+#define GL_GREATER 0x0204
+#define GL_NOTEQUAL 0x0205
+#define GL_GEQUAL 0x0206
+#define GL_ALWAYS 0x0207
+#define GL_KEEP 0x1E00
+#define GL_REPLACE 0x1E01
+#define GL_INCR 0x1E02
+#define GL_DECR 0x1E03
+#define GL_INVERT 0x150A
+#define GL_INCR_WRAP 0x8507
+#define GL_DECR_WRAP 0x8508
+#define GL_VENDOR 0x1F00
+#define GL_RENDERER 0x1F01
+#define GL_VERSION 0x1F02
+#define GL_EXTENSIONS 0x1F03
+#define GL_NEAREST 0x2600
+#define GL_LINEAR 0x2601
+#define GL_NEAREST_MIPMAP_NEAREST 0x2700
+#define GL_LINEAR_MIPMAP_NEAREST 0x2701
+#define GL_NEAREST_MIPMAP_LINEAR 0x2702
+#define GL_LINEAR_MIPMAP_LINEAR 0x2703
+#define GL_TEXTURE_MAG_FILTER 0x2800
+#define GL_TEXTURE_MIN_FILTER 0x2801
+#define GL_TEXTURE_WRAP_S 0x2802
+#define GL_TEXTURE_WRAP_T 0x2803
+#define GL_TEXTURE 0x1702
 #define GL_TEXTURE_CUBE_MAP 0x8513
+#define GL_TEXTURE_BINDING_CUBE_MAP 0x8514
+#define GL_TEXTURE_CUBE_MAP_POSITIVE_X 0x8515
+#define GL_TEXTURE_CUBE_MAP_NEGATIVE_X 0x8516
+#define GL_TEXTURE_CUBE_MAP_POSITIVE_Y 0x8517
+#define GL_TEXTURE_CUBE_MAP_NEGATIVE_Y 0x8518
+#define GL_TEXTURE_CUBE_MAP_POSITIVE_Z 0x8519
+#define GL_TEXTURE_CUBE_MAP_NEGATIVE_Z 0x851A
+#define GL_MAX_CUBE_MAP_TEXTURE_SIZE 0x851C
+#define GL_TEXTURE0 0x84C0
+#define GL_TEXTURE1 0x84C1
+#define GL_TEXTURE2 0x84C2
+#define GL_TEXTURE3 0x84C3
+#define GL_TEXTURE4 0x84C4
+#define GL_TEXTURE5 0x84C5
+#define GL_TEXTURE6 0x84C6
+#define GL_TEXTURE7 0x84C7
+#define GL_TEXTURE8 0x84C8
+#define GL_TEXTURE9 0x84C9
+#define GL_TEXTURE10 0x84CA
+#define GL_TEXTURE11 0x84CB
+#define GL_TEXTURE12 0x84CC
+#define GL_TEXTURE13 0x84CD
+#define GL_TEXTURE14 0x84CE
+#define GL_TEXTURE15 0x84CF
+#define GL_TEXTURE16 0x84D0
+#define GL_TEXTURE17 0x84D1
+#define GL_TEXTURE18 0x84D2
+#define GL_TEXTURE19 0x84D3
+#define GL_TEXTURE20 0x84D4
+#define GL_TEXTURE21 0x84D5
+#define GL_TEXTURE22 0x84D6
+#define GL_TEXTURE23 0x84D7
+#define GL_TEXTURE24 0x84D8
+#define GL_TEXTURE25 0x84D9
+#define GL_TEXTURE26 0x84DA
+#define GL_TEXTURE27 0x84DB
+#define GL_TEXTURE28 0x84DC
+#define GL_TEXTURE29 0x84DD
+#define GL_TEXTURE30 0x84DE
+#define GL_TEXTURE31 0x84DF
+#define GL_ACTIVE_TEXTURE 0x84E0
+#define GL_REPEAT 0x2901
+#define GL_CLAMP_TO_EDGE 0x812F
+#define GL_MIRRORED_REPEAT 0x8370
+#define GL_FLOAT_VEC2 0x8B50
+#define GL_FLOAT_VEC3 0x8B51
+#define GL_FLOAT_VEC4 0x8B52
+#define GL_INT_VEC2 0x8B53
+#define GL_INT_VEC3 0x8B54
+#define GL_INT_VEC4 0x8B55
+#define GL_BOOL 0x8B56
+#define GL_BOOL_VEC2 0x8B57
+#define GL_BOOL_VEC3 0x8B58
+#define GL_BOOL_VEC4 0x8B59
+#define GL_FLOAT_MAT2 0x8B5A
+#define GL_FLOAT_MAT3 0x8B5B
+#define GL_FLOAT_MAT4 0x8B5C
+#define GL_SAMPLER_2D 0x8B5E
+#define GL_SAMPLER_CUBE 0x8B60
+#define GL_VERTEX_ATTRIB_ARRAY_ENABLED 0x8622
+#define GL_VERTEX_ATTRIB_ARRAY_SIZE 0x8623
+#define GL_VERTEX_ATTRIB_ARRAY_STRIDE 0x8624
+#define GL_VERTEX_ATTRIB_ARRAY_TYPE 0x8625
+#define GL_VERTEX_ATTRIB_ARRAY_NORMALIZED 0x886A
+#define GL_VERTEX_ATTRIB_ARRAY_POINTER 0x8645
+#define GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING 0x889F
+#define GL_IMPLEMENTATION_COLOR_READ_TYPE 0x8B9A
+#define GL_IMPLEMENTATION_COLOR_READ_FORMAT 0x8B9B
+#define GL_COMPILE_STATUS 0x8B81
+#define GL_INFO_LOG_LENGTH 0x8B84
+#define GL_SHADER_SOURCE_LENGTH 0x8B88
+#define GL_SHADER_COMPILER 0x8DFA
+#define GL_SHADER_BINARY_FORMATS 0x8DF8
+#define GL_NUM_SHADER_BINARY_FORMATS 0x8DF9
+#define GL_LOW_FLOAT 0x8DF0
+#define GL_MEDIUM_FLOAT 0x8DF1
+#define GL_HIGH_FLOAT 0x8DF2
+#define GL_LOW_INT 0x8DF3
+#define GL_MEDIUM_INT 0x8DF4
+#define GL_HIGH_INT 0x8DF5
+#define GL_FRAMEBUFFER 0x8D40
+#define GL_RENDERBUFFER 0x8D41
+#define GL_RGBA4 0x8056
+#define GL_RGB5_A1 0x8057
+#define GL_RGB565 0x8D62
+#define GL_DEPTH_COMPONENT16 0x81A5
+#define GL_STENCIL_INDEX8 0x8D48
+#define GL_RENDERBUFFER_WIDTH 0x8D42
+#define GL_RENDERBUFFER_HEIGHT 0x8D43
+#define GL_RENDERBUFFER_INTERNAL_FORMAT 0x8D44
+#define GL_RENDERBUFFER_RED_SIZE 0x8D50
+#define GL_RENDERBUFFER_GREEN_SIZE 0x8D51
+#define GL_RENDERBUFFER_BLUE_SIZE 0x8D52
+#define GL_RENDERBUFFER_ALPHA_SIZE 0x8D53
+#define GL_RENDERBUFFER_DEPTH_SIZE 0x8D54
+#define GL_RENDERBUFFER_STENCIL_SIZE 0x8D55
+#define GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE 0x8CD0
+#define GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME 0x8CD1
+#define GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LEVEL 0x8CD2
+#define GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_CUBE_MAP_FACE 0x8CD3
+#define GL_COLOR_ATTACHMENT0 0x8CE0
+#define GL_DEPTH_ATTACHMENT 0x8D00
+#define GL_STENCIL_ATTACHMENT 0x8D20
+#define GL_FRAMEBUFFER_COMPLETE 0x8CD5
+#define GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT 0x8CD6
+#define GL_FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT 0x8CD7
+#define GL_FRAMEBUFFER_INCOMPLETE_DIMENSIONS 0x8CD9
+#define GL_FRAMEBUFFER_UNSUPPORTED 0x8CDD
+#define GL_FRAMEBUFFER_BINDING 0x8CA6
+#define GL_RENDERBUFFER_BINDING 0x8CA7
+#define GL_MAX_RENDERBUFFER_SIZE 0x84E8
+
+extern void glActiveTexture(GLenum texture);
+extern void glAttachShader(GLuint program, GLuint shader);
+extern void glBindAttribLocation(GLuint program, GLuint index, const GLchar *name);
+extern void glBindBuffer(GLenum target, GLuint buffer);
+extern void glBindFramebuffer(GLenum target, GLuint framebuffer);
+extern void glBindRenderbuffer(GLenum target, GLuint renderbuffer);
+extern void glBindTexture(GLenum target, GLuint texture);
+extern void glBlendColor(GLfloat red, GLfloat green, GLfloat blue, GLfloat alpha);
+extern void glBlendEquation(GLenum mode);
+extern void glBlendEquationSeparate(GLenum modeRGB, GLenum modeAlpha);
+extern void glBlendFunc(GLenum sfactor, GLenum dfactor);
+extern void glBlendFuncSeparate(GLenum srcRGB, GLenum dstRGB, GLenum srcAlpha, GLenum dstAlpha);
+extern void glBufferData(GLenum target, GLsizeiptr size, const GLvoid *data, GLenum usage);
+extern void glBufferSubData(GLenum target, GLintptr offset, GLsizeiptr size, const GLvoid *data);
+extern GLenum glCheckFramebufferStatus(GLenum target);
+extern void glClear(GLbitfield mask);
+extern void glClearColor(GLclampf red, GLclampf green, GLclampf blue, GLclampf alpha);
+extern void glClearDepthf(GLclampf depth);
+extern void glClearStencil(GLint s);
+extern void glColorMask(GLboolean red, GLboolean green, GLboolean blue, GLboolean alpha);
+extern void glCompileShader(GLuint shader);
+extern void glCompressedTexImage2D(GLenum target, GLint level, GLenum internalformat, GLsizei width, GLsizei height, GLint border, GLsizei imageSize, const GLvoid *data);
+extern void glCompressedTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height, GLenum format, GLsizei imageSize, const GLvoid *data);
+extern void glCopyTexImage2D(GLenum target, GLint level, GLenum internalformat, GLint x, GLint y, GLsizei width, GLsizei height, GLint border);
+extern void glCopyTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint x, GLint y, GLsizei width, GLsizei height);
+extern GLuint glCreateProgram(void);
+extern GLuint glCreateShader(GLenum type);
+extern void glCullFace(GLenum mode);
+extern void glDeleteBuffers(GLsizei n, const GLuint *buffers);
+extern void glDeleteFramebuffers(GLsizei n, const GLuint *framebuffers);
+extern void glDeleteProgram(GLuint program);
+extern void glDeleteRenderbuffers(GLsizei n, const GLuint *renderbuffers);
+extern void glDeleteShader(GLuint shader);
+extern void glDeleteTextures(GLsizei n, const GLuint *textures);
+extern void glDepthFunc(GLenum func);
+extern void glDepthMask(GLboolean flag);
+extern void glDepthRangef(GLclampf n, GLclampf f);
+extern void glDetachShader(GLuint program, GLuint shader);
+extern void glDisable(GLenum cap);
+extern void glDisableVertexAttribArray(GLuint index);
+extern void glDrawArrays(GLenum mode, GLint first, GLsizei count);
+extern void glDrawElements(GLenum mode, GLsizei count, GLenum type, const GLvoid *indices);
+extern void glEnable(GLenum cap);
+extern void glEnableVertexAttribArray(GLuint index);
+extern void glFinish(void);
+extern void glFlush(void);
+extern void glFramebufferRenderbuffer(GLenum target, GLenum attachment, GLenum renderbuffertarget, GLuint renderbuffer);
+extern void glFramebufferTexture2D(GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level);
+extern void glFrontFace(GLenum mode);
+extern void glGenBuffers(GLsizei n, GLuint *buffers);
+extern void glGenerateMipmap(GLenum target);
+extern void glGenFramebuffers(GLsizei n, GLuint *framebuffers);
+extern void glGenRenderbuffers(GLsizei n, GLuint *renderbuffers);
+extern void glGenTextures(GLsizei n, GLuint *textures);
+extern void glGetActiveAttrib(GLuint program, GLuint index, GLsizei bufsize, GLsizei *length, GLint *size, GLenum *type, GLchar *name);
+extern void glGetActiveUniform(GLuint program, GLuint index, GLsizei bufsize, GLsizei *length, GLint *size, GLenum *type, GLchar *name);
+extern void glGetAttachedShaders(GLuint program, GLsizei maxcount, GLsizei *count, GLuint *shaders);
+extern GLint glGetAttribLocation(GLuint program, const GLchar *name);
+extern void glGetBooleanv(GLenum pname, GLboolean *params);
+extern void glGetBufferParameteriv(GLenum target, GLenum pname, GLint *params);
+extern GLenum glGetError(void);
+extern void glGetFloatv(GLenum pname, GLfloat *params);
+extern void glGetFramebufferAttachmentParameteriv(GLenum target, GLenum attachment, GLenum pname, GLint *params);
+extern void glGetIntegerv(GLenum pname, GLint *params);
+extern void glGetProgramiv(GLuint program, GLenum pname, GLint *params);
+extern void glGetProgramInfoLog(GLuint program, GLsizei bufsize, GLsizei *length, GLchar *infolog);
+extern void glGetRenderbufferParameteriv(GLenum target, GLenum pname, GLint *params);
+extern void glGetShaderiv(GLuint shader, GLenum pname, GLint *params);
+extern void glGetShaderInfoLog(GLuint shader, GLsizei bufsize, GLsizei *length, GLchar *infolog);
+extern void glGetShaderPrecisionFormat(GLenum shadertype, GLenum precisiontype, GLint *range, GLint *precision);
+extern void glGetShaderSource(GLuint shader, GLsizei bufsize, GLsizei *length, GLchar *source);
+extern const GLubyte *glGetString(GLenum name);
+extern void glGetTexParameterfv(GLenum target, GLenum pname, GLfloat *params);
+extern void glGetTexParameteriv(GLenum target, GLenum pname, GLint *params);
+extern void glGetUniformfv(GLuint program, GLint location, GLfloat *params);
+extern void glGetUniformiv(GLuint program, GLint location, GLint *params);
+extern GLint glGetUniformLocation(GLuint program, const GLchar *name);
+extern void glGetVertexAttribfv(GLuint index, GLenum pname, GLfloat *params);
+extern void glGetVertexAttribiv(GLuint index, GLenum pname, GLint *params);
+extern void glGetVertexAttribPointerv(GLuint index, GLenum pname, GLvoid **pointer);
+extern void glHint(GLenum target, GLenum mode);
+extern GLboolean glIsBuffer(GLuint buffer);
+extern GLboolean glIsEnabled(GLenum cap);
+extern GLboolean glIsFramebuffer(GLuint framebuffer);
+extern GLboolean glIsProgram(GLuint program);
+extern GLboolean glIsRenderbuffer(GLuint renderbuffer);
+extern GLboolean glIsShader(GLuint shader);
+extern GLboolean glIsTexture(GLuint texture);
+extern void glLineWidth(GLfloat width);
+extern void glLinkProgram(GLuint program);
+extern void glPixelStorei(GLenum pname, GLint param);
+extern void glPolygonOffset(GLfloat factor, GLfloat units);
+extern void glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type, GLvoid *pixels);
+extern void glReleaseShaderCompiler(void);
+extern void glRenderbufferStorage(GLenum target, GLenum internalformat, GLsizei width, GLsizei height);
+extern void glSampleCoverage(GLclampf value, GLboolean invert);
+extern void glScissor(GLint x, GLint y, GLsizei width, GLsizei height);
+extern void glShaderBinary(GLsizei n, const GLuint *shaders, GLenum binaryformat, const GLvoid *binary, GLsizei length);
+extern void glShaderSource(GLuint shader, GLsizei count, const GLchar *const *string, const GLint *length);
+extern void glStencilFunc(GLenum func, GLint ref, GLuint mask);
+extern void glStencilFuncSeparate(GLenum face, GLenum func, GLint ref, GLuint mask);
+extern void glStencilMask(GLuint mask);
+extern void glStencilMaskSeparate(GLenum face, GLuint mask);
+extern void glStencilOp(GLenum fail, GLenum zfail, GLenum zpass);
+extern void glStencilOpSeparate(GLenum face, GLenum fail, GLenum zfail, GLenum zpass);
+extern void glTexImage2D(GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLint border, GLenum format, GLenum type, const GLvoid *pixels);
+extern void glTexParameterf(GLenum target, GLenum pname, GLfloat param);
+extern void glTexParameterfv(GLenum target, GLenum pname, const GLfloat *params);
+extern void glTexParameteri(GLenum target, GLenum pname, GLint param);
+extern void glTexParameteriv(GLenum target, GLenum pname, const GLint *params);
+extern void glTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height, GLenum format, GLenum type, const GLvoid *pixels);
+extern void glUniform1f(GLint location, GLfloat x);
+extern void glUniform1fv(GLint location, GLsizei count, const GLfloat *v);
+extern void glUniform1i(GLint location, GLint x);
+extern void glUniform1iv(GLint location, GLsizei count, const GLint *v);
+extern void glUniform2f(GLint location, GLfloat x, GLfloat y);
+extern void glUniform2fv(GLint location, GLsizei count, const GLfloat *v);
+extern void glUniform2i(GLint location, GLint x, GLint y);
+extern void glUniform2iv(GLint location, GLsizei count, const GLint *v);
+extern void glUniform3f(GLint location, GLfloat x, GLfloat y, GLfloat z);
+extern void glUniform3fv(GLint location, GLsizei count, const GLfloat *v);
+extern void glUniform3i(GLint location, GLint x, GLint y, GLint z);
+extern void glUniform3iv(GLint location, GLsizei count, const GLint *v);
+extern void glUniform4f(GLint location, GLfloat x, GLfloat y, GLfloat z, GLfloat w);
+extern void glUniform4fv(GLint location, GLsizei count, const GLfloat *v);
+extern void glUniform4i(GLint location, GLint x, GLint y, GLint z, GLint w);
+extern void glUniform4iv(GLint location, GLsizei count, const GLint *v);
+extern void glUniformMatrix2fv(GLint location, GLsizei count, GLboolean transpose, const GLfloat *value);
+extern void glUniformMatrix3fv(GLint location, GLsizei count, GLboolean transpose, const GLfloat *value);
+extern void glUniformMatrix4fv(GLint location, GLsizei count, GLboolean transpose, const GLfloat *value);
+extern void glUseProgram(GLuint program);
+extern void glValidateProgram(GLuint program);
+extern void glVertexAttrib1f(GLuint indx, GLfloat x);
+extern void glVertexAttrib1fv(GLuint indx, const GLfloat *values);
+extern void glVertexAttrib2f(GLuint indx, GLfloat x, GLfloat y);
+extern void glVertexAttrib2fv(GLuint indx, const GLfloat *values);
+extern void glVertexAttrib3f(GLuint indx, GLfloat x, GLfloat y, GLfloat z);
+extern void glVertexAttrib3fv(GLuint indx, const GLfloat *values);
+extern void glVertexAttrib4f(GLuint indx, GLfloat x, GLfloat y, GLfloat z, GLfloat w);
+extern void glVertexAttrib4fv(GLuint indx, const GLfloat *values);
+extern void glVertexAttribPointer(GLuint indx, GLint size, GLenum type, GLboolean normalized, GLsizei stride, const GLvoid *ptr);
+extern void glViewport(GLint x, GLint y, GLsizei width, GLsizei height);
+#ifdef __cplusplus
+}
 #endif
+#endif
+"""
+
+_CLEAN_OPENGLES_ES2_GLEXT_H = """\
+#ifndef _APPLE_CROSS_OPENGLES_ES2_GLEXT_H_
+#define _APPLE_CROSS_OPENGLES_ES2_GLEXT_H_
+#include <OpenGLES/ES2/gl.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+#define GL_OES_depth24 1
+#define GL_OES_packed_depth_stencil 1
+#define GL_OES_rgb8_rgba8 1
+#define GL_OES_vertex_array_object 1
+#define GL_EXT_blend_minmax 1
+#define GL_EXT_debug_label 1
+#define GL_EXT_debug_marker 1
+#define GL_EXT_discard_framebuffer 1
+#define GL_EXT_sRGB 1
+#define GL_EXT_texture_format_BGRA8888 1
+#define GL_EXT_texture_rg 1
+#define GL_APPLE_framebuffer_multisample 1
+#ifndef GL_MIN_EXT
+#define GL_MIN_EXT 0x8007
+#define GL_MAX_EXT 0x8008
+#endif
+#ifndef GL_BGRA_EXT
+#define GL_BGRA_EXT 0x80E1
+#endif
+#ifndef GL_BGRA
+#define GL_BGRA 0x80E1
+#endif
+#ifndef GL_RGB8_OES
+#define GL_RGB8_OES 0x8051
+#define GL_RGBA8_OES 0x8058
+#endif
+#ifndef GL_DEPTH_COMPONENT24_OES
+#define GL_DEPTH_COMPONENT24_OES 0x81A6
+#define GL_DEPTH_COMPONENT32_OES 0x81A7
+#define GL_DEPTH_STENCIL_OES 0x84F9
+#define GL_UNSIGNED_INT_24_8_OES 0x84FA
+#define GL_DEPTH24_STENCIL8_OES 0x88F0
+#endif
+#ifndef GL_VERTEX_ARRAY_BINDING_OES
+#define GL_VERTEX_ARRAY_BINDING_OES 0x85B5
+#endif
+#ifndef GL_COLOR_EXT
+#define GL_COLOR_EXT 0x1800
+#define GL_DEPTH_EXT 0x1801
+#define GL_STENCIL_EXT 0x1802
+#endif
+#ifndef GL_SRGB_EXT
+#define GL_SRGB_EXT 0x8C40
+#define GL_SRGB_ALPHA_EXT 0x8C42
+#define GL_SRGB8_ALPHA8_EXT 0x8C43
+#define GL_FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING_EXT 0x8210
+#endif
+#ifndef GL_RED_EXT
+#define GL_RED_EXT 0x1903
+#define GL_RG_EXT 0x8227
+#define GL_R8_EXT 0x8229
+#define GL_RG8_EXT 0x822B
+#endif
+#ifndef GL_RENDERBUFFER_SAMPLES_APPLE
+#define GL_RENDERBUFFER_SAMPLES_APPLE 0x8CAB
+#define GL_FRAMEBUFFER_INCOMPLETE_MULTISAMPLE_APPLE 0x8D56
+#define GL_MAX_SAMPLES_APPLE 0x8D57
+#define GL_READ_FRAMEBUFFER_APPLE 0x8CA8
+#define GL_DRAW_FRAMEBUFFER_APPLE 0x8CA9
+#define GL_DRAW_FRAMEBUFFER_BINDING_APPLE 0x8CA6
+#define GL_READ_FRAMEBUFFER_BINDING_APPLE 0x8CAA
+#endif
+#ifndef GL_BUFFER_OBJECT_EXT
+#define GL_BUFFER_OBJECT_EXT 0x9151
+#define GL_SHADER_OBJECT_EXT 0x8B48
+#define GL_PROGRAM_OBJECT_EXT 0x8B40
+#define GL_VERTEX_ARRAY_OBJECT_EXT 0x9154
+#define GL_QUERY_OBJECT_EXT 0x9153
+#define GL_PROGRAM_PIPELINE_OBJECT_EXT 0x8A4F
+#endif
+#ifndef GL_TEXTURE_EXTERNAL_OES
+#define GL_TEXTURE_EXTERNAL_OES 0x8D65
+#endif
+extern void glBindVertexArrayOES(GLuint array);
+extern void glDeleteVertexArraysOES(GLsizei n, const GLuint *arrays);
+extern void glGenVertexArraysOES(GLsizei n, GLuint *arrays);
+extern GLboolean glIsVertexArrayOES(GLuint array);
+extern void glDiscardFramebufferEXT(GLenum target, GLsizei numAttachments, const GLenum *attachments);
+extern void glLabelObjectEXT(GLenum type, GLuint object, GLsizei length, const GLchar *label);
+extern void glGetObjectLabelEXT(GLenum type, GLuint object, GLsizei bufSize, GLsizei *length, GLchar *label);
+extern void glInsertEventMarkerEXT(GLsizei length, const GLchar *marker);
+extern void glPushGroupMarkerEXT(GLsizei length, const GLchar *marker);
+extern void glPopGroupMarkerEXT(void);
+extern void glRenderbufferStorageMultisampleAPPLE(GLenum target, GLsizei samples, GLenum internalformat, GLsizei width, GLsizei height);
+extern void glResolveMultisampleFramebufferAPPLE(void);
+extern void *glMapBufferOES(GLenum target, GLenum access);
+extern GLboolean glUnmapBufferOES(GLenum target);
+extern void glGetBufferPointervOES(GLenum target, GLenum pname, GLvoid **params);
+#ifdef __cplusplus
+}
+#endif
+#endif
+"""
+
+_CLEAN_OPENGLES_ES3_GL_H = """\
+#ifndef _APPLE_CROSS_OPENGLES_ES3_GL_H_
+#define _APPLE_CROSS_OPENGLES_ES3_GL_H_
+#include <OpenGLES/ES2/gl.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+#define GL_ES_VERSION_3_0 1
+#define GL_READ_BUFFER 0x0C02
+#define GL_UNPACK_ROW_LENGTH 0x0CF2
+#define GL_UNPACK_SKIP_ROWS 0x0CF3
+#define GL_UNPACK_SKIP_PIXELS 0x0CF4
+#define GL_PACK_ROW_LENGTH 0x0D02
+#define GL_PACK_SKIP_ROWS 0x0D03
+#define GL_PACK_SKIP_PIXELS 0x0D04
+#define GL_COLOR 0x1800
+#define GL_DEPTH 0x1801
+#define GL_STENCIL 0x1802
+#define GL_RED 0x1903
+#define GL_RGB8 0x8051
+#define GL_RGBA8 0x8058
+#define GL_RGB10_A2 0x8059
+#define GL_TEXTURE_BINDING_3D 0x806A
+#define GL_TEXTURE_3D 0x806F
+#define GL_TEXTURE_WRAP_R 0x8072
+#define GL_MAX_3D_TEXTURE_SIZE 0x8073
+#define GL_UNSIGNED_INT_2_10_10_10_REV 0x8368
+#define GL_MAX_ELEMENTS_VERTICES 0x80E8
+#define GL_MAX_ELEMENTS_INDICES 0x80E9
+#define GL_TEXTURE_MIN_LOD 0x813A
+#define GL_TEXTURE_MAX_LOD 0x813B
+#define GL_TEXTURE_BASE_LEVEL 0x813C
+#define GL_TEXTURE_MAX_LEVEL 0x813D
+#define GL_MIN 0x8007
+#define GL_MAX 0x8008
+#define GL_DEPTH_COMPONENT24 0x81A6
+#define GL_MAX_TEXTURE_LOD_BIAS 0x84FD
+#define GL_TEXTURE_COMPARE_MODE 0x884C
+#define GL_TEXTURE_COMPARE_FUNC 0x884D
+#define GL_CURRENT_QUERY 0x8865
+#define GL_QUERY_RESULT 0x8866
+#define GL_QUERY_RESULT_AVAILABLE 0x8867
+#define GL_BUFFER_MAPPED 0x88BC
+#define GL_BUFFER_MAP_POINTER 0x88BD
+#define GL_STREAM_READ 0x88E1
+#define GL_STREAM_COPY 0x88E2
+#define GL_STATIC_READ 0x88E5
+#define GL_STATIC_COPY 0x88E6
+#define GL_DYNAMIC_READ 0x88E9
+#define GL_DYNAMIC_COPY 0x88EA
+#define GL_MAX_DRAW_BUFFERS 0x8824
+#define GL_DRAW_BUFFER0 0x8825
+#define GL_MAX_FRAGMENT_UNIFORM_COMPONENTS 0x8B49
+#define GL_MAX_VERTEX_UNIFORM_COMPONENTS 0x8B4A
+#define GL_SAMPLER_3D 0x8B5F
+#define GL_SAMPLER_2D_SHADOW 0x8B62
+#define GL_FRAGMENT_SHADER_DERIVATIVE_HINT 0x8B8B
+#define GL_PIXEL_PACK_BUFFER 0x88EB
+#define GL_PIXEL_UNPACK_BUFFER 0x88EC
+#define GL_PIXEL_PACK_BUFFER_BINDING 0x88ED
+#define GL_PIXEL_UNPACK_BUFFER_BINDING 0x88EF
+#define GL_FLOAT_MAT2x3 0x8B65
+#define GL_FLOAT_MAT2x4 0x8B66
+#define GL_FLOAT_MAT3x2 0x8B67
+#define GL_FLOAT_MAT3x4 0x8B68
+#define GL_FLOAT_MAT4x2 0x8B69
+#define GL_FLOAT_MAT4x3 0x8B6A
+#define GL_SRGB 0x8C40
+#define GL_SRGB8 0x8C41
+#define GL_SRGB8_ALPHA8 0x8C43
+#define GL_COMPARE_REF_TO_TEXTURE 0x884E
+#define GL_MAJOR_VERSION 0x821B
+#define GL_MINOR_VERSION 0x821C
+#define GL_NUM_EXTENSIONS 0x821D
+#define GL_RGBA32F 0x8814
+#define GL_RGB32F 0x8815
+#define GL_RGBA16F 0x881A
+#define GL_RGB16F 0x881B
+#define GL_VERTEX_ATTRIB_ARRAY_INTEGER 0x88FD
+#define GL_MAX_ARRAY_TEXTURE_LAYERS 0x88FF
+#define GL_MIN_PROGRAM_TEXEL_OFFSET 0x8904
+#define GL_MAX_PROGRAM_TEXEL_OFFSET 0x8905
+#define GL_MAX_VARYING_COMPONENTS 0x8B4B
+#define GL_TEXTURE_2D_ARRAY 0x8C1A
+#define GL_TEXTURE_BINDING_2D_ARRAY 0x8C1D
+#define GL_R11F_G11F_B10F 0x8C3A
+#define GL_UNSIGNED_INT_10F_11F_11F_REV 0x8C3B
+#define GL_RGB9_E5 0x8C3D
+#define GL_UNSIGNED_INT_5_9_9_9_REV 0x8C3E
+#define GL_TRANSFORM_FEEDBACK_VARYING_MAX_LENGTH 0x8C76
+#define GL_TRANSFORM_FEEDBACK_BUFFER_MODE 0x8C7F
+#define GL_MAX_TRANSFORM_FEEDBACK_SEPARATE_COMPONENTS 0x8C80
+#define GL_TRANSFORM_FEEDBACK_VARYINGS 0x8C83
+#define GL_TRANSFORM_FEEDBACK_BUFFER_START 0x8C84
+#define GL_TRANSFORM_FEEDBACK_BUFFER_SIZE 0x8C85
+#define GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN 0x8C88
+#define GL_RASTERIZER_DISCARD 0x8C89
+#define GL_MAX_TRANSFORM_FEEDBACK_INTERLEAVED_COMPONENTS 0x8C8A
+#define GL_MAX_TRANSFORM_FEEDBACK_SEPARATE_ATTRIBS 0x8C8B
+#define GL_INTERLEAVED_ATTRIBS 0x8C8C
+#define GL_SEPARATE_ATTRIBS 0x8C8D
+#define GL_TRANSFORM_FEEDBACK_BUFFER 0x8C8E
+#define GL_TRANSFORM_FEEDBACK_BUFFER_BINDING 0x8C8F
+#define GL_RGBA32UI 0x8D70
+#define GL_RGB32UI 0x8D71
+#define GL_RGBA16UI 0x8D76
+#define GL_RGB16UI 0x8D77
+#define GL_RGBA8UI 0x8D7C
+#define GL_RGB8UI 0x8D7D
+#define GL_RGBA32I 0x8D82
+#define GL_RGB32I 0x8D83
+#define GL_RGBA16I 0x8D88
+#define GL_RGB16I 0x8D89
+#define GL_RGBA8I 0x8D8E
+#define GL_RGB8I 0x8D8F
+#define GL_RED_INTEGER 0x8D94
+#define GL_RGB_INTEGER 0x8D98
+#define GL_RGBA_INTEGER 0x8D99
+#define GL_SAMPLER_2D_ARRAY 0x8DC1
+#define GL_SAMPLER_2D_ARRAY_SHADOW 0x8DC4
+#define GL_SAMPLER_CUBE_SHADOW 0x8DC5
+#define GL_UNSIGNED_INT_VEC2 0x8DC6
+#define GL_UNSIGNED_INT_VEC3 0x8DC7
+#define GL_UNSIGNED_INT_VEC4 0x8DC8
+#define GL_INT_SAMPLER_2D 0x8DCA
+#define GL_INT_SAMPLER_3D 0x8DCB
+#define GL_INT_SAMPLER_CUBE 0x8DCC
+#define GL_INT_SAMPLER_2D_ARRAY 0x8DCF
+#define GL_UNSIGNED_INT_SAMPLER_2D 0x8DD2
+#define GL_UNSIGNED_INT_SAMPLER_3D 0x8DD3
+#define GL_UNSIGNED_INT_SAMPLER_CUBE 0x8DD4
+#define GL_UNSIGNED_INT_SAMPLER_2D_ARRAY 0x8DD7
+#define GL_BUFFER_ACCESS_FLAGS 0x911F
+#define GL_BUFFER_MAP_LENGTH 0x9120
+#define GL_BUFFER_MAP_OFFSET 0x9121
+#define GL_DEPTH_COMPONENT32F 0x8CAC
+#define GL_DEPTH32F_STENCIL8 0x8CAD
+#define GL_FLOAT_32_UNSIGNED_INT_24_8_REV 0x8DAD
+#define GL_FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING 0x8210
+#define GL_FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE 0x8211
+#define GL_FRAMEBUFFER_ATTACHMENT_RED_SIZE 0x8212
+#define GL_FRAMEBUFFER_ATTACHMENT_GREEN_SIZE 0x8213
+#define GL_FRAMEBUFFER_ATTACHMENT_BLUE_SIZE 0x8214
+#define GL_FRAMEBUFFER_ATTACHMENT_ALPHA_SIZE 0x8215
+#define GL_FRAMEBUFFER_ATTACHMENT_DEPTH_SIZE 0x8216
+#define GL_FRAMEBUFFER_ATTACHMENT_STENCIL_SIZE 0x8217
+#define GL_FRAMEBUFFER_DEFAULT 0x8218
+#define GL_FRAMEBUFFER_UNDEFINED 0x8219
+#define GL_DEPTH_STENCIL_ATTACHMENT 0x821A
+#define GL_DEPTH_STENCIL 0x84F9
+#define GL_UNSIGNED_INT_24_8 0x84FA
+#define GL_DEPTH24_STENCIL8 0x88F0
+#define GL_UNSIGNED_NORMALIZED 0x8C17
+#define GL_DRAW_FRAMEBUFFER_BINDING 0x8CA6
+#define GL_READ_FRAMEBUFFER 0x8CA8
+#define GL_DRAW_FRAMEBUFFER 0x8CA9
+#define GL_READ_FRAMEBUFFER_BINDING 0x8CAA
+#define GL_RENDERBUFFER_SAMPLES 0x8CAB
+#define GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LAYER 0x8CD4
+#define GL_MAX_COLOR_ATTACHMENTS 0x8CDF
+#define GL_COLOR_ATTACHMENT1 0x8CE1
+#define GL_FRAMEBUFFER_INCOMPLETE_MULTISAMPLE 0x8D56
+#define GL_MAX_SAMPLES 0x8D57
+#define GL_HALF_FLOAT 0x140B
+#define GL_MAP_READ_BIT 0x0001
+#define GL_MAP_WRITE_BIT 0x0002
+#define GL_MAP_INVALIDATE_RANGE_BIT 0x0004
+#define GL_MAP_INVALIDATE_BUFFER_BIT 0x0008
+#define GL_MAP_FLUSH_EXPLICIT_BIT 0x0010
+#define GL_MAP_UNSYNCHRONIZED_BIT 0x0020
+#define GL_RG 0x8227
+#define GL_RG_INTEGER 0x8228
+#define GL_R8 0x8229
+#define GL_RG8 0x822B
+#define GL_R16F 0x822D
+#define GL_R32F 0x822E
+#define GL_RG16F 0x822F
+#define GL_RG32F 0x8230
+#define GL_R8I 0x8231
+#define GL_R8UI 0x8232
+#define GL_R16I 0x8233
+#define GL_R16UI 0x8234
+#define GL_R32I 0x8235
+#define GL_R32UI 0x8236
+#define GL_RG8I 0x8237
+#define GL_RG8UI 0x8238
+#define GL_RG16I 0x8239
+#define GL_RG16UI 0x823A
+#define GL_RG32I 0x823B
+#define GL_RG32UI 0x823C
+#define GL_VERTEX_ARRAY_BINDING 0x85B5
+#define GL_UNIFORM_BUFFER 0x8A11
+#define GL_UNIFORM_BUFFER_BINDING 0x8A28
+#define GL_SYNC_GPU_COMMANDS_COMPLETE 0x9117
+#define GL_ALREADY_SIGNALED 0x911A
+#define GL_TIMEOUT_EXPIRED 0x911B
+#define GL_CONDITION_SATISFIED 0x911C
+#define GL_WAIT_FAILED 0x911D
+#define GL_SYNC_FLUSH_COMMANDS_BIT 0x00000001
+#define GL_TIMEOUT_IGNORED 0xFFFFFFFFFFFFFFFFull
+#define GL_VERTEX_ATTRIB_ARRAY_DIVISOR 0x88FE
+#define GL_ANY_SAMPLES_PASSED 0x8C2F
+#define GL_ANY_SAMPLES_PASSED_CONSERVATIVE 0x8D6A
+#define GL_TRANSFORM_FEEDBACK 0x8E22
+#define GL_PROGRAM_BINARY_RETRIEVABLE_HINT 0x8257
+#define GL_PROGRAM_BINARY_LENGTH 0x8741
+#define GL_NUM_PROGRAM_BINARY_FORMATS 0x87FE
+#define GL_PROGRAM_BINARY_FORMATS 0x87FF
+#define GL_TEXTURE_IMMUTABLE_FORMAT 0x912F
+
+extern void glReadBuffer(GLenum src);
+extern void glDrawRangeElements(GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, const GLvoid *indices);
+extern void glTexImage3D(GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLsizei depth, GLint border, GLenum format, GLenum type, const GLvoid *pixels);
+extern void glTexSubImage3D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint zoffset, GLsizei width, GLsizei height, GLsizei depth, GLenum format, GLenum type, const GLvoid *pixels);
+extern void glCopyTexSubImage3D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint zoffset, GLint x, GLint y, GLsizei width, GLsizei height);
+extern void glCompressedTexImage3D(GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLsizei depth, GLint border, GLsizei imageSize, const GLvoid *data);
+extern void glCompressedTexSubImage3D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint zoffset, GLsizei width, GLsizei height, GLsizei depth, GLenum format, GLsizei imageSize, const GLvoid *data);
+extern void glGenQueries(GLsizei n, GLuint *ids);
+extern void glDeleteQueries(GLsizei n, const GLuint *ids);
+extern GLboolean glIsQuery(GLuint id);
+extern void glBeginQuery(GLenum target, GLuint id);
+extern void glEndQuery(GLenum target);
+extern void glGetQueryiv(GLenum target, GLenum pname, GLint *params);
+extern void glGetQueryObjectuiv(GLuint id, GLenum pname, GLuint *params);
+extern GLboolean glUnmapBuffer(GLenum target);
+extern void glGetBufferPointerv(GLenum target, GLenum pname, GLvoid **params);
+extern void glDrawBuffers(GLsizei n, const GLenum *bufs);
+extern void glUniformMatrix2x3fv(GLint location, GLsizei count, GLboolean transpose, const GLfloat *value);
+extern void glUniformMatrix3x2fv(GLint location, GLsizei count, GLboolean transpose, const GLfloat *value);
+extern void glUniformMatrix2x4fv(GLint location, GLsizei count, GLboolean transpose, const GLfloat *value);
+extern void glUniformMatrix4x2fv(GLint location, GLsizei count, GLboolean transpose, const GLfloat *value);
+extern void glUniformMatrix3x4fv(GLint location, GLsizei count, GLboolean transpose, const GLfloat *value);
+extern void glUniformMatrix4x3fv(GLint location, GLsizei count, GLboolean transpose, const GLfloat *value);
+extern void glBlitFramebuffer(GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1, GLint dstX0, GLint dstY0, GLint dstX1, GLint dstY1, GLbitfield mask, GLenum filter);
+extern void glRenderbufferStorageMultisample(GLenum target, GLsizei samples, GLenum internalformat, GLsizei width, GLsizei height);
+extern void glFramebufferTextureLayer(GLenum target, GLenum attachment, GLuint texture, GLint level, GLint layer);
+extern GLvoid *glMapBufferRange(GLenum target, GLintptr offset, GLsizeiptr length, GLbitfield access);
+extern void glFlushMappedBufferRange(GLenum target, GLintptr offset, GLsizeiptr length);
+extern void glBindVertexArray(GLuint array);
+extern void glDeleteVertexArrays(GLsizei n, const GLuint *arrays);
+extern void glGenVertexArrays(GLsizei n, GLuint *arrays);
+extern GLboolean glIsVertexArray(GLuint array);
+extern void glGetIntegeri_v(GLenum target, GLuint index, GLint *data);
+extern void glBeginTransformFeedback(GLenum primitiveMode);
+extern void glEndTransformFeedback(void);
+extern void glBindBufferRange(GLenum target, GLuint index, GLuint buffer, GLintptr offset, GLsizeiptr size);
+extern void glBindBufferBase(GLenum target, GLuint index, GLuint buffer);
+extern void glTransformFeedbackVaryings(GLuint program, GLsizei count, const GLchar *const *varyings, GLenum bufferMode);
+extern void glGetTransformFeedbackVarying(GLuint program, GLuint index, GLsizei bufSize, GLsizei *length, GLsizei *size, GLenum *type, GLchar *name);
+extern void glVertexAttribIPointer(GLuint index, GLint size, GLenum type, GLsizei stride, const GLvoid *pointer);
+extern void glGetVertexAttribIiv(GLuint index, GLenum pname, GLint *params);
+extern void glGetVertexAttribIuiv(GLuint index, GLenum pname, GLuint *params);
+extern void glVertexAttribI4i(GLuint index, GLint x, GLint y, GLint z, GLint w);
+extern void glVertexAttribI4ui(GLuint index, GLint x, GLint y, GLint z, GLint w);
+extern void glVertexAttribI4iv(GLuint index, const GLint *v);
+extern void glVertexAttribI4uiv(GLuint index, const GLuint *v);
+extern void glGetUniformuiv(GLuint program, GLint location, GLuint *params);
+extern GLint glGetFragDataLocation(GLuint program, const GLchar *name);
+extern void glUniform1ui(GLint location, GLuint v0);
+extern void glUniform2ui(GLint location, GLuint v0, GLuint v1);
+extern void glUniform3ui(GLint location, GLuint v0, GLuint v1, GLuint v2);
+extern void glUniform4ui(GLint location, GLuint v0, GLuint v1, GLuint v2, GLuint v3);
+extern void glUniform1uiv(GLint location, GLsizei count, const GLuint *value);
+extern void glUniform2uiv(GLint location, GLsizei count, const GLuint *value);
+extern void glUniform3uiv(GLint location, GLsizei count, const GLuint *value);
+extern void glUniform4uiv(GLint location, GLsizei count, const GLuint *value);
+extern void glClearBufferiv(GLenum buffer, GLint drawbuffer, const GLint *value);
+extern void glClearBufferuiv(GLenum buffer, GLint drawbuffer, const GLuint *value);
+extern void glClearBufferfv(GLenum buffer, GLint drawbuffer, const GLfloat *value);
+extern void glClearBufferfi(GLenum buffer, GLint drawbuffer, GLfloat depth, GLint stencil);
+extern const GLubyte *glGetStringi(GLenum name, GLuint index);
+extern void glCopyBufferSubData(GLenum readTarget, GLenum writeTarget, GLintptr readOffset, GLintptr writeOffset, GLsizeiptr size);
+extern void glGetUniformIndices(GLuint program, GLsizei uniformCount, const GLchar *const *uniformNames, GLuint *uniformIndices);
+extern void glGetActiveUniformsiv(GLuint program, GLsizei uniformCount, const GLuint *uniformIndices, GLenum pname, GLint *params);
+extern GLuint glGetUniformBlockIndex(GLuint program, const GLchar *uniformBlockName);
+extern void glGetActiveUniformBlockiv(GLuint program, GLuint uniformBlockIndex, GLenum pname, GLint *params);
+extern void glGetActiveUniformBlockName(GLuint program, GLuint uniformBlockIndex, GLsizei bufSize, GLsizei *length, GLchar *uniformBlockName);
+extern void glUniformBlockBinding(GLuint program, GLuint uniformBlockIndex, GLuint uniformBlockBinding);
+extern void glDrawArraysInstanced(GLenum mode, GLint first, GLsizei count, GLsizei instancecount);
+extern void glDrawElementsInstanced(GLenum mode, GLsizei count, GLenum type, const GLvoid *indices, GLsizei instancecount);
+extern GLsync glFenceSync(GLenum condition, GLbitfield flags);
+extern GLboolean glIsSync(GLsync sync);
+extern void glDeleteSync(GLsync sync);
+extern GLenum glClientWaitSync(GLsync sync, GLbitfield flags, GLuint64 timeout);
+extern void glWaitSync(GLsync sync, GLbitfield flags, GLuint64 timeout);
+extern void glGetInteger64v(GLenum pname, GLint64 *data);
+extern void glGetSynciv(GLsync sync, GLenum pname, GLsizei bufSize, GLsizei *length, GLint *values);
+extern void glGetInteger64i_v(GLenum target, GLuint index, GLint64 *data);
+extern void glGetBufferParameteri64v(GLenum target, GLenum pname, GLint64 *params);
+extern void glGenSamplers(GLsizei count, GLuint *samplers);
+extern void glDeleteSamplers(GLsizei count, const GLuint *samplers);
+extern GLboolean glIsSampler(GLuint sampler);
+extern void glBindSampler(GLuint unit, GLuint sampler);
+extern void glSamplerParameteri(GLuint sampler, GLenum pname, GLint param);
+extern void glSamplerParameteriv(GLuint sampler, GLenum pname, const GLint *param);
+extern void glSamplerParameterf(GLuint sampler, GLenum pname, GLfloat param);
+extern void glSamplerParameterfv(GLuint sampler, GLenum pname, const GLfloat *param);
+extern void glGetSamplerParameteriv(GLuint sampler, GLenum pname, GLint *params);
+extern void glGetSamplerParameterfv(GLuint sampler, GLenum pname, GLfloat *params);
+extern void glVertexAttribDivisor(GLuint index, GLuint divisor);
+extern void glBindTransformFeedback(GLenum target, GLuint id);
+extern void glDeleteTransformFeedbacks(GLsizei n, const GLuint *ids);
+extern void glGenTransformFeedbacks(GLsizei n, GLuint *ids);
+extern GLboolean glIsTransformFeedback(GLuint id);
+extern void glPauseTransformFeedback(void);
+extern void glResumeTransformFeedback(void);
+extern void glGetProgramBinary(GLuint program, GLsizei bufSize, GLsizei *length, GLenum *binaryFormat, GLvoid *binary);
+extern void glProgramBinary(GLuint program, GLenum binaryFormat, const GLvoid *binary, GLsizei length);
+extern void glProgramParameteri(GLuint program, GLenum pname, GLint value);
+extern void glInvalidateFramebuffer(GLenum target, GLsizei numAttachments, const GLenum *attachments);
+extern void glInvalidateSubFramebuffer(GLenum target, GLsizei numAttachments, const GLenum *attachments, GLint x, GLint y, GLsizei width, GLsizei height);
+extern void glTexStorage2D(GLenum target, GLsizei levels, GLenum internalformat, GLsizei width, GLsizei height);
+extern void glTexStorage3D(GLenum target, GLsizei levels, GLenum internalformat, GLsizei width, GLsizei height, GLsizei depth);
+extern void glGetInternalformativ(GLenum target, GLenum internalformat, GLenum pname, GLsizei bufSize, GLint *params);
+#ifdef __cplusplus
+}
+#endif
+#endif
+"""
+
+_CLEAN_OPENGLES_ES3_GLEXT_H = """\
+#ifndef _APPLE_CROSS_OPENGLES_ES3_GLEXT_H_
+#define _APPLE_CROSS_OPENGLES_ES3_GLEXT_H_
+#include <OpenGLES/ES3/gl.h>
+#include <OpenGLES/ES2/glext.h>
+#endif
+"""
+
+_CLEAN_GLKVIEW_H = """\
+#ifndef _APPLE_CROSS_GLKVIEW_H_
+#define _APPLE_CROSS_GLKVIEW_H_
+#import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
+#import <OpenGLES/EAGL.h>
+
+NS_ASSUME_NONNULL_BEGIN
+
+typedef NS_ENUM(NSInteger, GLKViewDrawableColorFormat) {
+    GLKViewDrawableColorFormatRGBA8888 = 0,
+    GLKViewDrawableColorFormatRGB565 = 1,
+    GLKViewDrawableColorFormatSRGBA8888 = 2,
+};
+
+typedef NS_ENUM(NSInteger, GLKViewDrawableDepthFormat) {
+    GLKViewDrawableDepthFormatNone = 0,
+    GLKViewDrawableDepthFormat16 = 1,
+    GLKViewDrawableDepthFormat24 = 2,
+};
+
+typedef NS_ENUM(NSInteger, GLKViewDrawableStencilFormat) {
+    GLKViewDrawableStencilFormatNone = 0,
+    GLKViewDrawableStencilFormat8 = 1,
+};
+
+typedef NS_ENUM(NSInteger, GLKViewDrawableMultisample) {
+    GLKViewDrawableMultisampleNone = 0,
+    GLKViewDrawableMultisample4X = 1,
+};
+
+@class GLKView;
+
+@protocol GLKViewDelegate <NSObject>
+@required
+- (void)glkView:(GLKView *)view drawInRect:(CGRect)rect;
+@end
+
+@interface GLKView : UIView <NSCoding>
+- (instancetype)initWithFrame:(CGRect)frame context:(EAGLContext *)context;
+@property (nullable, nonatomic, assign) IBOutlet id<GLKViewDelegate> delegate;
+@property (nonatomic, retain) EAGLContext *context;
+@property (nonatomic, readonly) NSInteger drawableWidth;
+@property (nonatomic, readonly) NSInteger drawableHeight;
+@property (nonatomic) GLKViewDrawableColorFormat drawableColorFormat;
+@property (nonatomic) GLKViewDrawableDepthFormat drawableDepthFormat;
+@property (nonatomic) GLKViewDrawableStencilFormat drawableStencilFormat;
+@property (nonatomic) GLKViewDrawableMultisample drawableMultisample;
+- (void)bindDrawable;
+- (void)deleteDrawable;
+@property (readonly, strong) UIImage *snapshot;
+@property (nonatomic) BOOL enableSetNeedsDisplay;
+- (void)display;
+@end
+
+NS_ASSUME_NONNULL_END
+#endif
+"""
+
+_CLEAN_GLKVIEWCONTROLLER_H = """\
+#ifndef _APPLE_CROSS_GLKVIEWCONTROLLER_H_
+#define _APPLE_CROSS_GLKVIEWCONTROLLER_H_
+#import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
+#import <GLKit/GLKView.h>
+
+NS_ASSUME_NONNULL_BEGIN
+
+@class GLKViewController;
+
+@protocol GLKViewControllerDelegate <NSObject>
+@required
+- (void)glkViewControllerUpdate:(GLKViewController *)controller;
+@optional
+- (void)glkViewController:(GLKViewController *)controller willPause:(BOOL)pause;
+@end
+
+@interface GLKViewController : UIViewController <NSCoding, GLKViewDelegate>
+@property (nullable, nonatomic, assign) IBOutlet id<GLKViewControllerDelegate> delegate;
+@property (nonatomic) NSInteger preferredFramesPerSecond;
+@property (nonatomic, readonly) NSInteger framesPerSecond;
+@property (nonatomic, getter=isPaused) BOOL paused;
+@property (nonatomic) BOOL pauseOnWillResignActive;
+@property (nonatomic) BOOL resumeOnDidBecomeActive;
+@property (nonatomic, readonly) NSInteger framesDisplayed;
+@property (nonatomic, readonly) NSTimeInterval timeSinceFirstResume;
+@property (nonatomic, readonly) NSTimeInterval timeSinceLastResume;
+@property (nonatomic, readonly) NSTimeInterval timeSinceLastUpdate;
+@property (nonatomic, readonly) NSTimeInterval timeSinceLastDraw;
+@end
+
+NS_ASSUME_NONNULL_END
 #endif
 """
 
@@ -1214,6 +2442,62 @@ NS_ASSUME_NONNULL_END
 """
 
 
+
+
+def _fix_visionos_header_availability_mismatches(sdk_dir: Path, *, llvm_sys: str) -> None:
+    """Fix upstream CLT header availability mismatches on visionOS (`xros`), such as
+    `CoreMotion/CMMovementDisorderManager.h` referencing `API_UNAVAILABLE(visionos)`
+    `CMDyskineticSymptomResult` inside typedefs that omitted `visionos` from `API_UNAVAILABLE(...)`."""
+    if llvm_sys != "xros":
+        return
+    for rel in (
+        Path("System/Library/Frameworks/CoreMotion.framework/Headers/CMMovementDisorderManager.h"),
+        Path("System/Library/Frameworks/CoreMotion.framework/Versions/A/Headers/CMMovementDisorderManager.h"),
+    ):
+        hp = sdk_dir / rel
+        if not os.path.lexists(hp):
+            continue
+        try:
+            raw = hp.resolve().read_text(encoding="utf-8", errors="surrogateescape")
+        except OSError:
+            continue
+        updated = raw.replace(
+            "API_UNAVAILABLE(ios, macos, tvos)",
+            "API_UNAVAILABLE(ios, macos, tvos, visionos)",
+        )
+        if updated != raw:
+            parent = hp.parent
+            if parent.is_symlink():
+                target_dir = parent.resolve()
+                parent.unlink()
+                parent.mkdir(parents=True, exist_ok=True)
+                for child in target_dir.iterdir():
+                    shutil.copy2(child.resolve(), parent / child.name)
+            elif hp.is_symlink():
+                hp.unlink()
+            hp.write_text(updated, encoding="utf-8", errors="surrogateescape", newline="\n")
+
+    visionos_uikit_classes = ("UIAcceleration", "UIAccelerometer", "UIConversationContext", "UIConversationEntry", "UILookToScrollInteraction", "UIMailConversationContext", "UIMailConversationEntry", "UIMessageConversationContext", "UIMessageConversationEntry", "UISmartReplySuggestion", "UIWindowSceneGeometryPreferencesVision", "UIWindowScenePushPlacement", "UIWindowSceneReplacePlacement",)
+    for tbd_rel in (
+        Path("System/Library/Frameworks/UIKit.framework/Versions/A/UIKit.tbd"),
+        Path("System/Library/Frameworks/UIKit.framework/UIKit.tbd"),
+        Path("System/Library/PrivateFrameworks/UIKitCore.framework/Versions/A/UIKitCore.tbd"),
+        Path("System/Library/PrivateFrameworks/UIKitCore.framework/UIKitCore.tbd"),
+    ):
+        tp = sdk_dir / tbd_rel
+        if tp.is_file() and not tp.is_symlink():
+            ttxt = tp.read_text(encoding="utf-8", errors="ignore")
+            to_add = [c for c in visionos_uikit_classes if c and c not in ttxt]
+            if to_add and "objc-classes:" in ttxt:
+                inject_cls = ", ".join(to_add) + ", "
+                # Inject into UIKitCore sub-document objc-classes (last objc-classes block)
+                ridx = ttxt.rfind("objc-classes:")
+                bidx = ttxt.find("[ ", ridx)
+                if bidx != -1:
+                    ttxt = ttxt[: bidx + 2] + inject_cls + ttxt[bidx + 2 :]
+                    tp.write_text(ttxt, encoding="utf-8", newline="\n")
+
+
 def _inject_watchkit_stub(sdk_dir: Path, *, llvm_sys: str) -> None:
     """Inject a Clean-Room public `WatchKit.framework` stub (`WKInterfaceDevice`, `WKHapticType`,
     `WKApplication`, `WKExtendedRuntimeSession`) on synthesized watchOS SDKs."""
@@ -1239,14 +2523,71 @@ def _inject_opengles_stub(sdk_dir: Path, *, src_sdk: Path | None = None) -> None
     (hdrs / "EAGLDrawable.h").write_text(_CLEAN_EAGL_DRAWABLE_H, encoding="utf-8", newline="\n")
     (hdrs / "gltypes.h").write_text(_CLEAN_OPENGLES_GLTYPES_H, encoding="utf-8", newline="\n")
     (hdrs / "OpenGLESAvailability.h").write_text(_CLEAN_OPENGLES_AVAIL_H, encoding="utf-8", newline="\n")
-    for sub in ("ES1", "ES2", "ES3"):
+    es_headers = {
+        "ES1": (_CLEAN_OPENGLES_ES1_GL_H, _CLEAN_OPENGLES_ES1_GLEXT_H),
+        "ES2": (_CLEAN_OPENGLES_ES2_GL_H, _CLEAN_OPENGLES_ES2_GLEXT_H),
+        "ES3": (_CLEAN_OPENGLES_ES3_GL_H, _CLEAN_OPENGLES_ES3_GLEXT_H),
+    }
+    for sub, (gl_h, glext_h) in es_headers.items():
         (hdrs / sub).mkdir(parents=True, exist_ok=True)
-        (hdrs / sub / "gl.h").write_text(_CLEAN_OPENGLES_GL_H, encoding="utf-8", newline="\n")
-        (hdrs / sub / "glext.h").write_text(_CLEAN_OPENGLES_GL_H, encoding="utf-8", newline="\n")
+        (hdrs / sub / "gl.h").write_text(gl_h, encoding="utf-8", newline="\n")
+        (hdrs / sub / "glext.h").write_text(glext_h, encoding="utf-8", newline="\n")
     (fw / "Modules" / "module.modulemap").write_text(
         _CLEAN_OPENGLES_MODULEMAP, encoding="utf-8", newline="\n"
     )
     (fw / "OpenGLES.tbd").write_text(_render_clean_opengles_tbd(src_sdk), encoding="utf-8", newline="\n")
+
+
+def _patch_uikit_uidevice_geometry_import(sdk_dir: Path) -> None:
+    """Ensure synthesized `UIKit/UIDevice.h` imports `<UIKit/UIGeometry.h>` for standalone ObjC consumers."""
+    for rel in (
+        Path("System/Library/Frameworks/UIKit.framework/Headers/UIDevice.h"),
+        Path("System/Library/Frameworks/UIKit.framework/Versions/A/Headers/UIDevice.h"),
+    ):
+        hp = sdk_dir / rel
+        if not hp.is_file():
+            continue
+        raw = hp.read_text(encoding="utf-8", errors="ignore")
+        if "<UIKit/UIGeometry.h>" in raw or "#import <UIKit/UIOrientation.h>" not in raw:
+            continue
+        patched = raw.replace(
+            "#import <UIKit/UIOrientation.h>",
+            "#import <UIKit/UIOrientation.h>\n#import <UIKit/UIGeometry.h>",
+            1,
+        )
+        if hp.is_symlink():
+            hp.unlink()
+        hp.write_text(patched, encoding="utf-8", newline="\n")
+
+
+def _inject_glkit_ios_views_stub(sdk_dir: Path, *, llvm_sys: str) -> None:
+    """Restore Clean-Room iOS/tvOS `GLKView.h`, `GLKViewController.h`, and `GLKit.tbd` Objective-C
+    class exports (`GLKView`, `GLKViewController`) omitted from the macOS CLT `GLKit.framework`."""
+    if llvm_sys not in ("ios", "tvos"):
+        return
+    fw = sdk_dir / "System" / "Library" / "Frameworks" / "GLKit.framework"
+    if not fw.is_dir():
+        return
+    ver_hdrs = fw / "Versions" / "A" / "Headers"
+    hdrs = ver_hdrs if ver_hdrs.is_dir() else (fw / "Headers")
+    hdrs.mkdir(parents=True, exist_ok=True)
+    top_hdrs = fw / "Headers"
+    for name, body in (("GLKView.h", _CLEAN_GLKVIEW_H), ("GLKViewController.h", _CLEAN_GLKVIEWCONTROLLER_H)):
+        dst = hdrs / name
+        if not dst.is_file():
+            dst.write_text(body, encoding="utf-8", newline="\n")
+        if top_hdrs.is_dir() and not top_hdrs.is_symlink() and not (top_hdrs / name).exists():
+            (top_hdrs / name).write_text(body, encoding="utf-8", newline="\n")
+    for tbd_candidate in (fw / "Versions" / "A" / "GLKit.tbd", fw / "GLKit.tbd"):
+        if tbd_candidate.is_file() and not tbd_candidate.is_symlink():
+            tbd_txt = tbd_candidate.read_text(encoding="utf-8", errors="ignore")
+            if "GLKView," not in tbd_txt and "GLKView " not in tbd_txt and "objc-classes:" in tbd_txt:
+                tbd_txt = tbd_txt.replace(
+                    "objc-classes:    [ ",
+                    "objc-classes:    [ GLKView, GLKViewController, ",
+                    1,
+                )
+                tbd_candidate.write_text(tbd_txt, encoding="utf-8", newline="\n")
 
 
 _FW_ANGLE_INCLUDE_LINE_RE = re.compile(
@@ -2592,6 +3933,38 @@ def _mirror_runtime_swift_support(
         _mirror_tree_for_ios(plat_dir, dst_swift, prefer_overwrite=True)
 
 
+def _reexport_coreaudio_in_audio_swiftinterfaces(sdk_dir: Path) -> int:
+    """Re-export CoreAudio from synthesized AVFoundation/AVFAudio/AudioToolbox/CoreMedia/CoreAudioTypes
+    .swiftinterface overlays when usr/lib/swift/CoreAudio.swiftmodule exists, keeping
+    UnsafeMutableAudioBufferListPointer visible under TARGET_OS_IPHONE=1."""
+    ca_dir = sdk_dir / "usr" / "lib" / "swift" / "CoreAudio.swiftmodule"
+    if not ca_dir.is_dir():
+        return 0
+    patched = 0
+    for fw in ("AVFAudio", "AVFoundation", "AudioToolbox", "CoreMedia", "CoreAudioTypes"):
+        cands = [
+            sdk_dir / "System" / "Library" / "Frameworks" / f"{fw}.framework" / "Modules" / f"{fw}.swiftmodule",
+            sdk_dir / "System" / "Library" / "PrivateFrameworks" / f"{fw}.framework" / "Modules" / f"{fw}.swiftmodule",
+            sdk_dir / "usr" / "lib" / "swift" / f"{fw}.swiftmodule",
+        ]
+        for sm_dir in cands:
+            if not sm_dir.is_dir():
+                continue
+            for bin_mod in list(sm_dir.glob("*.swiftmodule")):
+                if bin_mod.is_file():
+                    bin_mod.unlink()
+            for sif in sorted(sm_dir.glob("*.swiftinterface")):
+                try:
+                    txt = sif.read_text(encoding="utf-8", errors="surrogateescape")
+                except OSError:
+                    continue
+                if "@_exported import CoreAudio" not in txt and "import Swift\n" in txt:
+                    txt = txt.replace("import Swift\n", "import Swift\n@_exported import CoreAudio\n", 1)
+                    sif.write_text(txt, encoding="utf-8", errors="surrogateescape", newline="\n")
+                    patched += 1
+    return patched
+
+
 def _ensure_usr_lib_swift_tbds_rewritten(sdk_dir: Path) -> None:
     swift_dir = sdk_dir / "usr" / "lib" / "swift"
     if not swift_dir.is_dir():
@@ -2606,7 +3979,7 @@ def _ensure_usr_lib_swift_tbds_rewritten(sdk_dir: Path) -> None:
             if updated != orig:
                 if tbd.is_symlink():
                     tbd.unlink()
-                tbd.write_text(updated, encoding="utf-8", errors="surrogateescape")
+                tbd.write_text(updated, encoding="utf-8", errors="surrogateescape", newline="\n")
         except OSError:
             continue
 
@@ -2627,8 +4000,7 @@ _MACOS_ONLY_FRAMEWORK_NAMES = frozenset({
 
 
 def _prune_macos_only_frameworks(sdk_dir: Path, *, llvm_sys: str = "ios") -> None:
-    """Remove macOS-exclusive AppKit/Cocoa frameworks from synthesized embedded-OS SDKs so
-    `#if canImport(AppKit)` / `#if canImport(Cocoa)` evaluates to false on iOS/watchOS/tvOS/visionOS."""
+    """Remove macOS-exclusive frameworks and strip .tbd/Modules for all _MACOS_ONLY_FRAMEWORKS on non-macOS SDKs."""
     for rel in (
         Path("System/Library/Frameworks"),
         Path("System/Library/SubFrameworks"),
@@ -2643,11 +4015,21 @@ def _prune_macos_only_frameworks(sdk_dir: Path, *, llvm_sys: str = "ios") -> Non
             stem = entry.name[:-10]
             if stem in _MACOS_ONLY_FRAMEWORK_NAMES or stem.endswith("_AppKit"):
                 _remove_path(entry)
+            elif stem in _MACOS_ONLY_FRAMEWORKS:
+                for tbd_p in list(entry.rglob("*.tbd")):
+                    _remove_path(tbd_p)
+                for mod_p in [entry / "Modules", *entry.glob("Versions/*/Modules")]:
+                    if mod_p.exists() or mod_p.is_symlink():
+                        _remove_path(mod_p)
     usr_swift = sdk_dir / "usr" / "lib" / "swift"
     if usr_swift.is_dir():
         for pat in ("AppKit.swiftmodule", "*_AppKit.swiftmodule", "libswiftAppKit.tbd"):
             for item in list(usr_swift.glob(pat)):
                 _remove_path(item)
+        for fw_name in _MACOS_ONLY_FRAMEWORKS:
+            for item in (usr_swift / f"{fw_name}.swiftmodule", usr_swift / f"libswift{fw_name}.tbd"):
+                if item.exists() or item.is_symlink():
+                    _remove_path(item)
     if llvm_sys in ("watchos", "tvos"):
         for omit_fw in (("FileProvider", "AVKit", "_AVKit_SwiftUI") if llvm_sys == "watchos" else ("FileProvider",)):
             fw_p = sdk_dir / f"System/Library/Frameworks/{omit_fw}.framework"
@@ -2911,11 +4293,42 @@ def synthesize_ios_sdk(
         try:
             if marker.read_text(encoding="utf-8") == expected_marker:
                 ogles_tbd = sdk_dir / "System" / "Library" / "Frameworks" / "OpenGLES.framework" / "OpenGLES.tbd"
-                if not ogles_tbd.is_file() or "_glBindVertexArrayOES" not in ogles_tbd.read_text(encoding="utf-8", errors="ignore"):
+                eagl_drw = sdk_dir / "System" / "Library" / "Frameworks" / "OpenGLES.framework" / "Headers" / "EAGLDrawable.h"
+                if (
+                    not ogles_tbd.is_file()
+                    or "_glBindVertexArrayOES" not in ogles_tbd.read_text(encoding="utf-8", errors="ignore")
+                    or not eagl_drw.is_file()
+                    or "EAGLContextDrawableAdditions" not in eagl_drw.read_text(encoding="utf-8", errors="ignore")
+                ):
                     _inject_opengles_stub(sdk_dir, src_sdk=src_sdk)
+                _inject_glkit_ios_views_stub(sdk_dir, llvm_sys=llvm_sys)
+                _patch_uikit_uidevice_geometry_import(sdk_dir)
+                _fix_visionos_header_availability_mismatches(sdk_dir, llvm_sys=llvm_sys)
+                _prune_macos_only_frameworks(sdk_dir, llvm_sys=llvm_sys)
                 return sdk_dir.resolve()
         except OSError:
             pass
+
+    try:
+        from src.rust_core import run_rust_synth_sdks
+
+        _rust_single = run_rust_synth_sdks(
+            macos_sdk=src_sdk,
+            sdk_output=sdk_dir,
+            platforms=plat,
+            deploy=ios_deployment_target,
+            runtime_swift_root=runtime_swift_root,
+            flat=not symlinks_ok,
+            force=force,
+        )
+        if isinstance(_rust_single, dict) and _rust_single.get("ok") is True and (sdk_dir / "SDKSettings.json").is_file():
+            _prune_macos_only_frameworks(sdk_dir, llvm_sys=llvm_sys)
+            _reexport_coreaudio_in_audio_swiftinterfaces(sdk_dir)
+            if not marker.is_file():
+                marker.write_text(expected_marker, encoding="utf-8", newline="\n")
+            return sdk_dir.resolve()
+    except Exception:
+        pass
 
     if sdk_dir.exists():
         shutil.rmtree(sdk_dir)
@@ -2967,8 +4380,11 @@ def synthesize_ios_sdk(
 
     # 5. Inject Clean-Room OpenGLES.framework stub & guard CLT-stripped framework includes
     _inject_opengles_stub(sdk_dir, src_sdk=src_sdk)
+    _inject_glkit_ios_views_stub(sdk_dir, llvm_sys=llvm_sys)
+    _patch_uikit_uidevice_geometry_import(sdk_dir)
     _inject_devicediscoveryui_stub(sdk_dir, llvm_sys=llvm_sys, ios_version=ios_ver, is_sim=bool(spec["is_sim"]))
     _inject_watchkit_stub(sdk_dir, llvm_sys=llvm_sys)
+    _fix_visionos_header_availability_mismatches(sdk_dir, llvm_sys=llvm_sys)
     _guard_missing_clt_framework_includes(sdk_dir)
 
     # 5b. Prune macOS-only AppKit/Cocoa frameworks & duplicate usr/lib/swift overlays
@@ -2979,6 +4395,7 @@ def synthesize_ios_sdk(
 
     # 6. Synthesize iOS / Simulator .swiftinterface files & normalize libswift*.tbd
     iface_count = synthesize_ios_swiftinterfaces(sdk_dir, platform=plat, ios_version=ios_ver)
+    _reexport_coreaudio_in_audio_swiftinterfaces(sdk_dir)
     _ensure_usr_lib_swift_tbds_rewritten(sdk_dir)
 
     # 7. Emit SDKSettings.json + idempotency marker

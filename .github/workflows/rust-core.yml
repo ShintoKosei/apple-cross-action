@@ -1,0 +1,89 @@
+name: Rust Core
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "crates/apple-cross-core/**"
+      - "src/rust_core.py"
+      - "src/export_env.py"
+      - "src/udif_dmg_writer.py"
+      - "src/macho_align.py"
+      - "src/verify_artifacts.py"
+      - "src/synthesize_ios_sdk.py"
+      - "src/swiftpm_dep_builder.py"
+      - "tests/test_v180_rust_core_and_eco.py"
+      - ".github/workflows/rust-core.yml"
+  pull_request:
+    paths:
+      - "crates/apple-cross-core/**"
+      - "src/rust_core.py"
+      - "src/export_env.py"
+      - "src/udif_dmg_writer.py"
+      - "src/macho_align.py"
+      - "src/verify_artifacts.py"
+      - "src/synthesize_ios_sdk.py"
+      - "src/swiftpm_dep_builder.py"
+      - "tests/test_v180_rust_core_and_eco.py"
+      - ".github/workflows/rust-core.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-core-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust-core:
+    name: Rust Core (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-24.04
+          - ubuntu-24.04-arm
+          - windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust 1.101.0 with clippy
+        uses: dtolnay/rust-toolchain@1.101.0
+        with:
+          components: clippy
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/apple-cross-core
+
+      - name: Run cargo clippy (-D warnings)
+        run: cargo clippy --manifest-path crates/apple-cross-core/Cargo.toml --all-targets -- -D warnings
+
+      - name: Build apple-cross-core (--release --locked)
+        run: cargo build --release --locked --manifest-path crates/apple-cross-core/Cargo.toml
+
+      - name: Test apple-cross-core (--release --locked)
+        run: cargo test --release --locked --manifest-path crates/apple-cross-core/Cargo.toml
+
+      - name: Setup Python 3.14
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+
+      - name: Install Python test dependencies
+        run: python -m pip install --upgrade pytest Pillow pyyaml
+
+      - name: Run Python bridge tests (Rust ON + pure-Python OFF fallback)
+        shell: bash
+        run: |
+          set -euo pipefail
+          CORE_BIN="$(python -c "import os, pathlib, sys; sys.stdout.write(pathlib.Path('crates/apple-cross-core/target/release/apple-cross-core' + ('.exe' if os.name == 'nt' else '')).resolve().as_posix())")"
+          echo "Using built Rust core: $CORE_BIN"
+          test -f "$CORE_BIN"
+          APPLE_CROSS_RUST_CORE_BIN="$CORE_BIN" python -m pytest -v tests/test_v180_rust_core_and_eco.py
+          APPLE_CROSS_DISABLE_RUST_CORE=1 python -m pytest -v tests/test_v180_rust_core_and_eco.py

@@ -25,6 +25,7 @@ import base64
 import datetime as dt
 import hashlib
 import json
+import re
 import os
 import plistlib
 import shutil

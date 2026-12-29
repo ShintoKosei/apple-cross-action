@@ -598,12 +598,18 @@ def test_sanitize_tbd_yaml_v4_multiline_uuids_and_multidoc(tmp_path: Path) -> No
     real_tbd = sdk_dir / "libSystem.B.tbd"
     real_tbd.write_text(sample_tbd, encoding="utf-8")
     link_tbd = sdk_dir / "libSystem.tbd"
-    os.symlink("libSystem.B.tbd", link_tbd)
+    created_symlink = False
+    try:
+        os.symlink("libSystem.B.tbd", link_tbd)
+        created_symlink = True
+    except OSError:
+        pass
 
     count = sanitize_sdk_tbd_files(tmp_path / "MacOSX.sdk")
     assert count == 1
-    assert link_tbd.is_symlink()
-    assert os.readlink(link_tbd) == "libSystem.B.tbd"
+    if created_symlink:
+        assert link_tbd.is_symlink()
+        assert os.readlink(link_tbd) == "libSystem.B.tbd"
     assert "arm64e.x1" not in real_tbd.read_text(encoding="utf-8")
     # Second call hits marker in 0s
     assert sanitize_sdk_tbd_files(tmp_path / "MacOSX.sdk") == 0

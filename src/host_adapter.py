@@ -771,11 +771,14 @@ def discover_host_swift_toolchain(
             candidates.append(Path(found_swiftc).parent)
 
     for bin_dir in candidates:
-        swiftc_cand = (
-            bin_dir / "swiftc.exe"
-            if (bin_dir / "swiftc.exe").is_file()
-            else (bin_dir / "swiftc")
-        )
+        if info.is_windows:
+            swiftc_cand = bin_dir / "swiftc.exe"
+        else:
+            swiftc_cand = (
+                bin_dir / "swiftc.exe"
+                if (bin_dir / "swiftc.exe").is_file()
+                else (bin_dir / "swiftc")
+            )
         if not swiftc_cand.is_file():
             continue
         parent = bin_dir.parent
@@ -1754,13 +1757,73 @@ def write_windows_native_wrapper_bundle(
             [
                 "from __future__ import annotations",
                 "import json",
+                "import os",
+                "import subprocess",
                 "import sys",
                 f"REPO_ROOT = {str(repo_root)!r}",
-                "if REPO_ROOT not in sys.path:",
-                "    sys.path.insert(0, REPO_ROOT)",
-                "from src.host_adapter import execute_cross_driver",
                 f"CONFIG = json.loads({cfg_json!r})",
+                "def _fast_compile(cfg, args):",
+                "    mode = cfg.get('mode', '')",
+                "    if mode not in ('macos-clang', 'ios-clang') or '-c' not in args:",
+                "        return None",
+                "    if os.environ.get('WSL_DISTRO_NAME') or os.environ.get('WSL_INTEROP'):",
+                "        return None",
+                "    for t in args:",
+                "        if t in ('-xcframework', '--print-prog-name', '-print-prog-name', '--version', '-dumpversion', '-dumpmachine') or t.startswith(('--print-', '-print-')):",
+                "            return None",
+                "    is_cxx = bool(cfg.get('is_cxx', False))",
+                "    cc = os.environ.get('MACOS_CROSS_CLANGXX' if is_cxx else 'MACOS_CROSS_CLANG', '').strip()",
+                "    if not cc or not cc.lower().endswith('.exe') or not os.path.isfile(cc):",
+                "        return None",
+                "    is_ios = mode == 'ios-clang'",
+                "    is_sim = bool(cfg.get('is_sim', False))",
+                "    arch = str(cfg.get('arch') or 'arm64')",
+                "    llvm_sys = str(cfg.get('llvm_sys') or ('ios' if is_ios else 'macos'))",
+                "    sdk_k = str(cfg.get('sdk_env_key') or (('IPHONESIMULATOR_SDKROOT' if is_sim else 'IPHONEOS_SDKROOT') if is_ios else 'MACOSX_SDKROOT'))",
+                "    sdk = os.environ.get(sdk_k, '').strip() or str(cfg.get('sdk_path') or '')",
+                "    dep_k = str(cfg.get('deploy_env_key') or ('IPHONEOS_DEPLOYMENT_TARGET' if is_ios else 'MACOSX_DEPLOYMENT_TARGET'))",
+                "    dep = os.environ.get(dep_k, '').strip() or str(cfg.get('deployment_target') or '13.0')",
+                "    has_t = any(t in ('-target', '--target') or t.startswith('--target=') for t in args)",
+                "    has_s = any(t in ('-isysroot', '--sysroot') or t.startswith('--sysroot=') for t in args)",
+                "    has_m = any(t.startswith(('-mmacosx-version-min=', '-mmacos-version-min=', '-miphoneos-version-min=', '-mtargetos=')) for t in args)",
+                "    ca = []",
+                "    if not has_t:",
+                "        if is_ios:",
+                "            sim = '-simulator' if is_sim else ''",
+                "            ca.extend(['-target', f'arm64-apple-{llvm_sys}{dep}{sim}'])",
+                "        elif has_m:",
+                "            ca.extend(['-target', f'{arch}-apple-darwin'])",
+                "        else:",
+                "            ca.extend(['-target', f'{arch}-apple-macos{dep}'])",
+                "    if not has_s and sdk:",
+                "        ca.extend(['-isysroot', sdk])",
+                "    if sdk:",
+                "        ca.extend(['-iframework', os.path.join(sdk, 'System', 'Library', 'Frameworks')])",
+                "    cr = str(cfg.get('clang_resource_dir') or '')",
+                "    if cr and os.path.isdir(os.path.join(cr, 'include')):",
+                "        ca.extend(['-resource-dir', cr])",
+                "    cx = str(cfg.get('cxx_include_dir') or '')",
+                "    if is_cxx and cx and os.path.isdir(cx):",
+                "        ca.extend(['-idirafter', cx])",
+                "    ci = str(cfg.get('clang_include_dir') or '')",
+                "    if ci and os.path.isdir(ci):",
+                "        ca.extend(['-idirafter', ci])",
+                "    br = str(cfg.get('brew_sysroot_dir') or '')",
+                "    if br and os.path.isdir(os.path.join(br, 'include')):",
+                "        ca.extend(['-isystem', os.path.join(br, 'include')])",
+                "    cmd = [cc, *ca, *args]",
+                "    _rt = os.environ.get('APPLE_CROSS_RSP_THRESHOLD', '').strip()",
+                "    _thr = int(_rt) if _rt.isdigit() else 7000",
+                "    if sum(len(x) + 3 for x in cmd) >= _thr:",
+                "        return None",
+                "    return subprocess.run(cmd, check=False).returncode",
                 "if __name__ == '__main__':",
+                "    _rc = _fast_compile(CONFIG, sys.argv[1:])",
+                "    if _rc is not None:",
+                "        raise SystemExit(_rc)",
+                "    if REPO_ROOT not in sys.path:",
+                "        sys.path.insert(0, REPO_ROOT)",
+                "    from src.host_adapter import execute_cross_driver",
                 "    raise SystemExit(execute_cross_driver(CONFIG, sys.argv[1:]))",
                 "",
             ]

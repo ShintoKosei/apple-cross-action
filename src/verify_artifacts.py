@@ -56,6 +56,7 @@ ARCH_TO_CPU_TYPE: dict[str, int] = {
 
 # Mach-O load commands (<mach-o/loader.h>)
 LC_REQ_DYLD = 0x80000000
+LC_SYMTAB = 0x02
 LC_LOAD_DYLIB = 0x0C
 LC_LOAD_WEAK_DYLIB = 0x18 | LC_REQ_DYLD
 LC_SEGMENT_64 = 0x19
@@ -127,6 +128,41 @@ PLATFORM_XROS = 11
 PLATFORM_VISIONOS = 11
 PLATFORM_XROSSIMULATOR = 12
 PLATFORM_VISIONOSSIMULATOR = 12
+
+_MACOS_ONLY_FRAMEWORKS: frozenset[str] = frozenset({
+    "AppKit",
+    "AppleScriptKit",
+    "AppleScriptObjC",
+    "ApplicationServices",
+    "Automator",
+    "Carbon",
+    "Cocoa",
+    "Collaboration",
+    "CoreWLAN",
+    "DiscRecording",
+    "DiscRecordingUI",
+    "DiskArbitration",
+    "DVDPlayback",
+    "ExceptionHandling",
+    "FinderSync",
+    "GLUT",
+    "InputMethodKit",
+    "InstallerPlugins",
+    "OpenDirectory",
+    "OSAKit",
+    "PreferencePanes",
+    "Quartz",
+    "ScreenSaver",
+    "ScriptingBridge",
+    "SecurityInterface",
+    "SecurityUI",
+    "ServiceManagement",
+    "SyncServices",
+    "Virtualization",
+    "Tcl",
+    "Tk",
+    "TWAIN",
+})
 
 EMBEDDED_APPLE_PLATFORMS: tuple[int, ...] = (
     PLATFORM_IOS,
@@ -228,6 +264,8 @@ class MachOSliceInfo:
     dylibs: tuple[MachODylibDep, ...] = field(default_factory=tuple)
     has_code_directory: bool = False
     has_entitlements_slot: bool = False
+    symtab_stroff: int | None = None
+    symtab_strsize: int = 0
 
 
 @dataclass(frozen=True)
@@ -275,17 +313,137 @@ def _read_lc_str(data: bytes, cmd_pos: int, cmdsize: int, str_offset: int, label
     return raw.decode("utf-8", errors="surrogateescape")
 
 
+_THIN_MACHO_LE_MAGICS = frozenset({b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe"})
+_THIN_MACHO_BE_MAGICS = frozenset({b"\xfe\xed\xfa\xcf", b"\xfe\xed\xfa\xce"})
+
+
+def _is_linked_thin_macho_header(hdr: bytes) -> bool:
+    if len(hdr) < 4:
+        return False
+    magic = hdr[:4]
+    if magic in _THIN_MACHO_LE_MAGICS:
+        if len(hdr) >= 16:
+            filetype = struct.unpack_from("<I", hdr, 12)[0]
+            return filetype != 1  # Exclude MH_OBJECT (.o relocatable objects)
+        return True
+    if magic in _THIN_MACHO_BE_MAGICS:
+        if len(hdr) >= 16:
+            filetype = struct.unpack_from(">I", hdr, 12)[0]
+            return filetype != 1
+        return True
+    return False
+
+
 def is_macho_file(path: str | Path) -> bool:
-    """Return True if path is a regular non-symlink file starting with Mach-O 64/fat magic."""
+    """Return True if path is a regular non-symlink linked Mach-O binary (excluding .o/.a/bitcode/Java .class)."""
     p = Path(path)
     if p.is_symlink() or not p.is_file():
         return False
+    if p.suffix.lower() in (".o", ".a", ".bc", ".class"):
+        return False
     try:
         with open(p, "rb") as fh:
-            head = fh.read(4)
-        return head in MACHO_MAGIC_BYTES
+            head = fh.read(32)
+            if len(head) < 4 or head[:4] not in MACHO_MAGIC_BYTES:
+                return False
+            magic = head[:4]
+            if magic in _THIN_MACHO_LE_MAGICS or magic in _THIN_MACHO_BE_MAGICS:
+                return _is_linked_thin_macho_header(head)
+            # Fat / Universal container (0xCAFEBABE or 0xCAFEBABF; note Java .class also uses 0xCAFEBABE!)
+            if len(head) < 8:
+                return True
+            is_le_fat = magic in (b"\xbe\xba\xfe\xca", b"\xbf\xba\xfe\xca")
+            endian = "<" if is_le_fat else ">"
+            nfat = struct.unpack_from(f"{endian}I", head, 4)[0]
+            if nfat == 0 or nfat > 16:
+                return False
+            is_fat64 = magic in (b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca")
+            if is_fat64 and len(head) >= 24:
+                slice_off = struct.unpack_from(f"{endian}Q", head, 16)[0]
+            elif not is_fat64 and len(head) >= 20:
+                slice_off = struct.unpack_from(f"{endian}I", head, 16)[0]
+            else:
+                return True
+            if slice_off == 0:
+                return True
+            fh.seek(slice_off)
+            slice_hdr = fh.read(16)
+            if not slice_hdr:
+                return True
+            return _is_linked_thin_macho_header(slice_hdr)
     except OSError:
         return False
+
+
+_LLVM_BITCODE_MAGICS = frozenset({b"\xde\xc0\x17\x0b", b"BC\xc0\xde"})
+
+
+def is_unsignable_fat_build_object(path: str | Path) -> bool:
+    """Return True if path is a build-time .o/.bc object or Fat container wrapping LLVM Bitcode / MH_OBJECT.
+
+    Tools such as `rcodesign` inspect every `0xCAFEBABE` file inside a `.framework` or `.app` bundle
+    when sealing `CodeResources` and abort if a Fat container wraps LLVM LTO bitcode slices (such as
+    `Python.framework/.../config-3.13-darwin/python.o`).
+    """
+    p = Path(path)
+    if p.is_symlink() or not p.is_file():
+        return False
+    suffix = p.suffix.lower()
+    if suffix not in (".o", ".bc"):
+        return False
+    try:
+        with open(p, "rb") as fh:
+            head = fh.read(32)
+            if len(head) < 4:
+                return False
+            magic = head[:4]
+            if magic in _LLVM_BITCODE_MAGICS:
+                return True
+            if magic in _THIN_MACHO_LE_MAGICS or magic in _THIN_MACHO_BE_MAGICS:
+                return not _is_linked_thin_macho_header(head)
+            if magic not in (b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca", b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca"):
+                return False
+            if len(head) < 20:
+                return False
+            is_le_fat = magic in (b"\xbe\xba\xfe\xca", b"\xbf\xba\xfe\xca")
+            endian = "<" if is_le_fat else ">"
+            nfat = struct.unpack_from(f"{endian}I", head, 4)[0]
+            if nfat == 0 or nfat > 16:
+                return False
+            is_fat64 = magic in (b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca")
+            slice_off = (
+                struct.unpack_from(f"{endian}Q", head, 16)[0]
+                if (is_fat64 and len(head) >= 24)
+                else struct.unpack_from(f"{endian}I", head, 16)[0]
+            )
+            if slice_off == 0:
+                return False
+            fh.seek(slice_off)
+            slice_hdr = fh.read(16)
+            if len(slice_hdr) < 4:
+                return False
+            if slice_hdr[:4] in _LLVM_BITCODE_MAGICS:
+                return True
+            return not _is_linked_thin_macho_header(slice_hdr)
+    except OSError:
+        return False
+
+
+def prune_unsignable_bundle_build_objects(bundle_root: str | Path) -> list[Path]:
+    """Remove build-time `.o`/`.bc` Fat bitcode or `MH_OBJECT` artifacts inside an app/framework bundle before signing."""
+    root = Path(bundle_root)
+    removed: list[Path] = []
+    if not root.is_dir():
+        return removed
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = [d for d in dirnames if not d.lower().endswith(".dsym")]
+        cur = Path(dirpath)
+        for fname in sorted(filenames):
+            fpath = cur / fname
+            if is_unsignable_fat_build_object(fpath):
+                fpath.unlink(missing_ok=True)
+                removed.append(fpath)
+    return removed
 
 
 def _inspect_superblob(
@@ -460,6 +618,8 @@ def _parse_thin_macho64(
     has_code_signature = False
     cs_off: int | None = None
     cs_size: int | None = None
+    symtab_stroff: int | None = None
+    symtab_strsize = 0
     segments: list[MachOSegmentInfo] = []
     rpaths: list[str] = []
     dylibs: list[MachODylibDep] = []
@@ -511,6 +671,16 @@ def _parse_thin_macho64(
                 build_platform = {0x24: 1, 0x25: 2, 0x2F: 3, 0x30: 4}[cmd]
                 minos = _decode_packed_version(minos_raw)
                 sdk = _decode_packed_version(sdk_raw)
+        elif cmd == LC_SYMTAB:
+            if cmdsize < 24:
+                raise VerificationError(
+                    f"{label}: LC_SYMTAB too small ({cmdsize} bytes)"
+                )
+            _symoff, _nsyms, stroff, strsize = struct.unpack_from(
+                f"{endian}IIII", data, pos + 8
+            )
+            symtab_stroff = stroff
+            symtab_strsize = strsize
         elif cmd == LC_CODE_SIGNATURE:
             if cmdsize < 16:
                 raise VerificationError(
@@ -540,6 +710,17 @@ def _parse_thin_macho64(
             dylibs.append(MachODylibDep(cmd=cmd, path=dep_path))
 
         pos += cmdsize
+
+    if (
+        filetype in (MH_EXECUTE, MH_DYLIB, MH_BUNDLE)
+        and symtab_strsize > 0
+        and symtab_stroff is not None
+        and symtab_stroff != 0
+        and (symtab_stroff % 8) != 0
+    ):
+        raise VerificationError(
+            f"{label}: mis-aligned LINKEDIT string pool, fileOffset=0x{symtab_stroff:08X}"
+        )
 
     has_code_dir = False
     entitlements_xml: bytes | None = None
@@ -573,6 +754,8 @@ def _parse_thin_macho64(
         dylibs=tuple(dylibs),
         has_code_directory=has_code_dir,
         has_entitlements_slot=entitlements_xml is not None,
+        symtab_stroff=symtab_stroff,
+        symtab_strsize=symtab_strsize,
     )
     return slice_info, entitlements_xml
 
@@ -660,6 +843,61 @@ def _parse_macho_slices_with_entitlements(
     return is_universal, parsed
 
 
+def _parse_ver_str(raw: Any) -> tuple[int, int, int] | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    parts = [int(x) for x in raw.strip().split(".") if x.isdigit()]
+    if not parts:
+        return None
+    while len(parts) < 3:
+        parts.append(0)
+    return (parts[0], parts[1], parts[2])
+
+
+def _rust_slice_to_info(sd: dict[str, Any]) -> MachOSliceInfo:
+    dylibs = tuple(
+        MachODylibDep(cmd=int(d["cmd"]), path=str(d["path"]))
+        for d in (sd.get("dylibs") or [])
+        if isinstance(d, dict)
+    )
+    rpaths = tuple(str(r) for r in (sd.get("rpaths") or []))
+    bp = sd.get("build_platform")
+    stroff = sd.get("symtab_stroff")
+    return MachOSliceInfo(
+        cputype=int(sd["cputype"]),
+        arch=str(sd["arch"]),
+        cpusubtype=int(sd.get("cpusubtype", 0)),
+        filetype=int(sd["filetype"]),
+        ncmds=0,
+        build_platform=int(bp) if bp is not None else None,
+        minos=_parse_ver_str(sd.get("minos")),
+        sdk=_parse_ver_str(sd.get("sdk")),
+        has_code_signature=bool(sd.get("has_code_signature")),
+        code_signature_offset=None,
+        code_signature_size=None,
+        rpaths=rpaths,
+        dylibs=dylibs,
+        has_code_directory=bool(sd.get("has_code_directory")),
+        has_entitlements_slot=bool(sd.get("has_entitlements_slot")),
+        symtab_stroff=int(stroff) if stroff is not None else None,
+        symtab_strsize=int(sd.get("symtab_strsize", 0)),
+    )
+
+
+def _format_platform_arg(expected_platform: int | Sequence[int] | None, *, require_build_version: bool = True) -> str:
+    if not require_build_version or expected_platform is None:
+        return "any"
+    if isinstance(expected_platform, int):
+        return str(expected_platform)
+    return ",".join(str(int(x)) for x in expected_platform)
+
+
+def _format_filetypes_arg(allowed_filetypes: Sequence[int] | None) -> list[str] | None:
+    if allowed_filetypes is None:
+        return None
+    return [FILETYPE_NAMES.get(int(ft), str(int(ft))) for ft in allowed_filetypes]
+
+
 def verify_macho(
     path: str | Path,
     *,
@@ -672,6 +910,36 @@ def verify_macho(
 ) -> MachOVerificationResult:
     """Verify a thin 64-bit or Universal/Fat Mach-O binary."""
     file_path = Path(path)
+    _rust_err: str | None = None
+    try:
+        from src.rust_core import run_rust_macho_verify
+
+        _r_res = run_rust_macho_verify(
+            [file_path],
+            arches=expected_archs,
+            platform=_format_platform_arg(expected_platform, require_build_version=require_build_version),
+            filetypes=_format_filetypes_arg(allowed_filetypes),
+            require_codesign=require_code_signature,
+            strict_codesign=strict_code_signature,
+            check_linkage=False,
+            check_nested=False,
+        )
+        if isinstance(_r_res, dict):
+            if _r_res.get("ok") is True and _r_res.get("files"):
+                _f0 = _r_res["files"][0]
+                _sls = tuple(_rust_slice_to_info(s) for s in (_f0.get("slices") or []))
+                if require_build_version and any(s.build_platform is None for s in _sls):
+                    _rust_err = f"{file_path}: missing LC_BUILD_VERSION (0x{LC_BUILD_VERSION:02x}) load command"
+                else:
+                    return MachOVerificationResult(path=file_path, is_universal=bool(_f0.get("is_universal")), slices=_sls)
+            elif _r_res.get("ok") is False:
+                _errs = _r_res.get("errors") or ([_r_res.get("error")] if _r_res.get("error") else [])
+                if _errs:
+                    _rust_err = "; ".join(str(e) for e in _errs)
+    except Exception:
+        pass
+    if _rust_err:
+        raise VerificationError(_rust_err)
     is_universal, parsed = _parse_macho_slices_with_entitlements(
         file_path,
         strict_code_signature=strict_code_signature,
@@ -909,6 +1177,20 @@ def verify_macho_linkage(
             if not dep_path:
                 raise VerificationError(f"{label}: empty dylib dependency path")
 
+            if (
+                slice_info.build_platform in EMBEDDED_APPLE_PLATFORMS
+                and dep.cmd in (LC_LOAD_DYLIB, LC_REEXPORT_DYLIB, 0x1F)
+                and dep_path.startswith("/System/Library/Frameworks/")
+            ):
+                _fw_seg = dep_path[len("/System/Library/Frameworks/") :].split("/", 1)[0]
+                if _fw_seg.endswith(".framework"):
+                    _fw_name = _fw_seg[: -len(".framework")]
+                    if _fw_name in _MACOS_ONLY_FRAMEWORKS:
+                        raise VerificationError(
+                            f"{label}: non-macOS Mach-O links macOS-only framework "
+                            f"{_fw_name!r} ({dep_path})"
+                        )
+
             # Allow Apple system frameworks & libraries
             if dep_path.startswith(_ALLOWED_SYSTEM_PREFIXES):
                 continue
@@ -934,14 +1216,21 @@ def verify_macho_linkage(
             elif dep_path.startswith("@rpath/"):
                 rel_lib = dep_path[len("@rpath/") :]
                 for rp_dir in search_rpaths:
-                    cand = (rp_dir / rel_lib).resolve()
-                    if root is not None and not _is_within_root(cand, root):
-                        raise VerificationError(
-                            f"{label}: @rpath dependency {dep_path!r} resolves to {cand}, "
-                            f"escaping bundle root {root}"
-                        )
-                    if cand.is_file():
-                        resolved_target = cand
+                    sub_cands = [rp_dir / rel_lib]
+                    if rel_lib == "libjvm.dylib":
+                        sub_cands.append(rp_dir / "server" / rel_lib)
+                        sub_cands.append(rp_dir / "client" / rel_lib)
+                    for raw_cand in sub_cands:
+                        cand = raw_cand.resolve()
+                        if root is not None and not _is_within_root(cand, root):
+                            raise VerificationError(
+                                f"{label}: @rpath dependency {dep_path!r} resolves to {cand}, "
+                                f"escaping bundle root {root}"
+                            )
+                        if cand.is_file():
+                            resolved_target = cand
+                            break
+                    if resolved_target is not None:
                         break
             else:
                 raise VerificationError(
@@ -1190,6 +1479,45 @@ def verify_bundle(
     effective_signed = (
         require_code_signature if require_code_signature is not None else require_signed
     )
+    _bundle_rust_err: str | None = None
+    try:
+        from src.rust_core import run_rust_macho_verify
+
+        _rb_res = run_rust_macho_verify(
+            [bundle],
+            arches=expected_arches,
+            platform=_format_platform_arg(expected_platform, require_build_version=True),
+            filetypes=_format_filetypes_arg(allowed_filetypes),
+            require_codesign=effective_signed,
+            strict_codesign=strict_code_signature,
+            check_linkage=check_linkage,
+            check_nested=check_nested,
+        )
+        if isinstance(_rb_res, dict):
+            if _rb_res.get("ok") is True and _rb_res.get("files"):
+                _out_results = [
+                    MachOVerificationResult(
+                        path=Path(f["path"]),
+                        is_universal=bool(f.get("is_universal")),
+                        slices=tuple(_rust_slice_to_info(s) for s in (f.get("slices") or [])),
+                    )
+                    for f in _rb_res["files"]
+                ]
+                if check_entitlements_path is not None and str(check_entitlements_path).strip():
+                    if main_exe is None:
+                        raise VerificationError(f"Cannot verify entitlements: no main executable found in {bundle}")
+                    verify_entitlements_slot(main_exe, check_entitlements_path)
+                return _out_results
+            elif _rb_res.get("ok") is False:
+                _errs = _rb_res.get("errors") or ([_rb_res.get("error")] if _rb_res.get("error") else [])
+                if _errs:
+                    _bundle_rust_err = "; ".join(str(e) for e in _errs)
+    except VerificationError:
+        raise
+    except Exception:
+        pass
+    if _bundle_rust_err:
+        raise VerificationError(_bundle_rust_err)
     targets = macho_files if check_nested else ([main_exe] if main_exe is not None else [])
     if not targets:
         raise VerificationError(f"Could not locate main Mach-O executable inside {bundle}")

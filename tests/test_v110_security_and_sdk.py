@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 import datetime
 import hashlib
 import io
@@ -363,13 +365,13 @@ def test_aarch64_linux_host_support_in_setup_tools(
         return dest
 
     monkeypatch.setattr("src.setup_tools.download_file", fake_dl)
-    rc_path = install_rcodesign(tool_cache_dir=tmp_path / "tc", work_dir=tmp_path / "w")
+    rc_path = install_rcodesign(tool_cache_dir=tmp_path / "tc", work_dir=tmp_path / "w", windows=False)
     assert seen_urls == [RCODESIGN_URLS["aarch64"]]
     assert "aarch64" in str(rc_path)
     assert rc_path.is_file()
 
     # 2. libdmg-hfsplus caches under aarch64
-    dmg_cached = tmp_path / "tc" / "libdmg-hfsplus" / LIBDMG_COMMIT_SHA / "aarch64" / "bin" / "dmg"
+    dmg_cached = tmp_path / "tc" / "libdmg-hfsplus" / LIBDMG_COMMIT_SHA / "aarch64" / "bin" / ("dmg.exe" if os.name == "nt" else "dmg")
     dmg_cached.parent.mkdir(parents=True)
     dmg_cached.write_text("#!/bin/sh\n", encoding="utf-8")
     assert install_libdmg_hfsplus(tool_cache_dir=tmp_path / "tc", work_dir=tmp_path / "w") == dmg_cached

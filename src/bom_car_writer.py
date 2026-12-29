@@ -647,8 +647,8 @@ def generate_asset_symbols_swift(
         "import AppKit",
         "#endif",
         "",
-        "private final class _AppleCrossAssetBundleToken {}",
-        "private let _appleCrossAssetBundle: Bundle = {",
+        "private nonisolated final class _AppleCrossAssetBundleToken {}",
+        "private nonisolated let _appleCrossAssetBundle: Bundle = {",
         "    #if SWIFT_PACKAGE",
         "    return Bundle.module",
         "    #else",
@@ -674,7 +674,7 @@ def generate_asset_symbols_swift(
                 seen_c.add(sym)
                 esc = cname.replace("\\", "\\\\").replace('"', '\\"')
                 lines.append(
-                    f'    {vis} static let {sym} = DeveloperToolsSupport.ColorResource(name: "{esc}", bundle: _appleCrossAssetBundle)'
+                    f'    {vis} nonisolated static let {sym} = DeveloperToolsSupport.ColorResource(name: "{esc}", bundle: _appleCrossAssetBundle)'
                 )
             lines.append("}")
             lines.append("")
@@ -690,7 +690,7 @@ def generate_asset_symbols_swift(
                 seen_i.add(sym)
                 esc = iname.replace("\\", "\\\\").replace('"', '\\"')
                 lines.append(
-                    f'    {vis} static let {sym} = DeveloperToolsSupport.ImageResource(name: "{esc}", bundle: _appleCrossAssetBundle)'
+                    f'    {vis} nonisolated static let {sym} = DeveloperToolsSupport.ImageResource(name: "{esc}", bundle: _appleCrossAssetBundle)'
                 )
             lines.append("}")
             lines.append("")
@@ -703,7 +703,11 @@ def generate_asset_symbols_swift(
         lines.append("#if canImport(SwiftUI)")
         lines.append("@available(iOS 17.0, macOS 14.0, tvOS 17.0, watchOS 10.0, visionOS 1.0, *)")
         lines.append("extension SwiftUI.Color {")
-        seen_sc: set[str] = set()
+        seen_sc: set[str] = {
+            "accentColor", "primary", "secondary", "clear", "black", "white",
+            "gray", "red", "green", "blue", "orange", "yellow", "pink",
+            "purple", "indigo", "mint", "teal", "cyan", "brown",
+        }
         for cname in sorted_colors:
             sym = sanitize_swift_asset_identifier(cname)
             if sym in seen_sc:

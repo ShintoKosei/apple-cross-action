@@ -1699,7 +1699,7 @@ def sanitize_sdk_tbd_files(root_dir: Path, *, force: bool = False) -> int:
                             os.chmod(fpath, mode | 0o200)
                     except OSError:
                         pass
-                fpath.write_text(updated, encoding="utf-8", errors="surrogateescape")
+                fpath.write_text(updated, encoding="utf-8", errors="surrogateescape", newline="\n")
                 modified += 1
 
     try:
@@ -1789,6 +1789,31 @@ def _run_synth_pair_worker(
     return family, str(dev_sdk), str(sim_sdk)
 
 
+_DEFAULT_RUN_SYNTH_PAIR_WORKER = _run_synth_pair_worker
+
+
+def _run_synth_single_worker(
+    args: tuple[str, str, str, str, str, str | None],
+) -> tuple[str, str]:
+    family, platform_name, macos_sdk_str, synth_root_str, deploy, rt_swift_str = args
+    from src.synthesize_ios_sdk import _APPLE_SYNTH_SPECS, synthesize_ios_sdk
+
+    spec = _APPLE_SYNTH_SPECS[platform_name]
+    sdk_dir_name = str(spec["sdk_dir_name"])
+    eff_deploy = deploy.strip() or str(spec["default_deploy"])
+    rt_path = Path(rt_swift_str) if rt_swift_str else None
+    root = Path(synth_root_str)
+    root.mkdir(parents=True, exist_ok=True)
+    sdk_out = synthesize_ios_sdk(
+        Path(macos_sdk_str),
+        root / sdk_dir_name,
+        platform=platform_name,
+        ios_deployment_target=eff_deploy,
+        runtime_swift_root=rt_path,
+    )
+    return family, str(sdk_out)
+
+
 def _maybe_synthesize_ios(
     result: SDKStageResult,
     synth_root: Path,
@@ -1822,22 +1847,118 @@ def _maybe_synthesize_ios(
     if not jobs:
         return updated
 
+    if _run_synth_pair_worker is _DEFAULT_RUN_SYNTH_PAIR_WORKER:
+        try:
+            from src.host_adapter import can_create_symlinks
+            from src.rust_core import run_rust_synth_sdks
+            from src.synthesize_ios_sdk import _reexport_coreaudio_in_audio_swiftinterfaces
+
+            _fam_plats = {
+                "ios": ("iphoneos", "iphonesimulator"),
+                "watchos": ("watchos", "watchsimulator"),
+                "tvos": ("appletvos", "appletvsimulator"),
+                "visionos": ("xros", "xrsimulator"),
+            }
+            _req_plats: list[str] = []
+            for _fam, *_rest in jobs:
+                _req_plats.extend(_fam_plats[_fam])
+            _flat_mode = (os.name == "nt") or (not can_create_symlinks(synth_root.parent if synth_root.parent.exists() else None))
+            _rust_res = run_rust_synth_sdks(
+                macos_sdk=updated.sdk_path,
+                output_dir=synth_root,
+                platforms=_req_plats,
+                ios_deploy=ios_deployment_target,
+                watchos_deploy=watchos_deployment_target,
+                tvos_deploy=tvos_deployment_target,
+                visionos_deploy=visionos_deployment_target,
+                runtime_swift_root=updated.runtime_swift_root,
+                flat=_flat_mode,
+            )
+            if isinstance(_rust_res, dict) and _rust_res.get("ok") is True and isinstance(_rust_res.get("sdks"), dict):
+                _sdks_map = _rust_res["sdks"]
+                if all(isinstance(_sdks_map.get(pl), dict) and Path(_sdks_map[pl].get("path", "")).is_dir() for pl in _req_plats):
+                    for _pl in _req_plats:
+                        _reexport_coreaudio_in_audio_swiftinterfaces(Path(_sdks_map[_pl]["path"]))
+                    if "iphoneos" in _sdks_map:
+                        updated = dataclasses.replace(
+                            updated,
+                            iphoneos_sdk_path=updated.iphoneos_sdk_path or Path(_sdks_map["iphoneos"]["path"]).resolve(),
+                            iphonesimulator_sdk_path=updated.iphonesimulator_sdk_path or Path(_sdks_map["iphonesimulator"]["path"]).resolve(),
+                        )
+                    if "watchos" in _sdks_map:
+                        updated = dataclasses.replace(
+                            updated,
+                            watchos_sdk_path=updated.watchos_sdk_path or Path(_sdks_map["watchos"]["path"]).resolve(),
+                            watchsimulator_sdk_path=updated.watchsimulator_sdk_path or Path(_sdks_map["watchsimulator"]["path"]).resolve(),
+                        )
+                    if "appletvos" in _sdks_map:
+                        updated = dataclasses.replace(
+                            updated,
+                            appletvos_sdk_path=updated.appletvos_sdk_path or Path(_sdks_map["appletvos"]["path"]).resolve(),
+                            appletvsimulator_sdk_path=updated.appletvsimulator_sdk_path or Path(_sdks_map["appletvsimulator"]["path"]).resolve(),
+                        )
+                    if "xros" in _sdks_map:
+                        updated = dataclasses.replace(
+                            updated,
+                            xros_sdk_path=updated.xros_sdk_path or Path(_sdks_map["xros"]["path"]).resolve(),
+                            xrsimulator_sdk_path=updated.xrsimulator_sdk_path or Path(_sdks_map["xrsimulator"]["path"]).resolve(),
+                        )
+                    return updated
+        except Exception:
+            pass
+
     worker_env = os.environ.get("APPLE_CROSS_SYNTH_WORKERS", "").strip()
+    total_single_sdks = len(jobs) * 2
     max_workers = 1
-    if os.name != "nt" and len(jobs) > 1 and worker_env != "1":
+    if total_single_sdks > 1 and worker_env != "1":
         if worker_env.isdigit() and int(worker_env) > 0:
-            max_workers = min(len(jobs), int(worker_env))
+            max_workers = min(total_single_sdks, int(worker_env))
         else:
-            max_workers = min(len(jobs), os.cpu_count() or 2)
+            max_workers = min(total_single_sdks, os.cpu_count() or 4)
 
     completed: list[tuple[str, str, str]] = []
-    if max_workers > 1:
+    if max_workers > 1 and _run_synth_pair_worker is _DEFAULT_RUN_SYNTH_PAIR_WORKER:
         try:
+            import multiprocessing
             from concurrent.futures import ProcessPoolExecutor
 
-            with ProcessPoolExecutor(max_workers=max_workers) as executor:
+            mp_ctx = (
+                multiprocessing.get_context("fork")
+                if "fork" in multiprocessing.get_all_start_methods()
+                else None
+            )
+            single_jobs: list[tuple[str, str, str, str, str, str | None]] = []
+            family_variants = {
+                "ios": ("iphoneos", "iphonesimulator"),
+                "watchos": ("watchos", "watchsimulator"),
+                "tvos": ("appletvos", "appletvsimulator"),
+                "visionos": ("xros", "xrsimulator"),
+            }
+            for fam, m_sdk, s_root, dep, r_str in jobs:
+                dev_plat, sim_plat = family_variants[fam]
+                single_jobs.append((fam, dev_plat, m_sdk, s_root, dep, r_str))
+                single_jobs.append((fam, sim_plat, m_sdk, s_root, dep, r_str))
+            with ProcessPoolExecutor(max_workers=min(len(single_jobs), max_workers), mp_context=mp_ctx) as executor:
+                single_done = list(executor.map(_run_synth_single_worker, single_jobs))
+            by_fam: dict[str, list[str]] = {}
+            for fam, sdk_str in single_done:
+                by_fam.setdefault(fam, []).append(sdk_str)
+            completed = [(fam, paths[0], paths[1]) for fam, paths in by_fam.items() if len(paths) == 2]
+        except (PermissionError, OSError, RuntimeError):
+            completed = [_run_synth_pair_worker(job) for job in jobs]
+    elif max_workers > 1:
+        try:
+            import multiprocessing
+            from concurrent.futures import ProcessPoolExecutor
+
+            mp_ctx = (
+                multiprocessing.get_context("fork")
+                if "fork" in multiprocessing.get_all_start_methods()
+                else None
+            )
+            with ProcessPoolExecutor(max_workers=min(len(jobs), max_workers), mp_context=mp_ctx) as executor:
                 completed = list(executor.map(_run_synth_pair_worker, jobs))
-        except (PermissionError, OSError):
+        except (PermissionError, OSError, RuntimeError):
             completed = [_run_synth_pair_worker(job) for job in jobs]
     else:
         completed = [_run_synth_pair_worker(job) for job in jobs]

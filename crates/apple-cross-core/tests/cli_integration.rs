@@ -1,0 +1,517 @@
+// SPDX-License-Identifier: Apache-2.0
+//! End-to-end CLI and `argv[0]` multicall integration tests for `apple-cross-core`.
+
+use serde_json::{json, Value};
+use std::fs::{self, File, OpenOptions};
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::{Duration, SystemTime};
+
+fn bin_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_apple-cross-core"))
+}
+
+fn make_tmp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "apple-cross-cli-int-{tag}-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn cli_version_reports_schema_39_and_all_subcommands() {
+    let out = Command::new(bin_path()).arg("version").output().unwrap();
+    assert!(out.status.success());
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["name"], "apple-cross-core");
+    assert_eq!(v["schema_version"], 39);
+    let subs: Vec<&str> = v["subcommands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s.as_str().unwrap())
+        .collect();
+    for expected in [
+        "synth-sdks",
+        "driver",
+        "macho-align",
+        "macho-verify",
+        "udzo-compress",
+        "cache-gc",
+    ] {
+        assert!(subs.contains(&expected));
+    }
+}
+
+#[test]
+fn cli_argv0_multicall_dispatches_via_shared_drivers_json() {
+    let tmp = make_tmp_dir("multicall");
+    let exe_suffix = if cfg!(windows) { ".exe" } else { "" };
+
+    let clang_alias = tmp.join(format!("ios-arm64-clang{exe_suffix}"));
+    let ld_alias = tmp.join(format!("ld64.lld{exe_suffix}"));
+    fs::copy(bin_path(), &clang_alias).unwrap();
+    fs::copy(bin_path(), &ld_alias).unwrap();
+
+    let sdk_dir = tmp.join("iPhoneOS.sdk");
+    fs::create_dir_all(sdk_dir.join("usr/lib")).unwrap();
+    fs::create_dir_all(sdk_dir.join("System/Library/Frameworks")).unwrap();
+
+    let drivers_json = json!({
+        "ios-arm64-clang": {
+            "mode": "ios-clang",
+            "arch": "arm64",
+            "is_cxx": false,
+            "is_sim": false,
+            "llvm_sys": "ios",
+            "sdk_path": sdk_dir.to_string_lossy(),
+            "deployment_target": "16.0",
+            "compiler_path": "/fake/bin/clang"
+        },
+        "ld64.lld": {
+            "mode": "ld64-wrapper",
+            "linker_path": "/fake/bin/real-ld64.lld",
+            "iphoneos_sdk": sdk_dir.to_string_lossy()
+        }
+    });
+    fs::write(
+        tmp.join(".apple-cross-drivers.json"),
+        serde_json::to_string_pretty(&drivers_json).unwrap(),
+    )
+    .unwrap();
+
+    // 1. Invoke copied ios-arm64-clang directly (argv[0] multicall!)
+    let out_cc = Command::new(&clang_alias)
+        .env("APPLE_CROSS_DRIVER_DRY_RUN", "1")
+        .args(["-c", "main.c", "-o", "main.o"])
+        .output()
+        .unwrap();
+    assert!(
+        out_cc.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_cc.stderr)
+    );
+    let cc_json: Value = serde_json::from_slice(&out_cc.stdout).unwrap();
+    assert_eq!(cc_json["stem"], "ios-arm64-clang");
+    assert_eq!(cc_json["program"], "/fake/bin/clang");
+    let cc_args: Vec<&str> = cc_json["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(cc_args.contains(&"arm64-apple-ios16.0"));
+    assert!(cc_args.contains(&"-isysroot"));
+
+    // 2. Invoke copied ld64.lld directly with ApplicationServices (F25 remap!)
+    let out_ld = Command::new(&ld_alias)
+        .env("APPLE_CROSS_DRIVER_DRY_RUN", "1")
+        .args([
+            "-arch",
+            "arm64",
+            "-platform_version",
+            "ios",
+            "16.0",
+            "18.0",
+            "-framework",
+            "ApplicationServices",
+            "-framework",
+            "Cocoa",
+            "main.o",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_ld.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_ld.stderr)
+    );
+    let ld_json: Value = serde_json::from_slice(&out_ld.stdout).unwrap();
+    assert_eq!(ld_json["program"], "/fake/bin/real-ld64.lld");
+    let ld_args: Vec<&str> = ld_json["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(!ld_args.contains(&"ApplicationServices"));
+    assert!(!ld_args.contains(&"Cocoa"));
+    assert!(ld_args.contains(&"CoreGraphics"));
+    assert!(ld_args.contains(&"CoreText"));
+    assert!(ld_args.contains(&"ImageIO"));
+    assert!(ld_args.contains(&"-dead_strip_dylibs"));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cli_udzo_compress_and_cache_gc_and_synth_sdks() {
+    let tmp = make_tmp_dir("subcmds");
+
+    // 1. udzo-compress CLI
+    let raw_img = tmp.join("disk.iso");
+    let mut raw = vec![0u8; 20 * 2048];
+    raw.extend((0..16384).map(|i| ((i * 13) & 0xFF) as u8));
+    fs::write(&raw_img, &raw).unwrap();
+    let dmg_out = tmp.join("out.dmg");
+    let u_out = Command::new(bin_path())
+        .args([
+            "udzo-compress",
+            "--input",
+            raw_img.to_str().unwrap(),
+            "--output",
+            dmg_out.to_str().unwrap(),
+            "--volume-name",
+            "TestVol",
+        ])
+        .output()
+        .unwrap();
+    assert!(u_out.status.success());
+    let uv: Value = serde_json::from_slice(&u_out.stdout).unwrap();
+    assert_eq!(uv["ok"], true);
+    assert_eq!(uv["zero_chunks"], 1);
+    assert_eq!(uv["zlib_chunks"], 1);
+    assert_eq!(uv["output_sha256"].as_str().unwrap().len(), 64);
+
+    // 2. cache-gc CLI
+    let cache = tmp.join("shared-spm");
+    fs::create_dir_all(cache.join("old-pkg")).unwrap();
+    fs::write(cache.join("old-pkg/lib.a"), vec![1u8; 5000]).unwrap();
+    let old_marker = File::create(cache.join("old-pkg/.last_used")).unwrap();
+    let _ = old_marker.set_modified(SystemTime::now() - Duration::from_secs(10 * 86400));
+
+    fs::create_dir_all(cache.join("active-pkg")).unwrap();
+    fs::write(cache.join("active-pkg/lib.a"), vec![2u8; 5000]).unwrap();
+    let active_marker = File::create(cache.join("active-pkg/.last_used")).unwrap();
+    let _ = active_marker.set_modified(SystemTime::now() - Duration::from_secs(10 * 86400));
+    let lock_fh = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(cache.join("active-pkg.lock"))
+        .unwrap();
+    lock_fh.lock().unwrap();
+
+    let gc_out = Command::new(bin_path())
+        .args([
+            "cache-gc",
+            "--cache-dir",
+            cache.to_str().unwrap(),
+            "--max-size-gib",
+            "20",
+            "--max-unused-days",
+            "7",
+        ])
+        .output()
+        .unwrap();
+    assert!(gc_out.status.success());
+    let gcv: Value = serde_json::from_slice(&gc_out.stdout).unwrap();
+    assert_eq!(gcv["ok"], true);
+    assert_eq!(gcv["evicted_units"], 1);
+    assert_eq!(gcv["skipped_locked_units"], 1);
+    assert_eq!(gcv["reclaimed_bytes"], 5000);
+    assert!(!cache.join("old-pkg").exists());
+    assert!(cache.join("active-pkg").exists());
+    let _ = lock_fh.unlock();
+    drop(lock_fh);
+
+    // 3. synth-sdks CLI (single platform check)
+    let mac = tmp.join("MacOSX15.2.sdk");
+    fs::create_dir_all(mac.join("usr/include")).unwrap();
+    fs::create_dir_all(mac.join("System/Library/Frameworks/Foundation.framework/Headers")).unwrap();
+    fs::write(mac.join("SDKSettings.json"), r#"{"Version":"15.2"}"#).unwrap();
+    fs::write(
+        mac.join("System/Library/Frameworks/Foundation.framework/Foundation.tbd"),
+        "--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-macos ]\n...\n",
+    )
+    .unwrap();
+    let synth_out_root = tmp.join("sdks");
+    let s_out = Command::new(bin_path())
+        .args([
+            "synth-sdks",
+            "--macos-sdk",
+            mac.to_str().unwrap(),
+            "--output-dir",
+            synth_out_root.to_str().unwrap(),
+            "--platforms",
+            "iphoneos,iphonesimulator",
+            "--flat",
+        ])
+        .output()
+        .unwrap();
+    assert!(s_out.status.success());
+    let sv: Value = serde_json::from_slice(&s_out.stdout).unwrap();
+    assert_eq!(sv["ok"], true);
+    assert_eq!(sv["schema_version"], 39);
+    assert!(synth_out_root.join("iPhoneOS.sdk/SDKSettings.json").is_file());
+    assert!(synth_out_root
+        .join("iPhoneSimulator.sdk/SDKSettings.json")
+        .is_file());
+
+    // Verify 100% pure LF in generated .tbd and zero symlinks/reparse points in --flat output
+    let found_tbd = synth_out_root
+        .join("iPhoneOS.sdk/System/Library/Frameworks/Foundation.framework/Foundation.tbd");
+    let tbd_bytes = fs::read(&found_tbd).unwrap();
+    assert!(!tbd_bytes.contains(&b'\r'), "generated .tbd must be pure LF");
+    fn assert_no_reparse_points(dir: &std::path::Path) {
+        for ent in fs::read_dir(dir).unwrap() {
+            let ent = ent.unwrap();
+            let p = ent.path();
+            let meta = fs::symlink_metadata(&p).unwrap();
+            assert!(!meta.file_type().is_symlink(), "unexpected symlink: {}", p.display());
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+                assert_eq!(
+                    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT,
+                    0,
+                    "unexpected NTFS ReparsePoint: {}",
+                    p.display()
+                );
+            }
+            if meta.is_dir() {
+                assert_no_reparse_points(&p);
+            }
+        }
+    }
+    assert_no_reparse_points(&synth_out_root);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+fn build_cli_test_macho64(
+    platform: u32,
+    stroff_misalign: usize,
+    dylibs: &[&str],
+) -> Vec<u8> {
+    let page_sz = 0x4000u64;
+    let linkedit_off = 0x2000usize;
+    let mut cur = linkedit_off;
+    let mut blobs: Vec<(usize, Vec<u8>)> = Vec::new();
+
+    let sym_off = cur;
+    blobs.push((cur, vec![0u8; 16]));
+    cur += 16;
+
+    while (cur % 8) != (stroff_misalign % 8) {
+        cur += 1;
+    }
+    let str_blob = b"\x00_main\x00".to_vec();
+    let str_off = cur;
+    let str_sz = str_blob.len();
+    blobs.push((cur, str_blob));
+    cur += str_sz;
+
+    if cur % 16 != 0 {
+        cur += 16 - (cur % 16);
+    }
+    let mut cd = Vec::new();
+    cd.extend_from_slice(&0xFADE_0C02u32.to_be_bytes());
+    cd.extend_from_slice(&44u32.to_be_bytes());
+    cd.resize(44, 0);
+    let sb_len = (12 + 8 + cd.len()) as u32;
+    let mut sb = Vec::new();
+    sb.extend_from_slice(&0xFADE_0CC0u32.to_be_bytes());
+    sb.extend_from_slice(&sb_len.to_be_bytes());
+    sb.extend_from_slice(&1u32.to_be_bytes());
+    sb.extend_from_slice(&0u32.to_be_bytes());
+    sb.extend_from_slice(&20u32.to_be_bytes());
+    sb.extend_from_slice(&cd);
+    let cs_off = cur;
+    let cs_sz = sb.len();
+    blobs.push((cur, sb));
+    cur += cs_sz;
+
+    let le_filesz = (cur - linkedit_off) as u64;
+    let le_vmsz = le_filesz.div_ceil(page_sz) * page_sz;
+
+    let mut cmds: Vec<Vec<u8>> = Vec::new();
+    // __TEXT
+    let mut c_text = vec![0u8; 72];
+    c_text[0..4].copy_from_slice(&0x19u32.to_le_bytes());
+    c_text[4..8].copy_from_slice(&72u32.to_le_bytes());
+    c_text[8..14].copy_from_slice(b"__TEXT");
+    c_text[24..32].copy_from_slice(&0x1_0000_0000u64.to_le_bytes());
+    c_text[32..40].copy_from_slice(&page_sz.to_le_bytes());
+    c_text[48..56].copy_from_slice(&(linkedit_off as u64).to_le_bytes());
+    cmds.push(c_text);
+
+    // __LINKEDIT
+    let mut c_le = vec![0u8; 72];
+    c_le[0..4].copy_from_slice(&0x19u32.to_le_bytes());
+    c_le[4..8].copy_from_slice(&72u32.to_le_bytes());
+    c_le[8..18].copy_from_slice(b"__LINKEDIT");
+    c_le[24..32].copy_from_slice(&(0x1_0000_0000u64 + page_sz).to_le_bytes());
+    c_le[32..40].copy_from_slice(&le_vmsz.to_le_bytes());
+    c_le[40..48].copy_from_slice(&(linkedit_off as u64).to_le_bytes());
+    c_le[48..56].copy_from_slice(&le_filesz.to_le_bytes());
+    cmds.push(c_le);
+
+    // LC_BUILD_VERSION
+    let mut c_bv = vec![0u8; 24];
+    c_bv[0..4].copy_from_slice(&0x32u32.to_le_bytes());
+    c_bv[4..8].copy_from_slice(&24u32.to_le_bytes());
+    c_bv[8..12].copy_from_slice(&platform.to_le_bytes());
+    c_bv[12..16].copy_from_slice(&0x0010_0000u32.to_le_bytes());
+    c_bv[16..20].copy_from_slice(&0x0012_0000u32.to_le_bytes());
+    cmds.push(c_bv);
+
+    // LC_SYMTAB
+    let mut c_sym = vec![0u8; 24];
+    c_sym[0..4].copy_from_slice(&0x02u32.to_le_bytes());
+    c_sym[4..8].copy_from_slice(&24u32.to_le_bytes());
+    c_sym[8..12].copy_from_slice(&(sym_off as u32).to_le_bytes());
+    c_sym[12..16].copy_from_slice(&1u32.to_le_bytes());
+    c_sym[16..20].copy_from_slice(&(str_off as u32).to_le_bytes());
+    c_sym[20..24].copy_from_slice(&(str_sz as u32).to_le_bytes());
+    cmds.push(c_sym);
+
+    // LC_CODE_SIGNATURE
+    let mut c_cs = vec![0u8; 16];
+    c_cs[0..4].copy_from_slice(&0x1Du32.to_le_bytes());
+    c_cs[4..8].copy_from_slice(&16u32.to_le_bytes());
+    c_cs[8..12].copy_from_slice(&(cs_off as u32).to_le_bytes());
+    c_cs[12..16].copy_from_slice(&(cs_sz as u32).to_le_bytes());
+    cmds.push(c_cs);
+
+    for dl in dylibs {
+        let nb = dl.as_bytes();
+        let csz = (24 + nb.len() + 1).div_ceil(8) * 8;
+        let mut c_dl = vec![0u8; csz];
+        c_dl[0..4].copy_from_slice(&0x0Cu32.to_le_bytes());
+        c_dl[4..8].copy_from_slice(&(csz as u32).to_le_bytes());
+        c_dl[8..12].copy_from_slice(&24u32.to_le_bytes());
+        c_dl[24..24 + nb.len()].copy_from_slice(nb);
+        cmds.push(c_dl);
+    }
+
+    let mut all_cmds = Vec::new();
+    for c in &cmds {
+        all_cmds.extend_from_slice(c);
+    }
+    let mut buf = vec![0u8; cur];
+    buf[0..4].copy_from_slice(&0xFEED_FACFu32.to_le_bytes());
+    buf[4..8].copy_from_slice(&0x0100_000Cu32.to_le_bytes()); // arm64
+    buf[12..16].copy_from_slice(&0x2u32.to_le_bytes()); // MH_EXECUTE
+    buf[16..20].copy_from_slice(&(cmds.len() as u32).to_le_bytes());
+    buf[20..24].copy_from_slice(&(all_cmds.len() as u32).to_le_bytes());
+    buf[32..32 + all_cmds.len()].copy_from_slice(&all_cmds);
+    for (off, blob) in blobs {
+        buf[off..off + blob.len()].copy_from_slice(&blob);
+    }
+    buf
+}
+
+#[test]
+fn cli_macho_align_and_verify_f24_and_f25() {
+    let tmp = make_tmp_dir("macho-cli");
+
+    // 1. Misaligned iOS binary -> verify fails -> align --check-only reports 1 -> align repairs -> verify passes
+    let ios_bin = tmp.join("IosDemo");
+    fs::write(
+        &ios_bin,
+        build_cli_test_macho64(2, 4, &["/System/Library/Frameworks/UIKit.framework/UIKit"]),
+    )
+    .unwrap();
+
+    let v_fail = Command::new(bin_path())
+        .args([
+            "macho-verify",
+            ios_bin.to_str().unwrap(),
+            "--arch",
+            "arm64",
+            "--platform",
+            "ios",
+            "--require-codesign",
+            "--strict-codesign",
+            "--check-linkage",
+        ])
+        .output()
+        .unwrap();
+    assert!(!v_fail.status.success());
+    let vf_json: Value = serde_json::from_slice(&v_fail.stdout).unwrap();
+    assert_eq!(vf_json["ok"], false);
+    assert!(vf_json["errors"][0]
+        .as_str()
+        .unwrap()
+        .contains("mis-aligned LINKEDIT string pool"));
+
+    let check_out = Command::new(bin_path())
+        .args(["macho-align", "--check-only", ios_bin.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(check_out.status.success());
+    let ck_json: Value = serde_json::from_slice(&check_out.stdout).unwrap();
+    assert_eq!(ck_json["ok"], true);
+    assert_eq!(ck_json["aligned_count"], 1);
+
+    let align_out = Command::new(bin_path())
+        .args(["macho-align", ios_bin.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(align_out.status.success());
+    let al_json: Value = serde_json::from_slice(&align_out.stdout).unwrap();
+    assert_eq!(al_json["ok"], true);
+    assert_eq!(al_json["aligned_count"], 1);
+
+    let v_ok = Command::new(bin_path())
+        .args([
+            "macho-verify",
+            ios_bin.to_str().unwrap(),
+            "--arch",
+            "arm64",
+            "--platform",
+            "ios",
+            "--require-codesign",
+            "--strict-codesign",
+            "--check-linkage",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        v_ok.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&v_ok.stderr)
+    );
+    let vo_json: Value = serde_json::from_slice(&v_ok.stdout).unwrap();
+    assert_eq!(vo_json["ok"], true);
+    assert_eq!(vo_json["files"][0]["slices"][0]["stroff_aligned"], true);
+    assert_eq!(vo_json["files"][0]["signed"], true);
+
+    // 2. F25 rejection on iOS linking ApplicationServices.framework
+    let f25_bin = tmp.join("IosBadF25");
+    fs::write(
+        &f25_bin,
+        build_cli_test_macho64(
+            2,
+            0,
+            &["/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices"],
+        ),
+    )
+    .unwrap();
+    let v_f25 = Command::new(bin_path())
+        .args([
+            "macho-verify",
+            f25_bin.to_str().unwrap(),
+            "--platform",
+            "ios",
+            "--check-linkage",
+        ])
+        .output()
+        .unwrap();
+    assert!(!v_f25.status.success());
+    let f25_json: Value = serde_json::from_slice(&v_f25.stdout).unwrap();
+    assert_eq!(f25_json["ok"], false);
+    assert!(f25_json["errors"][0].as_str().unwrap().contains("F25"));
+
+    let _ = fs::remove_dir_all(&tmp);
+}

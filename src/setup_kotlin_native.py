@@ -838,7 +838,9 @@ def _download_maven_artifact(
     dl_dir.mkdir(parents=True, exist_ok=True)
     dest = dl_dir / f"{artifact_id}-{version}.{ext}"
     if dest.is_file():
-        return dest
+        if ext != "jar" or zipfile.is_zipfile(dest):
+            return dest
+        dest.unlink(missing_ok=True)
 
     cached_local = _find_in_local_gradle_cache(
         group_id, artifact_id, version, ext, gradle_user_home=gradle_user_home
@@ -872,8 +874,23 @@ def _download_maven_artifact(
                 base_delay=0.5,
                 retry_statuses=(408, 500, 502, 503, 504),
             ) as resp:
+                raw_cl = None
+                resp_headers = getattr(resp, "headers", None)
+                if resp_headers is not None and hasattr(resp_headers, "get"):
+                    raw_cl = resp_headers.get("Content-Length")
                 with open(part_path, "wb") as out_fh:
                     shutil.copyfileobj(resp, out_fh, length=1024 * 1024)
+                if raw_cl is not None:
+                    try:
+                        exp_cl = int(str(raw_cl).strip())
+                    except ValueError:
+                        exp_cl = -1
+                    act_cl = part_path.stat().st_size if part_path.is_file() else 0
+                    if exp_cl > 0 and act_cl < exp_cl:
+                        part_path.unlink(missing_ok=True)
+                        download_file(url, part_path, timeout=120.0, max_retries=4, base_delay=0.5)
+            if ext == "jar" and not zipfile.is_zipfile(part_path):
+                raise OSError(f"Downloaded {artifact_id}-{version}.jar is not a valid ZIP/JAR archive")
             os.replace(part_path, dest)
             if mirrors is None:
                 _PREFERRED_MAVEN_MIRROR = mirror
@@ -1075,7 +1092,15 @@ def _safe_extract_member(
         if target_path.exists() or target_path.is_symlink():
             target_path.unlink()
         if link_target.exists():
-            os.link(link_target, target_path)
+            linked = False
+            if hasattr(os, "link"):
+                try:
+                    os.link(link_target, target_path)
+                    linked = True
+                except (AttributeError, OSError, NotImplementedError):
+                    linked = False
+            if not linked:
+                shutil.copy2(link_target, target_path)
         return
     if member.isfile():
         src_obj = tar.extractfile(member)
@@ -1150,6 +1175,11 @@ def ensure_linux_konan_dist(kotlin_version: str, konan_data_dir: Path, work_dir:
     return dist_dir
 
 
+def zlib_error_type():
+    import zlib
+    return zlib.error
+
+
 def merge_macos_platform_libs(
     kotlin_version: str,
     konan_dist_dir: Path,
@@ -1171,8 +1201,20 @@ def merge_macos_platform_libs(
         f"kotlin-native-prebuilt-macos-aarch64-{kotlin_version}.tar.gz"
     )
     log_info(f"Streaming Apple platform klibs ({', '.join(normalized)}) from {tar_url}")
-    with http_request_with_retry(tar_url, timeout=600.0) as resp:
-        count = extract_apple_platform_libs(resp, konan_dist_dir, normalized)
+    try:
+        with http_request_with_retry(tar_url, timeout=600.0) as resp:
+            count = extract_apple_platform_libs(resp, konan_dist_dir, normalized)
+    except (EOFError, OSError, tarfile.TarError, zlib_error_type()) as err:
+        log_warn(
+            f"Streaming macOS klib archive interrupted ({err}); retrying with Range-resumable download"
+        )
+        fallback_tar = konan_dist_dir.parent / f".macos-klibs-{kotlin_version}.tar.gz"
+        try:
+            download_file(tar_url, fallback_tar, max_retries=8)
+            with open(fallback_tar, "rb") as fh:
+                count = extract_apple_platform_libs(fh, konan_dist_dir, normalized)
+        finally:
+            fallback_tar.unlink(missing_ok=True)
     if count == 0:
         raise RuntimeError(
             f"No platform klibs were extracted for targets {normalized} from {tar_url}"
@@ -1512,6 +1554,31 @@ def generate_gradle_init_script(
         "\n"
         "gradle.allprojects { proj ->\n"
         "    configureOverlayRepo(proj.buildscript.repositories)\n"
+        "    proj.tasks.configureEach { task ->\n"
+        "        def cn = task.class.name\n"
+        "        if (cn.contains(\".swiftexport.\") || cn.contains(\"EmbedSwiftExportForXcode\") || cn.contains(\"XCFrameworkTask\")) {\n"
+        "            task.setOnlyIf { true }\n"
+        "        }\n"
+        "    }\n"        "    proj.plugins.withId(\"org.jetbrains.kotlin.multiplatform\") {\n"
+        "        def kExt = proj.extensions.findByName(\"kotlin\")\n"
+        "        def srcRoot = proj.file(\"src\")\n"
+        "        if (kExt != null && srcRoot.isDirectory()) {\n"
+        "            def childDirs = srcRoot.listFiles()?.findAll { it.isDirectory() } ?: []\n"
+        "            kExt.sourceSets.configureEach { ss ->\n"
+        "                def exactDir = new File(srcRoot, ss.name)\n"
+        "                if (!exactDir.exists()) {\n"
+        "                    def ciMatch = childDirs.find { it.name.equalsIgnoreCase(ss.name) }\n"
+        "                    if (ciMatch != null) {\n"
+        "                        def ktSub = new File(ciMatch, \"kotlin\")\n"
+        "                        if (ktSub.isDirectory()) { ss.kotlin.srcDir(ktSub) }\n"
+        "                        def resSub = new File(ciMatch, \"resources\")\n"
+        "                        if (resSub.isDirectory()) { ss.resources.srcDir(resSub) }\n"
+        "                    }\n"
+        "                }\n"
+        "            }\n"
+        "        }\n"
+        "    }\n"
+
         "    proj.afterEvaluate {\n"
         "        // Only prepend to project repositories if the project itself declared repositories;\n"
         "        // adding a repo to an otherwise empty proj.repositories causes Gradle's default\n"

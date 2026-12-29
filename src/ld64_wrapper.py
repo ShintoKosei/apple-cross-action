@@ -13,6 +13,7 @@ import os
 import re
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -56,6 +57,44 @@ _NON_RESPONSE_PREV_FLAGS = frozenset(
 
 # Apple ld64 driver selection flags not accepted by ld64.lld.
 _DROPPED_FLAGS = frozenset({"-ld_classic", "-ld_new"})
+_FRAMEWORK_LINK_FLAGS = frozenset(
+    {"-framework", "-weak_framework", "-reexport_framework", "-upward_framework", "-needed_framework"}
+)
+_MACOS_ONLY_FRAMEWORKS: frozenset[str] = frozenset({
+    "AppKit",
+    "AppleScriptKit",
+    "AppleScriptObjC",
+    "ApplicationServices",
+    "Automator",
+    "Carbon",
+    "Cocoa",
+    "Collaboration",
+    "CoreWLAN",
+    "DiscRecording",
+    "DiscRecordingUI",
+    "DiskArbitration",
+    "DVDPlayback",
+    "ExceptionHandling",
+    "FinderSync",
+    "GLUT",
+    "InputMethodKit",
+    "InstallerPlugins",
+    "OpenDirectory",
+    "OSAKit",
+    "PreferencePanes",
+    "Quartz",
+    "ScreenSaver",
+    "ScriptingBridge",
+    "SecurityInterface",
+    "SecurityUI",
+    "ServiceManagement",
+    "SyncServices",
+    "Virtualization",
+    "Tcl",
+    "Tk",
+    "TWAIN",
+})
+_MACOS_ONLY_FW_PATH_RE = re.compile(r"/Frameworks/([^/]+)\.framework/(?:Versions/[^/]+/)?\1(?:\.tbd)?$")
 _PROBE_FLAGS = frozenset({"--version", "-v", "-V", "--help", "-h"})
 _LLVM_PREFERRED_VERSIONS: tuple[str, ...] = ("21", "20", "19", "18")
 
@@ -259,13 +298,48 @@ class LinkerContext:
         self.temp_files.clear()
 
 
+def _flatten_tokens_recursive(
+    argv: Sequence[str],
+    *,
+    _seen: set[Path] | None = None,
+    _depth: int = 0,
+) -> list[str]:
+    """Recursively expand @responsefiles with cycle protection, skipping @rpath/@loader_path/@executable_path."""
+    seen = set() if _seen is None else _seen
+    flat: list[str] = []
+    prev: str | None = None
+    for arg in argv:
+        if _is_response_file_arg(arg, prev) and _depth < 16:
+            rsp_path = Path(arg[1:])
+            try:
+                resolved = rsp_path.resolve()
+            except OSError:
+                resolved = rsp_path
+            if resolved in seen:
+                prev = arg
+                continue
+            seen.add(resolved)
+            try:
+                sub_tokens = _split_response_tokens(rsp_path.read_text(encoding="utf-8", errors="ignore"))
+                flat.extend(_flatten_tokens_recursive(sub_tokens, _seen=seen, _depth=_depth + 1))
+            except OSError:
+                flat.append(arg)
+            finally:
+                seen.discard(resolved)
+        else:
+            flat.append(arg)
+        prev = arg
+    return flat
+
+
 def detect_target_platform(argv: Sequence[str]) -> str:
-    """Infer Apple linker platform ('macos', 'ios', 'watchos', 'tvos', 'xros', or '*-simulator') from argv."""
+    """Infer Apple linker platform ('macos', 'ios', 'watchos', 'tvos', 'xros', or '*-simulator') from argv or nested @rsp."""
+    tokens = _flatten_tokens_recursive(argv)
     idx = 0
-    while idx < len(argv):
-        arg = argv[idx]
-        if arg == "-platform_version" and idx + 1 < len(argv):
-            plat = argv[idx + 1].strip().lower()
+    while idx < len(tokens):
+        arg = tokens[idx]
+        if arg == "-platform_version" and idx + 1 < len(tokens):
+            plat = tokens[idx + 1].strip().lower()
             if "watch" in plat and "sim" in plat:
                 return "watchos-simulator"
             if "watch" in plat:
@@ -497,6 +571,7 @@ def _rewrite_response_file(
         tmp_path.write_text(
             "\n".join(_format_response_token(tok) for tok in rewritten_tokens) + "\n",
             encoding="utf-8",
+            newline="\n",
         )
         ctx.temp_files.append(tmp_path)
         return tmp_path
@@ -542,7 +617,27 @@ def rewrite_args_recursive(
             idx += 1
             continue
 
+        if ctx.platform != "macos" and arg in _FRAMEWORK_LINK_FLAGS and idx + 1 < len(argv):
+            fw_name = argv[idx + 1]
+            if fw_name == "ApplicationServices":
+                out.extend(["-framework", "CoreGraphics", "-framework", "CoreText", "-framework", "ImageIO"])
+                prev = "ImageIO"
+                idx += 2
+                continue
+            if fw_name in _MACOS_ONLY_FRAMEWORKS:
+                prev = fw_name
+                idx += 2
+                continue
+
         rewritten = rewrite_path_token(arg, ctx)
+        if ctx.platform != "macos":
+            m_fw = _MACOS_ONLY_FW_PATH_RE.search(rewritten.replace('\\', '/'))
+            if m_fw and m_fw.group(1) in _MACOS_ONLY_FRAMEWORKS:
+                if m_fw.group(1) == "ApplicationServices":
+                    out.extend(["-framework", "CoreGraphics", "-framework", "CoreText", "-framework", "ImageIO"])
+                prev = arg
+                idx += 1
+                continue
         out.append(rewritten)
         prev = arg
         idx += 1
@@ -551,19 +646,8 @@ def rewrite_args_recursive(
 
 
 def _collect_all_tokens_for_inspection(argv: Sequence[str]) -> list[str]:
-    """Flatten top-level args and one level of response files for presence checks."""
-    flat: list[str] = []
-    prev: str | None = None
-    for arg in argv:
-        if _is_response_file_arg(arg, prev):
-            try:
-                flat.extend(_split_response_tokens(Path(arg[1:]).read_text(encoding="utf-8")))
-            except OSError:
-                flat.append(arg)
-        else:
-            flat.append(arg)
-        prev = arg
-    return flat
+    """Flatten top-level args and nested response files recursively for presence checks."""
+    return _flatten_tokens_recursive(argv)
 
 
 def _swift_bin_dir(env: Mapping[str, str] | None = None) -> Path | None:
@@ -692,62 +776,283 @@ def _resolve_xcframework_linker_args(
     return [str(sl.library_path)]
 
 
+
+def _weaken_rust_runtime_dups_in_macho_obj(buf: bytearray) -> int:
+    """Set Mach-O N_WEAK_DEF (0x0080) on duplicate Rust std/compiler_builtins runtime symbols in MH_OBJECT."""
+    if len(buf) < 32:
+        return 0
+    magic = struct.unpack_from("<I", buf, 0)[0]
+    if magic != 0xFEEDFACF:
+        return 0
+    _, _, _, filetype, ncmds, _, _, _ = struct.unpack_from("<8I", buf, 0)
+    if filetype != 1:  # MH_OBJECT
+        return 0
+    off = 32
+    symoff = nsyms = stroff = strsize = 0
+    for _ in range(ncmds):
+        if off + 8 > len(buf):
+            return 0
+        cmd, cmdsize = struct.unpack_from("<2I", buf, off)
+        if cmdsize < 8:
+            return 0
+        if cmd == 0x2 and off + 24 <= len(buf):  # LC_SYMTAB
+            _, _, symoff, nsyms, stroff, strsize = struct.unpack_from("<6I", buf, off)
+            break
+        off += cmdsize
+    if not nsyms or symoff + nsyms * 16 > len(buf) or stroff + strsize > len(buf):
+        return 0
+    patched = 0
+    for i in range(nsyms):
+        noff = symoff + i * 16
+        n_strx, n_type, _, n_desc, _ = struct.unpack_from("<IBBHQ", buf, noff)
+        if (n_type & 0x0F) == 0x0F and n_strx < strsize:
+            end = buf.find(b"\x00", stroff + n_strx, stroff + strsize)
+            if end == -1:
+                continue
+            sname = bytes(buf[stroff + n_strx : end])
+            if (
+                sname == b"_rust_eh_personality"
+                or b"std9panicking11EMPTY_PANIC" in sname
+                or b"17compiler_builtins" in sname
+                or sname.startswith(b"___rust_")
+            ):
+                if not (n_desc & 0x0080):
+                    struct.pack_into("<H", buf, noff + 6, n_desc | 0x0080)
+                    patched += 1
+    return patched
+
+
+def _weaken_rust_staticlib_archive(src: Path, ctx: LinkerContext) -> Path:
+    """Create a temp .a archive with duplicate Rust std/compiler_builtins globals marked N_WEAK_DEF."""
+    data = bytearray(src.read_bytes())
+    if data[:8] != b"!<arch>\n":
+        return src
+    pos = 8
+    total = 0
+    n = len(data)
+    while pos + 60 <= n:
+        hdr = bytes(data[pos : pos + 60])
+        if hdr[58:60] != b"`\n":
+            break
+        name_field = hdr[:16].decode("latin1").strip()
+        try:
+            size = int(hdr[48:58].decode("latin1").strip())
+        except ValueError:
+            break
+        body_start = pos + 60
+        body_end = body_start + size
+        if body_end > n:
+            break
+        obj_start = body_start
+        if name_field.startswith("#1/"):
+            try:
+                obj_start += int(name_field[3:])
+            except ValueError:
+                pass
+        if obj_start + 32 <= body_end and data[obj_start : obj_start + 4] == b"\xcf\xfa\xed\xfe":
+            sub = bytearray(data[obj_start:body_end])
+            c = _weaken_rust_runtime_dups_in_macho_obj(sub)
+            if c:
+                data[obj_start:body_end] = sub
+                total += c
+        pos = body_end + (body_end & 1)
+    if total == 0:
+        return src
+    fd, tmp_name = tempfile.mkstemp(prefix="ld64-rust-weak-", suffix=".a")
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    tmp_path.write_bytes(data)
+    ctx.temp_files.append(tmp_path)
+    return tmp_path
+
+
+def _coalesce_duplicate_rust_staticlibs(
+    tokens: Sequence[str],
+    ctx: LinkerContext,
+) -> list[str]:
+    """When >=2 Rust staticlib (.a) archives are linked together (in argv, @rsp, or -filelist),
+    mark duplicate Rust std/compiler_builtins runtime globals N_WEAK_DEF."""
+    rust_archives: list[Path] = []
+    seen_paths: set[Path] = set()
+
+    def _consider_candidate(cand: str) -> None:
+        s = cand.strip()
+        if not s or s.startswith("-") or not s.endswith(".a"):
+            return
+        p = Path(s)
+        if not p.is_file():
+            return
+        rp = p.resolve()
+        if rp in seen_paths:
+            return
+        seen_paths.add(rp)
+        try:
+            raw = rp.read_bytes()
+        except OSError:
+            return
+        if raw[:8] == b"!<arch>\n" and b"_rust_eh_personality" in raw:
+            rust_archives.append(rp)
+
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok == "-filelist" and idx + 1 < len(tokens):
+            fl_p = Path(tokens[idx + 1])
+            if fl_p.is_file():
+                try:
+                    for fl_ln in fl_p.read_text(encoding="utf-8", errors="ignore").splitlines():
+                        _consider_candidate(fl_ln)
+                except OSError:
+                    pass
+            idx += 2
+            continue
+        _consider_candidate(tok)
+        idx += 1
+
+    if len(rust_archives) < 2:
+        return list(tokens)
+
+    weakened_map: dict[Path, str] = {}
+    for ar_p in rust_archives:
+        weakened_map[ar_p] = str(_weaken_rust_staticlib_archive(ar_p, ctx))
+
+    out: list[str] = []
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok == "-filelist" and idx + 1 < len(tokens):
+            fl_p = Path(tokens[idx + 1])
+            if fl_p.is_file():
+                try:
+                    fl_lines = fl_p.read_text(encoding="utf-8", errors="ignore").splitlines()
+                    changed_fl = False
+                    new_fl_lines: list[str] = []
+                    for fl_ln in fl_lines:
+                        s = fl_ln.strip()
+                        if s.endswith(".a") and Path(s).is_file():
+                            repl = weakened_map.get(Path(s).resolve())
+                            if repl is not None:
+                                new_fl_lines.append(repl)
+                                changed_fl = True
+                                continue
+                        new_fl_lines.append(fl_ln)
+                    if changed_fl:
+                        fd, tmp_fl = tempfile.mkstemp(prefix="ld64-fl-rust-", suffix=".txt")
+                        os.close(fd)
+                        tmp_fl_p = Path(tmp_fl)
+                        tmp_fl_p.write_text("\n".join(new_fl_lines) + "\n", encoding="utf-8")
+                        ctx.temp_files.append(tmp_fl_p)
+                        out.extend(["-filelist", str(tmp_fl_p)])
+                        idx += 2
+                        continue
+                except OSError:
+                    pass
+            out.extend([tok, tokens[idx + 1]])
+            idx += 2
+            continue
+        if tok.endswith(".a") and not tok.startswith("-"):
+            p = Path(tok)
+            if p.is_file():
+                repl = weakened_map.get(p.resolve())
+                if repl is not None:
+                    out.append(repl)
+                    idx += 1
+                    continue
+        out.append(tok)
+        idx += 1
+    return out
+
+
 def _expand_xcframeworks_and_thin_fat_archives(
     tokens: Sequence[str],
     ctx: LinkerContext,
 ) -> list[str]:
-    target_arch = _detect_target_arch(tokens)
+    inspected = _collect_all_tokens_for_inspection(tokens)
+    target_arch = _detect_target_arch(inspected)
     framework_dirs: list[Path] = []
     idx = 0
-    while idx < len(tokens):
-        tok = tokens[idx]
-        if tok == "-F" and idx + 1 < len(tokens):
-            framework_dirs.append(Path(tokens[idx + 1]))
+    while idx < len(inspected):
+        tok = inspected[idx]
+        if tok == "-F" and idx + 1 < len(inspected):
+            framework_dirs.append(Path(inspected[idx + 1]))
             idx += 2
             continue
         if tok.startswith("-F") and len(tok) > 2:
             framework_dirs.append(Path(tok[2:]))
         idx += 1
 
-    out: list[str] = []
-    idx = 0
-    while idx < len(tokens):
-        tok = tokens[idx]
-        if tok == "-xcframework" and idx + 1 < len(tokens):
-            xcfw = Path(tokens[idx + 1])
-            if xcfw.is_dir():
-                out.extend(_resolve_xcframework_linker_args(xcfw, ctx, target_arch))
-            else:
-                out.extend([tok, tokens[idx + 1]])
-            idx += 2
-            continue
-        if tok.endswith(".xcframework") and not tok.startswith("-") and Path(tok).is_dir():
-            out.extend(_resolve_xcframework_linker_args(Path(tok), ctx, target_arch))
-            idx += 1
-            continue
-        if tok == "-framework" and idx + 1 < len(tokens):
-            fw_name = tokens[idx + 1]
-            replaced = False
-            for fdir in framework_dirs:
-                cand_bin = fdir / f"{fw_name}.framework" / fw_name
-                if cand_bin.is_file():
-                    thinned = _maybe_thin_static_archive(cand_bin, target_arch, ctx)
-                    if thinned is not None:
-                        out.append(str(thinned))
-                        replaced = True
-                    break
-            if not replaced:
-                out.extend([tok, fw_name])
-            idx += 2
-            continue
-        if tok.endswith(".a") and not tok.startswith("-") and Path(tok).is_file():
-            thinned = _maybe_thin_static_archive(Path(tok), target_arch, ctx)
-            out.append(str(thinned if thinned is not None else tok))
-            idx += 1
-            continue
-        out.append(tok)
-        idx += 1
-    return out
+    def _rewrite_seq(seq: Sequence[str], depth: int = 0) -> tuple[list[str], bool]:
+        out_local: list[str] = []
+        changed = False
+        i = 0
+        while i < len(seq):
+            tok = seq[i]
+            if tok.startswith("@") and len(tok) > 1 and depth < 8:
+                rsp_p = Path(tok[1:])
+                if rsp_p.is_file():
+                    try:
+                        inner_toks = _split_response_tokens(rsp_p.read_text(encoding="utf-8", errors="surrogateescape"))
+                        new_inner, inner_changed = _rewrite_seq(inner_toks, depth + 1)
+                        if inner_changed:
+                            fd, tmp_rsp = tempfile.mkstemp(prefix="ld64-xcfw-rsp-", suffix=".rsp")
+                            os.close(fd)
+                            tmp_rsp_p = Path(tmp_rsp)
+                            tmp_rsp_p.write_text("\n".join(_format_response_token(x) for x in new_inner) + "\n", encoding="utf-8", newline="\n")
+                            ctx.temp_files.append(tmp_rsp_p)
+                            out_local.append(f"@{tmp_rsp_p}")
+                            changed = True
+                            i += 1
+                            continue
+                    except OSError:
+                        pass
+                out_local.append(tok)
+                i += 1
+                continue
+            if tok == "-xcframework" and i + 1 < len(seq):
+                xcfw = Path(seq[i + 1])
+                if xcfw.is_dir():
+                    out_local.extend(_resolve_xcframework_linker_args(xcfw, ctx, target_arch))
+                    changed = True
+                else:
+                    out_local.extend([tok, seq[i + 1]])
+                i += 2
+                continue
+            if tok.endswith(".xcframework") and not tok.startswith("-") and Path(tok).is_dir():
+                out_local.extend(_resolve_xcframework_linker_args(Path(tok), ctx, target_arch))
+                changed = True
+                i += 1
+                continue
+            if tok == "-framework" and i + 1 < len(seq):
+                fw_name = seq[i + 1]
+                replaced = False
+                for fdir in framework_dirs:
+                    cand_bin = fdir / f"{fw_name}.framework" / fw_name
+                    if cand_bin.is_file():
+                        thinned = _maybe_thin_static_archive(cand_bin, target_arch, ctx)
+                        if thinned is not None:
+                            out_local.append(str(thinned))
+                            replaced = True
+                            changed = True
+                        break
+                if not replaced:
+                    out_local.extend([tok, fw_name])
+                i += 2
+                continue
+            if tok.endswith(".a") and not tok.startswith("-") and Path(tok).is_file():
+                thinned = _maybe_thin_static_archive(Path(tok), target_arch, ctx)
+                if thinned is not None and Path(thinned) != Path(tok):
+                    out_local.append(str(thinned))
+                    changed = True
+                else:
+                    out_local.append(tok)
+                i += 1
+                continue
+            out_local.append(tok)
+            i += 1
+        return out_local, changed
+
+    res_tokens, _ = _rewrite_seq(tokens, 0)
+    return res_tokens
 
 
 def build_linker_args(
@@ -763,6 +1068,7 @@ def build_linker_args(
         return rewritten, ctx
 
     rewritten = _expand_xcframeworks_and_thin_fat_archives(rewritten, ctx)
+    rewritten = _coalesce_duplicate_rust_staticlibs(rewritten, ctx)
 
     inspected = _collect_all_tokens_for_inspection(rewritten)
     sdk = ctx.sdk_for_platform()
@@ -816,10 +1122,56 @@ def build_linker_args(
         has_rt = any("libclang_rt.ios.a" in tok for tok in inspected)
         if not has_rt:
             rewritten.append(ctx.clang_rt_ios)
+        if sdk:
+            _compat56 = Path(sdk) / "usr" / "lib" / "swift" / "libswiftCompatibility56.a"
+            if _compat56.is_file() and str(_compat56) not in rewritten:
+                rewritten.append(str(_compat56))
     elif ctx.platform == "ios-simulator" and ctx.clang_rt_iossim:
         has_rt = any("libclang_rt.iossim.a" in tok for tok in inspected)
         if not has_rt:
             rewritten.append(ctx.clang_rt_iossim)
+
+    if ctx.platform in ("ios", "ios-simulator"):
+        _eff_env = os.environ if env is None else env
+        if _eff_env.get("APPLE_CROSS_SKIP_SCENE_BRIDGE", "").strip() != "1":
+            _non_exec_flags = frozenset({"-dylib", "-dynamiclib", "-bundle", "-r", "-preload", "-static", "-kext", "-dylinker"})
+            _is_exec = not any(tok in _non_exec_flags for tok in inspected)
+            if _is_exec:
+                _links_uikit = False
+                _links_swiftui = False
+                _fw_flags = frozenset({"-framework", "-weak_framework", "-reexport_framework", "-upward_framework", "-needed_framework"})
+                for _i, _tok in enumerate(inspected):
+                    if _tok in _fw_flags and _i + 1 < len(inspected):
+                        _fn = inspected[_i + 1]
+                        if _fn == "UIKit":
+                            _links_uikit = True
+                        elif _fn == "SwiftUI":
+                            _links_swiftui = True
+                    elif "UIKit.framework/" in _tok or _tok.endswith("/UIKit.tbd"):
+                        _links_uikit = True
+                    elif "SwiftUI.framework/" in _tok or _tok.endswith("/SwiftUI.tbd"):
+                        _links_swiftui = True
+                if _links_uikit and not _links_swiftui:
+                    _is_sim = ctx.platform == "ios-simulator"
+                    _ekey = "APPLE_CROSS_IOSSIM_SCENE_BRIDGE_OBJ" if _is_sim else "APPLE_CROSS_IOS_SCENE_BRIDGE_OBJ"
+                    _br_obj = _eff_env.get(_ekey, "").strip()
+                    if not _br_obj:
+                        _mc_bin = _eff_env.get("MACOS_CROSS_BIN", "").strip()
+                        if _mc_bin:
+                            _cand = Path(_mc_bin).parent / "ios-scene-bridge" / f"apple_cross_scene_bridge_{'iossim' if _is_sim else 'ios'}.o"
+                            if _cand.is_file():
+                                _br_obj = str(_cand)
+                    if _br_obj and Path(_br_obj).is_file() and not any("apple_cross_scene_bridge" in t for t in inspected):
+                        rewritten.extend([_br_obj, "-u", "_OBJC_CLASS_$___AppleCrossSceneBridgeDelegate"])
+
+    if ctx.platform != "macos":
+        _no_ds_modes = frozenset({"-r", "-static", "-preload", "-kext", "-dylinker", "-v", "-version_details"})
+        if (
+            not any(tok in _no_ds_modes for tok in inspected)
+            and "-no_dead_strip_inits_and_terms" not in inspected
+            and "-dead_strip_dylibs" not in inspected
+        ):
+            rewritten.append("-dead_strip_dylibs")
 
     inferred_pv = _infer_platform_version_from_legacy_flags(inspected, sdk)
     if inferred_pv is not None:
@@ -910,7 +1262,7 @@ def find_ld64_lld(
                     sys.path.insert(0, sibling_dir)
                 from host_adapter import discover_windows_tools  # type: ignore[no-redef]
             win_ld = discover_windows_tools(environ).get("ld64.lld", "")
-            if win_ld and not _is_wrapper_shim(win_ld):
+            if win_ld and not _is_wrapper_shim(win_ld) and not _is_in_swift_dir(win_ld):
                 return win_ld
 
     # 3. Unversioned ld64.lld fallback on WSL-sanitized PATH.

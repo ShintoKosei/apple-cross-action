@@ -364,14 +364,15 @@ def test_zig_pyo3_archflags_and_codesign_shim_exports(
         nsh_detected=True,
     )
 
-    assert exported.codesign_shim_path == work_dir / "bin" / "codesign"
+    assert exported.codesign_shim_path == work_dir / "bin" / ("codesign.exe" if os.name == "nt" else "codesign")
     assert exported.codesign_shim_path.is_file()
-    shim_text = exported.codesign_shim_path.read_text(encoding="utf-8")
+    _shim_sh = exported.codesign_shim_path.with_suffix("") if exported.codesign_shim_path.suffix.lower() == ".exe" else exported.codesign_shim_path
+    shim_text = _shim_sh.read_text(encoding="utf-8")
     assert "src.codesign_shim" in shim_text
 
     bash_exe = shutil.which("bash")
     if bash_exe:
-        subprocess.run([bash_exe, "-n", str(exported.codesign_shim_path)], check=True)
+        subprocess.run([bash_exe, "-n", str(_shim_sh)], check=True)
 
     zig_args = exported.env_vars["ZIG_MACOS_SDK_ARGS"]
     assert f"-isysroot {sdk_dir}" in zig_args

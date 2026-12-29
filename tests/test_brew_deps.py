@@ -245,4 +245,4 @@ def test_stage_brew_deps_relocates_pc_cmake_and_macho_install_names(
     assert "system = 'darwin'" in meson_ini
     assert "cpu_family = 'aarch64'" in meson_ini
     assert "pkg_config_libdir" in meson_ini
-    assert str(result.arm64_dir) in exported.wrappers["macos-arm64-clang"].read_text(encoding="utf-8")
+    assert str(result.arm64_dir) in exported.wrappers["macos-arm64-clang"].with_suffix("").read_text(encoding="utf-8")

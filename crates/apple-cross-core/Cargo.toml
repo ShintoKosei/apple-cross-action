@@ -1,0 +1,31 @@
+[package]
+name = "apple-cross-core"
+version = "1.8.0"
+edition = "2024"
+rust-version = "1.101.0"
+license = "Apache-2.0"
+description = "High-performance pure-Rust core engine for Apple cross-compilation, SDK synthesis, Mach-O auditing, UDZO compression, and cache GC"
+
+[[bin]]
+name = "apple-cross-core"
+path = "src/main.rs"
+
+[dependencies]
+aho-corasick = "1.1"
+crc32fast = "1.5.6"
+flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
+memchr = "2.8"
+memmap2 = "0.9.12"
+rayon = "1.12"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11"
+walkdir = "3.1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 16
+panic = "abort"
+strip = true
+trim-paths = "all"

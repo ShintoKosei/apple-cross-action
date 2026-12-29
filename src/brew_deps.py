@@ -494,12 +494,20 @@ def stage_brew_deps(
                     if ver_dirs:
                         latest_ver = ver_dirs[-1]
                         opt_link = opt_dir / formula
-                        if opt_link.is_symlink() or opt_link.exists():
+                        if opt_link.is_symlink() or opt_link.is_file():
                             opt_link.unlink()
-                        os.symlink(
-                            os.path.relpath(latest_ver, opt_dir),
-                            opt_link,
-                        )
+                        elif opt_link.is_dir():
+                            shutil.rmtree(opt_link)
+                        if os.name == "nt":
+                            shutil.copytree(latest_ver, opt_link, symlinks=False)
+                        else:
+                            try:
+                                os.symlink(
+                                    os.path.relpath(latest_ver, opt_dir),
+                                    opt_link,
+                                )
+                            except OSError:
+                                shutil.copytree(latest_ver, opt_link, symlinks=False)
                         for subdir in ("include", "lib", "share"):
                             src_sub = latest_ver / subdir
                             if src_sub.is_dir():

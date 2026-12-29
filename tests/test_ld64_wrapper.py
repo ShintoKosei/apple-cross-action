@@ -229,7 +229,8 @@ def test_wsl_path_sanitization_and_skips_windows_lld_exe(tmp_path: Path):
 def test_ld64_descending_llvm_probe_avoids_swift_lld_and_adds_sdk_swift_lib(tmp_path: Path):
     swift_dir = tmp_path / "swift-usr-bin"
     swift_dir.mkdir()
-    for name in ("swift", "ld64.lld"):
+    _ext = ".exe" if ldw.os.name == "nt" else ""
+    for name in (f"swift{_ext}", f"ld64.lld{_ext}"):
         p = swift_dir / name
         p.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         if ldw.os.name != "nt":
@@ -237,7 +238,7 @@ def test_ld64_descending_llvm_probe_avoids_swift_lld_and_adds_sdk_swift_lib(tmp_
 
     llvm_bin = tmp_path / "llvm-bin"
     llvm_bin.mkdir()
-    for name in ("ld64.lld-18", "ld64.lld-21"):
+    for name in (f"ld64.lld-18{_ext}", f"ld64.lld-21{_ext}"):
         p = llvm_bin / name
         p.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         if ldw.os.name != "nt":
@@ -245,7 +246,7 @@ def test_ld64_descending_llvm_probe_avoids_swift_lld_and_adds_sdk_swift_lib(tmp_
 
     sep = ";" if ldw.os.name == "nt" else ":"
     found = ldw.find_ld64_lld(env={"PATH": sep.join([str(swift_dir), str(llvm_bin)])})
-    assert Path(found) == llvm_bin / "ld64.lld-21"
+    assert Path(found) == llvm_bin / f"ld64.lld-21{_ext}"
 
     # Probe invocation (--version) must not inject library search flags.
     env = _make_fake_sdk_env(tmp_path)

@@ -1189,6 +1189,9 @@ def _render_swiftc_wrapper(
     lines = [
         posix_bash_shebang(host),
         "set -euo pipefail",
+        'case "${LD_PRELOAD:-}" in',
+        '  *libtermux-exec*) unset LD_PRELOAD ;;',
+        'esac',
         "HAS_TARGET=0",
         "HAS_SDK=0",
         f"EFF_SDK={q(str(sdk_path))}",
@@ -2041,3 +2044,17 @@ def install_nsh(
         "nsh_path": str(nsh_bin),
         "nsh_version": ver_key,
     }
+def install_rust_core(
+    *,
+    tool_cache_dir: Path | None = None,
+    work_dir: Path | None = None,
+    force_rebuild: bool = False,
+) -> Path | None:
+    """Auto-build and cache `apple-cross-core` when host `cargo` is present; return None to fall back to Python."""
+    from src.rust_core import ensure_rust_core_binary
+
+    cache_root = _resolve_tool_cache(tool_cache_dir, work_dir)
+    built = ensure_rust_core_binary(tool_cache_dir=cache_root, force_rebuild=force_rebuild)
+    if built is not None:
+        log_info(f"Using Rust acceleration core: {built}")
+    return built

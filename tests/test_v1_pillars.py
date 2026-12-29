@@ -180,9 +180,11 @@ def test_powershell_bridge_wsl_path_translation_and_ext4_pinning() -> None:
         "$payload | ConvertTo-Json -Depth 5\n"
     )
     proc = subprocess.run(
-        [ps_exe, "-NoProfile", "-Command", probe_script],
+        [ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "[Console]::OutputEncoding=[Text.UTF8Encoding]::UTF8; " + probe_script],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=True,
     )
     data = json.loads(proc.stdout)

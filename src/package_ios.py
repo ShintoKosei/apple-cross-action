@@ -35,14 +35,23 @@ from src.common import (
     set_github_output,
 )
 from src.icns_gen import parse_icns_chunks
+from src.ios_scene_bridge import (
+    BRIDGE_CLASS_NAME,
+    BRIDGE_DYLIB_BASENAME,
+    BRIDGE_DYLIB_INSTALL_NAME,
+    inject_lc_load_dylib,
+    inspect_ios_binary_scene_profile,
+)
+from src.macho_align import align_bundle_machos
 from src.package_macos import (
     _copy_tree_contents,
     _find_tool,
     extract_dsym_archive,
+    prune_flattened_framework_duplicate_apps,
     sanitize_filename,
     strip_app_bundle_machos,
 )
-from src.verify_artifacts import is_macho_file, verify_artifact_path
+from src.verify_artifacts import is_macho_file, prune_unsignable_bundle_build_objects, verify_artifact_path
 
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 _MIN_IOS_ICON_SIZE = 120
@@ -152,6 +161,11 @@ def build_ios_info_plist(
                     }
                 ]
             },
+        }
+    else:
+        payload["UIApplicationSceneManifest"] = {
+            "UIApplicationSupportsMultipleScenes": False,
+            "UISceneConfigurations": {},
         }
     if has_icon:
         payload["CFBundleIconFile"] = "AppIcon.png"
@@ -513,12 +527,114 @@ def assemble_ios_app_bundle(
         mp_dst.write_bytes(mp_bytes)
         register_scrub_path(mp_dst)
 
+    _apply_automatic_ios_scene_bridge(
+        app_bundle,
+        app_name=app_name,
+        explicit_scene_delegate=scene_delegate_class,
+    )
+
     return app_bundle
+
+
+def _resolve_prebuilt_ios_scene_bridge_dylib() -> Path | None:
+    explicit = os.environ.get('APPLE_CROSS_IOS_SCENE_BRIDGE_DYLIB', '').strip()
+    if explicit and Path(explicit).is_file():
+        return Path(explicit)
+    mc_bin = os.environ.get('MACOS_CROSS_BIN', '').strip()
+    if mc_bin:
+        cand = Path(mc_bin).parent / 'ios-scene-bridge' / 'libAppleCrossSceneBridge_ios.dylib'
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _apply_automatic_ios_scene_bridge(
+    app_bundle: Path,
+    *,
+    app_name: str,
+    explicit_scene_delegate: str = '',
+) -> None:
+    plist_path = app_bundle / 'Info.plist'
+    if not plist_path.is_file():
+        return
+    try:
+        plist_dict = plistlib.loads(plist_path.read_bytes())
+    except Exception:
+        return
+    if not isinstance(plist_dict, dict):
+        return
+
+    exp_cls = explicit_scene_delegate.strip()
+    if exp_cls:
+        manifest = plist_dict.get('UIApplicationSceneManifest')
+        cfgs = manifest.get('UISceneConfigurations') if isinstance(manifest, dict) else None
+        if not (isinstance(cfgs, dict) and any(bool(v) for v in cfgs.values())):
+            new_m = dict(manifest) if isinstance(manifest, dict) else {}
+            new_m.setdefault('UIApplicationSupportsMultipleScenes', False)
+            new_m['UISceneConfigurations'] = {
+                'UIWindowSceneSessionRoleApplication': [
+                    {
+                        'UISceneConfigurationName': 'Default Configuration',
+                        'UISceneDelegateClassName': exp_cls,
+                    }
+                ]
+            }
+            plist_dict['UIApplicationSceneManifest'] = new_m
+            plist_path.write_bytes(plistlib.dumps(plist_dict, fmt=plistlib.FMT_XML, sort_keys=True))
+        return
+
+    exe_name = str(plist_dict.get('CFBundleExecutable') or app_name).strip() or app_name
+    main_bin = app_bundle / exe_name
+    if not main_bin.is_file() or not is_macho_file(main_bin):
+        return
+
+    profile = inspect_ios_binary_scene_profile(main_bin)
+    if not profile['links_uikit'] or profile['links_swiftui'] or profile['has_custom_scene_delegate']:
+        return
+
+    existing_manifest = plist_dict.get('UIApplicationSceneManifest')
+    existing_cfgs = existing_manifest.get('UISceneConfigurations') if isinstance(existing_manifest, dict) else None
+    if isinstance(existing_cfgs, dict) and any(bool(v) for v in existing_cfgs.values()):
+        return
+
+    has_bridge = bool(profile['has_bridge_class'])
+    if not has_bridge:
+        src_dylib = _resolve_prebuilt_ios_scene_bridge_dylib()
+        if src_dylib is not None:
+            fw_dir = app_bundle / 'Frameworks'
+            fw_dir.mkdir(parents=True, exist_ok=True)
+            dst_dylib = fw_dir / BRIDGE_DYLIB_BASENAME
+            shutil.copy2(src_dylib, dst_dylib)
+            ensure_executable([dst_dylib])
+            inject_lc_load_dylib(main_bin, BRIDGE_DYLIB_INSTALL_NAME)
+            log_info(f'Injected {BRIDGE_DYLIB_BASENAME} into pure-UIKit executable {main_bin.name}')
+            has_bridge = True
+
+    if not has_bridge:
+        return
+
+    new_manifest = dict(existing_manifest) if isinstance(existing_manifest, dict) else {}
+    new_manifest.setdefault('UIApplicationSupportsMultipleScenes', False)
+    new_manifest['UISceneConfigurations'] = {
+        'UIWindowSceneSessionRoleApplication': [
+            {
+                'UISceneConfigurationName': 'Default Configuration',
+                'UISceneDelegateClassName': BRIDGE_CLASS_NAME,
+            }
+        ]
+    }
+    plist_dict['UIApplicationSceneManifest'] = new_manifest
+    plist_path.write_bytes(plistlib.dumps(plist_dict, fmt=plistlib.FMT_XML, sort_keys=True))
+    log_info(f'Configured UISceneDelegateClassName={BRIDGE_CLASS_NAME} in {app_bundle.name}/Info.plist')
 
 
 def collect_ios_sign_targets(app_bundle: Path) -> list[Path]:
     """Return nested signing targets bottom-up: dylibs/frameworks/appex first, outer .app last."""
     root = app_bundle.resolve()
+    for pruned_obj in prune_unsignable_bundle_build_objects(root):
+        log_info(f"Pruned unsignable build-time object before iOS code signing: {pruned_obj.relative_to(root)}")
+    for dup_app in prune_flattened_framework_duplicate_apps(root):
+        log_info(f"Pruned flattened framework shallow duplicate before iOS signing: {dup_app.relative_to(root)}")
     targets: list[tuple[int, int, str, Path]] = []
     seen: set[Path] = set()
 
@@ -566,11 +682,19 @@ def sign_ios_app_bundle(
     work_dir: Path,
 ) -> list[Path]:
     """Sign an iOS .app bundle strictly bottom-up via rcodesign (never exposes --p12-password)."""
+    from src.package_macos import resolve_appstore_env_credentials
+
+    _asc_env = resolve_appstore_env_credentials()
+    p12_base64 = p12_base64 or _asc_env["p12_base64"]
+    if p12_password == "" and _asc_env["p12_password"] != "":
+        p12_password = _asc_env["p12_password"]
     mask_secret(p12_base64)
     mask_secret(p12_password)
 
     rcodesign = _find_tool(("rcodesign",), env_var="RCODESIGN_PATH")
     targets = collect_ios_sign_targets(app_bundle)
+    for aligned_p in align_bundle_machos(app_bundle):
+        log_info(f"Aligned iOS Mach-O LC_SYMTAB.stroff to 8-byte boundary: {aligned_p.name}")
 
     work_dir.mkdir(parents=True, exist_ok=True)
     secrets_dir = Path(tempfile.mkdtemp(prefix="ios-sign-", dir=str(work_dir)))
@@ -632,7 +756,9 @@ def sign_ios_app_bundle(
                 cmd.extend(["--entitlements-xml-file", str(ent_file)])
             cmd.append(str(target))
             log_info(f"Signing iOS target ({'adhoc' if is_adhoc else 'certificate'}): {target.name}")
-            run_cmd(cmd)
+            from src.common import strip_rcodesign_figment_env
+
+            run_cmd(cmd, env=strip_rcodesign_figment_env())
     finally:
         shutil.rmtree(secrets_dir, ignore_errors=True)
 
@@ -879,8 +1005,8 @@ def run() -> dict[str, object]:
         extract_dsym=get_bool_input("extract-dsym", False),
         codesign_identity=get_input("codesign-identity", "adhoc"),
         p12_file=get_input("p12-file", ""),
-        p12_base64=get_input("p12-base64", ""),
-        p12_password=get_input("p12-password", ""),
+        p12_base64=get_input("p12-base64", "") or os.environ.get("APPSTORE_CERTIFICATES_FILE_BASE64", "").strip(),
+        p12_password=get_input("p12-password", "") or os.environ.get("APPSTORE_CERTIFICATES_PASSWORD", ""),
         windows_cert_thumbprint=get_input("windows-cert-thumbprint", ""),
         mobileprovision_file=get_input("mobileprovision-file", ""),
         mobileprovision_base64=get_input("mobileprovision-base64", ""),

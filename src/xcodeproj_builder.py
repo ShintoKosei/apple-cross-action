@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from src import setup_tools
 
+import json
 import os
 import plistlib
 import re
@@ -47,7 +48,7 @@ from src.xcframework_resolver import resolve_xcframework_slice
 _PROPRIETARY_EXT_TOOLS: dict[str, str] = {".rcproject": "realitytool"}
 
 _SWIFT_EXTS = frozenset({".swift"})
-_C_EXTS = frozenset({".c", ".m"})
+_C_EXTS = frozenset({".c", ".m", ".s", ".S"})
 _CXX_EXTS = frozenset({".cc", ".cpp", ".cxx", ".mm"})
 
 _VAR_RE = re.compile(r"\$\(([^)]*)\)|\$\{([^}]*)\}")
@@ -252,6 +253,317 @@ def parse_pbxproj(content: str | bytes) -> dict[str, Any]:
     return result
 
 
+def _strip_jsonc(raw: str) -> str:
+    """Strip `//` and `/* ... */` comments and trailing commas outside JSON string literals."""
+    out: list[str] = []
+    i = 0
+    n = len(raw)
+    in_str = False
+    while i < n:
+        ch = raw[i]
+        if in_str:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(raw[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and raw[i + 1] == "/":
+            i += 2
+            while i < n and raw[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and raw[i + 1] == "*":
+            end = raw.find("*/", i + 2)
+            i = n if end == -1 else end + 2
+            continue
+        if ch == ",":
+            j = i + 1
+            while j < n:
+                if raw[j] in " \t\r\n":
+                    j += 1
+                elif raw[j] == "/" and j + 1 < n and raw[j + 1] == "/":
+                    j += 2
+                    while j < n and raw[j] != "\n":
+                        j += 1
+                elif raw[j] == "/" and j + 1 < n and raw[j + 1] == "*":
+                    end_c = raw.find("*/", j + 2)
+                    j = n if end_c == -1 else end_c + 2
+                else:
+                    break
+            if j < n and raw[j] in "}]":
+                i += 1
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def parse_xcproj_to_pbx(content: str | bytes) -> dict[str, Any]:
+    """Parse an Xcode 26+ JSONC `project.xcproj` into a `project.pbxproj`-compatible object graph."""
+    raw = content.decode("utf-8", errors="replace") if isinstance(content, (bytes, bytearray)) else content
+    try:
+        data = json.loads(_strip_jsonc(raw))
+    except json.JSONDecodeError as exc:
+        raise XcodeprojBuildError(f"Invalid JSONC in project.xcproj: {exc}") from exc
+    if not isinstance(data, dict):
+        raise XcodeprojBuildError("project.xcproj root is not a JSON object")
+
+    objects: dict[str, Any] = {}
+    configs: list[str] = [str(c) for c in (data.get("configurations") or ["Debug", "Release"]) if str(c).strip()]
+    if not configs:
+        configs = ["Debug", "Release"]
+    default_cfg = str(data.get("default-configuration") or configs[0])
+
+    def _make_cfg_list(prefix: str, bs_raw: dict[str, Any] | None) -> str:
+        bs_src = bs_raw if isinstance(bs_raw, dict) else {}
+        cfg_ids: list[str] = []
+        for cname in configs:
+            cid = f"{prefix}_CFG_{cname}"
+            objects[cid] = {
+                "isa": "XCBuildConfiguration",
+                "name": cname,
+                "buildSettings": dict(bs_src),
+            }
+            cfg_ids.append(cid)
+        list_id = f"{prefix}_CFGLIST"
+        objects[list_id] = {
+            "isa": "XCConfigurationList",
+            "buildConfigurations": cfg_ids,
+            "defaultConfigurationName": default_cfg,
+        }
+        return list_id
+
+    main_group_id = "XCPROJ_MAIN_GROUP"
+    main_children: list[str] = []
+    objects[main_group_id] = {
+        "isa": "PBXGroup",
+        "sourceTree": "SOURCE_ROOT",
+        "path": "",
+        "children": main_children,
+    }
+
+    pkg_refs_by_key: dict[str, str] = {}
+    pkg_ref_ids: list[str] = []
+    for idx, pkg in enumerate(data.get("packages") or []):
+        if not isinstance(pkg, dict):
+            continue
+        pkind = str(pkg.get("kind") or "").strip().lower()
+        pid = f"XCPROJ_PKG_{idx}"
+        if pkind == "local":
+            rel_p = str(pkg.get("path") or "").strip()
+            if not rel_p:
+                continue
+            objects[pid] = {
+                "isa": "XCLocalSwiftPackageReference",
+                "relativePath": rel_p,
+            }
+            pkg_ref_ids.append(pid)
+            pkg_refs_by_key[Path(rel_p).name.lower()] = pid
+            pkg_refs_by_key[rel_p.lower()] = pid
+        elif pkind == "remote":
+            repo_url = str(pkg.get("repository") or pkg.get("url") or "").strip()
+            if not repo_url:
+                continue
+            objects[pid] = {
+                "isa": "XCRemoteSwiftPackageReference",
+                "repositoryURL": repo_url,
+            }
+            pkg_ref_ids.append(pid)
+            norm = repo_url.rstrip("/")
+            if norm.lower().endswith(".git"):
+                norm = norm[:-4]
+            ident = Path(norm).name.lower()
+            pkg_refs_by_key[ident] = pid
+            pkg_refs_by_key[norm.lower()] = pid
+
+    prod_type_map = {
+        "application": "com.apple.product-type.application",
+        "app-extension": "com.apple.product-type.app-extension",
+        "widgetkit-extension": "com.apple.product-type.widgetkit-extension",
+        "extensionkit-extension": "com.apple.product-type.extensionkit-extension",
+        "framework": "com.apple.product-type.framework",
+        "library.static": "com.apple.product-type.library.static",
+        "library.dynamic": "com.apple.product-type.library.dynamic",
+        "bundle.unit-test": "com.apple.product-type.bundle.unit-test",
+        "bundle.ui-testing": "com.apple.product-type.bundle.ui-testing",
+    }
+
+    target_id_by_name: dict[str, str] = {}
+    phase_ids_by_target: dict[str, dict[str, str]] = {}
+    raw_targets = [t for t in (data.get("targets") or []) if isinstance(t, dict) and t.get("name")]
+
+    for idx, rt in enumerate(raw_targets):
+        tname = str(rt["name"])
+        tid = str(rt.get("id") or f"XCPROJ_TGT_{idx}")
+        target_id_by_name[tname] = tid
+        raw_pt = rt.get("product-type")
+        if not raw_pt and str(rt.get("kind") or "") == "aggregate":
+            pt_full = ""
+            t_isa = "PBXAggregateTarget"
+        else:
+            pt_str = str(raw_pt or "")
+            pt_full = pt_str if pt_str.startswith("com.apple.") else prod_type_map.get(pt_str, pt_str)
+            t_isa = "PBXNativeTarget"
+
+        src_phase = f"{tid}_PHASE_SOURCES"
+        res_phase = f"{tid}_PHASE_RESOURCES"
+        fw_phase = f"{tid}_PHASE_FRAMEWORKS"
+        objects[src_phase] = {"isa": "PBXSourcesBuildPhase", "files": []}
+        objects[res_phase] = {"isa": "PBXResourcesBuildPhase", "files": []}
+        objects[fw_phase] = {"isa": "PBXFrameworksBuildPhase", "files": []}
+        phase_ids_by_target[tname] = {
+            "compile-sources": src_phase,
+            "resources": res_phase,
+            "frameworks": fw_phase,
+        }
+
+        pkg_dep_ids: list[str] = []
+        seen_pkg_prods: set[tuple[str, str]] = set()
+
+        def _register_pkg_prod(pkg_hint: str, prod_name: str, p_idx: int) -> None:
+            if not prod_name:
+                return
+            key = (pkg_hint.lower(), prod_name)
+            if key in seen_pkg_prods:
+                return
+            seen_pkg_prods.add(key)
+            dep_oid = f"{tid}_PKGPROD_{p_idx}_{re.sub(r'[^A-Za-z0-9_]', '_', prod_name)}"
+            p_obj: dict[str, Any] = {
+                "isa": "XCSwiftPackageProductDependency",
+                "productName": prod_name,
+            }
+            ref_id = pkg_refs_by_key.get(pkg_hint.lower(), "") if pkg_hint else ""
+            if ref_id:
+                p_obj["package"] = ref_id
+            objects[dep_oid] = p_obj
+            pkg_dep_ids.append(dep_oid)
+
+        for pm_idx, pm in enumerate(rt.get("package-product-members") or []):
+            if isinstance(pm, dict):
+                _register_pkg_prod(str(pm.get("package") or ""), str(pm.get("product-name") or ""), pm_idx)
+
+        objects[tid] = {
+            "isa": t_isa,
+            "name": tname,
+            "productName": tname,
+            "productType": pt_full,
+            "buildConfigurationList": _make_cfg_list(f"TGT_{tid}", rt.get("build-settings")),
+            "buildPhases": [src_phase, res_phase, fw_phase],
+            "dependencies": [],
+            "packageProductDependencies": pkg_dep_ids,
+        }
+
+    # Wire target-to-target and target-to-package dependencies
+    for rt in raw_targets:
+        tname = str(rt["name"])
+        tid = target_id_by_name[tname]
+        tobj = objects[tid]
+        for d_idx, dep_entry in enumerate(rt.get("dependencies") or []):
+            if isinstance(dep_entry, str) and dep_entry in target_id_by_name:
+                dep_oid = f"{tid}_DEP_{d_idx}"
+                objects[dep_oid] = {
+                    "isa": "PBXTargetDependency",
+                    "target": target_id_by_name[dep_entry],
+                }
+                tobj["dependencies"].append(dep_oid)
+            elif isinstance(dep_entry, dict):
+                dkind = str(dep_entry.get("kind") or "").lower()
+                if dkind == "package":
+                    prod_name = str(dep_entry.get("product-name") or "").strip()
+                    pkg_hint = str(dep_entry.get("package") or "").strip()
+                    if prod_name:
+                        dep_oid = f"{tid}_DEP_PKG_{d_idx}_{re.sub(r'[^A-Za-z0-9_]', '_', prod_name)}"
+                        p_obj = {
+                            "isa": "XCSwiftPackageProductDependency",
+                            "productName": prod_name,
+                        }
+                        ref_id = pkg_refs_by_key.get(pkg_hint.lower(), "") if pkg_hint else ""
+                        if ref_id:
+                            p_obj["package"] = ref_id
+                        objects[dep_oid] = p_obj
+                        tobj["packageProductDependencies"].append(dep_oid)
+                elif dep_entry.get("target") in target_id_by_name:
+                    dep_oid = f"{tid}_DEP_{d_idx}"
+                    objects[dep_oid] = {
+                        "isa": "PBXTargetDependency",
+                        "target": target_id_by_name[str(dep_entry["target"])],
+                    }
+                    tobj["dependencies"].append(dep_oid)
+
+    # Walk nested `files` tree and attach PBXFileReference + PBXBuildFile entries
+    file_counter = [0]
+
+    def _attach_file(rel_path: str, memberships: list[Any]) -> None:
+        if not rel_path or rel_path.startswith("<PRODUCTS>/"):
+            return
+        file_counter[0] += 1
+        fid = f"XCPROJ_FREF_{file_counter[0]}"
+        objects[fid] = {
+            "isa": "PBXFileReference",
+            "sourceTree": "SOURCE_ROOT",
+            "path": rel_path,
+        }
+        main_children.append(fid)
+        for m_idx, tm in enumerate(memberships):
+            tm_str = tm if isinstance(tm, str) else (str(tm.get("build-phase") or "") if isinstance(tm, dict) else "")
+            if "/" not in tm_str:
+                continue
+            t_part, phase_part = tm_str.split("/", 1)
+            phase_map = phase_ids_by_target.get(t_part)
+            if not phase_map or phase_part not in phase_map:
+                continue
+            bf_id = f"XCPROJ_BF_{file_counter[0]}_{m_idx}"
+            objects[bf_id] = {"isa": "PBXBuildFile", "fileRef": fid}
+            objects[phase_map[phase_part]]["files"].append(bf_id)
+
+    def _walk_files(nodes: list[Any], cur_dir: str) -> None:
+        for node in nodes:
+            if not isinstance(node, dict):
+                continue
+            nkind = str(node.get("kind") or "")
+            npath = str(node.get("path") or "").strip("/")
+            joined = f"{cur_dir}/{npath}".strip("/") if npath else cur_dir
+            kids = node.get("children")
+            tms = node.get("target-membership") or []
+            if nkind == "group":
+                if isinstance(kids, list):
+                    _walk_files(kids, joined)
+            elif nkind == "variant-group":
+                if isinstance(kids, list):
+                    for child in kids:
+                        if isinstance(child, dict) and child.get("path"):
+                            c_rel = f"{joined}/{str(child['path']).strip('/')}".strip("/")
+                            c_tms = child.get("target-membership") or tms
+                            _attach_file(c_rel, c_tms if isinstance(c_tms, list) else [])
+            else:
+                if joined:
+                    _attach_file(joined, tms if isinstance(tms, list) else [])
+                if isinstance(kids, list):
+                    _walk_files(kids, joined)
+
+    _walk_files(data.get("files") or [], "")
+
+    root_id = "XCPROJ_ROOT_PROJECT"
+    objects[root_id] = {
+        "isa": "PBXProject",
+        "buildConfigurationList": _make_cfg_list("PROJ_ROOT", data.get("build-settings")),
+        "mainGroup": main_group_id,
+        "targets": [target_id_by_name[str(rt["name"])] for rt in raw_targets if objects[target_id_by_name[str(rt["name"])]]["isa"] == "PBXNativeTarget"],
+        "packageReferences": pkg_ref_ids,
+    }
+    return {"rootObject": root_id, "objects": objects}
+
+
+
 # ---------------------------------------------------------------------------
 # .xcconfig Parser & Build Setting Expansion
 # ---------------------------------------------------------------------------
@@ -347,33 +659,157 @@ def _normalize_setting_value(value: Any) -> str:
 def _merge_build_settings(
     base: dict[str, str],
     overlay: dict[str, Any],
+    *,
+    platform: str = "",
+    configuration: str = "",
 ) -> dict[str, str]:
     merged = dict(base)
+    deferred_conditionals: list[tuple[str, str, Any]] = []
     for key, raw_val in overlay.items():
+        if "[" in key and key.endswith("]"):
+            bkey, cond = key.split("[", 1)
+            deferred_conditionals.append((bkey.strip(), cond[:-1].strip(), raw_val))
+            continue
         val = _normalize_setting_value(raw_val)
         if "$(inherited)" in val:
             prev = merged.get(key, "")
             val = re.sub(r"\s+", " ", val.replace("$(inherited)", prev)).strip()
         merged[key] = val
+    for bkey, cond, raw_val in deferred_conditionals:
+        if platform or configuration:
+            if not _xcconfig_condition_matches(
+                cond,
+                platform=platform or "ios",
+                configuration=configuration or "Release",
+            ):
+                continue
+        val = _normalize_setting_value(raw_val)
+        if "$(inherited)" in val:
+            prev = merged.get(bkey, "")
+            val = re.sub(r"\s+", " ", val.replace("$(inherited)", prev)).strip()
+        merged[bkey] = val
     return merged
 
 
-def expand_build_setting(value: str, settings: dict[str, str], *, depth: int = 0) -> str:
-    """Recursively expand `$(VAR)` and `${VAR}` Xcode build settings."""
-    if depth > 8 or "$" not in value:
+def expand_build_setting(
+    value: str,
+    settings: dict[str, str],
+    *,
+    depth: int = 0,
+    seen: frozenset[str] | None = None,
+) -> str:
+    """Recursively expand `$(VAR)` and `${VAR}` Xcode build settings with cycle detection."""
+    if depth > 12 or "$" not in value:
         return value
+    active = frozenset() if seen is None else seen
 
     def _repl(match: re.Match[str]) -> str:
         name = match.group(1) or match.group(2) or ""
-        base_name = name.split(":", 1)[0]
+        base_name = name.split(":", 1)[0].strip()
+        if not base_name or base_name in active:
+            return ""
         if base_name in settings:
-            return expand_build_setting(settings[base_name], settings, depth=depth + 1)
+            return expand_build_setting(
+                settings[base_name],
+                settings,
+                depth=depth + 1,
+                seen=active | {base_name},
+            )
         return ""
 
     expanded = _VAR_RE.sub(_repl, value)
     if expanded != value and "$" in expanded:
-        return expand_build_setting(expanded, settings, depth=depth + 1)
+        return expand_build_setting(expanded, settings, depth=depth + 1, seen=active)
     return expanded
+
+
+def _clean_expanded_plist_str(raw: str, expand_env: dict[str, str]) -> str:
+    had_leading_var = bool(re.match(r'^\s*(?:\$\([^)]*\)|\$\{[^}]*\})\.', raw))
+    out = expand_build_setting(raw, expand_env)
+    if _VAR_RE.search(out):
+        out = _VAR_RE.sub('', out)
+    if had_leading_var and out.startswith('.'):
+        out = out.lstrip('.')
+    return out
+
+
+def finalize_info_plist_placeholders(
+    plist_data: dict[str, Any],
+    expand_env: dict[str, str],
+    *,
+    default_short_version: str = '1.0',
+    default_version: str = '1',
+    default_bundle_id: str = '',
+) -> dict[str, Any]:
+    def _walk(node: Any) -> Any:
+        if isinstance(node, str):
+            return _clean_expanded_plist_str(node, expand_env)
+        if isinstance(node, list):
+            return [_walk(x) for x in node]
+        if isinstance(node, dict):
+            return {k: _walk(v) for k, v in node.items()}
+        return node
+
+    cleaned = _walk(plist_data)
+    if isinstance(cleaned, dict):
+        sv = str(cleaned.get('CFBundleShortVersionString') or '').strip()
+        if not sv or _VAR_RE.search(sv):
+            cleaned['CFBundleShortVersionString'] = default_short_version
+        bv = str(cleaned.get('CFBundleVersion') or '').strip()
+        if not bv or _VAR_RE.search(bv):
+            cleaned['CFBundleVersion'] = default_version
+        if 'CFBundleDevelopmentRegion' in cleaned and not str(cleaned.get('CFBundleDevelopmentRegion') or '').strip():
+            cleaned['CFBundleDevelopmentRegion'] = 'en'
+        if 'CFBundlePackageType' in cleaned and not str(cleaned.get('CFBundlePackageType') or '').strip():
+            cleaned['CFBundlePackageType'] = 'BNDL'
+        if default_bundle_id and 'CFBundleIdentifier' in cleaned and not str(cleaned.get('CFBundleIdentifier') or '').strip():
+            cleaned['CFBundleIdentifier'] = default_bundle_id
+    return cleaned
+
+
+def sanitize_bundle_info_plists(
+    bundle_root: Path,
+    expand_env: dict[str, str],
+    *,
+    default_short_version: str = '1.0',
+    default_version: str = '1',
+    default_bundle_id: str = '',
+) -> list[Path]:
+    updated: list[Path] = []
+    if not bundle_root.is_dir():
+        return updated
+    for pl_path in sorted(bundle_root.rglob('Info.plist')):
+        if pl_path.is_symlink() or not pl_path.is_file():
+            continue
+        try:
+            raw = pl_path.read_bytes()
+            data = plistlib.loads(raw)
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        parent = pl_path.parent
+        local_env = dict(expand_env)
+        if parent.suffix.lower() == '.bundle':
+            local_env.setdefault('PRODUCT_BUNDLE_PACKAGE_TYPE', 'BNDL')
+            if default_bundle_id:
+                safe_bn = re.sub(r'[^A-Za-z0-9.-]+', '-', parent.stem).strip('-') or 'resource'
+                local_env['PRODUCT_BUNDLE_IDENTIFIER'] = f'{default_bundle_id}.{safe_bn}'
+        elif parent.suffix.lower() == '.framework':
+            local_env.setdefault('PRODUCT_BUNDLE_PACKAGE_TYPE', 'FMWK')
+        elif parent.suffix.lower() == '.appex':
+            local_env.setdefault('PRODUCT_BUNDLE_PACKAGE_TYPE', 'XPC!')
+        cleaned = finalize_info_plist_placeholders(
+            data,
+            local_env,
+            default_short_version=default_short_version,
+            default_version=default_version,
+            default_bundle_id=local_env.get('PRODUCT_BUNDLE_IDENTIFIER', default_bundle_id),
+        )
+        if cleaned != data:
+            pl_path.write_bytes(plistlib.dumps(cleaned, fmt=plistlib.FMT_XML, sort_keys=True))
+            updated.append(pl_path)
+    return updated
 
 
 # ---------------------------------------------------------------------------
@@ -530,7 +966,7 @@ def _resolve_build_config(
 
     bs = chosen.get("buildSettings") or {}
     if isinstance(bs, dict):
-        merged = _merge_build_settings(merged, bs)
+        merged = _merge_build_settings(merged, bs, platform=platform, configuration=configuration)
     return merged
 
 
@@ -838,13 +1274,38 @@ def synthesize_info_plist(
     is_ios = platform in ("ios", "watchos", "tvos", "visionos")
     plist: dict[str, Any] = {}
 
-    info_file_rel = expand_build_setting(settings.get("INFOPLIST_FILE", ""), settings).strip()
+    raw_sv = short_version.strip() or expand_build_setting(settings.get('MARKETING_VERSION', ''), settings).strip()
+    eff_short_ver = raw_sv if (raw_sv and not _VAR_RE.search(raw_sv)) else '1.0'
+    raw_bv = version.strip() or expand_build_setting(settings.get('CURRENT_PROJECT_VERSION', ''), settings).strip()
+    eff_bundle_ver = raw_bv if (raw_bv and not _VAR_RE.search(raw_bv)) else '1'
+
+    plist_expand_env = {
+        "DEVELOPMENT_LANGUAGE": "en",
+        "PRODUCT_BUNDLE_PACKAGE_TYPE": "APPL",
+        **settings,
+        "EXECUTABLE_NAME": app_name,
+        "PRODUCT_BUNDLE_IDENTIFIER": bundle_id,
+        "PRODUCT_NAME": app_name,
+        "MARKETING_VERSION": eff_short_ver,
+        "CURRENT_PROJECT_VERSION": eff_bundle_ver,
+    }
+
+    def _expand_plist_node(node: Any) -> Any:
+        if isinstance(node, str):
+            return _clean_expanded_plist_str(node, plist_expand_env)
+        if isinstance(node, list):
+            return [_expand_plist_node(x) for x in node]
+        if isinstance(node, dict):
+            return {k: _expand_plist_node(v) for k, v in node.items()}
+        return node
+
+    info_file_rel = expand_build_setting(settings.get("INFOPLIST_FILE", ""), plist_expand_env).strip()
     if info_file_rel:
         info_path = (project_root / info_file_rel).resolve()
         if info_path.is_file():
             loaded = plistlib.loads(info_path.read_bytes())
             if isinstance(loaded, dict):
-                plist.update(loaded)
+                plist.update(_expand_plist_node(loaded))
 
     # Apply INFOPLIST_KEY_* build settings (Xcode 13+ GENERATE_INFOPLIST_FILE = YES)
     gen_scene_manifest = False
@@ -852,7 +1313,7 @@ def synthesize_info_plist(
     for k, v in sorted(settings.items()):
         if not k.startswith("INFOPLIST_KEY_"):
             continue
-        expanded = expand_build_setting(v, settings).strip()
+        expanded = expand_build_setting(v, plist_expand_env).strip()
         if not expanded:
             continue
         subkey = k[len("INFOPLIST_KEY_") :]
@@ -871,8 +1332,8 @@ def synthesize_info_plist(
     plist["CFBundleName"] = app_name
     plist.setdefault("CFBundleDisplayName", app_name)
     plist["CFBundlePackageType"] = "APPL"
-    plist["CFBundleShortVersionString"] = short_version
-    plist["CFBundleVersion"] = version
+    plist["CFBundleShortVersionString"] = eff_short_ver
+    plist["CFBundleVersion"] = eff_bundle_ver
 
     if is_ios:
         plist["LSRequiresIPhoneOS"] = True
@@ -912,7 +1373,13 @@ def synthesize_info_plist(
         for ik, iv in icon_plist_keys.items():
             plist[ik] = iv
 
-    return plist
+    return finalize_info_plist_placeholders(
+        plist,
+        plist_expand_env,
+        default_short_version=eff_short_ver,
+        default_version=eff_bundle_ver,
+        default_bundle_id=bundle_id,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1212,7 +1679,7 @@ def _compile_mixed_and_swift(
             if not compiler:
                 raise XcodeprojBuildError(f"Missing C/ObjC cross-compiler for {src.name}")
             obj_out = obj_dir / f"{idx}-{src.stem}.o"
-            cmd = [compiler, "-O2", "-fobjc-arc", f"-I{project_root}", f"-I{src.parent}", "-c", str(src), "-o", str(obj_out)]
+            cmd = [compiler, "-O2", *([] if src.suffix.lower() == ".s" else ["-fobjc-arc"]), f"-I{project_root}", f"-I{src.parent}", "-c", str(src), "-o", str(obj_out)]
             if src.suffix.lower() in _CXX_EXTS:
                 cmd.append("-std=c++20")
             run_cmd(cmd)
@@ -1231,6 +1698,8 @@ def _compile_mixed_and_swift(
             )
             if sl.binary_kind == "static":
                 link_libs.append(str(sl.binary_path))
+                if sl.library_path.suffix.lower() == ".framework":
+                    framework_dirs.append(sl.slice_dir)
             elif sl.library_path.suffix.lower() == ".framework":
                 framework_dirs.append(sl.slice_dir)
                 framework_names.append(sl.library_path.stem)
@@ -1273,7 +1742,7 @@ def _compile_mixed_and_swift(
         str(mod_cache),
         "-diagnostic-style=llvm",
         "-whole-module-optimization",
-        *(["-explicit-module-build"] if platform in ("ios", "macos") else []),
+        *(["-explicit-module-build"] if (platform in ("ios", "macos") and os.environ.get("APPLE_CROSS_EXPLICIT_MODULES", "1").strip() != "0") else []),
         "-j",
         str(min(os.cpu_count() or 4, 4)),
         "-Xfrontend",
@@ -1286,6 +1755,22 @@ def _compile_mixed_and_swift(
         cmd.extend(["-swift-version", "6"])
     elif swift_ver_raw.startswith("5"):
         cmd.extend(["-swift-version", "5"])
+
+    default_iso = expand_build_setting(settings.get("SWIFT_DEFAULT_ACTOR_ISOLATION", ""), settings).strip()
+    if default_iso and default_iso.lower() not in ("nonisolated", "none") and "-default-isolation" not in other_swift_flags:
+        cmd.extend(["-default-isolation", default_iso])
+
+    approachable_conc = expand_build_setting(settings.get("SWIFT_APPROACHABLE_CONCURRENCY", ""), settings).strip().upper()
+    if approachable_conc == "YES":
+        for up_feat in (
+            "DisableOutwardActorInference",
+            "GlobalActorIsolatedTypesUsability",
+            "InferIsolatedConformances",
+            "InferSendableFromCaptures",
+            "NonisolatedNonsendingByDefault",
+        ):
+            if up_feat not in other_swift_flags:
+                cmd.extend(["-enable-upcoming-feature", up_feat])
 
     cmd.extend(_parse_swift_conditions(swift_conds))
     cmd.extend(other_swift_flags)
@@ -1353,7 +1838,7 @@ def _compile_mixed_and_swift(
         )
     else:
         if (os.cpu_count() or 1) > 1:
-            cmd.extend(["-num-threads", str(min(os.cpu_count() or 4, 8))])
+            cmd.extend(["-num-threads", str(int(os.environ.get("APPLE_CROSS_SWIFT_THREADS", "") or min(os.cpu_count() or 4, 8)))])
         has_at_main = any(
             "@main" in sf.read_text(encoding="utf-8", errors="ignore")
             or "@UIApplicationMain" in sf.read_text(encoding="utf-8", errors="ignore")
@@ -1700,8 +2185,19 @@ def _process_target_assets_and_codegen(
                 launch_screen_dict = dict(ib_res.get("ui_launch_screen") or {})
             elif ext == ".storyboard" and not main_storyboard_stem:
                 main_storyboard_stem = item.stem
+        elif low.endswith(".icon") and item.is_dir():
+            icon_assets_dir = item / "Assets"
+            if not icon_path and icon_assets_dir.is_dir():
+                pngs = sorted(icon_assets_dir.glob("*.png"))
+                if pngs:
+                    icon_path = str(pngs[0])
         elif item.is_file():
-            shutil.copy2(item, res_stage / item.name)
+            if item.parent.suffix.lower() == ".lproj":
+                lproj_dst = res_stage / item.parent.name
+                lproj_dst.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(item, lproj_dst / item.name)
+            else:
+                shutil.copy2(item, res_stage / item.name)
         elif item.is_dir():
             shutil.copytree(item, res_stage / item.name, dirs_exist_ok=True)
 
@@ -1795,6 +2291,7 @@ def build_xcodeproj(
     eff_deploy = deployment_target.strip() or default_deploys[plat]
     info_plist_path = ""
     fw_stage_paths: list[str] = []
+    t_settings: dict[str, str] = {}
 
     if package_path.strip() and not project_path.strip() and not workspace_path.strip():
         pkg_dir = Path(os.path.abspath(package_path.strip()))
@@ -1849,10 +2346,13 @@ def build_xcodeproj(
             raise ValueError("Provide one of project-path, workspace-path, or package-path.")
 
         pbx_path = xproj / "project.pbxproj"
-        if not pbx_path.is_file():
-            raise FileNotFoundError(f"project.pbxproj not found at {pbx_path}")
-
-        pbx = parse_pbxproj(pbx_path.read_bytes())
+        xcproj_json_path = xproj / "project.xcproj"
+        if pbx_path.is_file():
+            pbx = parse_pbxproj(pbx_path.read_bytes())
+        elif xcproj_json_path.is_file():
+            pbx = parse_xcproj_to_pbx(xcproj_json_path.read_bytes())
+        else:
+            raise FileNotFoundError(f"Neither project.pbxproj nor project.xcproj found under {xproj}")
         objects = pbx.get("objects")
         if not isinstance(objects, dict):
             raise XcodeprojBuildError("Invalid project.pbxproj: missing objects dictionary")
@@ -1895,16 +2395,10 @@ def build_xcodeproj(
             or expand_build_setting(t_settings.get("PRODUCT_BUNDLE_IDENTIFIER", ""), t_settings).strip()
             or f"com.example.{re.sub(r'[^a-zA-Z0-9]+', '', app_name).lower() or 'app'}"
         )
-        eff_short_version = (
-            short_version.strip()
-            or expand_build_setting(t_settings.get("MARKETING_VERSION", ""), t_settings).strip()
-            or "1.0.0"
-        )
-        eff_version = (
-            version.strip()
-            or expand_build_setting(t_settings.get("CURRENT_PROJECT_VERSION", ""), t_settings).strip()
-            or "1"
-        )
+        _raw_sv = short_version.strip() or expand_build_setting(t_settings.get("MARKETING_VERSION", ""), t_settings).strip()
+        eff_short_version = _raw_sv if (_raw_sv and not _VAR_RE.search(_raw_sv)) else "1.0"
+        _raw_bv = version.strip() or expand_build_setting(t_settings.get("CURRENT_PROJECT_VERSION", ""), t_settings).strip()
+        eff_version = _raw_bv if (_raw_bv and not _VAR_RE.search(_raw_bv)) else "1"
         if not deployment_target.strip():
             dep_key = {
                 "ios": "IPHONEOS_DEPLOYMENT_TARGET",
@@ -1996,7 +2490,7 @@ def build_xcodeproj(
             dep_arch_slices = ["arm64"] if dep_plat != "macos" else arch_slices
             dep_spm_by_arch: dict[str, SpmBuildArtifacts] = {}
             for d_arch in dep_arch_slices:
-                dep_spm_by_arch[d_arch] = build_xcodeproj_swiftpm_dependencies(
+                d_art = build_xcodeproj_swiftpm_dependencies(
                     objects=objects,
                     target_obj=dep_obj,
                     xproj=xproj,
@@ -2008,6 +2502,11 @@ def build_xcodeproj(
                     work_dir=wd,
                     module_dir=modules_root / f"{dep_plat}-{d_arch}",
                 )
+                dep_spm_by_arch[d_arch] = d_art
+                if dep_plat == plat:
+                    for dfw in d_art.dynamic_frameworks:
+                        if str(dfw) not in fw_stage_paths:
+                            fw_stage_paths.append(str(dfw))
 
             is_appex = any(k in dep_prod_type for k in ("app-extension", "widgetkit-extension", "extensionkit-extension"))
             is_dyn_fw = dep_prod_type == "com.apple.product-type.framework"
@@ -2071,6 +2570,8 @@ def build_xcodeproj(
                 )
                 w_plist["WKApplication"] = True
                 (watch_app_dir / "Info.plist").write_bytes(plistlib.dumps(w_plist, fmt=plistlib.FMT_XML, sort_keys=True))
+                from src.macho_align import align_bundle_machos
+                align_bundle_machos(watch_app_dir)
                 rcodesign_bin = which_linux_tool("rcodesign")
                 if rcodesign_bin:
                     w_ent_rel = expand_build_setting(dep_settings.get("CODE_SIGN_ENTITLEMENTS", ""), dep_settings).strip()
@@ -2130,6 +2631,7 @@ def build_xcodeproj(
                         extra_system_frameworks=[*dep_assets["extra_frameworks"], *d_spm.linked_frameworks],
                         extra_linked_libraries=d_spm.linked_libraries,
                         extra_link_inputs=d_spm.static_archives if dep_plat != plat else [*internal_static_libs_by_arch[sl_arch], *(a for a in d_spm.static_archives if a not in internal_static_libs_by_arch[sl_arch])],
+                        extra_macro_plugins=d_spm.macro_plugin_executables,
                     )
                     ext_slices.append(sl_out)
                 final_ext_bin = appex_bin_dir / dep_prod_name
@@ -2161,6 +2663,8 @@ def build_xcodeproj(
                 ext_plist_dest = (appex_dir / "Contents" / "Info.plist") if dep_plat == "macos" else (appex_dir / "Info.plist")
                 ext_plist_dest.write_bytes(plistlib.dumps(ext_plist, fmt=plistlib.FMT_XML, sort_keys=True))
 
+                from src.macho_align import align_bundle_machos
+                align_bundle_machos(appex_dir)
                 rcodesign_bin = which_linux_tool("rcodesign")
                 if rcodesign_bin:
                     ext_ent_rel = expand_build_setting(dep_settings.get("CODE_SIGN_ENTITLEMENTS", ""), dep_settings).strip()
@@ -2187,11 +2691,15 @@ def build_xcodeproj(
                 )
                 fw_slices: list[Path] = []
                 for sl_arch in arch_slices:
+                    d_spm = dep_spm_by_arch[sl_arch]
+                    for rbun in d_spm.resource_bundles:
+                        if rbun.is_dir():
+                            shutil.copytree(rbun, fw_bundle / rbun.name, dirs_exist_ok=True)
                     mod_arch_dir = modules_root / f"{plat}-{sl_arch}"
                     sl_out = wd / f"{dep_prod_name}.fw.{sl_arch}"
                     _compile_mixed_and_swift(
                         sources=dep_assets["sources"],
-                        frameworks=dep_fws,
+                        frameworks=[*frameworks, *(f for f in dep_fws if f not in frameworks)],
                         module_name=dep_prod_name,
                         output_bin=sl_out,
                         platform=plat,
@@ -2203,7 +2711,13 @@ def build_xcodeproj(
                         emit_dynamic_framework=True,
                         emit_module_dir=mod_arch_dir,
                         module_search_dirs=[mod_arch_dir],
-                        extra_system_frameworks=dep_assets["extra_frameworks"],
+                        extra_include_dirs=d_spm.include_dirs,
+                        extra_modulemaps=d_spm.modulemap_files,
+                        extra_framework_dirs=d_spm.framework_search_dirs,
+                        extra_system_frameworks=[*dep_assets["extra_frameworks"], *d_spm.linked_frameworks],
+                        extra_linked_libraries=d_spm.linked_libraries,
+                        extra_link_inputs=[*d_spm.static_archives, *internal_static_libs_by_arch[sl_arch]],
+                        extra_macro_plugins=d_spm.macro_plugin_executables,
                     )
                     fw_slices.append(sl_out)
                 fw_bin = fw_bundle / dep_prod_name
@@ -2237,11 +2751,15 @@ def build_xcodeproj(
                 icon_out_dir=wd,
             )
             for sl_arch in arch_slices:
+                d_spm = dep_spm_by_arch[sl_arch]
+                for rbun in d_spm.resource_bundles:
+                    if rbun.is_dir():
+                        shutil.copytree(rbun, res_stage / rbun.name, dirs_exist_ok=True)
                 mod_arch_dir = modules_root / f"{plat}-{sl_arch}"
                 dep_out = wd / f"lib{dep_prod_name}_{sl_arch}.a"
                 _compile_mixed_and_swift(
                     sources=dep_assets["sources"],
-                    frameworks=dep_fws,
+                    frameworks=[*frameworks, *(f for f in dep_fws if f not in frameworks)],
                     module_name=dep_prod_name,
                     output_bin=dep_out,
                     platform=plat,
@@ -2253,7 +2771,12 @@ def build_xcodeproj(
                     emit_static_lib=True,
                     emit_module_dir=mod_arch_dir,
                     module_search_dirs=[mod_arch_dir],
-                    extra_system_frameworks=dep_assets["extra_frameworks"],
+                    extra_include_dirs=d_spm.include_dirs,
+                    extra_modulemaps=d_spm.modulemap_files,
+                    extra_framework_dirs=d_spm.framework_search_dirs,
+                    extra_system_frameworks=[*dep_assets["extra_frameworks"], *d_spm.linked_frameworks],
+                    extra_linked_libraries=d_spm.linked_libraries,
+                    extra_macro_plugins=d_spm.macro_plugin_executables,
                 )
                 internal_static_libs_by_arch[sl_arch].append(dep_out)
 
@@ -2359,6 +2882,21 @@ def build_xcodeproj(
         plist_file = wd / "Info.plist"
         plist_file.write_bytes(plistlib.dumps(plist_dict, fmt=plistlib.FMT_XML, sort_keys=True))
         info_plist_path = str(plist_file)
+
+    sanitize_bundle_info_plists(
+        res_stage,
+        {
+            "DEVELOPMENT_LANGUAGE": "en",
+            "DEVELOPMENT_TEAM": "",
+            **t_settings,
+            "MARKETING_VERSION": eff_short_version,
+            "CURRENT_PROJECT_VERSION": eff_version,
+            "PRODUCT_BUNDLE_IDENTIFIER": eff_bundle_id,
+        },
+        default_short_version=eff_short_version,
+        default_version=eff_version,
+        default_bundle_id=eff_bundle_id,
+    )
 
     if plat in ("ios", "watchos", "tvos", "visionos"):
         from src.package_ios import package_ios

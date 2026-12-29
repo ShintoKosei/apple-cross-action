@@ -475,6 +475,9 @@ def test_android_termux_tls_fuse_guard_host_swift_overlay_and_idroid_deploy(
     monkeypatch.setenv("PREFIX", str(prefix))
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("PATH", os.environ.get("PATH", ""))
+    monkeypatch.setenv("SSL_CERT_FILE", "placeholder")
+    monkeypatch.setenv("CURL_CA_BUNDLE", "placeholder")
     monkeypatch.delenv("SSL_CERT_FILE", raising=False)
     monkeypatch.delenv("CURL_CA_BUNDLE", raising=False)
 

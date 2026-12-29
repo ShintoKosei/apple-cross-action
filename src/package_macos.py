@@ -16,12 +16,14 @@ import base64
 import importlib
 import inspect
 import os
+import sys
 import plistlib
 import re
 import shlex
 import shutil
 import stat
 import struct
+import subprocess
 import tarfile
 import tempfile
 import zipfile
@@ -45,16 +47,19 @@ from src.common import (
     register_scrub_path,
     resolve_local_cache_dir,
     run_cmd,
+    tar_extractall_compat,
     set_github_output,
     which_linux_tool,
 )
 from src.icns_gen import generate_icns
+from src.macho_align import align_bundle_machos
 from src.verify_artifacts import (
     FAT_MAGIC,
     FAT_MAGIC_64,
     MH_MAGIC_64,
     PLATFORM_MACOS,
     is_macho_file,
+    prune_unsignable_bundle_build_objects,
     verify_app_bundle,
     verify_dmg,
     verify_macho,
@@ -205,6 +210,22 @@ int main(int argc, char **argv) {
     return rc;
 }
 """
+
+
+def resolve_appstore_env_credentials(environ: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Read and mask standard `APPSTORE_*` signing/notarization environment secrets."""
+    env = os.environ if environ is None else environ
+    resolved = {
+        "asc_issuer_id": env.get("APPSTORE_ISSUER_ID", "").strip(),
+        "asc_key_id": env.get("APPSTORE_API_KEY_ID", "").strip(),
+        "asc_private_key": env.get("APPSTORE_API_PRIVATE_KEY", "").strip(),
+        "p12_base64": env.get("APPSTORE_CERTIFICATES_FILE_BASE64", "").strip(),
+        "p12_password": env.get("APPSTORE_CERTIFICATES_PASSWORD", ""),
+    }
+    for secret_val in resolved.values():
+        if secret_val:
+            _mask_secret(secret_val)
+    return resolved
 
 
 @dataclass(frozen=True)
@@ -675,6 +696,29 @@ def _copy_tree_contents(src_dir: Path, dst_dir: Path) -> None:
             shutil.copy2(entry, target)
 
 
+def prune_flattened_framework_duplicate_apps(bundle_root: Path) -> list[Path]:
+    """Remove shallow duplicate Resources/*.app inside NTFS-flattened versioned .framework bundles."""
+    pruned: list[Path] = []
+    if not bundle_root.is_dir():
+        return pruned
+    for fw in sorted(bundle_root.rglob('*.framework')):
+        if fw.is_symlink() or not fw.is_dir():
+            continue
+        shallow_res = fw / 'Resources'
+        if shallow_res.is_symlink() or not shallow_res.is_dir():
+            continue
+        ver_res_dirs = [d for d in sorted(fw.glob('Versions/*/Resources')) if d.is_dir()]
+        if not ver_res_dirs:
+            continue
+        for cand_app in sorted(shallow_res.glob('*.app')):
+            if cand_app.is_symlink() or not cand_app.is_dir():
+                continue
+            if any((vr / cand_app.name).is_dir() for vr in ver_res_dirs):
+                shutil.rmtree(cand_app, ignore_errors=True)
+                pruned.append(cand_app)
+    return pruned
+
+
 def _apply_optional_bundle_assets(
     app_bundle: Path,
     *,
@@ -716,6 +760,8 @@ def _apply_optional_bundle_assets(
                             hp.unlink()
                         elif hp.is_dir():
                             shutil.rmtree(hp)
+            for dup_app in prune_flattened_framework_duplicate_apps(fw_dst):
+                log_info(f'Pruned flattened framework shallow duplicate: {dup_app.relative_to(app_bundle)}')
 
     return has_icon
 
@@ -905,6 +951,11 @@ def collect_sign_targets(app_bundle: Path) -> list[Path]:
     if not root.is_dir():
         raise FileNotFoundError(f".app bundle not found: {root}")
 
+    for pruned_obj in prune_unsignable_bundle_build_objects(root):
+        log_info(f"Pruned unsignable build-time object before code signing: {pruned_obj.relative_to(root)}")
+    for dup_app in prune_flattened_framework_duplicate_apps(root):
+        log_info(f"Pruned flattened framework shallow duplicate before signing: {dup_app.relative_to(root)}")
+
     nested_bundles: list[Path] = []
     standalone_machos: list[Path] = []
 
@@ -921,7 +972,7 @@ def collect_sign_targets(app_bundle: Path) -> list[Path]:
 
         for fname in sorted(filenames):
             fpath = current_dir / fname
-            if not is_macho_file(fpath):
+            if fname.lower().endswith(".a") or not is_macho_file(fpath):
                 continue
             enclosing = _enclosing_bundle_for_file(fpath, root)
             # Bundle main executables under Contents/MacOS/ are signed when their enclosing bundle is signed.
@@ -1037,6 +1088,8 @@ def sign_app_bundle(
     """Sign an .app bundle bottom-up using rcodesign (ad-hoc or Developer ID .p12)."""
     rcodesign = _find_tool(("rcodesign",), env_var="RCODESIGN_PATH")
     targets = collect_sign_targets(app_bundle)
+    for aligned_p in align_bundle_machos(app_bundle):
+        log_info(f"Aligned 64-bit Mach-O LC_SYMTAB.stroff to 8-byte boundary: {aligned_p.name}")
 
     secrets_dir = work_dir / "signing-secrets"
     secrets_dir.mkdir(parents=True, exist_ok=True)
@@ -1073,7 +1126,7 @@ def sign_app_bundle(
 
             cmd.append(str(target))
             log_info(f"Signing ({'adhoc' if cfg.is_adhoc else 'Developer ID'}): {target.name}")
-            run_cmd(cmd)
+            run_cmd(cmd, env=_common.strip_rcodesign_figment_env())
     finally:
         # Immediately erase staged secret files after signing completes.
         if secrets_dir.exists():
@@ -1108,6 +1161,8 @@ def sign_xcframework_bundle(
         )
         return []
 
+    for aligned_p in align_bundle_machos(resolved_root):
+        log_info(f"Aligned XCFramework Mach-O LC_SYMTAB.stroff to 8-byte boundary: {aligned_p.name}")
     rcodesign = _find_tool(("rcodesign",), env_var="RCODESIGN_PATH")
     secrets_dir = work_dir / "xcframework-signing-secrets"
     secrets_dir.mkdir(parents=True, exist_ok=True)
@@ -1125,12 +1180,15 @@ def sign_xcframework_bundle(
                     cmd.extend(["--code-signature-flags", "runtime"])
             cmd.append(str(target))
             log_info(f"Signing XCFramework target ({'adhoc' if cfg.is_adhoc else 'Developer ID'}): {target.name}")
-            run_cmd(cmd)
+            run_cmd(cmd, env=_common.strip_rcodesign_figment_env())
     finally:
         if secrets_dir.exists():
             shutil.rmtree(secrets_dir, ignore_errors=True)
 
     return targets
+
+
+def _decode_private_key_pem(raw_key: str) -> bytes:
     stripped = raw_key.strip()
     if "BEGIN PRIVATE KEY" in stripped or "BEGIN EC PRIVATE KEY" in stripped:
         return (stripped + "\n").encode("utf-8")
@@ -1166,6 +1224,7 @@ def notarize_artifact(artifact_path: Path, cfg: SigningConfig, work_dir: Path) -
         api_key_json = notary_dir / "asc-api-key.json"
         register_scrub_path(api_key_json)
 
+        _rc_env = _common.strip_rcodesign_figment_env()
         run_cmd(
             [
                 rcodesign,
@@ -1175,7 +1234,8 @@ def notarize_artifact(artifact_path: Path, cfg: SigningConfig, work_dir: Path) -
                 cfg.asc_issuer_id.strip(),
                 cfg.asc_key_id.strip(),
                 str(p8_path),
-            ]
+            ],
+            env=_rc_env,
         )
         if os.name != "nt" and api_key_json.exists():
             os.chmod(api_key_json, stat.S_IRUSR | stat.S_IWUSR)
@@ -1190,7 +1250,8 @@ def notarize_artifact(artifact_path: Path, cfg: SigningConfig, work_dir: Path) -
                 "--wait",
                 "--staple",
                 str(artifact_path),
-            ]
+            ],
+            env=_rc_env,
         )
     finally:
         if notary_dir.exists():
@@ -1300,7 +1361,43 @@ def _download_temurin_macos_jdk(
             target = (cache_base / rel).resolve()
             if target != root_resolved and root_resolved not in target.parents:
                 raise ValueError(f"Unsafe JDK archive path rejected: {member.name!r}")
-        tar.extractall(path=cache_base, filter="tar")
+        if os.name == "nt":
+            _deferred_links: list[tuple[Path, str, bool]] = []
+            for _m in tar.getmembers():
+                _rel = _m.name.lstrip("./")
+                if not _rel:
+                    continue
+                _out_p = cache_base / _rel
+                if _m.isdir():
+                    _out_p.mkdir(parents=True, exist_ok=True)
+                elif _m.issym() or _m.islnk():
+                    _deferred_links.append((_out_p, _m.linkname, _m.islnk()))
+                elif _m.isfile():
+                    _out_p.parent.mkdir(parents=True, exist_ok=True)
+                    _sf = tar.extractfile(_m)
+                    if _sf is not None:
+                        _out_p.write_bytes(_sf.read())
+            for _ in range(5):
+                _rem: list[tuple[Path, str, bool]] = []
+                for _lp, _trel, _is_hard in _deferred_links:
+                    if _is_hard:
+                        _cand = (cache_base / _trel.lstrip("./")).resolve()
+                    else:
+                        _cand = (_lp.parent / _trel).resolve() if not os.path.isabs(_trel) else Path(_trel).resolve()
+                    if _cand != root_resolved and root_resolved not in _cand.parents:
+                        raise ValueError(f"Unsafe JDK link target rejected: {_trel!r}")
+                    if _cand.is_file():
+                        _lp.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(_cand, _lp)
+                    elif _cand.is_dir():
+                        shutil.copytree(_cand, _lp, symlinks=False, dirs_exist_ok=True)
+                    else:
+                        _rem.append((_lp, _trel, _is_hard))
+                if not _rem or len(_rem) == len(_deferred_links):
+                    break
+                _deferred_links = _rem
+        else:
+            tar_extractall_compat(tar, cache_base)
     tar_path.unlink(missing_ok=True)
 
     jmods_found = list(cache_base.glob("**/Contents/Home/jmods"))
@@ -1442,7 +1539,19 @@ def build_jvm_jlink_app(
     )
 
     runtime_dir = app_bundle / "Contents" / "runtime"
-    log_info(f"Running jlink for macOS {arch} modules={jdk_modules}")
+    jlink_compress_flag = "--compress=zip-9"
+    try:
+        jlink_ver_str = subprocess.check_output([jlink_bin, "--version"], text=True, stderr=subprocess.STDOUT).strip()
+        jlink_major = int(jlink_ver_str.split(".", 1)[0].split()[-1])
+        if jlink_major < 21:
+            jlink_compress_flag = "--compress=2"
+    except Exception:
+        try:
+            if int(str(jdk_version).strip().split(".", 1)[0]) < 21:
+                jlink_compress_flag = "--compress=2"
+        except ValueError:
+            pass
+    log_info(f"Running jlink for macOS {arch} modules={jdk_modules} ({jlink_compress_flag})")
     run_cmd(
         [
             jlink_bin,
@@ -1452,8 +1561,8 @@ def build_jvm_jlink_app(
             jdk_modules,
             "--output",
             str(runtime_dir),
-            "--compress=zip-9",
-            "--strip-debug",
+            jlink_compress_flag,
+            "--strip-debug" if sys.platform == "darwin" else "--strip-java-debug-attributes",
             "--no-man-pages",
             "--no-header-files",
         ]
@@ -1464,7 +1573,7 @@ def build_jvm_jlink_app(
     jli_direct = lib_dir / "libjli.dylib"
     jli_nested = lib_dir / "jli" / "libjli.dylib"
     if jli_nested.is_file() and not jli_direct.exists():
-        os.symlink("jli/libjli.dylib", jli_direct)
+        shutil.copy2(jli_nested, jli_direct) if os.name == "nt" else os.symlink("jli/libjli.dylib", jli_direct)
 
     if strip_symbols:
         for dylib in sorted(runtime_dir.rglob("*.dylib")):
@@ -1557,6 +1666,20 @@ def package_macos(
     min_macos_version, _ = resolve_effective_min_macos_version(min_macos_version)
 
     cfg = SigningConfig() if signing_cfg is None else signing_cfg
+    _asc_env = resolve_appstore_env_credentials()
+    if any(_asc_env.values()):
+        cfg = SigningConfig(
+            identity=cfg.identity,
+            p12_file=cfg.p12_file,
+            p12_base64=cfg.p12_base64 or _asc_env["p12_base64"],
+            p12_password=cfg.p12_password if cfg.p12_password != "" else _asc_env["p12_password"],
+            windows_cert_thumbprint=cfg.windows_cert_thumbprint,
+            entitlements_path=cfg.entitlements_path,
+            notarize=cfg.notarize,
+            asc_key_id=cfg.asc_key_id or _asc_env["asc_key_id"],
+            asc_issuer_id=cfg.asc_issuer_id or _asc_env["asc_issuer_id"],
+            asc_private_key=cfg.asc_private_key or _asc_env["asc_private_key"],
+        )
     for secret_val in (
         cfg.p12_base64,
         cfg.p12_password,
@@ -1984,9 +2107,11 @@ def package_macos(
 
 def run() -> None:
     """Entry point invoked by `python -m src.cli package`."""
-    p12_base64 = get_input("p12-base64", "")
-    p12_password = get_input("p12-password", "")
-    asc_private_key = get_input("app-store-connect-private-key", "")
+    _asc_env = resolve_appstore_env_credentials()
+    p12_base64 = get_input("p12-base64", "") or _asc_env["p12_base64"]
+    _raw_pw = get_input("p12-password", "")
+    p12_password = _raw_pw if _raw_pw != "" else _asc_env["p12_password"]
+    asc_private_key = get_input("app-store-connect-private-key", "") or _asc_env["asc_private_key"]
     installer_p12_base64 = get_input("installer-p12-base64", "")
     installer_p12_password = get_input("installer-p12-password", "")
     for secret_val in (
@@ -2005,8 +2130,8 @@ def run() -> None:
         p12_password=p12_password,
         entitlements_path=get_input("entitlements-path", ""),
         notarize=get_bool_input("notarize", False),
-        asc_key_id=get_input("app-store-connect-key-id", ""),
-        asc_issuer_id=get_input("app-store-connect-issuer-id", ""),
+        asc_key_id=get_input("app-store-connect-key-id", "") or _asc_env["asc_key_id"],
+        asc_issuer_id=get_input("app-store-connect-issuer-id", "") or _asc_env["asc_issuer_id"],
         asc_private_key=asc_private_key,
     )
     try:

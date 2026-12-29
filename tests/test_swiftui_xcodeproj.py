@@ -285,7 +285,7 @@ def test_synthesize_ios_swiftinterfaces_and_shims_schema4(tmp_path: Path) -> Non
     ca_iface = (ios_sdk / "usr/lib/swift/CoreAudio.swiftmodule/arm64-apple-ios.swiftinterface").read_text(encoding="utf-8")
     assert "-target arm64-apple-ios18.2" in ca_iface
     assert "ios9.0" not in ca_iface
-    assert "schema=37" in (ios_sdk / synth._SYNTH_MARKER).read_text(encoding="utf-8")
+    assert "schema=39" in (ios_sdk / synth._SYNTH_MARKER).read_text(encoding="utf-8")
 
 
 def test_sanitize_macos_sdk_for_swift(tmp_path: Path) -> None:
@@ -461,7 +461,7 @@ def test_install_swift_toolchain_bridges_ios_resources_and_wrappers(
     assert expected_ld_flag in mac_toolset["swiftCompiler"]["extraCLIOptions"]
     assert "-isysroot" in mac_toolset["swiftCompiler"]["extraCLIOptions"]
     tools_entries = sorted(p.name for p in (work_dir / "swift-darwin-tools").iterdir())
-    expected_tools = ["ld", "ld64.lld"] if os.name == "nt" else ["_apple_cross_libtool.py", "ld", "ld64.lld", "libtool"]
+    expected_tools = [".ld-driver.py", ".ld64.lld-driver.py", "ld", "ld.cmd", "ld.exe", "ld64.lld", "ld64.lld.cmd", "ld64.lld.exe"] if os.name == "nt" else ["_apple_cross_libtool.py", "ld", "ld64.lld", "libtool"]
     assert tools_entries == expected_tools
     for tname in ("ld", "ld64.lld"):
         assert "ld64_wrapper.py" in (work_dir / "swift-darwin-tools" / tname).read_text(encoding="utf-8")

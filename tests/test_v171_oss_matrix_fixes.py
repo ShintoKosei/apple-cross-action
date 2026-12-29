@@ -2,13 +2,16 @@ from __future__ import annotations
 
 import stat
 import zipfile
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src import synthesize_ios_sdk, swiftpm_dep_builder
 
 
-def test_schema_version_37() -> None:
-    assert synthesize_ios_sdk._SYNTHESIS_SCHEMA_VERSION == 37
+def test_schema_version_39() -> None:
+    assert synthesize_ios_sdk._SYNTHESIS_SCHEMA_VERSION == 39
 
 
 def test_originally_defined_in_pairs_explicit_os_availability() -> None:

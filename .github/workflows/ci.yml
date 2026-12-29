@@ -21,21 +21,31 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Setup Python 3.13
+      - name: Setup Python 3.14
         uses: actions/setup-python@v7
         with:
-          python-version: "3.13"
+          python-version: "3.14"
 
       - name: Setup Node.js 24
         uses: actions/setup-node@v7
         with:
           node-version: "24"
 
+      - name: Install Rust 1.101.0 toolchain for apple-cross-core
+        uses: dtolnay/rust-toolchain@1.101.0
+
+      - name: Build and test Rust acceleration core (apple-cross-core)
+        run: |
+          cargo build --release --locked --manifest-path crates/apple-cross-core/Cargo.toml
+          cargo test --release --locked --manifest-path crates/apple-cross-core/Cargo.toml
+
       - name: Install Python test dependencies
         run: python3 -m pip install --upgrade pytest Pillow pyyaml
 
-      - name: Run pytest unit suite
-        run: pytest -v
+      - name: Run pytest unit suite (Rust core enabled + pure-Python fallback)
+        run: |
+          APPLE_CROSS_RUST_CORE_BIN="$PWD/crates/apple-cross-core/target/release/apple-cross-core" pytest -v
+          APPLE_CROSS_DISABLE_RUST_CORE=1 pytest -q
 
       - name: Verify Node 24 ESM, Bash CLI/Scripts, and Python syntax
         run: |
@@ -167,8 +177,9 @@ jobs:
               except UnicodeDecodeError:
                   continue
               checks = [(token_re, "watermark token"), (path_re, "local workstation path")]
-              # Canonical Apache-2.0 Section 4(d) contains a standard legal display clause.
-              if rel != "LICENSE":
+              # Canonical Apache-2.0 Section 4(d) contains a standard legal display clause,
+              # and Cargo.lock carries Cargo's standard machine-written lockfile header.
+              if rel != "LICENSE" and not rel.endswith("Cargo.lock"):
                   checks.append((generated_by_re, "watermark token"))
               for regex, label in checks:
                   m = regex.search(text)
@@ -360,17 +371,17 @@ jobs:
           PY
 
   smoke-go-cgo:
-    name: Smoke Lane 3 - Go 1.26 CGO (Cocoa + CoreFoundation + @available)
+    name: Smoke Lane 3 - Go 1.27 CGO (Cocoa + CoreFoundation + @available)
     runs-on: ubuntu-24.04
     needs: [unit-tests, stage-sdk]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Setup Go 1.26
+      - name: Setup Go 1.27
         uses: actions/setup-go@v7
         with:
-          go-version: "1.26.x"
+          go-version: "1.27.x"
           cache: false
 
       - name: Restore cached Apple SDK and toolchain
@@ -1315,10 +1326,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Setup Python 3.13 on Windows
+      - name: Setup Python 3.14 on Windows
         uses: actions/setup-python@v7
         with:
-          python-version: "3.13"
+          python-version: "3.14"
 
       - name: Setup Node.js 24 on Windows
         uses: actions/setup-node@v7

@@ -844,10 +844,24 @@ def download_file(
                     status = resp.getcode()
                 if existing_bytes > 0 and status == 206:
                     mode = "ab"
+                    base_bytes = existing_bytes
                 else:
                     mode = "wb"
+                    base_bytes = 0
+                raw_cl = None
+                resp_headers = getattr(resp, "headers", None)
+                if resp_headers is not None and hasattr(resp_headers, "get"):
+                    raw_cl = resp_headers.get("Content-Length")
                 with open(part_path, mode) as out:
                     shutil.copyfileobj(resp, out, length=1024 * 1024)
+                if raw_cl is not None:
+                    try:
+                        expected_chunk = int(str(raw_cl).strip())
+                    except ValueError:
+                        expected_chunk = -1
+                    actual_chunk = (part_path.stat().st_size if part_path.is_file() else 0) - base_bytes
+                    if expected_chunk > 0 and actual_chunk < expected_chunk:
+                        raise http.client.IncompleteRead(b"", expected_chunk - actual_chunk)
             break
         except urllib.error.HTTPError as err:
             if err.code == 416 and existing_bytes > 0:
@@ -856,17 +870,23 @@ def download_file(
             part_path.unlink(missing_ok=True)
             raise
         except (OSError, http.client.HTTPException, urllib.error.URLError) as err:
-            if attempt >= max_retries:
+            kept = part_path.stat().st_size if part_path.is_file() else 0
+            made_progress = kept > existing_bytes
+            if not made_progress and attempt >= max_retries:
                 part_path.unlink(missing_ok=True)
                 raise
-            delay = base_delay * (2**attempt)
-            kept = part_path.stat().st_size if part_path.is_file() else 0
+            if made_progress:
+                attempt = 0
+                delay = min(base_delay, 0.5)
+            else:
+                delay = base_delay * (2**attempt)
+                attempt += 1
             log_warn(
                 f"Stream error ({err}) downloading {redact_url(url)}; "
-                f"resuming from {kept} byte(s) in {delay:.1f}s (attempt {attempt + 1}/{max_retries})"
+                f"resuming from {kept} byte(s) in {delay:.1f}s "
+                f"({'progress-reset' if made_progress else f'attempt {attempt}/{max_retries}'})"
             )
             time.sleep(delay)
-            attempt += 1
 
     try:
         if expected_sha256.strip():
@@ -900,6 +920,21 @@ def get_work_dir(
     return work
 
 
+_RCODESIGN_FIGMENT_CONFLICT_VARS = frozenset({"RCODESIGN_PATH", "RCODESIGN_BIN"})
+
+
+def strip_rcodesign_figment_env(
+    environ: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Return a copy of env with RCODESIGN_PATH/RCODESIGN_BIN stripped to prevent Figment parse conflicts."""
+    src_env = os.environ if environ is None else environ
+    return {
+        k: v
+        for k, v in src_env.items()
+        if k.upper() not in _RCODESIGN_FIGMENT_CONFLICT_VARS
+    }
+
+
 def run_cmd(
     args: Sequence[str],
     *,
@@ -910,6 +945,17 @@ def run_cmd(
 ) -> subprocess.CompletedProcess[str]:
     """Execute a subprocess command with WSL-sanitized PATH when running on WSL."""
     proc_env = dict(os.environ if env is None else env)
+    if args and Path(str(args[0])).stem.lower() == "rcodesign":
+        proc_env = strip_rcodesign_figment_env(proc_env)
+    ld_preload = proc_env.get("LD_PRELOAD", "")
+    if "libtermux-exec" in ld_preload:
+        cleaned_preload = ":".join(
+            p for p in ld_preload.replace(" ", ":").split(":") if p and "libtermux-exec" not in p
+        )
+        if cleaned_preload:
+            proc_env["LD_PRELOAD"] = cleaned_preload
+        else:
+            proc_env.pop("LD_PRELOAD", None)
     if is_wsl_environment(proc_env):
         proc_env["PATH"] = sanitize_wsl_path(proc_env.get("PATH", ""), is_wsl=True)
     return subprocess.run(

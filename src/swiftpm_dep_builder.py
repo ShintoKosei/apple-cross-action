@@ -30,7 +30,7 @@ from src.host_adapter import is_flat_sdk_requested
 from src.xcframework_resolver import resolve_xcframework_slice
 
 _SWIFT_EXTS = frozenset({".swift"})
-_C_EXTS = frozenset({".c", ".m"})
+_C_EXTS = frozenset({".c", ".m", ".s", ".S"})
 _CXX_EXTS = frozenset({".cc", ".cpp", ".cxx", ".mm"})
 
 _CRAWLER_UA = (
@@ -228,8 +228,27 @@ def _extract_zip_preserving_symlinks(zip_path: Path, extract_root: Path) -> None
                 break
 
 
+def _sha256_path(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest().lower()
+
+
 def _download_binary_xcframework_zip(url: str, expected_sha256: str, cache_dir: Path, name: str) -> Path:
+    from src.common import download_file
+
     cache_dir.mkdir(parents=True, exist_ok=True)
+    extract_root = cache_dir / f"extracted-{name}-{expected_sha256[:12] or 'bin'}"
+    existing_xcf = (
+        [p for p in extract_root.rglob("*.xcframework") if p.is_dir() and "__MACOSX" not in p.parts]
+        if extract_root.is_dir()
+        else []
+    )
+    if existing_xcf:
+        return existing_xcf[0]
+
     url_basename = Path(url.split("?")[0]).name
     zip_candidates = [
         cache_dir / f"{name}-{expected_sha256[:12] or 'bin'}.xcframework.zip",
@@ -238,50 +257,68 @@ def _download_binary_xcframework_zip(url: str, expected_sha256: str, cache_dir: 
     ]
     zip_path = zip_candidates[0]
     for cand_z in zip_candidates:
-        if cand_z.is_file() and (
-            not expected_sha256
-            or hashlib.sha256(cand_z.read_bytes()).hexdigest().lower() == expected_sha256.lower()
-        ):
+        if cand_z.is_file() and (not expected_sha256 or _sha256_path(cand_z) == expected_sha256.lower()):
             zip_path = cand_z
             break
-    if not zip_path.is_file() or (
-        expected_sha256 and hashlib.sha256(zip_path.read_bytes()).hexdigest().lower() != expected_sha256.lower()
-    ):
-        curl_bin = which_linux_tool("curl")
-        if curl_bin:
-            run_cmd([curl_bin, "-fsSL", "--retry", "4", "-A", _CRAWLER_UA, "-o", str(zip_path), url])
-        else:
-            req = urllib.request.Request(url, headers={"User-Agent": _CRAWLER_UA})
-            with urllib.request.urlopen(req, timeout=180) as resp:
-                zip_path.write_bytes(resp.read())
-        if expected_sha256:
-            actual = hashlib.sha256(zip_path.read_bytes()).hexdigest().lower()
-            if actual != expected_sha256.lower():
-                zip_path.unlink(missing_ok=True)
-                raise RuntimeError(
-                    f"SHA-256 mismatch for binaryTarget {name} ({url}): expected {expected_sha256}, got {actual}"
-                )
+    if not zip_path.is_file() or (expected_sha256 and _sha256_path(zip_path) != expected_sha256.lower()):
+        download_file(url, zip_path, expected_sha256=expected_sha256 or '', max_retries=6, timeout=300)
 
-    extract_root = cache_dir / f"extracted-{name}-{expected_sha256[:12] or 'bin'}"
-    existing_xcf = list(extract_root.glob("*.xcframework")) if extract_root.is_dir() else []
-    if existing_xcf:
-        return existing_xcf[0]
     if extract_root.exists():
         shutil.rmtree(extract_root)
     _extract_zip_preserving_symlinks(zip_path, extract_root)
     found = [p for p in extract_root.rglob("*.xcframework") if p.is_dir() and "__MACOSX" not in p.parts]
     if not found:
         raise RuntimeError(f"No .xcframework directory found inside downloaded archive {zip_path}")
+    if os.environ.get("APPLE_CROSS_PRUNE_XCF_ZIPS", "").strip() == "1":
+        zip_path.unlink(missing_ok=True)
     return found[0]
+
+
+def _synthesize_objc_bundle_accessor(pkg_name: str, target_name: str) -> tuple[str, str]:
+    bundle_name = f"{pkg_name}_{target_name}"
+    fn_ident = re.sub(r"[^A-Za-z0-9_]", "_", f"{bundle_name}_SWIFTPM_MODULE_BUNDLE")
+    hdr = (
+        "#import <Foundation/Foundation.h>\n"
+        "#if __cplusplus\n"
+        'extern "C" {\n'
+        "#endif\n"
+        f"NSBundle* {fn_ident}(void);\n"
+        "#if __cplusplus\n"
+        "}\n"
+        "#endif\n"
+        f"#define SWIFTPM_MODULE_BUNDLE {fn_ident}()\n"
+    )
+    impl = (
+        "#import <Foundation/Foundation.h>\n"
+        f"@interface _{fn_ident}_Finder : NSObject\n"
+        "@end\n"
+        f"@implementation _{fn_ident}_Finder\n"
+        "@end\n"
+        f"NSBundle* {fn_ident}(void) {{\n"
+        f'    NSString *bundleName = @"{bundle_name}";\n'
+        "    NSArray<NSURL *> *candidates = @[\n"
+        "        NSBundle.mainBundle.resourceURL ?: NSBundle.mainBundle.bundleURL,\n"
+        f"        [NSBundle bundleForClass:[_{fn_ident}_Finder class]].resourceURL ?: NSBundle.mainBundle.bundleURL,\n"
+        "        NSBundle.mainBundle.bundleURL,\n"
+        "    ];\n"
+        "    for (NSURL *cand in candidates) {\n"
+        '        NSURL *bundlePath = [cand URLByAppendingPathComponent:[NSString stringWithFormat:@"%@.bundle", bundleName]];\n'
+        "        NSBundle *bundle = [NSBundle bundleWithURL:bundlePath];\n"
+        "        if (bundle != nil) { return bundle; }\n"
+        "    }\n"
+        "    return NSBundle.mainBundle;\n"
+        "}\n"
+    )
+    return (hdr, impl)
 
 
 def _synthesize_bundle_module_swift(pkg_name: str, target_name: str) -> str:
     bundle_name = f"{pkg_name}_{target_name}"
     return (
         "import Foundation\n"
-        "private class _AppleCrossBundleFinder {}\n"
+        "private nonisolated class _AppleCrossBundleFinder {}\n"
         "extension Foundation.Bundle {\n"
-        "    static let module: Bundle = {\n"
+        "    nonisolated static let module: Bundle = {\n"
         f'        let bundleName = "{bundle_name}"\n'
         "        let candidates: [URL?] = [\n"
         "            Bundle.main.resourceURL,\n"
@@ -300,7 +337,7 @@ def _synthesize_bundle_module_swift(pkg_name: str, target_name: str) -> str:
     )
 
 
-_CLEAN_COMPILER_PLUGIN_SWIFT = """@_spi(PluginMessage) private import SwiftCompilerPluginMessageHandling
+_CLEAN_COMPILER_PLUGIN_SWIFT = r"""@_spi(PluginMessage) private import SwiftCompilerPluginMessageHandling
 public import SwiftSyntaxMacros
 
 public protocol CompilerPlugin {
@@ -453,6 +490,20 @@ def _build_host_macro_executable(
         "SwiftBasicFormat",
         "SwiftSyntax",
     ]
+    macro_swift_flags: list[str] = []
+    for st in tobj.get("settings") or []:
+        if isinstance(st, dict) and str(st.get("tool") or "") == "swift":
+            kind = st.get("kind") or {}
+            if isinstance(kind, dict):
+                if "enableUpcomingFeature" in kind:
+                    fv = str(kind["enableUpcomingFeature"].get("_0") or "").strip()
+                    if fv:
+                        macro_swift_flags.extend(["-enable-upcoming-feature", fv])
+                elif "enableExperimentalFeature" in kind:
+                    fv = str(kind["enableExperimentalFeature"].get("_0") or "").strip()
+                    if fv:
+                        macro_swift_flags.extend(["-enable-experimental-feature", fv])
+
     cmd = [
         str(host_swiftc),
         "-module-cache-path", str(host_mod_cache),
@@ -462,6 +513,7 @@ def _build_host_macro_executable(
         "-L", str(macro_stage),
         *[f"-l{lb}" for lb in host_libs],
         *link_flags,
+        *macro_swift_flags,
         "-module-name", safe_mod,
         "-parse-as-library",
         *srcs,
@@ -761,6 +813,8 @@ class _SpmWorkspaceBuilder:
                     _add_unique(out.include_dirs, mm.parent)
             if sl.binary_kind == "static":
                 _add_unique(out.static_archives, sl.binary_path)
+                if sl.library_path.suffix.lower() == ".framework":
+                    _add_unique(out.framework_search_dirs, sl.slice_dir)
                 try:
                     raw_ar = sl.binary_path.read_bytes()
                     if b"__ZNSt3__1" in raw_ar or b"___gxx_personality" in raw_ar:
@@ -838,6 +892,10 @@ class _SpmWorkspaceBuilder:
                     m_val = str(kind["swiftLanguageMode"].get("_0") or "")
                     if m_val:
                         swift_flags.extend(["-swift-version", m_val])
+                elif "defaultIsolation" in kind:
+                    iso_val = str(kind["defaultIsolation"].get("_0") or "").strip()
+                    if iso_val and iso_val.lower() not in ("nonisolated", "none"):
+                        swift_flags.extend(["-default-isolation", iso_val])
                 elif "strictMemorySafety" in kind:
                     swift_flags.append("-strict-memory-safety")
                 elif "unsafeFlags" in kind:
@@ -978,16 +1036,29 @@ class _SpmWorkspaceBuilder:
                 mm_file.write_text(mm_body, encoding="utf-8")
                 _add_unique(out.modulemap_files, mm_file)
 
-        # Stage SwiftPM resource bundle & Bundle.module accessor if needed
-        needs_bundle_mod = bool(res_rules) or any(
+        # Stage SwiftPM resource bundle & Bundle.module / SWIFTPM_MODULE_BUNDLE accessor if needed
+        objc_files = [cf for cf in [*c_files, *cxx_files] if cf.suffix.lower() in (".m", ".mm")]
+        needs_swift_bundle = any(
             "Bundle.module" in sf.read_text(encoding="utf-8", errors="ignore") for sf in swift_files
         )
-        if needs_bundle_mod and swift_files:
+        needs_objc_bundle = any(
+            "SWIFTPM_MODULE_BUNDLE" in of.read_text(encoding="utf-8", errors="ignore") for of in objc_files
+        )
+        if bool(res_rules) or needs_swift_bundle or needs_objc_bundle:
             gen_dir = self.work_dir / "spm-generated" / f"{pkg_dir.name}_{target_name}"
             gen_dir.mkdir(parents=True, exist_ok=True)
-            acc_file = gen_dir / "resource_bundle_accessor.swift"
-            acc_file.write_text(_synthesize_bundle_module_swift(pkg_name, target_name), encoding="utf-8")
-            swift_files.append(acc_file)
+            if swift_files:
+                acc_file = gen_dir / "resource_bundle_accessor.swift"
+                acc_file.write_text(_synthesize_bundle_module_swift(pkg_name, target_name), encoding="utf-8")
+                swift_files.append(acc_file)
+            if objc_files and (bool(res_rules) or needs_objc_bundle):
+                acc_h = gen_dir / "resource_bundle_accessor.h"
+                acc_m = gen_dir / "resource_bundle_accessor.m"
+                h_txt, m_txt = _synthesize_objc_bundle_accessor(pkg_name, target_name)
+                acc_h.write_text(h_txt, encoding="utf-8")
+                acc_m.write_text(m_txt, encoding="utf-8")
+                c_files.append(acc_m)
+                c_flags.extend(["-include", str(acc_h)])
 
             rbundle = self.work_dir / "spm-resource-bundles" / f"{pkg_name}_{target_name}.bundle"
             rbundle.mkdir(parents=True, exist_ok=True)
@@ -1070,13 +1141,55 @@ class _SpmWorkspaceBuilder:
             self._built_targets[cache_key] = out
             return out
 
+        shared_spm_root = resolve_shared_spm_cache_dir()
+        shared_unit_dir: Path | None = None
+        if shared_spm_root is not None and (swift_files or c_files or cxx_files):
+            _inferred_sv_key = _resolve_spm_swift_version(manifest, swift_flags) or "default"
+            _swiftc_banner = _get_swiftc_version_banner(swiftc)
+            _extra_cache_files = _collect_target_cache_extra_files(
+                t_dir=t_dir,
+                pub_hdr_dir=pub_hdr_dir,
+                out=out,
+                c_flags=c_flags,
+            )
+            _u_key = compute_spm_target_cache_key(
+                pkg_name=pkg_name,
+                target_name=target_name,
+                platform=platform,
+                arch=eff_arch,
+                deployment_target=deployment_target,
+                swift_version=f"{_inferred_sv_key}|{_swiftc_banner}",
+                swift_flags=swift_flags,
+                c_flags=c_flags,
+                source_files=[*swift_files, *c_files, *cxx_files],
+                extra_files=_extra_cache_files,
+            )
+            shared_unit_dir = shared_spm_root / f"{safe_pkg}_{safe_tgt}_{platform}_{eff_arch}_{_u_key}"
+            with _SharedUnitLock(shared_spm_root / f"{shared_unit_dir.name}.lock"):
+                if _restore_from_shared_spm_unit(
+                    shared_unit_dir,
+                    lib_out=lib_out,
+                    module_dir=module_dir,
+                    safe_tgt=safe_tgt,
+                    swift_files=swift_files,
+                    swift_objc_root=swift_objc_root,
+                    swift_objc_dir=swift_objc_dir,
+                    swift_objc_hdr=swift_objc_hdr,
+                    swift_objc_mm=swift_objc_mm,
+                    out=out,
+                ):
+                    log_info(f"Reused shared-spm cached target {pkg_name}/{target_name} ({_u_key[:10]})")
+                    self._built_targets[cache_key] = out
+                    return out
+
         obj_files: list[Path] = []
         if c_files or cxx_files:
             all_inc = [t_dir, *c_inc_dirs, *out.include_dirs, *out.swift_objc_include_dirs]
             if pub_hdr_dir.is_dir() and pub_hdr_dir not in all_inc:
                 all_inc.insert(0, pub_hdr_dir)
-            # Make sibling binaryTarget & upstream Swift-ObjC headers/modulemaps visible (e.g. GoogleMaps GMSEmpty.m, FirebaseCore FIRHeartbeatLogger.m)
-            sibling_mms = [*out.modulemap_files, *out.swift_objc_modulemaps]
+            # Make dependency & sibling binaryTarget modulemaps visible, excluding this target's own synthesized modulemap
+            own_mm_dir = self.work_dir / "spm-modulemaps" / f"{pkg_dir.name}_{target_name}"
+            sibling_mms = [m for m in [*out.modulemap_files, *out.swift_objc_modulemaps] if m.parent != own_mm_dir]
             for sib_t in manifest.get("targets") or []:
                 if str(sib_t.get("type") or "") == "binary" and str(sib_t.get("name") or "") != target_name:
                     try:
@@ -1108,13 +1221,23 @@ class _SpmWorkspaceBuilder:
                 if not comp:
                     raise RuntimeError(f"Missing {w_prefix}-clang cross-compiler for {src}")
                 obj_p = obj_dir / f"c_{idx}_{src.stem}.o"
-                cc_cmd = [comp, "-O2", "-DSWIFT_PACKAGE=1", *inc_args, *fw_args, f"-I{src.parent}", *c_flags]
-                if src.suffix.lower() in (".m", ".mm"):
-                    cc_cmd.extend(["-fobjc-arc", "-fmodules", *mm_args])
+                cc_cmd = [comp, "-O2", "-Wno-deprecated-declarations", "-DSWIFT_PACKAGE=1", *inc_args, *fw_args, f"-I{src.parent}", *(c_flags if src.suffix.lower() in (".m", ".mm") else [f for f in c_flags if "resource_bundle_accessor.h" not in f and f != "-include"])]
+                if src.suffix.lower() == ".m":
+                    cc_cmd.extend(["-fobjc-arc", "-fmodules", f"-fmodule-name={safe_tgt}", *mm_args])
+                elif src.suffix.lower() == ".mm":
+                    cc_cmd.append("-fobjc-arc")
                 if is_cxx:
                     cc_cmd.append("-std=c++20")
                 cc_cmd.extend(["-c", str(src), "-o", str(obj_p)])
-                run_cmd(cc_cmd)
+                try:
+                    run_cmd(cc_cmd)
+                except Exception:
+                    if "-fmodules" in cc_cmd:
+                        _cidx = cc_cmd.index("-c") if "-c" in cc_cmd else len(cc_cmd)
+                        _retry_cmd = [*cc_cmd[:_cidx], "-include", str(Path(__file__).resolve().parent / "_stdatomic_fmodules_shim.h"), *cc_cmd[_cidx:]]
+                        run_cmd(_retry_cmd)
+                    else:
+                        raise
                 return obj_p
 
             with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4)) as pool:
@@ -1148,8 +1271,9 @@ class _SpmWorkspaceBuilder:
                 str(min(os.cpu_count() or 4, 4)),
                 "-O",
                 "-DSWIFT_PACKAGE",
+                "-suppress-warnings",
                 "-parse-as-library",
-                *setup_tools.ensure_builtin_macro_plugin_flags(work_dir, swiftc_bin),
+                *setup_tools.ensure_builtin_macro_plugin_flags(self.work_dir, Path(swiftc)),
                 *([arg for mp in out.macro_plugin_executables for arg in ("-Xfrontend", "-load-plugin-executable", "-Xfrontend", mp)]),
                 "-emit-module",
                 "-emit-module-path",
@@ -1213,6 +1337,16 @@ class _SpmWorkspaceBuilder:
             run_cmd([ar_bin, "rcs", str(lib_out), *(str(o) for o in obj_files)])
             _add_unique(out.static_archives, lib_out)
             (lib_out.with_suffix(".done")).write_text("ok\n", encoding="utf-8")
+            if shared_spm_root is not None and shared_unit_dir is not None:
+                with _SharedUnitLock(shared_spm_root / f"{shared_unit_dir.name}.lock"):
+                    _save_to_shared_spm_unit(
+                        shared_unit_dir,
+                        lib_out=lib_out,
+                        module_dir=module_dir,
+                        safe_tgt=safe_tgt,
+                        swift_files=swift_files,
+                        swift_objc_hdr=swift_objc_hdr,
+                    )
 
         self._built_targets[cache_key] = out
         return out
@@ -1246,6 +1380,472 @@ def _merge_artifacts(dst: SpmBuildArtifacts, src: SpmBuildArtifacts) -> None:
         _add_unique(dst.swift_objc_modulemaps, p)
     for s in src.macro_plugin_executables:
         _add_unique(dst.macro_plugin_executables, s)
+
+
+# ---------------------------------------------------------------------------
+# Cross-Project Shared SwiftPM Build Pool (`shared-spm/`) + LRU Cache GC
+# ---------------------------------------------------------------------------
+
+
+def resolve_shared_spm_cache_dir(environ: dict[str, str] | None = None) -> Path | None:
+    """Resolve cross-workspace `shared-spm/` pool dir (never WSL /mnt/* or Android FUSE /sdcard)."""
+    env = os.environ if environ is None else environ
+    if env.get("APPLE_CROSS_DISABLE_SHARED_SPM", "").strip().lower() in ("1", "true", "yes", "on"):
+        return None
+    from src.host_adapter import is_android_fuse_path
+
+    default_dir = Path.home() / ".cache" / "macos-cross-action" / "shared-spm"
+    explicit = env.get("APPLE_CROSS_SHARED_SPM_DIR", "").strip()
+    cand = Path(explicit) if explicit else default_dir
+    if is_android_fuse_path(cand) or cand.as_posix().startswith("/mnt/"):
+        cand = default_dir
+    try:
+        cand.mkdir(parents=True, exist_ok=True)
+        return cand
+    except OSError:
+        return None
+
+
+class _SharedUnitLock:
+    """Fine-grained cross-process OS file lock (`flock` / `msvcrt`) matching `apple-cross-core cache-gc`."""
+
+    def __init__(self, lock_path: Path) -> None:
+        self.lock_path = lock_path
+        self._fh: Any = None
+
+    def __enter__(self) -> "_SharedUnitLock":
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        self._fh = open(self.lock_path, "a+b")
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                self._fh.seek(0)
+                msvcrt.locking(self._fh.fileno(), msvcrt.LK_LOCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(self._fh.fileno(), fcntl.LOCK_EX)
+            self._fh.seek(0)
+            self._fh.truncate()
+            self._fh.write(f"{os.getpid()}\n".encode("ascii"))
+            self._fh.flush()
+        except OSError:
+            pass
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        if self._fh is not None:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    self._fh.seek(0)
+                    msvcrt.locking(self._fh.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(self._fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                self._fh.close()
+            except OSError:
+                pass
+            self._fh = None
+        try:
+            self.lock_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+_SWIFTC_VERSION_CACHE: dict[str, str] = {}
+_HEADER_CACHE_EXTS = frozenset({".h", ".hpp", ".hh", ".hxx", ".inc", ".def", ".modulemap"})
+
+
+def _get_swiftc_version_banner(swiftc_path: str | None) -> str:
+    """Return cached first non-empty line of `<swiftc> --version` for deterministic cache keys."""
+    if not swiftc_path:
+        return ""
+    key = str(swiftc_path)
+    cached = _SWIFTC_VERSION_CACHE.get(key)
+    if cached is not None:
+        return cached
+    banner = Path(key).name
+    try:
+        proc = subprocess.run(
+            [key, "--version"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            check=False,
+        )
+        for ln in (proc.stdout or proc.stderr or "").splitlines():
+            s = ln.strip()
+            if s:
+                banner = s
+                break
+    except Exception:
+        pass
+    _SWIFTC_VERSION_CACHE[key] = banner
+    return banner
+
+
+def _collect_target_cache_extra_files(
+    *,
+    t_dir: Path,
+    pub_hdr_dir: Path,
+    out: "_SpmBuildArtifacts",
+    c_flags: list[str],
+) -> list[Path]:
+    """Collect target headers, modulemaps, and -include inputs for shared-spm cache hashing."""
+    extras: list[Path] = []
+    seen: set[Path] = set()
+
+    def _add(p: Path) -> None:
+        if not p.is_file():
+            return
+        try:
+            rp = p.resolve()
+        except OSError:
+            rp = p
+        if rp not in seen:
+            seen.add(rp)
+            extras.append(rp)
+
+    for root in (t_dir, pub_hdr_dir):
+        if not root.is_dir():
+            continue
+        for cand in sorted(root.rglob("*")):
+            if not cand.is_file():
+                continue
+            try:
+                rel_parts = cand.relative_to(root).parts
+            except ValueError:
+                rel_parts = cand.parts
+            if any(part.startswith(".") for part in rel_parts):
+                continue
+            if cand.suffix.lower() in _HEADER_CACHE_EXTS or cand.name == "module.modulemap":
+                _add(cand)
+
+    for mm in (*out.modulemap_files, *out.swift_objc_modulemaps):
+        _add(mm)
+
+    for idx, flag in enumerate(c_flags):
+        if flag == "-include" and idx + 1 < len(c_flags):
+            _add(Path(c_flags[idx + 1]))
+
+    return extras
+
+
+def compute_spm_target_cache_key(
+    *,
+    pkg_name: str,
+    target_name: str,
+    platform: str,
+    arch: str,
+    deployment_target: str,
+    swift_version: str,
+    swift_flags: list[str],
+    c_flags: list[str],
+    source_files: list[Path],
+    extra_files: list[Path] | None = None,
+) -> str:
+    """Compute a deterministic content + toolchain + flags SHA-256 cache key for an SPM target."""
+    h = hashlib.sha256()
+    meta = json.dumps(
+        {
+            "pkg": pkg_name,
+            "target": target_name,
+            "platform": platform,
+            "arch": arch,
+            "deploy": deployment_target,
+            "swift_version": swift_version,
+            "swift_flags": sorted(swift_flags),
+            "c_flags": sorted(c_flags),
+        },
+        sort_keys=True,
+    )
+    h.update(meta.encode("utf-8") + b"\x00")
+    all_files = sorted({p.resolve() for p in [*source_files, *(extra_files or [])] if p.is_file()}, key=lambda x: x.as_posix())
+    for fp in all_files:
+        h.update(f"{fp.parent.name}/{fp.name}".encode("utf-8") + b"\x00")
+        try:
+            h.update(fp.read_bytes())
+        except OSError:
+            pass
+        h.update(b"\x00")
+    return h.hexdigest()[:24]
+
+
+def _dir_size_bytes(path: Path) -> int:
+    total = 0
+    if not path.exists():
+        return 0
+    for cur_str, _dirs, files in os.walk(path, followlinks=False):
+        cur = Path(cur_str)
+        for fn in files:
+            try:
+                total += (cur / fn).stat().st_size
+            except OSError:
+                pass
+    return total
+
+
+def _is_pid_alive(pid: int) -> bool:
+    """Check process liveness safely on Windows (OpenProcess/GetExitCodeProcess) and POSIX."""
+    if pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            # ERROR_ACCESS_DENIED (5) indicates the process exists under another security context
+            return ctypes.get_last_error() == 5
+        try:
+            exit_code = wintypes.DWORD(0)
+            if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return int(exit_code.value) == STILL_ACTIVE
+            return False
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _is_unit_actively_locked(cache_dir: Path, unit_dir: Path) -> bool:
+    for lock_cand in (
+        cache_dir / f"{unit_dir.name}.lock",
+        cache_dir / f".{unit_dir.name}.lock",
+        unit_dir / ".lock",
+    ):
+        if not lock_cand.is_file():
+            continue
+        try:
+            raw_pid = lock_cand.read_text(encoding="utf-8", errors="ignore").strip()
+            if raw_pid.isdigit():
+                if _is_pid_alive(int(raw_pid)):
+                    return True
+        except OSError:
+            return True
+        try:
+            with open(lock_cand, "r+b") as fh:
+                if os.name == "nt":
+                    import msvcrt
+
+                    try:
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    except OSError:
+                        return True
+                else:
+                    import fcntl
+
+                    try:
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                    except OSError:
+                        return True
+        except OSError:
+            return True
+    return False
+
+
+def run_shared_spm_cache_gc(
+    cache_dir: str | Path | None = None,
+    *,
+    max_size_gib: float = 20.0,
+    max_size_bytes: int | None = None,
+    max_unused_days: float = 7.0,
+    max_unused_secs: int | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Run quantitative LRU + TTL GC on `shared-spm/` (Rust `apple-cross-core cache-gc` with Python fallback)."""
+    root = Path(cache_dir) if cache_dir is not None else resolve_shared_spm_cache_dir()
+    if root is None or not root.is_dir():
+        return {"ok": True, "scanned_units": 0, "evicted_units": 0, "skipped_locked_units": 0, "reclaimed_bytes": 0, "remaining_bytes": 0, "evicted_names": []}
+
+    try:
+        from src.rust_core import run_rust_cache_gc
+
+        r_res = run_rust_cache_gc(
+            cache_dir=root,
+            max_size_gib=max_size_gib,
+            max_size_bytes=max_size_bytes,
+            max_unused_days=max_unused_days,
+            max_unused_secs=max_unused_secs,
+            dry_run=dry_run,
+        )
+        if isinstance(r_res, dict) and r_res.get("ok") is True:
+            return r_res
+    except Exception:
+        pass
+
+    import time as _time
+
+    t0 = _time.perf_counter()
+    limit_bytes = int(max_size_bytes) if max_size_bytes is not None else int(max_size_gib * (1024**3))
+    limit_secs = int(max_unused_secs) if max_unused_secs is not None else int(max_unused_days * 86400)
+    now = _time.time()
+
+    units: list[tuple[float, int, Path]] = []
+    skipped_locked = 0
+    total_bytes = 0
+    for entry in sorted(root.iterdir()):
+        if not entry.is_dir() or entry.name.startswith("."):
+            continue
+        sz = _dir_size_bytes(entry)
+        total_bytes += sz
+        if _is_unit_actively_locked(root, entry):
+            skipped_locked += 1
+            continue
+        lu = entry / ".last_used"
+        if lu.is_file():
+            mtime = lu.stat().st_mtime
+        else:
+            mtime = entry.stat().st_mtime
+            for sub in entry.rglob("*"):
+                try:
+                    mtime = max(mtime, sub.stat().st_mtime)
+                except OSError:
+                    pass
+        units.append((mtime, sz, entry))
+
+    units.sort(key=lambda item: (item[0], item[2].name))
+    evicted_names: list[str] = []
+    reclaimed = 0
+    remaining_candidates: list[tuple[float, int, Path]] = []
+
+    for mtime, sz, udir in units:
+        if limit_secs > 0 and (now - mtime) > limit_secs:
+            if not dry_run:
+                shutil.rmtree(udir, ignore_errors=True)
+            evicted_names.append(udir.name)
+            reclaimed += sz
+            total_bytes -= sz
+        else:
+            remaining_candidates.append((mtime, sz, udir))
+
+    for _mtime, sz, udir in remaining_candidates:
+        if total_bytes <= limit_bytes:
+            break
+        if not dry_run:
+            shutil.rmtree(udir, ignore_errors=True)
+        evicted_names.append(udir.name)
+        reclaimed += sz
+        total_bytes -= sz
+
+    return {
+        "ok": True,
+        "cache_dir": str(root),
+        "dry_run": dry_run,
+        "max_size_bytes": limit_bytes,
+        "max_unused_secs": limit_secs,
+        "scanned_units": len(units) + skipped_locked,
+        "evicted_units": len(evicted_names),
+        "skipped_locked_units": skipped_locked,
+        "reclaimed_bytes": reclaimed,
+        "remaining_bytes": max(0, total_bytes),
+        "evicted_names": evicted_names,
+        "elapsed_ms": round((_time.perf_counter() - t0) * 1000.0, 3),
+    }
+
+
+def _restore_from_shared_spm_unit(
+    unit_dir: Path,
+    *,
+    lib_out: Path,
+    module_dir: Path,
+    safe_tgt: str,
+    swift_files: list[Path],
+    swift_objc_root: Path,
+    swift_objc_dir: Path,
+    swift_objc_hdr: Path,
+    swift_objc_mm: Path,
+    out: SpmBuildArtifacts,
+) -> bool:
+    if not ((unit_dir / ".complete").is_file() and (unit_dir / "lib.a").is_file()):
+        return False
+    if swift_files and not (unit_dir / "swiftmodule" / f"{safe_tgt}.swiftmodule").is_file():
+        return False
+    lib_out.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(unit_dir / "lib.a", lib_out)
+    if swift_files:
+        module_dir.mkdir(parents=True, exist_ok=True)
+        for sf in sorted((unit_dir / "swiftmodule").iterdir()):
+            if sf.is_file():
+                shutil.copy2(sf, module_dir / sf.name)
+        swift_objc_dir.mkdir(parents=True, exist_ok=True)
+        cached_hdr = unit_dir / "swift-objc" / f"{safe_tgt}-Swift.h"
+        if cached_hdr.is_file():
+            shutil.copy2(cached_hdr, swift_objc_hdr)
+        else:
+            swift_objc_hdr.write_text(f"// Empty generated ObjC header for {safe_tgt}\n", encoding="utf-8")
+        swift_objc_mm.write_text(
+            f"module {safe_tgt} {{\n"
+            f'    header "{swift_objc_hdr.as_posix()}"\n'
+            f"    export *\n"
+            f"}}\n",
+            encoding="utf-8",
+        )
+        _add_unique(out.swift_objc_include_dirs, swift_objc_root)
+        _add_unique(out.swift_objc_include_dirs, swift_objc_dir)
+        _add_unique(out.swift_objc_modulemaps, swift_objc_mm)
+    (unit_dir / ".last_used").write_text(f"{os.getpid()}\n", encoding="utf-8")
+    (lib_out.with_suffix(".done")).write_text("ok\n", encoding="utf-8")
+    _add_unique(out.static_archives, lib_out)
+    return True
+
+
+def _save_to_shared_spm_unit(
+    unit_dir: Path,
+    *,
+    lib_out: Path,
+    module_dir: Path,
+    safe_tgt: str,
+    swift_files: list[Path],
+    swift_objc_hdr: Path,
+) -> None:
+    if not lib_out.is_file():
+        return
+    unit_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(lib_out, unit_dir / "lib.a")
+    if swift_files:
+        sm_dst = unit_dir / "swiftmodule"
+        sm_dst.mkdir(parents=True, exist_ok=True)
+        for ext in (".swiftmodule", ".swiftdoc", ".abi.json", ".swiftsourceinfo"):
+            cand = module_dir / f"{safe_tgt}{ext}"
+            if cand.is_file():
+                shutil.copy2(cand, sm_dst / cand.name)
+        so_dst = unit_dir / "swift-objc"
+        so_dst.mkdir(parents=True, exist_ok=True)
+        if swift_objc_hdr.is_file():
+            shutil.copy2(swift_objc_hdr, so_dst / swift_objc_hdr.name)
+    (unit_dir / ".last_used").write_text(f"{os.getpid()}\n", encoding="utf-8")
+    (unit_dir / ".complete").write_text("ok\n", encoding="utf-8")
 
 
 def build_xcodeproj_swiftpm_dependencies(
@@ -1374,5 +1974,12 @@ def build_xcodeproj_swiftpm_dependencies(
             module_dir=module_dir,
         )
         _merge_artifacts(total, art)
+
+    _sp_root = resolve_shared_spm_cache_dir()
+    if _sp_root is not None:
+        try:
+            run_shared_spm_cache_gc(_sp_root, max_size_gib=20.0, max_unused_days=7.0)
+        except Exception:
+            pass
 
     return total

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 import hashlib
 import io
 import json
@@ -117,7 +119,7 @@ def test_export_toolchain_env_wrappers_cmake_cargo_go(
         assert name in exported.wrappers
         assert exported.wrappers[name].is_file()
 
-    arm64_clang_text = exported.wrappers["macos-arm64-clang"].read_text(encoding="utf-8")
+    arm64_clang_text = exported.wrappers["macos-arm64-clang"].with_suffix("").read_text(encoding="utf-8")
     assert "_mc_find_llvm clang" in arm64_clang_text
     assert "for _v in 21 20 19 18" in arm64_clang_text
     assert "-fuse-ld=lld" in arm64_clang_text
@@ -269,12 +271,12 @@ def test_rcodesign_pinned_hashes_and_verification(
 
     # Mismatched hash MUST fail closed
     with pytest.raises(ValueError, match="SHA-256 mismatch"):
-        install_rcodesign(arch="x86_64", tool_cache_dir=tmp_path / "cache-bad", work_dir=tmp_path)
+        install_rcodesign(arch="x86_64", tool_cache_dir=tmp_path / "cache-bad", work_dir=tmp_path, windows=False)
 
     # Matching pinned hash extracts rcodesign cleanly
     monkeypatch.setitem(RCODESIGN_SHA256, "x86_64", tar_sha)
     installed = install_rcodesign(
-        arch="x86_64", tool_cache_dir=tmp_path / "cache-ok", work_dir=tmp_path
+        arch="x86_64", tool_cache_dir=tmp_path / "cache-ok", work_dir=tmp_path, windows=False
     )
     assert installed.is_file()
     assert installed.read_bytes() == b"#!/bin/sh\necho rcodesign\n"
@@ -293,7 +295,7 @@ def test_libdmg_constants_and_cache_hit(
         / LIBDMG_COMMIT_SHA
         / "aarch64"
         / "bin"
-        / "dmg"
+        / ("dmg.exe" if os.name == "nt" else "dmg")
     )
     cached_dmg.parent.mkdir(parents=True)
     cached_dmg.write_text("#!/bin/sh\n", encoding="utf-8")
@@ -323,7 +325,7 @@ def test_libdmg_constants_and_cache_hit(
         arch="x86_64", tool_cache_dir=tmp_path / "tool-cache-py", work_dir=tmp_path / "w-py"
     )
     assert py_shim.is_file()
-    assert "udif_dmg_writer.py" in py_shim.read_text(encoding="utf-8")
+    assert "udif_dmg_writer.py" in py_shim.with_suffix("").read_text(encoding="utf-8")
 
     built = install_libdmg_hfsplus(
         arch="x86_64",
@@ -472,12 +474,13 @@ def test_run_setup_sdk_cache_dir_enforces_license_and_reuses_tools(
     swift_dir.mkdir(parents=True)
 
     arch = get_host_arch()
-    rcodesign_cached = cache_dir / "tools" / "rcodesign" / "0.29.0" / arch / "bin" / "rcodesign"
+    _ext = ".exe" if os.name == "nt" else ""
+    rcodesign_cached = cache_dir / ("tools/rcodesign/0.29.0/windows-" + arch + "/bin/rcodesign.exe" if os.name == "nt" else f"tools/rcodesign/0.29.0/{arch}/bin/rcodesign")
     rcodesign_cached.parent.mkdir(parents=True)
     rcodesign_cached.write_text("#!/bin/sh\n", encoding="utf-8")
 
     dmg_cached = (
-        cache_dir / "tools" / "libdmg-hfsplus" / LIBDMG_COMMIT_SHA / arch / "bin" / "dmg"
+        cache_dir / "tools" / "libdmg-hfsplus" / LIBDMG_COMMIT_SHA / arch / "bin" / f"dmg{_ext}"
     )
     dmg_cached.parent.mkdir(parents=True)
     dmg_cached.write_text("#!/bin/sh\n", encoding="utf-8")
@@ -540,7 +543,7 @@ def test_clang_wrapper_print_prog_name_maps_to_llvm_macho_tools(tmp_path: Path) 
         deployment_target="13.0",
         write_github_files=False,
     )
-    wrapper = exported.wrappers["macos-arm64-clang"]
+    wrapper = exported.wrappers["macos-arm64-clang"].with_suffix("")
     fake_bin = tmp_path / "fake-llvm-bin"
     fake_bin.mkdir()
     for tool in ("llvm-strip-21", "dsymutil-21"):
@@ -619,21 +622,29 @@ def test_go_wrapper_injects_ldflags_w_preserving_user_flags(tmp_path: Path) -> N
         )
         return [ln.strip("<>") for ln in res.stdout.splitlines() if ln]
 
-    # 1. Plain `go build` gets `-ldflags=-w`
-    assert _run_go("build", "-o", "out", ".") == ["build", "-ldflags=-w", "-o", "out", "."]
-    # 2. Existing `-ldflags=...` preserves user flags and appends `-w`
+    win_b = " -B none" if os.name == "nt" else ""
+    # 1. Plain `go build` gets `-ldflags=-w` (plus `-B none` on Windows per F19)
+    assert _run_go("build", "-o", "out", ".") == ["build", f"-ldflags=-w{win_b}", "-o", "out", "."]
+    # 2. Existing `-ldflags=...` preserves user flags and appends `-w` (plus `-B none` on Windows)
     assert _run_go("build", "-ldflags=-s -X main.v=1", "-o", "out", ".") == [
         "build",
-        "-ldflags=-s -X main.v=1 -w",
+        f"-ldflags=-s -X main.v=1 -w{win_b}",
         "-o",
         "out",
         ".",
     ]
-    # 3. Existing `-ldflags "-s -w"` does not duplicate `-w`
+    # 3. Existing `-ldflags "-s -w"` does not duplicate `-w` (and appends `-B none` on Windows)
     assert _run_go("build", "-ldflags", "-s -w", ".") == [
         "build",
         "-ldflags",
-        "-s -w",
+        f"-s -w{win_b}",
+        ".",
+    ]
+    # 3b. Existing `-ldflags "-s -w -B none"` does not duplicate `-w` or `-B none`
+    assert _run_go("build", "-ldflags", "-s -w -B none", ".") == [
+        "build",
+        "-ldflags",
+        "-s -w -B none",
         ".",
     ]
     # 4. Non-build subcommand (`version`) passes through untouched

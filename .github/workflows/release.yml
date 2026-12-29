@@ -50,20 +50,25 @@ jobs:
           ref: ${{ steps.meta.outputs.tag }}
           fetch-depth: 0
 
-      - name: Setup Python 3.13
+      - name: Setup Python 3.14
         uses: actions/setup-python@v7
         with:
-          python-version: "3.13"
+          python-version: "3.14"
 
       - name: Setup Node.js 24
         uses: actions/setup-node@v7
         with:
           node-version: "24"
 
+      - name: Install Rust 1.101.0 toolchain
+        uses: dtolnay/rust-toolchain@1.101.0
+
       - name: Run pre-release verification suite
         run: |
+          cargo build --release --locked --manifest-path crates/apple-cross-core/Cargo.toml
+          cargo test --release --locked --manifest-path crates/apple-cross-core/Cargo.toml
           python3 -m pip install --upgrade pytest Pillow pyyaml
-          pytest -q
+          APPLE_CROSS_RUST_CORE_BIN="$PWD/crates/apple-cross-core/target/release/apple-cross-core" pytest -q
           node --check dist/*.mjs
           bash -n bin/macos-cross scripts/install.sh
 

@@ -1022,6 +1022,37 @@ def create_udzo_dmg(
     iso_image = IsoRockRidgeImage(volume_name=vol_title, root_node=root_tree, timestamp=ts)
     total_udif_sectors = iso_image.total_iso_sectors * ISO_TO_UDIF_SECTORS
 
+    try:
+        from src.rust_core import get_rust_core_binary, run_rust_udzo_compress
+
+        _rc_bin = get_rust_core_binary()
+        if _rc_bin is not None:
+            _tmp_iso = out_path.with_name(f".{out_path.name}.{os.getpid()}.raw.iso")
+            try:
+                with open(_tmp_iso, "wb") as _raw_fh:
+                    _chunk_buf = bytearray()
+                    for _iso_sec in iso_image.iter_iso_sectors():
+                        _chunk_buf.extend(_iso_sec)
+                        if len(_chunk_buf) >= 2 * 1024 * 1024:
+                            _raw_fh.write(_chunk_buf)
+                            _chunk_buf.clear()
+                    if _chunk_buf:
+                        _raw_fh.write(_chunk_buf)
+                _u_res = run_rust_udzo_compress(
+                    input_image=_tmp_iso,
+                    output_dmg=out_path,
+                    volume_name=vol_title,
+                    level=compression_level,
+                    deterministic=deterministic,
+                    binary=_rc_bin,
+                )
+                if isinstance(_u_res, dict) and _u_res.get("ok") is True and out_path.is_file():
+                    return out_path
+            finally:
+                _tmp_iso.unlink(missing_ok=True)
+    except Exception:
+        pass
+
     chunk_byte_target = DEFAULT_CHUNK_SECTORS * UDIF_SECTOR_SIZE  # 1 MiB
     runs: list[tuple[int, int, int, int, int, int]] = []
     uncompressed_crc = 0
@@ -1089,13 +1120,26 @@ def create_udzo_dmg(
         if data_fork_offset == 0 and runs:
             first_type, first_c, first_start, first_cnt, _, _ = runs[0]
             if first_type == BLKX_ZERO_FILL:
+                comp_cnt = min(first_cnt, DEFAULT_CHUNK_SECTORS)
                 compressed_zero = zlib.compress(
-                    b"\x00" * (first_cnt * UDIF_SECTOR_SIZE), level=compression_level
+                    b"\x00" * (comp_cnt * UDIF_SECTOR_SIZE), level=compression_level
                 )
                 out_fh.write(compressed_zero)
                 data_fork_crc = zlib.crc32(compressed_zero, 0) & 0xFFFFFFFF
                 data_fork_offset = len(compressed_zero)
-                runs[0] = (BLKX_ZLIB, first_c, first_start, first_cnt, 0, data_fork_offset)
+                runs[0] = (BLKX_ZLIB, first_c, first_start, comp_cnt, 0, data_fork_offset)
+                if first_cnt > comp_cnt:
+                    runs.insert(
+                        1,
+                        (
+                            BLKX_ZERO_FILL,
+                            0,
+                            first_start + comp_cnt,
+                            first_cnt - comp_cnt,
+                            data_fork_offset,
+                            0,
+                        ),
+                    )
 
         if cur_udif_sector != total_udif_sectors:
             raise AssertionError(
@@ -1600,6 +1644,24 @@ def compress_raw_image_to_udzo(
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     vol_title = (volume_name.strip() or in_path.stem)[:27] or "disk"
+    try:
+        from src.rust_core import get_rust_core_binary, run_rust_udzo_compress
+
+        _rc_bin = get_rust_core_binary()
+        if _rc_bin is not None:
+            _u_res = run_rust_udzo_compress(
+                input_image=in_path,
+                output_dmg=out_path,
+                volume_name=vol_title,
+                level=compression_level,
+                deterministic=deterministic,
+                binary=_rc_bin,
+            )
+            if isinstance(_u_res, dict) and _u_res.get("ok") is True and out_path.is_file():
+                return out_path
+    except Exception:
+        pass
+
     seg_uuid = _DETERMINISTIC_SEGMENT_UUID if deterministic else uuid.uuid4()
 
     raw_size = in_path.stat().st_size
@@ -1689,11 +1751,24 @@ def compress_raw_image_to_udzo(
         if data_fork_offset == 0 and runs:
             ft, fc, fs, fcnt, _, _ = runs[0]
             if ft == BLKX_ZERO_FILL:
-                comp_z = zlib.compress(b"\x00" * (fcnt * UDIF_SECTOR_SIZE), level=compression_level)
+                comp_cnt = min(fcnt, DEFAULT_CHUNK_SECTORS)
+                comp_z = zlib.compress(b"\x00" * (comp_cnt * UDIF_SECTOR_SIZE), level=compression_level)
                 out_fh.write(comp_z)
                 data_fork_crc = zlib.crc32(comp_z, 0) & 0xFFFFFFFF
                 data_fork_offset = len(comp_z)
-                runs[0] = (BLKX_ZLIB, fc, fs, fcnt, 0, data_fork_offset)
+                runs[0] = (BLKX_ZLIB, fc, fs, comp_cnt, 0, data_fork_offset)
+                if fcnt > comp_cnt:
+                    runs.insert(
+                        1,
+                        (
+                            BLKX_ZERO_FILL,
+                            0,
+                            fs + comp_cnt,
+                            fcnt - comp_cnt,
+                            data_fork_offset,
+                            0,
+                        ),
+                    )
 
         runs.append((BLKX_TERMINATOR, 0, total_udif_sectors, 0, data_fork_offset, 0))
         mish_blob = _pack_mish_table(

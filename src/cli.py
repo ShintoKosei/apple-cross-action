@@ -29,6 +29,7 @@ from src.setup_tools import (
     install_libdmg_hfsplus,
     install_nsh,
     install_rcodesign,
+    install_rust_core,
     install_swift_toolchain,
 )
 
@@ -98,6 +99,14 @@ def run_setup() -> dict[str, str]:
         else None
     )
     install_apt_packages(tool_cache_dir=tool_cache_dir)
+
+    if tool_cache_dir is not None:
+        os.environ["APPLE_CROSS_TOOL_CACHE"] = str(tool_cache_dir)
+    rust_core_path = install_rust_core(
+        tool_cache_dir=tool_cache_dir, work_dir=work_dir
+    )
+    if rust_core_path is not None:
+        os.environ["APPLE_CROSS_RUST_CORE_BIN"] = str(rust_core_path)
 
     staged = stage_sdk(
         work_dir,
