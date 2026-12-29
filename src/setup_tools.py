@@ -201,9 +201,10 @@ def _try_offline_apt_deb_cache(
 
 
 def install_apt_packages(tool_cache_dir: Path | None = None) -> None:
-    """Install highest available LLVM (21->18) and host build prerequisites across Linux, Termux, and Windows."""
+    """Install highest available LLVM (21->18) and host build prerequisites across Linux, Termux, HarmonyOS, and Windows."""
     from src.host_adapter import (
         detect_host_environment,
+        discover_harmonyos_tools,
         discover_termux_tools,
         discover_windows_tools,
     )
@@ -236,6 +237,33 @@ def install_apt_packages(tool_cache_dir: Path | None = None) -> None:
             run_cmd([pkg_exe, "install", "-y", "clang", "lld", "llvm"], check=False)
         else:
             log_warn("Termux `pkg` not found; run `pkg install clang lld llvm swift python`.")
+        return
+
+    if host.is_ashell:
+        log_info(
+            "iOS a-Shell WASI host detected: skipping apt-get; using WASI toolchain (`llvm-apple-wasi` + `apple-cross-core.wasm`)."
+        )
+        return
+
+    if host.is_harmonyos:
+        hb_tools = discover_harmonyos_tools()
+        hb_clang = str(hb_tools.get("clang", "") or "")
+        hb_lld = str(hb_tools.get("ld64.lld") or hb_tools.get("lld") or "")
+        if hb_clang and hb_lld:
+            log_info(
+                f"Using native HarmonyOS Harmonybrew LLVM toolchain: clang={hb_clang}, ld64.lld={hb_lld}"
+            )
+        elif host.uses_wasi:
+            log_info(
+                f"HarmonyOS WASI fallback active ({host.wasi_runtime}): skipping apt-get; "
+                "using `llvm-apple-wasi` + `apple-cross-core.wasm`."
+            )
+        else:
+            log_warn(
+                "HarmonyOS Harmonybrew LLVM 19+ / lld not yet detected; "
+                "install split `llvm` and `lld` packages via Harmonybrew (`brew install llvm lld`) "
+                "or install `wasmtime`/`iwasm` for WASI fallback."
+            )
         return
 
     if which_linux_tool("apt-get") is None:
@@ -332,6 +360,69 @@ def install_apt_packages(tool_cache_dir: Path | None = None) -> None:
             (deb_dir / ".complete").write_text("ok\n", encoding="utf-8", newline="\n")
 
 
+def _write_harmonyos_rcodesign_shim(bin_dir: Path) -> Path:
+    """Create a lightweight HarmonyOS rcodesign shim delegating ad-hoc sign to apple-cross-core."""
+    import shlex
+    from src.host_adapter import posix_bash_shebang
+
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    shim_path = bin_dir / "rcodesign"
+    repo_root_q = shlex.quote(str(Path(__file__).resolve().parent.parent))
+    shim_path.write_text(
+        "\n".join(
+            [
+                posix_bash_shebang(),
+                "set -euo pipefail",
+                'if [ "${1:-}" = "sign" ]; then',
+                "  shift",
+                '  _ent=""',
+                '  _id=""',
+                '  _runtime=0',
+                '  _needs_real=0',
+                '  _target=""',
+                '  while [ "$#" -gt 0 ]; do',
+                '    case "$1" in',
+                '      --p12-file|--p12-password|--p12-password-file|--pem-file|--windows-store-*|--timestamp-url)',
+                "        _needs_real=1",
+                "        break",
+                "        ;;",
+                "      --entitlements-xml-file|--entitlements-xml-path)",
+                '        _ent="${2:-}"',
+                "        shift 2 || true",
+                "        ;;",
+                "      --binary-identifier)",
+                '        _id="${2:-}"',
+                "        shift 2 || true",
+                "        ;;",
+                "      --code-signature-flags)",
+                '        if [ "${2:-}" = "runtime" ]; then _runtime=1; fi',
+                "        shift 2 || true",
+                "        ;;",
+                "      -*)",
+                "        shift",
+                "        ;;",
+                "      *)",
+                '        _target="$1"',
+                "        shift",
+                "        ;;",
+                "    esac",
+                "  done",
+                '  if [ "$_needs_real" -eq 0 ] && [ -n "$_target" ]; then',
+                f'    PYTHONPATH={repo_root_q}:${{PYTHONPATH:-}} python3 -c \'import sys; from src.rust_core import run_rust_codesign_adhoc; res = run_rust_codesign_adhoc(sys.argv[1], identifier=sys.argv[2], entitlements_xml_file=sys.argv[3], hardened_runtime=(sys.argv[4] == "1")); sys.exit(0 if res else 1)\' "$_target" "$_id" "$_ent" "$_runtime" && exit 0',
+                "  fi",
+                "fi",
+                'echo "[macos-cross-action] HarmonyOS ohos-musl uses built-in apple-cross-core codesign-adhoc for ad-hoc signing (static Linux rcodesign binaries are incompatible). For .p12 signing or notarization, build rcodesign natively (`cargo install --locked apple-codesign` or set APPLE_CROSS_BUILD_RCODESIGN_FROM_SOURCE=1) or set RCODESIGN_PATH." >&2',
+                "exit 1",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+        newline="\n",
+    )
+    ensure_executable([shim_path])
+    return shim_path
+
+
 def install_rcodesign(
     *,
     arch: str | None = None,
@@ -339,11 +430,91 @@ def install_rcodesign(
     work_dir: Path | None = None,
     windows: bool | None = None,
 ) -> Path:
-    """Download and verify pinned apple-codesign (rcodesign) for Linux/Termux musl or Windows MSVC."""
-    from src.host_adapter import detect_host_environment
+    """Download and verify pinned apple-codesign (rcodesign) for Linux/Termux musl or Windows MSVC.
 
-    is_win = detect_host_environment().is_windows if windows is None else windows
+    On HarmonyOS (`ohos-musl`), static Linux `musl` binaries are not downloaded (raw `svc #0`
+    breaks user-space syscall translation); prefers native HarmonyOS `rcodesign` if present,
+    optional dynamic source build (`APPLE_CROSS_BUILD_RCODESIGN_FROM_SOURCE=1`), or a shim
+    backed by built-in pure-Rust `apple-cross-core codesign-adhoc`.
+    """
+    from src.host_adapter import (
+        detect_host_environment,
+        discover_harmonyos_tools,
+        is_path_noexec,
+        resolve_executable_work_dir,
+    )
+
+    host = detect_host_environment()
+    is_win = host.is_windows if windows is None else windows
     resolved_arch = arch or get_host_arch()
+    if not is_win and host.is_ashell:
+        cache_root = _resolve_tool_cache(tool_cache_dir, work_dir)
+        wasi_bin_dir = cache_root / "rcodesign" / "ios-ashell-wasi" / "bin"
+        log_info(
+            "iOS a-Shell WASI host detected: skipping external rcodesign download; "
+            "using built-in `apple-cross-core.wasm codesign`."
+        )
+        return _write_harmonyos_rcodesign_shim(wasi_bin_dir)
+    if not is_win and host.is_harmonyos:
+        override = os.environ.get("RCODESIGN_PATH", "").strip()
+        if override and Path(override).is_file():
+            log_info(f"Using explicit HarmonyOS rcodesign via RCODESIGN_PATH: {override}")
+            return Path(override)
+        hb_tools = discover_harmonyos_tools()
+        hb_rc = str(hb_tools.get("rcodesign", "") or "")
+        if hb_rc and Path(hb_rc).is_file():
+            log_info(f"Using native Harmonybrew rcodesign: {hb_rc}")
+            return Path(hb_rc)
+        path_rc = which_linux_tool("rcodesign")
+        if path_rc and Path(path_rc).is_file():
+            log_info(f"Using host HarmonyOS rcodesign on PATH: {path_rc}")
+            return Path(path_rc)
+
+        cache_root = _resolve_tool_cache(tool_cache_dir, work_dir)
+        if is_path_noexec(cache_root):
+            cache_root = resolve_executable_work_dir(cache_root)
+        hb_bin_dir = cache_root / "rcodesign" / "harmonyos" / resolved_arch / "bin"
+        hb_rc_bin = hb_bin_dir / "rcodesign"
+        if hb_rc_bin.is_file():
+            ensure_executable([hb_rc_bin])
+            return hb_rc_bin
+
+        if os.environ.get("APPLE_CROSS_BUILD_RCODESIGN_FROM_SOURCE", "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        ):
+            cargo_exe = shutil.which("cargo")
+            if cargo_exe:
+                from src.rust_core import sanitize_rustflags_for_harmonyos
+
+                build_env = dict(os.environ)
+                for rk in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS"):
+                    if rk in build_env:
+                        build_env[rk] = sanitize_rustflags_for_harmonyos(build_env[rk])
+                hb_libs = [str(p) for p in hb_tools.get("ld_library_paths", ())]  # type: ignore[union-attr]
+                if hb_libs:
+                    existing_ld = build_env.get("LD_LIBRARY_PATH", "").strip()
+                    build_env["LD_LIBRARY_PATH"] = f"{':'.join(hb_libs)}:{existing_ld}" if existing_ld else ":".join(hb_libs)
+                install_root = hb_bin_dir.parent
+                install_root.mkdir(parents=True, exist_ok=True)
+                log_info("Building rcodesign from source for HarmonyOS (ohos-musl dynamic libc.so)...")
+                res = run_cmd(
+                    [cargo_exe, "install", "--locked", "--root", str(install_root), "apple-codesign"],
+                    env=build_env,
+                    check=False,
+                )
+                if res.returncode == 0 and hb_rc_bin.is_file():
+                    ensure_executable([hb_rc_bin])
+                    log_info(f"Built native HarmonyOS rcodesign from source: {hb_rc_bin}")
+                    return hb_rc_bin
+                log_warn("HarmonyOS rcodesign source build failed; falling back to built-in codesign-adhoc shim.")
+
+        log_info(
+            "HarmonyOS host detected: skipping static Linux rcodesign download; "
+            "ad-hoc signing will use built-in pure-Rust apple-cross-core codesign-adhoc."
+        )
+        return _write_harmonyos_rcodesign_shim(hb_bin_dir)
     if is_win:
         win_arch = "x86_64"
         cache_root = _resolve_tool_cache(tool_cache_dir, work_dir)

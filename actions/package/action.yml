@@ -1,4 +1,5 @@
 name: "Package, Sign, Notarize, and Verify macOS App & DMG"
+author: "ShintoKosei"
 description: "Bundle native binaries, pre-built .app directories, or JVM jlink runtimes into signed macOS .app bundles and UDIF UDZO .dmg images on Linux."
 
 inputs:

@@ -281,9 +281,16 @@ def _find_rcodesign(environ: Mapping[str, str] | None = None) -> str:
     found = which_linux_tool("rcodesign", path=env.get("PATH"))
     if found:
         return found
+    extra = ""
+    if _common.is_harmonyos_environment(environ=env):
+        extra = (
+            " On HarmonyOS, ad-hoc signing (`-s -`) uses built-in apple-cross-core codesign-adhoc; "
+            "for .p12 signing or display, build rcodesign natively (`cargo install --locked apple-codesign`) "
+            "or set RCODESIGN_PATH."
+        )
     raise FileNotFoundError(
         "rcodesign binary not found on PATH (or RCODESIGN_PATH). "
-        "Run actions/setup or `bin/macos-cross setup` first."
+        f"Run actions/setup or `bin/macos-cross setup` first.{extra}"
     )
 
 
@@ -426,6 +433,27 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"codesign --verify failed: {exc}", file=sys.stderr)
             return 1
         return 0
+
+    if parsed.mode == "sign":
+        identity = (parsed.sign_identity or "").strip()
+        rust_supported_opts = all(opt in ("runtime",) for opt in parsed.options)
+        if identity == "-" and rust_supported_opts and (run_cmd is _common.run_cmd):
+            from src.rust_core import run_rust_codesign_adhoc
+
+            remaining_targets: list[str] = []
+            for target in parsed.targets:
+                rust_res = run_rust_codesign_adhoc(
+                    target,
+                    identifier=parsed.identifier or "",
+                    entitlements_xml_file=parsed.entitlements or "",
+                    hardened_runtime=("runtime" in parsed.options),
+                    deep=parsed.deep,
+                )
+                if rust_res is None:
+                    remaining_targets.append(target)
+            if not remaining_targets:
+                return 0
+            parsed = dataclasses.replace(parsed, targets=tuple(remaining_targets))
 
     try:
         rcodesign_bin = _find_rcodesign()

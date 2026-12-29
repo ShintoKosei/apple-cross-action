@@ -1,4 +1,5 @@
 name: "Setup Kotlin/Native Apple Cross-Compilation"
+author: "ShintoKosei"
 description: "Unlock Kotlin/Native macOS (and optional iOS) compilation on Linux x86_64 runners via bytecode overlay, platform klib merge, and ld64.lld wrapper."
 
 inputs:

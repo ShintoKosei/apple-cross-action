@@ -585,6 +585,25 @@ def build_godot_ios_link_command(
     return cmd, embed_mvk
 
 
+def discover_godot_ios_icon(project_dir: Path) -> Path | None:
+    """Auto-discover Godot 4 project icon from `project.godot` (`config/icon="res://..."`) (F43)."""
+    proj_godot = project_dir / "project.godot"
+    if proj_godot.is_file():
+        raw = proj_godot.read_text(encoding="utf-8", errors="replace")
+        m = re.search(r'(?m)^config/icon\s*=\s*"([^"]+)"', raw)
+        if m:
+            raw_ref = m.group(1).strip()
+            rel = raw_ref[len("res://") :] if raw_ref.startswith("res://") else raw_ref
+            cand = (project_dir / rel).resolve()
+            if cand.is_file() and cand.suffix.lower() in (".png", ".webp", ".jpg", ".jpeg", ".icns"):
+                return cand
+    for fallback in ("icon.png", "icon.webp", "icon.jpg"):
+        cand = project_dir / fallback
+        if cand.is_file():
+            return cand
+    return None
+
+
 def build_godot_ios(
     *,
     project_dir: str | Path = ".",
@@ -595,6 +614,7 @@ def build_godot_ios(
     version: str = "1",
     short_version: str = "1.0.0",
     min_ios_version: str = "16.0",
+    icon_path: str = "",
     pck_path: str = "",
     debug: bool = False,
     godot_bin: str = "",
@@ -696,6 +716,12 @@ def build_godot_ios(
     ensure_executable([app_bin])
     align_macho64_linkedit_stroff_file(app_bin)
 
+    eff_icon = icon_path.strip()
+    if not eff_icon:
+        discovered_icon = discover_godot_ios_icon(proj)
+        if discovered_icon is not None:
+            eff_icon = str(discovered_icon)
+
     pkg_res = package_ios(
         app_name=meta["app_name"],
         bundle_id=meta["bundle_id"],
@@ -704,6 +730,7 @@ def build_godot_ios(
         short_version=short_version,
         min_ios_version=min_ios_version,
         arm64_binary=str(app_bin),
+        icon_path=eff_icon,
         resources_dir=str(res_stage),
         frameworks_dir=str(embed_mvk) if embed_mvk is not None else "",
         strip_symbols=strip_symbols,

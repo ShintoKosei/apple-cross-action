@@ -709,7 +709,7 @@ jobs:
           xcframework-modulemap: "tests/fixtures/meson-vst3-plugin/include/module.modulemap"
           generate-homebrew: "true"
           homebrew-url-arm64: "https://example.com/releases/v1.0.0/SmokeVst3Plugin-macos-arm64.dmg"
-          homebrew-homepage: "https://github.com/ShintoKosei/macos-cross-action"
+          homebrew-homepage: "https://github.com/ShintoKosei/apple-cross-action"
           homebrew-desc: "Smoke VST3 plugin built on Linux"
           build-updater-archive: "true"
           codesign-identity: "adhoc"

@@ -26,7 +26,7 @@ from typing import Iterable, Mapping, Sequence
 
 APPLE_SDK_SLA_URL = "https://www.apple.com/legal/sla/docs/xcode.pdf"
 DEFAULT_RETRY_STATUSES: tuple[int, ...] = (408, 429, 500, 502, 503, 504)
-DEFAULT_USER_AGENT = "macos-cross-action/1.0"
+DEFAULT_USER_AGENT = "apple-cross-action/2.0"
 LLVM_PREFERRED_VERSIONS: tuple[str, ...] = ("21", "20", "19", "18")
 
 _WSL_DRVFS_PREFIX_RE = re.compile(r"^/mnt/[a-zA-Z](?:/|$)")
@@ -166,6 +166,128 @@ def is_github_actions(environ: Mapping[str, str] | None = None) -> bool:
     if env.get("GITHUB_ENV", "").strip():
         return True
     return False
+
+
+DEFAULT_HARMONYBREW_ROOT = "/storage/Users/currentUser/.harmonybrew"
+
+
+def is_harmonyos_environment(
+    environ: Mapping[str, str] | None = None,
+    *,
+    sys_platform: str | None = None,
+    uname_sysname: str | None = None,
+    harmonybrew_path: str | Path = DEFAULT_HARMONYBREW_ROOT,
+    system_param_dir: str | Path = "/system/etc/param",
+) -> bool:
+    """Return True when executing on HarmonyOS / OpenHarmony (`ohos-musl`), without uname spoofing."""
+    env = os.environ if environ is None else environ
+    override = env.get("APPLE_CROSS_HOST_OVERRIDE", "").strip().lower()
+    if override:
+        return override in ("harmonyos", "openharmony", "harmonyos-arm64", "ohos")
+
+    flag = env.get("APPLE_CROSS_HARMONYOS", "").strip().lower()
+    if flag in ("1", "true", "yes", "on"):
+        return True
+    if flag in ("0", "false", "no", "off"):
+        return False
+
+    eff_plat = (sys.platform if sys_platform is None else sys_platform).strip().lower()
+    if eff_plat == "openharmony":
+        return True
+
+    eff_uname = uname_sysname
+    if eff_uname is None and hasattr(os, "uname"):
+        try:
+            eff_uname = os.uname().sysname
+        except OSError:
+            eff_uname = ""
+    eff_uname_norm = (eff_uname or "").strip().lower()
+    if eff_uname_norm in ("harmonyos", "openharmony") or eff_uname_norm.startswith(
+        ("harmonyos", "openharmony")
+    ):
+        return True
+
+    if env.get("HARMONYBREW_PREFIX", "").strip() or env.get("APPLE_CROSS_HARMONYBREW_ROOT", "").strip():
+        return True
+
+    try:
+        if harmonybrew_path and Path(harmonybrew_path).is_dir():
+            return True
+    except OSError:
+        pass
+
+    home_val = env.get("HOME", "").strip()
+    if home_val:
+        try:
+            if (Path(home_val) / ".harmonybrew").is_dir():
+                return True
+        except OSError:
+            pass
+
+    try:
+        if system_param_dir and Path(system_param_dir).is_dir():
+            return True
+    except OSError:
+        pass
+
+    return False
+
+
+def is_ashell_environment(
+    environ: Mapping[str, str] | None = None,
+    *,
+    sys_platform: str | None = None,
+) -> bool:
+    """Return True when running inside iOS/iPadOS `a-Shell` (`ios_system` WASI sandbox)."""
+    env = os.environ if environ is None else environ
+    override = env.get("APPLE_CROSS_HOST_OVERRIDE", "").strip().lower()
+    if override:
+        return override in ("ios-ashell", "ios-ashell-wasi", "ashell", "a-shell")
+
+    flag = env.get("APPLE_CROSS_ASHELL", "").strip().lower()
+    if flag in ("1", "true", "yes", "on"):
+        return True
+    if flag in ("0", "false", "no", "off"):
+        return False
+
+    eff_plat = (sys.platform if sys_platform is None else sys_platform).strip().lower()
+    if eff_plat == "ios":
+        return True
+
+    if env.get("ASHELL_ENV", "").strip():
+        return True
+
+    if env.get("APP_SANDBOX_CONTAINER_ID", "").strip() and eff_plat != "win32":
+        return True
+
+    return False
+
+
+def find_wasi_runtime(environ: Mapping[str, str] | None = None) -> str | None:
+    """Locate a host WASI CLI runtime (`wasmtime` or `iwasm`) for Wasm execution fallback."""
+    env = os.environ if environ is None else environ
+    explicit = env.get("APPLE_CROSS_WASI_RUNTIME", "").strip()
+    if explicit and Path(explicit).is_file():
+        return explicit
+
+    search_path = env.get("PATH", "")
+    for name in ("wasmtime", "iwasm"):
+        if os.name == "nt":
+            found = shutil.which(f"{name}.exe", path=search_path) or shutil.which(name, path=search_path)
+        else:
+            found = which_linux_tool(name, path=search_path)
+        if found and Path(found).is_file():
+            return found
+
+    home_dir = env.get("HOME", "").strip()
+    if home_dir:
+        cand = Path(home_dir) / ".wasmtime" / "bin" / ("wasmtime.exe" if os.name == "nt" else "wasmtime")
+        try:
+            if cand.is_file():
+                return str(cand)
+        except OSError:
+            pass
+    return None
 
 
 def is_wsl_environment(
@@ -473,6 +595,23 @@ def find_llvm_tool(
             if p not in search_dirs:
                 search_dirs.append(p)
     if include_system_dirs:
+        if is_harmonyos_environment():
+            hb_roots: list[Path] = []
+            for raw_r in (
+                os.environ.get("APPLE_CROSS_HARMONYBREW_ROOT", "").strip(),
+                os.environ.get("HARMONYBREW_PREFIX", "").strip(),
+                DEFAULT_HARMONYBREW_ROOT,
+                str(Path.home() / ".harmonybrew"),
+            ):
+                if raw_r:
+                    rp = Path(raw_r)
+                    if rp.is_dir() and rp not in hb_roots:
+                        hb_roots.append(rp)
+            for root in hb_roots:
+                for rel in ("opt/llvm/bin", "opt/lld/bin", "bin"):
+                    cand_dir = root / rel
+                    if cand_dir.is_dir() and cand_dir not in search_dirs:
+                        search_dirs.append(cand_dir)
         termux_prefix = os.environ.get("PREFIX", "").strip()
         if termux_prefix and "com.termux" in termux_prefix.replace("\\", "/"):
             tp_bin = Path(termux_prefix) / "bin"

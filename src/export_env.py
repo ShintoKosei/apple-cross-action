@@ -20,6 +20,7 @@ from src.common import (
 )
 from src.fetch_apple_clt import SDKStageResult
 from src.host_adapter import posix_bash_shebang
+from src.ld64_wrapper import probe_ld64_lld_parallel_flags
 
 _WSL_PATH_SANITIZE_LINES: tuple[str, ...] = (
     'case "${LD_PRELOAD:-}" in',
@@ -46,11 +47,54 @@ _WSL_PATH_SANITIZE_LINES: tuple[str, ...] = (
     "    export PATH",
     "  fi",
     "fi",
+    'if [ -n "${APPLE_CROSS_HARMONYOS:-}" ] || [ -d "/storage/Users/currentUser/.harmonybrew" ] || [ -d "${HOME:-}/.harmonybrew" ] || [ -d "/system/etc/param" ]; then',
+    '  _mc_hb_libs=""',
+    '  for _mc_ld in \\',
+    '    "${HARMONYBREW_PREFIX:-}/opt/llvm/lib" \\',
+    '    "${HARMONYBREW_PREFIX:-}/opt/lld/lib" \\',
+    '    "${HARMONYBREW_PREFIX:-}/musl-compat" \\',
+    '    "${HARMONYBREW_PREFIX:-}/lib/musl-compat" \\',
+    '    "${HARMONYBREW_PREFIX:-}/lib" \\',
+    '    "/storage/Users/currentUser/.harmonybrew/opt/llvm/lib" \\',
+    '    "/storage/Users/currentUser/.harmonybrew/opt/lld/lib" \\',
+    '    "/storage/Users/currentUser/.harmonybrew/musl-compat" \\',
+    '    "/storage/Users/currentUser/.harmonybrew/lib/musl-compat" \\',
+    '    "/storage/Users/currentUser/.harmonybrew/lib" \\',
+    '    "${HOME:-}/.harmonybrew/opt/llvm/lib" \\',
+    '    "${HOME:-}/.harmonybrew/opt/lld/lib" \\',
+    '    "${HOME:-}/.harmonybrew/musl-compat" \\',
+    '    "${HOME:-}/.harmonybrew/lib/musl-compat" \\',
+    '    "${HOME:-}/.harmonybrew/lib"; do',
+    '    if [ -n "$_mc_ld" ] && [ -d "$_mc_ld" ]; then',
+    '      case ":${_mc_hb_libs}:" in',
+    '        *":${_mc_ld}:"*) ;;',
+    '        *) _mc_hb_libs="${_mc_hb_libs:+${_mc_hb_libs}:}${_mc_ld}" ;;',
+    "      esac",
+    "    fi",
+    "  done",
+    '  if [ -n "${APPLE_CROSS_HARMONYOS_LD_LIBRARY_PATH:-}" ]; then',
+    '    _mc_hb_libs="${APPLE_CROSS_HARMONYOS_LD_LIBRARY_PATH}${_mc_hb_libs:+:${_mc_hb_libs}}"',
+    "  fi",
+    '  if [ -n "$_mc_hb_libs" ]; then',
+    '    LD_LIBRARY_PATH="${_mc_hb_libs}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"',
+    "    export LD_LIBRARY_PATH",
+    "  fi",
+    "fi",
 )
 
 _LLVM_PROBE_FUNC_LINES: tuple[str, ...] = (
     "_mc_find_llvm() {",
-    '  local _stem="$1" _v _p',
+    '  local _stem="$1" _v _p _hb',
+    '  for _hb in "${HARMONYBREW_PREFIX:-}" "/storage/Users/currentUser/.harmonybrew" "${HOME:-}/.harmonybrew"; do',
+    '    if [ -n "$_hb" ] && [ -d "$_hb" ]; then',
+    '      for _p in "${_hb}/opt/llvm/bin/${_stem}" "${_hb}/opt/lld/bin/${_stem}" "${_hb}/bin/${_stem}"; do',
+    '        if [ -x "$_p" ]; then',
+    '          printf \'%s\\n\' "$_p"',
+    "          return 0",
+    "        fi",
+    "      done",
+    "    fi",
+    "  done",
     "  for _v in 21 20 19 18; do",
     '    _p="$(command -v "${_stem}-${_v}" 2>/dev/null || true)"',
     '    if [ -n "$_p" ]; then',
@@ -70,7 +114,17 @@ _LLVM_PROBE_FUNC_LINES: tuple[str, ...] = (
     '  printf \'%s\\n\' "${_stem}-18"',
     "}",
     "_mc_find_llvm_bin_dir() {",
-    "  local _v",
+    "  local _v _hb _d",
+    '  for _hb in "${HARMONYBREW_PREFIX:-}" "/storage/Users/currentUser/.harmonybrew" "${HOME:-}/.harmonybrew"; do',
+    '    if [ -n "$_hb" ] && [ -d "$_hb" ]; then',
+    '      for _d in "${_hb}/opt/lld/bin" "${_hb}/opt/llvm/bin" "${_hb}/bin"; do',
+    '        if [ -x "${_d}/ld64.lld" ]; then',
+    '          printf \'%s\\n\' "$_d"',
+    "          return 0",
+    "        fi",
+    "      done",
+    "    fi",
+    "  done",
     "  for _v in 21 20 19 18; do",
     '    if [ -x "/usr/lib/llvm-${_v}/bin/ld64.lld" ]; then',
     '      printf \'%s\\n\' "/usr/lib/llvm-${_v}/bin"',
@@ -612,8 +666,12 @@ def _render_ld64_wrapper(
     clang_rt_path: Path | None,
     brew_sysroot_arm64: Path | None = None,
     brew_sysroot_x64: Path | None = None,
+    lld_supports_threads: bool = False,
+    lld_supports_thinlto_jobs: bool = False,
+    lld_threads: int = 0,
 ) -> str:
     q = shlex.quote
+    eff_threads = lld_threads if lld_threads > 0 else max(1, min(os.cpu_count() or 4, 16))
     lines = [
         posix_bash_shebang(),
         "set -euo pipefail",
@@ -631,8 +689,14 @@ def _render_ld64_wrapper(
         'CLANG_RT="${APPLE_CLANG_RT_OSX:-$DEFAULT_CLANG_RT}"',
         f"BREW_ARM64={q(str(brew_sysroot_arm64) if brew_sysroot_arm64 else '')}",
         f"BREW_X64={q(str(brew_sysroot_x64) if brew_sysroot_x64 else '')}",
+        f"LLD_SUP_THREADS={1 if lld_supports_threads else 0}",
+        f"LLD_SUP_THINLTO={1 if lld_supports_thinlto_jobs else 0}",
+        f"LLD_THREADS={eff_threads}",
         "",
         "HAS_SYSROOT=0",
+        "HAS_THREADS=0",
+        "HAS_THINLTO=0",
+        "IS_PROBE_OR_R=0",
         'TARGET_ARCH=""',
         "_NEXT_ARCH=0",
         'for arg in "$@"; do',
@@ -644,10 +708,21 @@ def _render_ld64_wrapper(
         '  case "$arg" in',
         "    -syslibroot) HAS_SYSROOT=1 ;;",
         "    -arch) _NEXT_ARCH=1 ;;",
+        "    --threads|--threads=*) HAS_THREADS=1 ;;",
+        "    --thinlto-jobs|--thinlto-jobs=*) HAS_THINLTO=1 ;;",
+        "    -r|--version|-v|-V|--help|-h) IS_PROBE_OR_R=1 ;;",
         "  esac",
         "done",
         "",
         "EXTRA_ARGS=()",
+        'if [ "$IS_PROBE_OR_R" -eq 0 ] && [ "${APPLE_CROSS_DISABLE_LLD_THREADS:-0}" != "1" ]; then',
+        '  if [ "$LLD_SUP_THREADS" -eq 1 ] && [ "$HAS_THREADS" -eq 0 ]; then',
+        '    EXTRA_ARGS+=("--threads=${LLD_THREADS}")',
+        "  fi",
+        '  if [ "$LLD_SUP_THINLTO" -eq 1 ] && [ "$HAS_THINLTO" -eq 0 ]; then',
+        '    EXTRA_ARGS+=("--thinlto-jobs=${LLD_THREADS}")',
+        "  fi",
+        "fi",
         'if [ "$HAS_SYSROOT" -eq 0 ]; then',
         '  EXTRA_ARGS+=("-syslibroot" "$SDK")',
         "fi",
@@ -868,6 +943,49 @@ def _resolve_llvm_or_staged(stem: str, bin_dir: Path | None = None) -> str:
     return f"{stem}-18"
 
 
+_HARMONYOS_CMAKE_BREW_ISOLATION_LINES: tuple[str, ...] = (
+    'if(CMAKE_HOST_SYSTEM_NAME MATCHES "HarmonyOS|OpenHarmony")',
+    '  set(CMAKE_HOST_SYSTEM_NAME "Linux")',
+    "endif()",
+    "# Isolate HarmonyOS Harmonybrew host prefix so Platform/Darwin.cmake never pulls ohos-musl paths or hangs on zsh brew",
+    'if(CMAKE_HOST_SYSTEM_NAME MATCHES "HarmonyOS|OpenHarmony" OR DEFINED ENV{APPLE_CROSS_HARMONYOS} OR DEFINED ENV{HARMONYBREW_PREFIX})',
+    '  set(HOMEBREW_PREFIX "" CACHE PATH "" FORCE)',
+    '  set(BREW_EXECUTABLE "BREW_EXECUTABLE-NOTFOUND" CACHE FILEPATH "" FORCE)',
+    "  set(CMAKE_FIND_USE_SYSTEM_ENVIRONMENT_PATH OFF)",
+    '  list(APPEND CMAKE_IGNORE_PREFIX_PATH "/storage/Users/currentUser/.harmonybrew")',
+    '  list(APPEND CMAKE_SYSTEM_IGNORE_PREFIX_PATH "/storage/Users/currentUser/.harmonybrew")',
+    '  if(DEFINED ENV{HARMONYBREW_PREFIX} AND NOT "$ENV{HARMONYBREW_PREFIX}" STREQUAL "")',
+    '    list(APPEND CMAKE_IGNORE_PREFIX_PATH "$ENV{HARMONYBREW_PREFIX}")',
+    '    list(APPEND CMAKE_SYSTEM_IGNORE_PREFIX_PATH "$ENV{HARMONYBREW_PREFIX}")',
+    "  endif()",
+    '  if(DEFINED ENV{APPLE_CROSS_HARMONYBREW_ROOT} AND NOT "$ENV{APPLE_CROSS_HARMONYBREW_ROOT}" STREQUAL "")',
+    '    list(APPEND CMAKE_IGNORE_PREFIX_PATH "$ENV{APPLE_CROSS_HARMONYBREW_ROOT}")',
+    '    list(APPEND CMAKE_SYSTEM_IGNORE_PREFIX_PATH "$ENV{APPLE_CROSS_HARMONYBREW_ROOT}")',
+    "  endif()",
+    "endif()",
+)
+
+
+def _install_harmonyos_brew_isolation_shim(bin_dir: Path) -> Path:
+    """Install a no-op `brew` shim in `bin_dir` on HarmonyOS so CMake `Platform/Darwin.cmake` never hangs on zsh `brew --prefix`."""
+    shim = bin_dir / "brew"
+    shim.write_text(
+        "\n".join(
+            [
+                posix_bash_shebang(),
+                "# Auto-generated HarmonyOS Apple cross-compile isolation shim.",
+                "# Prevents CMake Platform/Darwin.cmake `brew --prefix` from invoking Harmonybrew zsh or polluting Darwin search paths.",
+                "exit 1",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+        newline="\n",
+    )
+    ensure_executable([shim])
+    return shim
+
+
 def _render_cmake_toolchain(
     *,
     arch: str,
@@ -912,6 +1030,7 @@ def _render_cmake_toolchain(
     return "\n".join(
         [
             f"# Auto-generated CMake toolchain file for macOS ({arch})",
+            *_HARMONYOS_CMAKE_BREW_ISOLATION_LINES,
             "set(CMAKE_SYSTEM_NAME Darwin)",
             f"set(CMAKE_SYSTEM_VERSION {darwin_ver})",
             f"set(CMAKE_SYSTEM_PROCESSOR {arch})",
@@ -1352,6 +1471,7 @@ def _render_ios_cmake_toolchain(
     return "\n".join(
         [
             "# Auto-generated CMake toolchain file for iOS (arm64)",
+            *_HARMONYOS_CMAKE_BREW_ISOLATION_LINES,
             "set(CMAKE_SYSTEM_NAME iOS)",
             "set(CMAKE_SYSTEM_PROCESSOR arm64)",
             'set(CMAKE_OSX_ARCHITECTURES "arm64" CACHE STRING "" FORCE)',
@@ -1443,7 +1563,19 @@ def export_toolchain_env(
     brew_sysroot_x64: Path | None = None,
 ) -> ExportedToolchain:
     """Create wrapper scripts, CMake/Meson toolchains, and export all env vars to GITHUB_ENV/PATH."""
-    bin_dir = work_dir / "bin"
+    from src.host_adapter import (
+        detect_host_environment,
+        discover_harmonyos_tools,
+        is_path_noexec,
+        resolve_executable_work_dir,
+        write_windows_native_wrapper_bundle,
+    )
+
+    host = detect_host_environment()
+    exec_work_dir = work_dir
+    if host.is_harmonyos and is_path_noexec(work_dir):
+        exec_work_dir = resolve_executable_work_dir(work_dir)
+    bin_dir = exec_work_dir / "bin"
     toolchains_dir = work_dir / "toolchains"
     bin_dir.mkdir(parents=True, exist_ok=True)
     toolchains_dir.mkdir(parents=True, exist_ok=True)
@@ -1495,6 +1627,19 @@ def export_toolchain_env(
         script_path.write_text(content, encoding="utf-8", newline="\n")
         wrappers[label] = script_path
 
+    _initial_ld64_bin = os.environ.get("LD64_LLD_BIN", "").strip() or (find_llvm_tool("ld64.lld") or "")
+    if host.is_windows and not _initial_ld64_bin:
+        from src.host_adapter import discover_windows_tools as _dwt_init
+
+        _wt_init = _dwt_init()
+        _initial_ld64_bin = str(
+            bin_dir / "ld64.lld.exe" if (bin_dir / "ld64.lld.exe").is_file() else _wt_init.get("ld64.lld", "")
+        )
+    _lld_probe = probe_ld64_lld_parallel_flags(_initial_ld64_bin)
+    _lld_sup_threads = bool(_lld_probe.get("supports_threads", False))
+    _lld_sup_thinlto = bool(_lld_probe.get("supports_thinlto_jobs", False))
+    _lld_threads = int(_lld_probe.get("threads") or max(1, min(os.cpu_count() or 4, 16)))
+
     ld64_path = bin_dir / "macos-ld64"
     ld64_path.write_text(
         _render_ld64_wrapper(
@@ -1503,6 +1648,9 @@ def export_toolchain_env(
             clang_rt_path=staged.clang_rt_path,
             brew_sysroot_arm64=brew_sysroot_arm64,
             brew_sysroot_x64=brew_sysroot_x64,
+            lld_supports_threads=_lld_sup_threads,
+            lld_supports_thinlto_jobs=_lld_sup_thinlto,
+            lld_threads=_lld_threads,
         ),
         encoding="utf-8",
         newline="\n",
@@ -1555,12 +1703,6 @@ def export_toolchain_env(
 
     ensure_executable(wrappers.values())
 
-    from src.host_adapter import (
-        detect_host_environment,
-        write_windows_native_wrapper_bundle,
-    )
-
-    host = detect_host_environment()
     emit_win = host.is_windows or (
         os.environ.get("APPLE_CROSS_EMIT_WINDOWS_SHIMS", "").strip().lower() in ("1", "true", "yes")
     )
@@ -1603,6 +1745,9 @@ def export_toolchain_env(
                 "brew_sysroot_arm64": str(brew_sysroot_arm64) if brew_sysroot_arm64 else "",
                 "brew_sysroot_x64": str(brew_sysroot_x64) if brew_sysroot_x64 else "",
                 "bin_dir": str(bin_dir),
+                "lld_supports_threads": _lld_sup_threads,
+                "lld_supports_thinlto_jobs": _lld_sup_thinlto,
+                "lld_threads": _lld_threads,
             },
         )
         if host.is_windows:
@@ -1723,9 +1868,17 @@ def export_toolchain_env(
         f"-F{frameworks_dir}",
         f"-L{usr_lib_dir}",
     ]
+    zig_cc_sdk_parts = [
+        f"-isysroot {staged.sdk_path}",
+        f"-iframework {frameworks_dir}",
+        f"-F {frameworks_dir}",
+        f"-L {usr_lib_dir}",
+    ]
     if staged.swift_macosx_dir:
         zig_sdk_parts.append(f"-L{staged.swift_macosx_dir}")
+        zig_cc_sdk_parts.append(f"-L {staged.swift_macosx_dir}")
     zig_macos_sdk_args = " ".join(zig_sdk_parts)
+    zig_cc_macos_sdk_args = " ".join(zig_cc_sdk_parts)
 
     env_vars: dict[str, str] = {
         "SDKROOT": str(staged.sdk_path),
@@ -1754,17 +1907,67 @@ def export_toolchain_env(
         "BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_darwin": arm64_bindgen,
         "BINDGEN_EXTRA_CLANG_ARGS_x86_64_apple_darwin": x64_bindgen,
         "ZIG_MACOS_SDK_ARGS": zig_macos_sdk_args,
+        "ZIG_CC_MACOS_SDK_ARGS": zig_cc_macos_sdk_args,
         "PYO3_CROSS_MACOS_SDKROOT": str(staged.sdk_path),
         "ARCHFLAGS_MACOS_ARM64": "-arch arm64",
         "ARCHFLAGS_MACOS_X86_64": "-arch x86_64",
         "_PYTHON_HOST_PLATFORM": f"macosx-{deployment_target}-arm64",
         "_PYTHON_HOST_PLATFORM_ARM64": f"macosx-{deployment_target}-arm64",
         "_PYTHON_HOST_PLATFORM_X86_64": f"macosx-{deployment_target}-x86_64",
+        "APPLE_CROSS_LLD_SUPPORTS_THREADS": "1" if _lld_sup_threads else "0",
+        "APPLE_CROSS_LLD_SUPPORTS_THINLTO_JOBS": "1" if _lld_sup_thinlto else "0",
+        "APPLE_CROSS_LLD_THREADS": str(_lld_threads),
     }
+    if not os.environ.get("CARGO_PROFILE_DEV_SPLIT_DEBUGINFO", "").strip():
+        env_vars["CARGO_PROFILE_DEV_SPLIT_DEBUGINFO"] = "unpacked"
     if host.is_termux and host.termux_prefix and not os.environ.get("GOROOT", "").strip():
         termux_goroot = host.termux_prefix / "lib" / "go"
         if (termux_goroot / "src").is_dir():
             env_vars["GOROOT"] = str(termux_goroot)
+    harmonyos_tools: dict[str, object] = {}
+    harmonyos_ld_paths: list[str] = []
+    if host.is_harmonyos:
+        harmonyos_tools = discover_harmonyos_tools()
+        env_vars["APPLE_CROSS_HARMONYOS"] = "1"
+        _install_harmonyos_brew_isolation_shim(bin_dir)
+        env_vars["APPLE_CROSS_BREW_ISOLATED"] = "1"
+        env_vars["HOMEBREW_PREFIX"] = ""
+        ignore_prefixes: list[str] = []
+        for raw_hb in (
+            str(host.harmonybrew_prefix) if host.harmonybrew_prefix else "",
+            os.environ.get("HARMONYBREW_PREFIX", "").strip(),
+            os.environ.get("APPLE_CROSS_HARMONYBREW_ROOT", "").strip(),
+            "/storage/Users/currentUser/.harmonybrew",
+        ):
+            if raw_hb and raw_hb not in ignore_prefixes:
+                ignore_prefixes.append(raw_hb)
+        if ignore_prefixes:
+            env_vars["CMAKE_IGNORE_PREFIX_PATH"] = ";".join(ignore_prefixes)
+        raw_hb_libs: list[str] = []
+        for p_item in harmonyos_tools.get("ld_library_paths", ()):  # type: ignore[union-attr]
+            s_item = str(p_item).strip()
+            if s_item and s_item not in raw_hb_libs:
+                raw_hb_libs.append(s_item)
+        for p_item in host.ld_library_paths:
+            s_item = str(p_item).strip()
+            if s_item and s_item not in raw_hb_libs:
+                raw_hb_libs.append(s_item)
+        harmonyos_ld_paths = raw_hb_libs
+        if harmonyos_ld_paths:
+            joined_hb = ":".join(harmonyos_ld_paths)
+            env_vars["APPLE_CROSS_HARMONYOS_LD_LIBRARY_PATH"] = joined_hb
+            existing_ld = os.environ.get("LD_LIBRARY_PATH", "").strip()
+            env_vars["LD_LIBRARY_PATH"] = f"{joined_hb}:{existing_ld}" if existing_ld else joined_hb
+    if host.is_ashell or host.uses_wasi:
+        env_vars["APPLE_CROSS_USES_WASI"] = "1"
+        if host.wasi_runtime:
+            env_vars["APPLE_CROSS_WASI_RUNTIME"] = host.wasi_runtime
+        if host.max_concurrency:
+            env_vars["APPLE_CROSS_MAX_CONCURRENCY"] = str(host.max_concurrency)
+    if host.is_ashell:
+        env_vars["APPLE_CROSS_ASHELL"] = "1"
+        env_vars["APPLE_CROSS_NO_FORK"] = "1"
+        env_vars["APPLE_CROSS_GIT_FALLBACK"] = host.git_fallback or "lg2"
     if nsh_detected:
         env_vars["MACOS_CROSS_NSH_DETECTED"] = "true"
     if staged.swift_macosx_dir:
@@ -1997,6 +2200,10 @@ def export_toolchain_env(
                 "OBJCFLAGS_aarch64_apple_ios": ios_cflags,
                 "BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_ios": ios_bindgen,
                 "ZIG_IOS_SDK_ARGS": f"-isysroot {staged.iphoneos_sdk_path} -F{ios_fw_dir} -L{ios_lib_dir}",
+                "ZIG_CC_IOS_SDK_ARGS": (
+                    f"-isysroot {staged.iphoneos_sdk_path} -iframework {ios_fw_dir} "
+                    f"-F {ios_fw_dir} -L {ios_lib_dir}"
+                ),
             }
         )
 
@@ -2145,8 +2352,8 @@ def export_toolchain_env(
             ensure_executable([p for p in fam_wrappers.values() if p.suffix != ".exe"])
             wrappers.update(fam_wrappers)
 
-    # Emit Apple build-tool compatibility shims (libtool, lipo, xcrun, xcodebuild) on non-Darwin hosts
-    if sys.platform != "darwin" and not host.is_windows:
+    # Emit Apple build-tool compatibility shims (libtool, lipo, xcrun, xcodebuild) on non-macOS hosts
+    if (sys.platform != "darwin" or host.is_ios_native or host.is_ashell) and not host.is_windows:
         repo_root_q = shlex.quote(str(Path(__file__).resolve().parent.parent))
         py_bin_q = shlex.quote(sys.executable or "python3")
         xb_p = bin_dir / "xcodebuild"
@@ -2220,6 +2427,10 @@ def export_toolchain_env(
         _host_clang = os.environ.get("MACOS_CROSS_CLANG", "").strip() or (find_llvm_tool("clang") or "")
         _host_clangxx = os.environ.get("MACOS_CROSS_CLANGXX", "").strip() or (find_llvm_tool("clang++") or "")
         _host_ld64 = os.environ.get("LD64_LLD_BIN", "").strip() or (find_llvm_tool("ld64.lld") or "")
+        if host.is_harmonyos and harmonyos_tools:
+            _host_clang = os.environ.get("MACOS_CROSS_CLANG", "").strip() or str(harmonyos_tools.get("clang", "") or _host_clang)
+            _host_clangxx = os.environ.get("MACOS_CROSS_CLANGXX", "").strip() or str(harmonyos_tools.get("clang++", "") or _host_clangxx)
+            _host_ld64 = os.environ.get("LD64_LLD_BIN", "").strip() or str(harmonyos_tools.get("ld64.lld", "") or _host_ld64)
         if host.is_windows and (not _host_clang or not _host_ld64):
             from src.host_adapter import discover_windows_tools as _dwt
 
@@ -2227,6 +2438,14 @@ def export_toolchain_env(
             _host_clang = _host_clang or _wt.get("clang", "")
             _host_clangxx = _host_clangxx or _wt.get("clang++", "")
             _host_ld64 = _host_ld64 or str(bin_dir / "ld64.lld.exe" if (bin_dir / "ld64.lld.exe").is_file() else _wt.get("ld64.lld", ""))
+        if _host_ld64 and _host_ld64 != _initial_ld64_bin:
+            _lld_probe = probe_ld64_lld_parallel_flags(_host_ld64)
+            _lld_sup_threads = bool(_lld_probe.get("supports_threads", False))
+            _lld_sup_thinlto = bool(_lld_probe.get("supports_thinlto_jobs", False))
+            _lld_threads = int(_lld_probe.get("threads") or _lld_threads)
+            env_vars["APPLE_CROSS_LLD_SUPPORTS_THREADS"] = "1" if _lld_sup_threads else "0"
+            env_vars["APPLE_CROSS_LLD_SUPPORTS_THINLTO_JOBS"] = "1" if _lld_sup_thinlto else "0"
+            env_vars["APPLE_CROSS_LLD_THREADS"] = str(_lld_threads)
         _driver_cfgs: dict[str, dict[str, object]] = {}
         for _lbl, _arch, _is_cxx, _brew in (
             ("macos-arm64-clang", "arm64", False, brew_sysroot_arm64),
@@ -2248,6 +2467,9 @@ def export_toolchain_env(
                 "clang_resource_dir": str(clang_res_dir) if clang_res_dir else "",
                 "brew_sysroot_dir": str(_brew) if _brew else "",
                 "bin_dir": str(bin_dir),
+                "lld_supports_threads": _lld_sup_threads,
+                "lld_supports_thinlto_jobs": _lld_sup_thinlto,
+                "lld_threads": _lld_threads,
             }
         _driver_cfgs["macos-ld64"] = {
             "mode": "macos-ld64",
@@ -2258,6 +2480,9 @@ def export_toolchain_env(
             "brew_sysroot_arm64": str(brew_sysroot_arm64) if brew_sysroot_arm64 else "",
             "brew_sysroot_x64": str(brew_sysroot_x64) if brew_sysroot_x64 else "",
             "bin_dir": str(bin_dir),
+            "lld_supports_threads": _lld_sup_threads,
+            "lld_supports_thinlto_jobs": _lld_sup_thinlto,
+            "lld_threads": _lld_threads,
         }
         _ld64_wrap_cfg: dict[str, object] = {
             "mode": "ld64-wrapper",
@@ -2277,6 +2502,9 @@ def export_toolchain_env(
             "clang_rt_iossim": str(staged.clang_rt_iossim_path) if staged.clang_rt_iossim_path else "",
             "ios_scene_bridge_obj": env_vars.get("APPLE_CROSS_IOS_SCENE_BRIDGE_OBJ", ""),
             "iossim_scene_bridge_obj": env_vars.get("APPLE_CROSS_IOSSIM_SCENE_BRIDGE_OBJ", ""),
+            "lld_supports_threads": _lld_sup_threads,
+            "lld_supports_thinlto_jobs": _lld_sup_thinlto,
+            "lld_threads": _lld_threads,
         }
         if staged.iphoneos_sdk_path:
             _ios_ld_d = work_dir / "ios-ld-bin"
@@ -2300,7 +2528,14 @@ def export_toolchain_env(
                     "clang_resource_dir": str(clang_res_dir) if clang_res_dir else "",
                     "ld_bin_dir": str(_ios_ld_d),
                     "bin_dir": str(bin_dir),
+                    "lld_supports_threads": _lld_sup_threads,
+                    "lld_supports_thinlto_jobs": _lld_sup_thinlto,
+                    "lld_threads": _lld_threads,
                 }
+        if harmonyos_ld_paths:
+            for _cfg_obj in _driver_cfgs.values():
+                _cfg_obj["ld_library_paths"] = list(harmonyos_ld_paths)
+            _ld64_wrap_cfg["ld_library_paths"] = list(harmonyos_ld_paths)
         (bin_dir / ".apple-cross-drivers.json").write_text(
             _json.dumps({"drivers": _driver_cfgs}, indent=2, sort_keys=True) + "\n",
             encoding="utf-8",
@@ -2309,11 +2544,11 @@ def export_toolchain_env(
         _core_bin = get_rust_core_binary()
         if _core_bin is not None:
             env_vars["APPLE_CROSS_RUST_CORE_BIN"] = str(_core_bin)
-            rust_bin_dir = work_dir / "rust-bin"
+            rust_bin_dir = exec_work_dir / "rust-bin"
             rust_bin_dir.mkdir(parents=True, exist_ok=True)
             rust_ios_ld_dir: Path | None = None
             if staged.iphoneos_sdk_path:
-                rust_ios_ld_dir = work_dir / "rust-ios-ld-bin"
+                rust_ios_ld_dir = exec_work_dir / "rust-ios-ld-bin"
                 rust_ios_ld_dir.mkdir(parents=True, exist_ok=True)
                 install_rust_multicall_driver(rust_ios_ld_dir, "ld64.lld", _ld64_wrap_cfg, binary=_core_bin)
                 install_rust_multicall_driver(rust_bin_dir, "ld64.lld", _ld64_wrap_cfg, binary=_core_bin)

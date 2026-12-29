@@ -8,6 +8,120 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 export const REPO_ROOT = path.resolve(__dirname, "..");
+export const DEFAULT_HARMONYBREW_ROOT = "/storage/Users/currentUser/.harmonybrew";
+
+/**
+ * Detect whether the current runtime is HarmonyOS / OpenHarmony (ohos-musl).
+ */
+export function isHarmonyOs(env = process.env, platform = process.platform) {
+  const override = String(env.APPLE_CROSS_HOST_OVERRIDE || "").trim().toLowerCase();
+  if (override) {
+    return override === "harmonyos" || override === "openharmony" || override === "ohos";
+  }
+  const flag = String(env.APPLE_CROSS_HARMONYOS || "").trim().toLowerCase();
+  if (flag === "1" || flag === "true" || flag === "yes") {
+    return true;
+  }
+  if (flag === "0" || flag === "false" || flag === "no") {
+    return false;
+  }
+  if (platform === "openharmony") {
+    return true;
+  }
+  if (platform === "win32" || platform === "darwin") {
+    return false;
+  }
+  const explicitPrefix = String(env.HARMONYBREW_PREFIX || env.APPLE_CROSS_HARMONYBREW_ROOT || "").trim();
+  if (explicitPrefix && fs.existsSync(explicitPrefix)) {
+    return true;
+  }
+  if (fs.existsSync(DEFAULT_HARMONYBREW_ROOT) || fs.existsSync("/system/etc/param")) {
+    return true;
+  }
+  const homeDir = env.HOME && env.HOME.trim() ? env.HOME.trim() : "";
+  if (homeDir && fs.existsSync(path.join(homeDir, ".harmonybrew"))) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Return deduplicated existing Harmonybrew root directories.
+ */
+export function getHarmonybrewRoots(env = process.env) {
+  const candidates = [];
+  for (const key of ["HARMONYBREW_PREFIX", "APPLE_CROSS_HARMONYBREW_ROOT"]) {
+    const val = String(env[key] || "").trim();
+    if (val) {
+      candidates.push(val);
+    }
+  }
+  candidates.push(DEFAULT_HARMONYBREW_ROOT);
+  const homeDir = env.HOME && env.HOME.trim() ? env.HOME.trim() : "";
+  if (homeDir) {
+    candidates.push(path.join(homeDir, ".harmonybrew"));
+  }
+  const seen = new Set();
+  const roots = [];
+  for (const c of candidates) {
+    if (!c || seen.has(c)) {
+      continue;
+    }
+    seen.add(c);
+    try {
+      if (fs.existsSync(c) && fs.statSync(c).isDirectory()) {
+        roots.push(c);
+      }
+    } catch {
+      // Ignore inaccessible directories.
+    }
+  }
+  return roots;
+}
+
+export function getHarmonybrewBinDirs(env = process.env) {
+  const dirs = [];
+  const seen = new Set();
+  for (const root of getHarmonybrewRoots(env)) {
+    for (const rel of ["opt/llvm/bin", "opt/lld/bin", "bin"]) {
+      const candidate = path.join(root, rel);
+      if (!seen.has(candidate) && fs.existsSync(candidate)) {
+        seen.add(candidate);
+        dirs.push(candidate);
+      }
+    }
+  }
+  return dirs;
+}
+
+export function getHarmonybrewLibDirs(env = process.env) {
+  const dirs = [];
+  const seen = new Set();
+  for (const root of getHarmonybrewRoots(env)) {
+    for (const rel of ["opt/llvm/lib", "opt/lld/lib", "musl-compat", "lib/musl-compat", "lib"]) {
+      const candidate = path.join(root, rel);
+      if (!seen.has(candidate) && fs.existsSync(candidate)) {
+        seen.add(candidate);
+        dirs.push(candidate);
+      }
+    }
+  }
+  return dirs;
+}
+
+function prependPathList(existing, additions, delimiter = path.delimiter) {
+  const parts = [];
+  const seen = new Set();
+  for (const entry of [...additions, ...String(existing || "").split(delimiter)]) {
+    const clean = String(entry || "").trim();
+    if (!clean || seen.has(clean)) {
+      continue;
+    }
+    seen.add(clean);
+    parts.push(clean);
+  }
+  return parts.join(delimiter);
+}
 
 /**
  * Resolve the fallback manifest path for tracking temporary directories and
@@ -85,6 +199,16 @@ export function findPythonExecutable(env = process.env) {
   if (env.MACOS_CROSS_PYTHON && env.MACOS_CROSS_PYTHON.trim()) {
     candidates.push(env.MACOS_CROSS_PYTHON.trim());
   }
+  if (isHarmonyOs(env)) {
+    for (const hbRoot of getHarmonybrewRoots(env)) {
+      for (const leaf of ["bin/python3", "bin/python"]) {
+        const hbPy = path.join(hbRoot, leaf);
+        if (fs.existsSync(hbPy)) {
+          candidates.push(hbPy);
+        }
+      }
+    }
+  }
   candidates.push("python3", "python");
 
   for (const candidate of candidates) {
@@ -116,6 +240,18 @@ export function runMode(mode, extraArgs = []) {
   const manifestPath = getScrubManifestPath(env);
   env.MACOS_CROSS_REPO_ROOT = REPO_ROOT;
   env.MACOS_CROSS_SCRUB_MANIFEST = manifestPath;
+
+  if (isHarmonyOs(env)) {
+    env.APPLE_CROSS_HARMONYOS = env.APPLE_CROSS_HARMONYOS || "1";
+    const hbBins = getHarmonybrewBinDirs(env);
+    if (hbBins.length > 0) {
+      env.PATH = prependPathList(env.PATH, hbBins, path.delimiter);
+    }
+    const hbLibs = getHarmonybrewLibDirs(env);
+    if (hbLibs.length > 0) {
+      env.LD_LIBRARY_PATH = prependPathList(env.LD_LIBRARY_PATH, hbLibs, ":");
+    }
+  }
 
   const existingPythonPath = env.PYTHONPATH || "";
   env.PYTHONPATH = existingPythonPath

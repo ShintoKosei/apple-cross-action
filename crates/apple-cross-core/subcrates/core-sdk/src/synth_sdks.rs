@@ -6,9 +6,12 @@
 //! SDKs (`schema=39`), F25 `_MACOS_ONLY_FRAMEWORKS` `.tbd`/`Modules` removal,
 //! Windows NTFS zero-`ReparsePoint` materialization, and 100% pure-LF `.tbd` writes.
 
-use crate::constants::{
+#[cfg(not(target_arch = "wasm32"))]
+use core_macho::constants::build_rayon_pool;
+use core_macho::constants::{
     build_clean_ddui_swiftinterface, canonicalize_clean, is_macos_only_framework,
-    is_prune_entire_macos_only_framework, resolve_platform_spec, PlatformSpec, ALL_PLATFORM_SPECS,
+    is_prune_entire_macos_only_framework, lex_normalize_path, path_is_within_root,
+    resolve_path_with_fallback, resolve_platform_spec, PlatformSpec, ALL_PLATFORM_SPECS,
     CLEAN_DDUI_TBD,
     CLEAN_EAGL_DRAWABLE_H, CLEAN_EAGL_H, CLEAN_GLKVIEWCONTROLLER_H, CLEAN_GLKVIEW_H,
     CLEAN_OPENGLES_AVAIL_H, CLEAN_OPENGLES_BASE_SYMBOLS, CLEAN_OPENGLES_ES1_GLEXT_H,
@@ -22,6 +25,7 @@ use crate::swiftinterface::rewrite_swiftinterface_for_ios;
 use crate::tbd::{rewrite_private_framework_install_name, rewrite_tbd_for_ios};
 use aho_corasick::AhoCorasick;
 use memchr::memchr;
+#[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
@@ -191,7 +195,7 @@ pub fn detect_flat_mode(override_opt: Option<bool>, probe_dir: Option<&Path>) ->
     if let Some(v) = override_opt {
         return v;
     }
-    if cfg!(windows) {
+    if cfg!(windows) || cfg!(target_arch = "wasm32") {
         return true;
     }
     if let Ok(raw) = std::env::var("APPLE_CROSS_FLAT_SDK") {
@@ -206,7 +210,10 @@ pub fn detect_flat_mode(override_opt: Option<bool>, probe_dir: Option<&Path>) ->
             .filter(|p| p.exists())
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
-        let probe = base.join(format!(".apple-cross-symprobe-{}", std::process::id()));
+        let probe = base.join(format!(
+            ".apple-cross-symprobe-{}",
+            core_macho::constants::safe_process_id()
+        ));
         let ok = std::os::unix::fs::symlink("symprobe_target", &probe).is_ok();
         let _ = fs::remove_file(&probe);
         !ok
@@ -341,7 +348,12 @@ fn render_clean_opengles_tbd(src_sdk: &Path) -> String {
     )
 }
 
-fn is_cross_tree_symlink(src_link: &Path, link_target: &Path, src_root_canon: &Path) -> bool {
+fn is_cross_tree_symlink(
+    src_link: &Path,
+    link_target: &Path,
+    src_root_canon: &Path,
+    sdk_boundary: Option<&Path>,
+) -> bool {
     if link_target.is_absolute() {
         return true;
     }
@@ -352,8 +364,8 @@ fn is_cross_tree_symlink(src_link: &Path, link_target: &Path, src_root_canon: &P
     let Some(parent) = src_link.parent() else {
         return true;
     };
-    match fs::canonicalize(parent.join(link_target)) {
-        Ok(resolved) => !resolved.starts_with(src_root_canon),
+    match resolve_path_with_fallback(&parent.join(link_target), sdk_boundary) {
+        Ok(resolved) => !path_is_within_root(&resolved, src_root_canon),
         Err(_) => true,
     }
 }
@@ -375,6 +387,7 @@ enum RawVirtualItem {
     IntraSymlink(PathBuf),
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_tree_into_map(
     src_root: &Path,
     rel_prefix: &Path,
@@ -382,12 +395,17 @@ fn collect_tree_into_map(
     prefer_overwrite: bool,
     map: &mut HashMap<PathBuf, RawVirtualItem>,
     priv_fw_name: Option<&str>,
+    sdk_boundary: Option<&Path>,
+    active_dirs: &mut HashSet<PathBuf>,
 ) {
     if !src_root.is_dir() {
         return;
     }
-    let src_root_canon = fs::canonicalize(src_root).unwrap_or_else(|_| src_root.to_path_buf());
-    let mut stack: Vec<(PathBuf, PathBuf)> = vec![(src_root.to_path_buf(), rel_prefix.to_path_buf())];
+    let src_root_canon = resolve_path_with_fallback(src_root, sdk_boundary)
+        .unwrap_or_else(|_| lex_normalize_path(src_root));
+    let inserted_root = active_dirs.insert(src_root_canon.clone());
+    let mut stack: Vec<(PathBuf, PathBuf)> =
+        vec![(src_root_canon.clone(), rel_prefix.to_path_buf())];
 
     while let Some((cur_dir, cur_rel)) = stack.pop() {
         let Ok(read_dir) = fs::read_dir(&cur_dir) else {
@@ -412,18 +430,28 @@ fn collect_tree_into_map(
                 let Ok(link_target) = fs::read_link(&src_path) else {
                     continue;
                 };
-                let cross = is_cross_tree_symlink(&src_path, &link_target, &src_root_canon);
+                let cross =
+                    is_cross_tree_symlink(&src_path, &link_target, &src_root_canon, sdk_boundary);
                 if cross || flat_mode {
-                    if let Ok(resolved) = fs::canonicalize(&src_path) {
+                    if let Ok(resolved) = resolve_path_with_fallback(&src_path, sdk_boundary) {
                         if resolved.is_dir() {
-                            collect_tree_into_map(
-                                &resolved,
-                                &dst_rel,
-                                flat_mode,
-                                prefer_overwrite,
-                                map,
-                                priv_fw_name,
-                            );
+                            // Guard against both direct ancestor loops (`sub -> ..`) and
+                            // indirect mutual symlink directory cycles (`a/x -> b`, `b/y -> a`).
+                            if !path_is_within_root(&cur_dir, &resolved)
+                                && active_dirs.insert(resolved.clone())
+                            {
+                                collect_tree_into_map(
+                                    &resolved,
+                                    &dst_rel,
+                                    flat_mode,
+                                    prefer_overwrite,
+                                    map,
+                                    priv_fw_name,
+                                    sdk_boundary,
+                                    active_dirs,
+                                );
+                                active_dirs.remove(&resolved);
+                            }
                         } else if resolved.is_file() {
                             let is_tbd = fname.to_string_lossy().ends_with(".tbd");
                             let item = if is_tbd {
@@ -454,6 +482,10 @@ fn collect_tree_into_map(
                 map.insert(dst_rel, item);
             }
         }
+    }
+
+    if inserted_root {
+        active_dirs.remove(&src_root_canon);
     }
 }
 
@@ -486,7 +518,7 @@ fn parse_fw_angle_include(line: &str) -> Option<(&str, &str)> {
 }
 
 fn build_shared_source_index(macos_sdk: &Path, flat_mode: bool) -> Result<SharedSourceIndex, String> {
-    let src_sdk = fs::canonicalize(macos_sdk)
+    let src_sdk = resolve_path_with_fallback(macos_sdk, None)
         .map_err(|e| format!("MacOSX.sdk directory not found ({}): {e}", macos_sdk.display()))?;
     if !src_sdk.is_dir() {
         return Err(format!("MacOSX.sdk is not a directory: {}", src_sdk.display()));
@@ -497,6 +529,7 @@ fn build_shared_source_index(macos_sdk: &Path, flat_mode: bool) -> Result<Shared
     let ios_support = src_sdk.join("System").join("iOSSupport");
 
     let mut raw_map: HashMap<PathBuf, RawVirtualItem> = HashMap::with_capacity(65536);
+    let mut active_dirs: HashSet<PathBuf> = HashSet::new();
 
     // 1. usr/include
     let src_inc = src_sdk.join("usr").join("include");
@@ -510,6 +543,8 @@ fn build_shared_source_index(macos_sdk: &Path, flat_mode: bool) -> Result<Shared
             false,
             &mut raw_map,
             None,
+            Some(&src_sdk),
+            &mut active_dirs,
         );
         if sup_inc.is_dir() {
             collect_tree_into_map(
@@ -519,6 +554,8 @@ fn build_shared_source_index(macos_sdk: &Path, flat_mode: bool) -> Result<Shared
                 true,
                 &mut raw_map,
                 None,
+                Some(&src_sdk),
+                &mut active_dirs,
             );
         }
     }
@@ -531,7 +568,16 @@ fn build_shared_source_index(macos_sdk: &Path, flat_mode: bool) -> Result<Shared
         Path::new("System/Library/SubFrameworks"),
     ];
     for rel in rel_subtrees {
-        collect_tree_into_map(&src_sdk.join(rel), rel, flat_mode, false, &mut raw_map, None);
+        collect_tree_into_map(
+            &src_sdk.join(rel),
+            rel,
+            flat_mode,
+            false,
+            &mut raw_map,
+            None,
+            Some(&src_sdk),
+            &mut active_dirs,
+        );
     }
 
     // 3. Overlay System/iOSSupport with prefer_overwrite = true
@@ -543,6 +589,8 @@ fn build_shared_source_index(macos_sdk: &Path, flat_mode: bool) -> Result<Shared
             true,
             &mut raw_map,
             None,
+            Some(&src_sdk),
+            &mut active_dirs,
         );
     }
 
@@ -631,7 +679,7 @@ fn build_shared_source_index(macos_sdk: &Path, flat_mode: bool) -> Result<Shared
                     continue;
                 }
                 let fw_stem = fw_dir_name.trim_end_matches(".framework");
-                if let Ok(canon_nested) = fs::canonicalize(&nested) {
+                if let Ok(canon_nested) = resolve_path_with_fallback(&nested, Some(&src_sdk)) {
                     let dst_rel = PathBuf::from("System/Library/PrivateFrameworks").join(fw_dir_name);
                     collect_tree_into_map(
                         &canon_nested,
@@ -640,6 +688,8 @@ fn build_shared_source_index(macos_sdk: &Path, flat_mode: bool) -> Result<Shared
                         false,
                         &mut raw_map,
                         Some(fw_stem),
+                        Some(&src_sdk),
+                        &mut active_dirs,
                     );
                     // Ensure top-level <Name>.tbd exists in PrivateFrameworks/<Name>.framework/<Name>.tbd
                     let top_tbd_rel = dst_rel.join(format!("{fw_stem}.tbd"));
@@ -683,8 +733,11 @@ fn build_shared_source_index(macos_sdk: &Path, flat_mode: bool) -> Result<Shared
         }
     }
 
-    let rewritten_tbds: HashMap<(PathBuf, Option<String>), Arc<Vec<u8>>> = unique_tbds
-        .into_par_iter()
+    #[cfg(not(target_arch = "wasm32"))]
+    let tbd_iter = unique_tbds.into_par_iter();
+    #[cfg(target_arch = "wasm32")]
+    let tbd_iter = unique_tbds.into_iter();
+    let rewritten_tbds: HashMap<(PathBuf, Option<String>), Arc<Vec<u8>>> = tbd_iter
         .filter_map(|((path, pfw), _)| {
             let raw = read_text_lossy(&path).ok()?;
             let mut rewritten = rewrite_tbd_for_ios(&raw);
@@ -695,8 +748,11 @@ fn build_shared_source_index(macos_sdk: &Path, flat_mode: bool) -> Result<Shared
         })
         .collect();
 
-    let swiftinterface_cache: HashMap<PathBuf, Arc<String>> = unique_swiftifaces
-        .into_par_iter()
+    #[cfg(not(target_arch = "wasm32"))]
+    let swift_iter = unique_swiftifaces.into_par_iter();
+    #[cfg(target_arch = "wasm32")]
+    let swift_iter = unique_swiftifaces.into_iter();
+    let swiftinterface_cache: HashMap<PathBuf, Arc<String>> = swift_iter
         .filter_map(|path| {
             let raw = read_text_lossy(&path).ok()?;
             Some((path, Arc::new(raw)))
@@ -799,8 +855,11 @@ fn build_shared_source_index(macos_sdk: &Path, flat_mode: bool) -> Result<Shared
         })
         .collect();
 
-    let guarded_headers: HashMap<PathBuf, Arc<Vec<u8>>> = header_candidates
-        .into_par_iter()
+    #[cfg(not(target_arch = "wasm32"))]
+    let hdr_iter = header_candidates.into_par_iter();
+    #[cfg(target_arch = "wasm32")]
+    let hdr_iter = header_candidates.into_iter();
+    let guarded_headers: HashMap<PathBuf, Arc<Vec<u8>>> = hdr_iter
         .filter_map(|(rel, src_p)| {
             let raw = read_text_lossy(&src_p).ok()?;
             let rb = raw.as_bytes();
@@ -1116,7 +1175,7 @@ fn materialize_dir_if_symlink(dir_path: &Path, sdk_dir: &Path, flat_mode: bool) 
     for anc in ancestors.into_iter().rev() {
         if let Ok(meta) = fs::symlink_metadata(&anc) {
             if meta.file_type().is_symlink() {
-                let target_dir = fs::canonicalize(&anc)?;
+                let target_dir = resolve_path_with_fallback(&anc, None)?;
                 remove_path_any(&anc)?;
                 fs::create_dir_all(&anc)?;
                 if let Ok(rd) = fs::read_dir(&target_dir) {
@@ -1157,7 +1216,7 @@ fn fix_visionos_header_availability_and_tbds(
         if fs::symlink_metadata(&hp).is_err() {
             continue;
         }
-        let Ok(resolved) = fs::canonicalize(&hp) else {
+        let Ok(resolved) = resolve_path_with_fallback(&hp, None) else {
             continue;
         };
         let Ok(raw) = read_text_lossy(&resolved) else {
@@ -1295,7 +1354,7 @@ fn bridge_umbrella_subframework_headers(sdk_dir: &Path, flat_mode: bool) -> std:
                 if fs::symlink_metadata(&dst_hf).is_ok() {
                     continue;
                 }
-                let Ok(resolved) = fs::canonicalize(&hf) else {
+                let Ok(resolved) = resolve_path_with_fallback(&hf, None) else {
                     continue;
                 };
                 if !flat_mode
@@ -1458,7 +1517,7 @@ fn relax_embedded_c_unavailability(
         let intro_ver = if llvm_sys == "watchos" { "2.0" } else { "9.0" };
         let avail_int = inc.join("AvailabilityInternal.h");
         if avail_int.exists() {
-            if let Ok(resolved) = fs::canonicalize(&avail_int) {
+            if let Ok(resolved) = resolve_path_with_fallback(&avail_int, None) {
                 if let Ok(raw) = read_text_lossy(&resolved) {
                     let updated = raw
                         .replace(
@@ -1478,7 +1537,7 @@ fn relax_embedded_c_unavailability(
         }
         let avail_h = inc.join("Availability.h");
         if avail_h.exists() {
-            if let Ok(resolved) = fs::canonicalize(&avail_h) {
+            if let Ok(resolved) = resolve_path_with_fallback(&avail_h, None) {
                 if let Ok(raw) = read_text_lossy(&resolved) {
                     let updated =
                         raw.replace(&format!("__OS_AVAILABILITY({llvm_sys},unavailable)"), "");
@@ -1495,7 +1554,7 @@ fn relax_embedded_c_unavailability(
         let utp_h =
             sdk_dir.join("System/Library/Frameworks/UIKit.framework/Headers/UITargetedPreview.h");
         if utp_h.exists() {
-            if let Ok(resolved) = fs::canonicalize(&utp_h) {
+            if let Ok(resolved) = resolve_path_with_fallback(&utp_h, None) {
                 if let Ok(raw) = read_text_lossy(&resolved) {
                     let upd = raw.replace("tvos(17.0)", "tvos(13.0)");
                     if upd != raw {
@@ -1512,7 +1571,7 @@ fn relax_embedded_c_unavailability(
             "System/Library/Frameworks/AVKit.framework/Headers/AVPlayerItem+AVKitAdditions.h",
         );
         if avp_add.exists() {
-            if let Ok(resolved) = fs::canonicalize(&avp_add) {
+            if let Ok(resolved) = resolve_path_with_fallback(&avp_add, None) {
                 if let Ok(raw) = read_text_lossy(&resolved) {
                     let upd = raw
                         .replace(
@@ -1545,7 +1604,7 @@ fn relax_embedded_c_unavailability(
     let wcs_hdr =
         sdk_dir.join("System/Library/Frameworks/WatchConnectivity.framework/Headers/WCSession.h");
     if wcs_hdr.exists() {
-        if let Ok(resolved) = fs::canonicalize(&wcs_hdr) {
+        if let Ok(resolved) = resolve_path_with_fallback(&wcs_hdr, None) {
             if let Ok(raw) = read_text_lossy(&resolved) {
                 let target_wcs = "- (void)sessionDidBecomeInactive:(WCSession *)session";
                 if raw.contains(target_wcs)
@@ -1654,12 +1713,24 @@ fn mirror_runtime_swift_support(
     if !runtime_swift_root.is_dir() {
         return Ok(());
     }
+    let rt_root_canon = resolve_path_with_fallback(runtime_swift_root, None)
+        .unwrap_or_else(|_| lex_normalize_path(runtime_swift_root));
     let dst_swift = sdk_dir.join("usr/lib/swift");
     fs::create_dir_all(&dst_swift)?;
 
     let mirror_one = |src: &Path, dst: &Path, overwrite: bool| -> std::io::Result<()> {
         let mut local_map: HashMap<PathBuf, RawVirtualItem> = HashMap::new();
-        collect_tree_into_map(src, Path::new(""), flat_mode, overwrite, &mut local_map, None);
+        let mut active_dirs: HashSet<PathBuf> = HashSet::new();
+        collect_tree_into_map(
+            src,
+            Path::new(""),
+            flat_mode,
+            overwrite,
+            &mut local_map,
+            None,
+            Some(&rt_root_canon),
+            &mut active_dirs,
+        );
         for (rel, item) in local_map {
             let target = dst.join(&rel);
             if !overwrite && fs::symlink_metadata(&target).is_ok() {
@@ -1854,7 +1925,8 @@ fn synthesize_swiftinterfaces_for_sdk(
     };
 
     let keep_names: HashSet<String> = targets.iter().map(|(_, n)| n.clone()).collect();
-    let sdk_root = fs::canonicalize(sdk_dir).unwrap_or_else(|_| sdk_dir.to_path_buf());
+    let sdk_root = resolve_path_with_fallback(sdk_dir, None)
+        .unwrap_or_else(|_| lex_normalize_path(sdk_dir));
     let roots = [
         (sdk_dir.join("System/Library/Frameworks"), false),
         (sdk_dir.join("System/Library/PrivateFrameworks"), false),
@@ -1880,11 +1952,11 @@ fn synthesize_swiftinterfaces_for_sdk(
                 let dname = ent.file_name();
                 let cand = ent.path();
                 if dname.to_string_lossy().ends_with(".swiftmodule") {
-                    let Ok(resolved_mod) = fs::canonicalize(&cand) else {
+                    let Ok(resolved_mod) = resolve_path_with_fallback(&cand, Some(&sdk_root)) else {
                         continue;
                     };
                     if !resolved_mod.is_dir()
-                        || !resolved_mod.starts_with(&sdk_root)
+                        || !path_is_within_root(&resolved_mod, &sdk_root)
                         || !visited.insert(resolved_mod.clone())
                     {
                         continue;
@@ -1907,7 +1979,11 @@ fn synthesize_swiftinterfaces_for_sdk(
     }
 
     let written = AtomicU64::new(0);
-    swiftmods.par_iter().for_each(|(resolved_mod, fw_stem, in_usr_lib_swift)| {
+    #[cfg(not(target_arch = "wasm32"))]
+    let sw_iter = swiftmods.par_iter();
+    #[cfg(target_arch = "wasm32")]
+    let sw_iter = swiftmods.iter();
+    sw_iter.for_each(|(resolved_mod, fw_stem, in_usr_lib_swift)| {
         let allow_macos = *in_usr_lib_swift || !is_macos_only_framework(fw_stem);
         // Read needed sources before writing/deleting leftovers
         let mut to_write: Vec<(PathBuf, String)> = Vec::new();
@@ -1915,7 +1991,7 @@ fn synthesize_swiftinterfaces_for_sdk(
             let Some(src) = pick_swiftinterface_source(resolved_mod, out_arch, allow_macos) else {
                 continue;
             };
-            let Ok(resolved_src) = fs::canonicalize(&src) else {
+            let Ok(resolved_src) = resolve_path_with_fallback(&src, None) else {
                 continue;
             };
             let raw_text = if let Some(cached) = cache.get(&resolved_src) {
@@ -2044,7 +2120,7 @@ fn ensure_usr_lib_swift_tbds_rewritten(sdk_dir: &Path) -> u64 {
             continue;
         }
         let tbd = ent.path();
-        let Ok(resolved) = fs::canonicalize(&tbd) else {
+        let Ok(resolved) = resolve_path_with_fallback(&tbd, None) else {
             continue;
         };
         if !resolved.is_file() {
@@ -2369,8 +2445,12 @@ fn synthesize_one_sdk(
     let tbd_written = AtomicU64::new(0);
     let files_written = AtomicU64::new(0);
 
-    // Parallel file emission across all cores!
-    active.par_iter().for_each(|(rel, entry)| {
+    // Parallel file emission across all cores (sequential on wasm32)
+    #[cfg(not(target_arch = "wasm32"))]
+    let active_iter = active.par_iter();
+    #[cfg(target_arch = "wasm32")]
+    let active_iter = active.iter();
+    active_iter.for_each(|(rel, entry)| {
         let dst = sdk_dir.join(rel);
         let ok = match entry {
             VirtualEntry::TbdBytes(bytes) => {
@@ -2546,40 +2626,56 @@ pub fn run_synth_sdks(cfg: &SynthSdksConfig) -> Result<SynthSdksReport, String> 
         });
     }
 
-    let index = build_shared_source_index(&cfg.macos_sdk, flat_mode)?;
+    let run_parallel = || -> Result<(String, BTreeMap<String, SingleSdkSummary>), String> {
+        let index = build_shared_source_index(&cfg.macos_sdk, flat_mode)?;
 
-    let results: Vec<Result<(String, SingleSdkSummary), String>> = specs
-        .par_iter()
-        .map(|spec| {
-            let sdk_dir = match (&cfg.sdk_output, &cfg.output_dir) {
-                (Some(single), _) => single.clone(),
-                (None, Some(root)) => root.join(spec.sdk_dir_name),
-                _ => unreachable!(),
-            };
-            let deploy = deploy_for_spec(cfg, spec);
-            let summary = synthesize_one_sdk(
-                &index,
-                spec,
-                &sdk_dir,
-                &deploy,
-                cfg.runtime_swift_root.as_deref(),
-                flat_mode,
-                cfg.force,
-            )?;
-            Ok((spec.plat_name.to_string(), summary))
-        })
-        .collect();
+        #[cfg(not(target_arch = "wasm32"))]
+        let spec_iter = specs.par_iter();
+        #[cfg(target_arch = "wasm32")]
+        let spec_iter = specs.iter();
+        let results: Vec<Result<(String, SingleSdkSummary), String>> = spec_iter
+            .map(|spec| {
+                let sdk_dir = match (&cfg.sdk_output, &cfg.output_dir) {
+                    (Some(single), _) => single.clone(),
+                    (None, Some(root)) => root.join(spec.sdk_dir_name),
+                    _ => unreachable!(),
+                };
+                let deploy = deploy_for_spec(cfg, spec);
+                let summary = synthesize_one_sdk(
+                    &index,
+                    spec,
+                    &sdk_dir,
+                    &deploy,
+                    cfg.runtime_swift_root.as_deref(),
+                    flat_mode,
+                    cfg.force,
+                )?;
+                Ok((spec.plat_name.to_string(), summary))
+            })
+            .collect();
 
-    let mut sdks = BTreeMap::new();
-    for res in results {
-        let (k, v) = res?;
-        sdks.insert(k, v);
-    }
+        let mut sdks = BTreeMap::new();
+        for res in results {
+            let (k, v) = res?;
+            sdks.insert(k, v);
+        }
+        Ok((index.macos_ver, sdks))
+    };
+
+    // Dedicated 8 MiB worker-stack rayon pool for musl / HarmonyOS deep-walk safety
+    #[cfg(not(target_arch = "wasm32"))]
+    let (macos_sdk_version, sdks) = if let Ok(pool) = build_rayon_pool(None) {
+        pool.install(run_parallel)?
+    } else {
+        run_parallel()?
+    };
+    #[cfg(target_arch = "wasm32")]
+    let (macos_sdk_version, sdks) = run_parallel()?;
 
     Ok(SynthSdksReport {
         ok: true,
         schema_version: SYNTHESIS_SCHEMA_VERSION,
-        macos_sdk_version: index.macos_ver,
+        macos_sdk_version,
         flat_mode,
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         sdks,
@@ -2593,7 +2689,7 @@ mod tests {
     fn unique_tmp(name: &str) -> PathBuf {
         let base = std::env::temp_dir().join(format!(
             "apple-cross-synth-test-{name}-{}-{}",
-            std::process::id(),
+            core_macho::constants::safe_process_id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
@@ -2828,7 +2924,7 @@ mod tests {
 
         let tmp = std::env::temp_dir().join(format!(
             "apple-cross-synth-broken-sym-{}",
-            std::process::id()
+            core_macho::constants::safe_process_id()
         ));
         let _ = fs::remove_dir_all(&tmp);
         let mac_sdk = tmp.join("MacOSX.sdk");
@@ -2917,6 +3013,98 @@ mod tests {
                     .is_file()
             );
         }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn flat_mode_materializes_intra_sdk_symlinks_and_guards_cycles() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = unique_tmp("flat-symlinks");
+        let mac_sdk = tmp.join("MacOSX.sdk");
+        let usr_lib = mac_sdk.join("usr/lib");
+        let uikit_a = mac_sdk.join("System/Library/Frameworks/UIKit.framework/Versions/A");
+        fs::create_dir_all(&usr_lib).unwrap();
+        fs::create_dir_all(uikit_a.join("Headers")).unwrap();
+        fs::write(
+            mac_sdk.join("SDKSettings.json"),
+            r#"{"Version":"15.4","CanonicalName":"macosx15.4"}"#,
+        )
+        .unwrap();
+
+        fs::write(
+            usr_lib.join("libSystem.B.tbd"),
+            "--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-macos ]\ninstall-name: '/usr/lib/libSystem.B.dylib'\n...\n",
+        )
+        .unwrap();
+        symlink("libSystem.B.tbd", usr_lib.join("libSystem.tbd")).unwrap();
+
+        // Chained framework symlinks through Versions/Current -> A
+        fs::write(
+            uikit_a.join("UIKit.tbd"),
+            "--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-macos ]\ninstall-name: '/System/Library/Frameworks/UIKit.framework/UIKit'\n...\n",
+        )
+        .unwrap();
+        fs::write(uikit_a.join("Headers/UIKit.h"), "// UIKit header\n").unwrap();
+        let uikit_fw = mac_sdk.join("System/Library/Frameworks/UIKit.framework");
+        symlink("A", uikit_fw.join("Versions/Current")).unwrap();
+        symlink("Versions/Current/UIKit.tbd", uikit_fw.join("UIKit.tbd")).unwrap();
+        symlink("Versions/Current/Headers", uikit_fw.join("Headers")).unwrap();
+
+        // Cyclic file symlinks and cyclic directory symlink (must not hang or fail)
+        symlink("loop_b.tbd", usr_lib.join("loop_a.tbd")).unwrap();
+        symlink("loop_a.tbd", usr_lib.join("loop_b.tbd")).unwrap();
+        symlink("..", usr_lib.join("loop_parent")).unwrap();
+
+        // Also test mutual directory symlink cycle (dir_x/to_y -> ../dir_y, dir_y/to_x -> ../dir_x)
+        let dir_x = usr_lib.join("dir_x");
+        let dir_y = usr_lib.join("dir_y");
+        fs::create_dir_all(&dir_x).unwrap();
+        fs::create_dir_all(&dir_y).unwrap();
+        symlink("../dir_y", dir_x.join("to_y")).unwrap();
+        symlink("../dir_x", dir_y.join("to_x")).unwrap();
+
+        let out_root = tmp.join("out");
+        let rep = run_synth_sdks(&SynthSdksConfig {
+            macos_sdk: mac_sdk.clone(),
+            output_dir: Some(out_root.clone()),
+            sdk_output: None,
+            platforms: vec!["iphoneos".to_string()],
+            ios_deploy: "16.0".to_string(),
+            watchos_deploy: "10.0".to_string(),
+            tvos_deploy: "17.0".to_string(),
+            visionos_deploy: "2.0".to_string(),
+            deploy_override: None,
+            runtime_swift_root: None,
+            flat_override: Some(true),
+            force: true,
+        })
+        .unwrap();
+        assert!(rep.ok);
+        assert!(rep.flat_mode);
+
+        let ios_sdk = out_root.join("iPhoneOS.sdk");
+        let lib_sys = ios_sdk.join("usr/lib/libSystem.tbd");
+        let uikit_tbd = ios_sdk.join("System/Library/Frameworks/UIKit.framework/UIKit.tbd");
+        let uikit_hdr = ios_sdk.join("System/Library/Frameworks/UIKit.framework/Headers/UIKit.h");
+        for p in [&lib_sys, &uikit_tbd, &uikit_hdr] {
+            let m = fs::symlink_metadata(p).unwrap_or_else(|e| {
+                panic!("missing materialized symlink target {}: {e}", p.display())
+            });
+            assert!(
+                m.is_file() && !m.file_type().is_symlink(),
+                "expected flat real file at {}",
+                p.display()
+            );
+        }
+        let lib_sys_txt = fs::read_to_string(&lib_sys).unwrap();
+        assert!(lib_sys_txt.contains("arm64-ios"), "libSystem.tbd not rewritten for iOS");
+        assert!(!lib_sys_txt.contains('\r'));
+        let uikit_tbd_txt = fs::read_to_string(&uikit_tbd).unwrap();
+        assert!(uikit_tbd_txt.contains("arm64-ios"), "UIKit.tbd not rewritten for iOS");
+        assert!(!uikit_tbd_txt.contains('\r'));
 
         let _ = fs::remove_dir_all(&tmp);
     }

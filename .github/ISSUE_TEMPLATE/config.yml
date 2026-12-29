@@ -1,7 +1,7 @@
 blank_issues_enabled: false
 contact_links:
   - name: Report a Security Vulnerability
-    url: https://github.com/ShintoKosei/macos-cross-action/security/advisories/new
+    url: https://github.com/ShintoKosei/apple-cross-action/security/advisories/new
     about: Privately report security vulnerabilities via GitHub Security Advisories.
   - name: iOS xcodebuild on ARM64 Linux (xcode-linux-arm-action)
     url: https://github.com/ShintoKosei/xcode-linux-arm-action

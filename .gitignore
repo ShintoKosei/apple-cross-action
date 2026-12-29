@@ -12,3 +12,8 @@ __pycache__/
 dist-macos/
 .macos-cross-*
 .DS_Store
+tmp/
+**/target/
+*.ipa
+*.tipa
+.apple-cross-core.hash

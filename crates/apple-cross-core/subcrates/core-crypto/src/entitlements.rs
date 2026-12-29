@@ -743,7 +743,7 @@ mod tests {
     fn make_tmp(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!(
             "apple-cross-ent-{tag}-{}-{}",
-            std::process::id(),
+            core_macho::constants::safe_process_id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()

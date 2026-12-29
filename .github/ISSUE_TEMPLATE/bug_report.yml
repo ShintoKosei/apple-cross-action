@@ -1,5 +1,5 @@
 name: Bug Report
-description: Report a bug in macos-cross-action or the local bin/macos-cross CLI
+description: Report a bug in apple-cross-action or the local bin/apple-cross CLI
 title: "[Bug]: "
 labels: ["bug"]
 body:

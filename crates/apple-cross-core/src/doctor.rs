@@ -7,10 +7,13 @@
 //! emitting structured JSON plus optional GitHub Actions PR annotations
 //! (`::error file=...,line=...::` / `::warning file=...,line=...::`).
 
-use crate::constants::{SYNTHESIS_SCHEMA_VERSION, SYNTH_MARKER_NAME};
+use crate::constants::{
+    discover_harmonybrew_paths_with, find_harmonybrew_tool, is_harmonyos_environment_with,
+    is_ohos_sdk_legacy_llvm_path, SYNTHESIS_SCHEMA_VERSION, SYNTH_MARKER_NAME,
+};
 use crate::entitlements::is_portal_only_entitlement;
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -45,6 +48,8 @@ pub struct DoctorReport {
     pub ok: bool,
     pub host_os: String,
     pub host_arch: String,
+    pub is_harmonyos: bool,
+    pub harmonybrew_lib_dirs: Vec<String>,
     pub project_dir: String,
     pub detected_stacks: Vec<String>,
     pub tools: BTreeMap<String, Option<String>>,
@@ -56,9 +61,17 @@ pub struct DoctorReport {
     pub elapsed_ms: f64,
 }
 
-fn find_in_path(names: &[&str]) -> Option<String> {
-    let raw_path = env::var("PATH").ok()?;
+fn find_in_path_with(names: &[&str], env_map: &HashMap<String, String>) -> Option<String> {
+    if is_harmonyos_environment_with(env_map)
+        || !discover_harmonybrew_paths_with(env_map).bin_dirs.is_empty()
+    {
+        if let Some(hit) = find_harmonybrew_tool(names, env_map) {
+            return Some(hit.to_string_lossy().into_owned());
+        }
+    }
+    let raw_path = env_map.get("PATH")?;
     let sep = if cfg!(windows) { ';' } else { ':' };
+    let mut legacy_ohos_fallback: Option<String> = None;
     for dir in raw_path.split(sep) {
         let d = dir.trim().trim_matches('"');
         if d.is_empty() {
@@ -67,17 +80,29 @@ fn find_in_path(names: &[&str]) -> Option<String> {
         for name in names {
             let cand = Path::new(d).join(name);
             if cand.is_file() {
-                return Some(cand.to_string_lossy().into_owned());
+                if is_ohos_sdk_legacy_llvm_path(&cand) {
+                    if legacy_ohos_fallback.is_none() {
+                        legacy_ohos_fallback = Some(cand.to_string_lossy().into_owned());
+                    }
+                } else {
+                    return Some(cand.to_string_lossy().into_owned());
+                }
             }
             if cfg!(windows) && !name.to_ascii_lowercase().ends_with(".exe") {
                 let exe = Path::new(d).join(format!("{name}.exe"));
                 if exe.is_file() {
-                    return Some(exe.to_string_lossy().into_owned());
+                    if is_ohos_sdk_legacy_llvm_path(&exe) {
+                        if legacy_ohos_fallback.is_none() {
+                            legacy_ohos_fallback = Some(exe.to_string_lossy().into_owned());
+                        }
+                    } else {
+                        return Some(exe.to_string_lossy().into_owned());
+                    }
                 }
             }
         }
     }
-    None
+    legacy_ohos_fallback
 }
 
 fn inspect_sdk_env(var_name: &str) -> Option<(String, SdkStatus)> {
@@ -263,9 +288,18 @@ pub fn run_doctor(cfg: &DoctorConfig) -> Result<DoctorReport, String> {
         ("openssl", &["openssl"]),
     ];
 
+    let env_map: HashMap<String, String> = env::vars().collect();
+    let is_harmonyos = is_harmonyos_environment_with(&env_map);
+    let hb_paths = discover_harmonybrew_paths_with(&env_map);
+    let harmonybrew_lib_dirs: Vec<String> = hb_paths
+        .lib_dirs
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+
     let mut tools = BTreeMap::new();
     for (label, cands) in tool_specs {
-        tools.insert((*label).to_string(), find_in_path(cands));
+        tools.insert((*label).to_string(), find_in_path_with(cands, &env_map));
     }
 
     let mut sdks = BTreeMap::new();
@@ -371,8 +405,14 @@ pub fn run_doctor(cfg: &DoctorConfig) -> Result<DoctorReport, String> {
 
     Ok(DoctorReport {
         ok: error_count == 0,
-        host_os: env::consts::OS.to_string(),
+        host_os: if is_harmonyos {
+            "harmonyos".to_string()
+        } else {
+            env::consts::OS.to_string()
+        },
         host_arch: env::consts::ARCH.to_string(),
+        is_harmonyos,
+        harmonybrew_lib_dirs,
         project_dir: cfg.project_dir.to_string_lossy().into_owned(),
         detected_stacks: stacks.into_iter().collect(),
         tools,
@@ -393,7 +433,7 @@ mod tests {
     fn doctor_detects_stacks_placeholders_missing_xcconfig_and_emits_annotations() {
         let tmp = std::env::temp_dir().join(format!(
             "apple-cross-doctor-test-{}-{}",
-            std::process::id(),
+            crate::constants::safe_process_id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()

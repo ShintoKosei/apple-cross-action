@@ -481,10 +481,15 @@ def test_tauri_ios_bypasses_xcode_script_links_scene_bridge_and_builds_macos_dmg
     assert ios_res["scene-bridge-class"] == ios_scene_bridge.BRIDGE_CLASS_NAME
     assert ios_pkg_args["scene_delegate_class"] == ios_scene_bridge.BRIDGE_CLASS_NAME
     assert ios_pkg_args["allow_local_networking"] is True
-    # Verify WebKit + UIKit + Metal + -Wl,-force_load staticlib linked
-    link_calls = [c for c in cmds if "WebKit" in c and "UIKit" in c and "Metal" in c]
+    # Verify F35 -Wl,-needed_framework,WebKit + UIKit + Metal + -Wl,-force_load staticlib linked
+    link_calls = [c for c in cmds if "-Wl,-needed_framework,WebKit" in c and "UIKit" in c and "Metal" in c]
     assert len(link_calls) == 1
     assert "-Wl,-force_load" in link_calls[0]
+    assert "-Wl,-needed_framework,WebKit" in link_calls[0]
+    assert not any(
+        link_calls[0][i] == "-framework" and link_calls[0][i + 1] == "WebKit"
+        for i in range(len(link_calls[0]) - 1)
+    )
     # Verify F27 entitlement sanitization
     sanitized = plistlib.loads(Path(ios_pkg_args["entitlements_path"]).read_bytes())
     assert sanitized["com.apple.security.application-groups"] == ["group.com.example.mytauri"]
@@ -583,3 +588,119 @@ def test_task10_action_yaml_and_entrypoints() -> None:
     assert callable(unity_apple_builder.run) and callable(unity_apple_builder.main)
     assert callable(godot_apple_builder.run) and callable(godot_apple_builder.main)
     assert callable(tauri_ios_builder.run) and callable(tauri_ios_builder.main)
+
+
+def test_unity_normalize_plugin_rpath_aliases_in_place_zero_symlinks(tmp_path: Path) -> None:
+    app = tmp_path / "SampleGame.app"
+    plug_dir = app / "Contents" / "PlugIns"
+    plug_dir.mkdir(parents=True)
+
+    dep_old = b"@rpath/libonnxruntime.1.24.4.dylib\x00"
+    cmdsize = ((24 + len(dep_old) + 7) // 8) * 8
+    load_cmd = (
+        struct.pack("<IIIIII", 0x0C, cmdsize, 24, 2, 0x00010000, 0x00010000)
+        + dep_old
+        + b"\x00" * (cmdsize - 24 - len(dep_old))
+    )
+    hdr = struct.pack("<IIIIIIII", 0xFEEDFACF, 0x0100000C, 0, 0x6, 1, len(load_cmd), 0, 0)
+    plugin_dylib = plug_dir / "libsherpa-onnx-c-api.dylib"
+    plugin_dylib.write_bytes(hdr + load_cmd)
+    sibling_dylib = plug_dir / "libonnxruntime.dylib"
+    sibling_dylib.write_bytes(_make_thin_arm64_macho(0x6))
+
+    changes = unity_apple_builder.normalize_unity_plugin_rpath_aliases(app)
+    assert len(changes) == 1
+    assert changes[0][0].name == "libsherpa-onnx-c-api.dylib"
+    assert changes[0][1] == "@rpath/libonnxruntime.1.24.4.dylib"
+    assert changes[0][2] == "@rpath/libonnxruntime.dylib"
+    raw = plugin_dylib.read_bytes()
+    assert b"@rpath/libonnxruntime.dylib\x00" in raw
+    assert b"@rpath/libonnxruntime.1.24.4.dylib" not in raw
+    assert not any(p.is_symlink() for p in app.rglob("*"))
+    # Idempotent on second call
+    assert unity_apple_builder.normalize_unity_plugin_rpath_aliases(app) == []
+
+
+def test_ios_scene_bridge_recognizes_winit_and_cametallayer_root_view() -> None:
+    src = ios_scene_bridge.IOS_SCENE_BRIDGE_OBJC_SRC
+    assert "_acsbIsMetalOrGameView" in src
+    assert '@"WinitUIView"' in src
+    assert '@"WinitView"' in src
+    assert '@"CAMetalLayer"' in src
+    assert "if (_acsbIsMetalOrGameView(rootView))" in src
+    assert "rootView.layer.frame = bounds;" in src
+    # Guards against winit-0.30 self.window().unwrap() SIGABRT & internal system windows
+    assert "_acsbIsInternalSystemWindow" in src
+    assert "_acsbIsWinitManagedWindow" in src
+    assert "_acsbIsWinitManagedView" in src
+    assert "isViewLoaded" in src
+    assert "view.window ==" in src
+    assert "layerClass" in src
+    assert "if (!rootView || !rootView.window)" in src
+
+
+def test_unity_6000_uaal_main_app_and_unity_framework_principal_class(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Unity 2019.3+/6000 export layout: MainApp/main.mm is outer entry,
+    #    Classes/main.mm defines @implementation UnityFramework and must stay in classes_sources.
+    export6000 = tmp_path / "unity-6000-export"
+    (export6000 / "MainApp").mkdir(parents=True)
+    (export6000 / "Classes").mkdir()
+    (export6000 / "UnityFramework").mkdir()
+    (export6000 / "Libraries").mkdir()
+    (export6000 / "MainApp" / "main.mm").write_text(
+        "int main(int argc, char* argv[]) { return 0; }\n",
+        encoding="utf-8",
+    )
+    (export6000 / "Classes" / "main.mm").write_text(
+        "@implementation UnityFramework\n+ (UnityFramework*)getInstance { return nil; }\n@end\n",
+        encoding="utf-8",
+    )
+    (export6000 / "Classes" / "UnityAppController.mm").write_text("// ctrl\n", encoding="utf-8")
+    (export6000 / "Libraries" / "baselib.a").write_bytes(b"!<arch>\n")
+
+    layout6000 = unity_apple_builder.inspect_unity_ios_export(export6000)
+    assert layout6000.main_source == (export6000 / "MainApp" / "main.mm").resolve()
+    class_names = {p.relative_to(export6000).as_posix() for p in layout6000.classes_sources}
+    assert "Classes/main.mm" in class_names
+    assert "Classes/UnityAppController.mm" in class_names
+    assert (export6000 / "UnityFramework").resolve() in layout6000.include_dirs
+
+    # 2. Legacy pre-2019.3 layout without MainApp/main.mm and without @implementation UnityFramework
+    legacy = tmp_path / "unity-legacy-export"
+    (legacy / "Classes").mkdir(parents=True)
+    (legacy / "Libraries").mkdir()
+    (legacy / "Classes" / "main.mm").write_text("int main(int argc, char* argv[]) { return 0; }\n", encoding="utf-8")
+    (legacy / "Classes" / "UnityAppController.mm").write_text("// ctrl\n", encoding="utf-8")
+    layout_legacy = unity_apple_builder.inspect_unity_ios_export(legacy)
+    assert layout_legacy.main_source == (legacy / "Classes" / "main.mm").resolve()
+    assert all(p.name != "main.mm" for p in layout_legacy.classes_sources)
+
+    # 3. Verify UnityFramework.framework/Info.plist sets NSPrincipalClass = UnityFramework
+    def _fake_run_cmd(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if "-o" in args:
+            out_p = Path(args[args.index("-o") + 1])
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_bytes(_make_thin_arm64_macho(0x6 if "-dynamiclib" in args else 0x2))
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr(unity_apple_builder, "run_cmd", _fake_run_cmd)
+    monkeypatch.setattr(unity_apple_builder, "_find_ios_clang", lambda cxx=True: "ios-arm64-clang++" if cxx else "ios-arm64-clang")
+    monkeypatch.setattr(
+        unity_apple_builder,
+        "package_ios",
+        lambda **kw: {"app-path": str(tmp_path / "out/Unity.app"), "ipa-path": str(tmp_path / "out/Unity.ipa")},
+    )
+    wd = tmp_path / "wd6000"
+    unity_apple_builder.build_unity_ios_il2cpp(
+        export_dir=export6000,
+        jobs=1,
+        use_pch=False,
+        output_dir=str(tmp_path / "out"),
+        work_dir=wd,
+    )
+    ufw_plist = plistlib.loads((wd / "frameworks" / "UnityFramework.framework" / "Info.plist").read_bytes())
+    assert ufw_plist["NSPrincipalClass"] == "UnityFramework"
+    assert ufw_plist["CFBundleDevelopmentRegion"] == "en"
+

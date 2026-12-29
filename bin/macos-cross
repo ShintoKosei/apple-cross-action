@@ -16,6 +16,11 @@ else
   export PYTHONPATH="${REPO_ROOT}"
 fi
 
+# Keep legacy bin/macos-cross compatible with Track B native iOS detection
+if [ -x "${SCRIPT_DIR}/apple-cross" ]; then
+  exec "${SCRIPT_DIR}/apple-cross" "$@"
+fi
+
 # Strip Windows /mnt/<drive> entries from PATH on WSL before locating python3
 if [ -n "${WSL_DISTRO_NAME:-}${WSL_INTEROP:-}" ] || [ -e /proc/sys/fs/binfmt_misc/WSLInterop ]; then
   _mc_path=""

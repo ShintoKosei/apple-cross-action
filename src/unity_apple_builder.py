@@ -28,6 +28,7 @@ import os
 import plistlib
 import re
 import shutil
+import struct
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -200,6 +201,103 @@ def build_unity_hardened_entitlements(
     return dst
 
 
+_LC_LOAD_DYLIB_CMDS = frozenset({0x0C, 0x80000018, 0x18, 0x8000001F, 0x1F, 0x20, 0x80000023, 0x23})
+_VERSIONED_DYLIB_RE = re.compile(r"^(@(?:rpath|loader_path|executable_path)/)(.+?)\.\d+(?:\.\d+)*\.dylib$")
+
+
+def _rewrite_macho_slice_versioned_rpaths(
+    buf: bytearray,
+    slice_off: int,
+    slice_size: int,
+    sibling_dir: Path,
+) -> list[tuple[str, str]]:
+    """Rewrite unresolved versioned `@rpath/libX.1.2.3.dylib` -> `@rpath/libX.dylib` in-place when sibling exists."""
+    if slice_off + 32 > len(buf) or slice_size < 32:
+        return []
+    magic = struct.unpack_from("<I", buf, slice_off)[0]
+    if magic != 0xFEEDFACF:
+        return []
+    ncmds = struct.unpack_from("<I", buf, slice_off + 16)[0]
+    off = slice_off + 32
+    end = slice_off + slice_size
+    rewrites: list[tuple[str, str]] = []
+    for _ in range(ncmds):
+        if off + 8 > end:
+            break
+        cmd, cmdsize = struct.unpack_from("<2I", buf, off)
+        if cmdsize < 8 or off + cmdsize > end:
+            break
+        if cmd in _LC_LOAD_DYLIB_CMDS and cmdsize >= 24:
+            name_off = struct.unpack_from("<I", buf, off + 8)[0]
+            if 24 <= name_off < cmdsize:
+                str_start = off + name_off
+                raw_slice = bytes(buf[str_start : off + cmdsize])
+                nul_idx = raw_slice.find(b"\x00")
+                old_bytes = raw_slice[:nul_idx] if nul_idx >= 0 else raw_slice
+                old_str = old_bytes.decode("utf-8", errors="replace")
+                m = _VERSIONED_DYLIB_RE.match(old_str)
+                if m:
+                    prefix, stem = m.group(1), m.group(2)
+                    old_basename = old_str[len(prefix) :]
+                    unversioned_basename = f"{stem}.dylib"
+                    new_str = f"{prefix}{unversioned_basename}"
+                    new_bytes = new_str.encode("utf-8")
+                    if (
+                        not (sibling_dir / old_basename).exists()
+                        and (sibling_dir / unversioned_basename).is_file()
+                        and len(new_bytes) < (cmdsize - name_off)
+                    ):
+                        slot_len = cmdsize - name_off
+                        buf[str_start : str_start + slot_len] = new_bytes + b"\x00" * (slot_len - len(new_bytes))
+                        rewrites.append((old_str, new_str))
+        off += cmdsize
+    return rewrites
+
+
+def normalize_unity_plugin_rpath_aliases(app_bundle: str | Path) -> list[tuple[Path, str, str]]:
+    """Fix Unity PlugIns dylibs referencing unbundled versioned `@rpath/libfoo.X.Y.dylib` when `libfoo.dylib` exists."""
+    root = Path(app_bundle).resolve()
+    contents = root / "Contents"
+    changes: list[tuple[Path, str, str]] = []
+    seen_dirs: set[str] = set()
+    for sub in (contents / "PlugIns", contents / "Plugins", contents / "Frameworks"):
+        if not sub.is_dir():
+            continue
+        sk = str(sub.resolve()).lower() if os.name == "nt" else str(sub.resolve())
+        if sk in seen_dirs:
+            continue
+        seen_dirs.add(sk)
+        for entry in sorted(sub.rglob("*.dylib")):
+            if not entry.is_file() or entry.is_symlink() or not is_macho_file(entry):
+                continue
+            raw = bytearray(entry.read_bytes())
+            if len(raw) < 32:
+                continue
+            magic_be = struct.unpack_from(">I", raw, 0)[0]
+            slices: list[tuple[int, int]] = []
+            if magic_be == 0xCAFEBABE:
+                nfat = struct.unpack_from(">I", raw, 4)[0]
+                for i in range(nfat):
+                    _ct, _cst, s_off, s_sz, _al = struct.unpack_from(">IIIII", raw, 8 + i * 20)
+                    slices.append((s_off, s_sz))
+            elif magic_be == 0xCAFEBABF:
+                nfat = struct.unpack_from(">I", raw, 4)[0]
+                for i in range(nfat):
+                    _ct, _cst, s_off, s_sz, _al, _res = struct.unpack_from(">IIQQII", raw, 8 + i * 32)
+                    slices.append((s_off, s_sz))
+            else:
+                slices.append((0, len(raw)))
+            file_rewrites: list[tuple[str, str]] = []
+            for s_off, s_sz in slices:
+                file_rewrites.extend(_rewrite_macho_slice_versioned_rpaths(raw, s_off, s_sz, entry.parent))
+            if file_rewrites:
+                entry.write_bytes(bytes(raw))
+                for old_s, new_s in file_rewrites:
+                    log_info(f"Normalized Unity plugin dylib alias in {entry.name}: {old_s} -> {new_s}")
+                    changes.append((entry, old_s, new_s))
+    return changes
+
+
 def collect_unity_macos_signing_components(app_bundle: str | Path) -> dict[str, list[Path]]:
     """Inspect Unity StandaloneOSX bundle for UnityPlayer.dylib, GameAssembly.dylib, plugins, and Mono."""
     root = Path(app_bundle).resolve()
@@ -278,6 +376,7 @@ def build_unity_macos(
     eff_ver = version.strip() or str(plist_data.get("CFBundleShortVersionString") or "1.0.0")
 
     restored = restore_unity_macos_permissions(staged_app)
+    normalize_unity_plugin_rpath_aliases(staged_app)
     components = collect_unity_macos_signing_components(staged_app)
     align_bundle_machos(staged_app)
 
@@ -381,12 +480,24 @@ def inspect_unity_ios_export(
     il2cpp_src_dir = il2cpp_root / "Source" / "il2cppOutput"
 
     main_src: Path | None = None
+    for main_app_cand in (root / "MainApp" / "main.mm", root / "MainApp" / "main.m"):
+        if main_app_cand.is_file():
+            main_src = main_app_cand.resolve()
+            break
+
     classes_sources: list[Path] = []
     for cand in sorted(classes_dir.rglob("*")):
         if not cand.is_file() or cand.suffix.lower() not in (".m", ".mm", ".c", ".cpp"):
             continue
         if cand.name in ("main.mm", "main.m") and cand.parent == classes_dir:
-            main_src = cand.resolve()
+            try:
+                cand_text = cand.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                cand_text = ""
+            if main_src is not None or "@implementation UnityFramework" in cand_text:
+                classes_sources.append(cand.resolve())
+            else:
+                main_src = cand.resolve()
         else:
             classes_sources.append(cand.resolve())
 
@@ -419,6 +530,7 @@ def inspect_unity_ios_export(
         classes_dir,
         classes_dir / "Native",
         classes_dir / "Unity",
+        root / "UnityFramework",
         libraries_dir,
         il2cpp_src_dir,
         il2cpp_root / "IL2CPP" / "libil2cpp",
@@ -694,6 +806,7 @@ def build_unity_ios_il2cpp(
         "CFBundleSupportedPlatforms": ["iPhoneOS"],
         "CFBundleVersion": version,
         "MinimumOSVersion": min_ios_version,
+        "NSPrincipalClass": "UnityFramework",
     }
     (ufw_dir / "Info.plist").write_bytes(plistlib.dumps(ufw_plist, fmt=plistlib.FMT_XML, sort_keys=True))
 

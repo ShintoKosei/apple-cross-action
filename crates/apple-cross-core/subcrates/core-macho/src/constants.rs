@@ -2,7 +2,7 @@
 //! Shared Apple platform specifications, F25 macOS-only framework lists,
 //! and clean-room compatibility stubs.
 
-pub const ENGINE_VERSION: &str = "1.8.9";
+pub const ENGINE_VERSION: &str = "2.0.0";
 pub const SYNTHESIS_SCHEMA_VERSION: u32 = 40;
 pub const SYNTH_MARKER_NAME: &str = ".macos-cross-ios-synth-v1";
 
@@ -102,12 +102,630 @@ pub fn strip_verbatim_prefix(p: std::path::PathBuf) -> std::path::PathBuf {
     p
 }
 
+/// Return the current process ID on native platforms, or a stable synthetic
+/// non-zero ID (`1`) on `wasm32` where `std::process::id()` panics with
+/// `no pids on this platform`.
+pub fn safe_process_id() -> u32 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        1
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::process::id()
+    }
+}
+
+/// Maximum number of symbolic links followed while resolving a single path
+/// (matches POSIX `SYMLOOP_MAX` / Linux `MAXSYMLINKS`).
+pub const MAX_SYMLINK_RESOLVE_DEPTH: usize = 40;
+
+fn split_path_parts(
+    p: &std::path::Path,
+) -> (Option<std::ffi::OsString>, bool, Vec<std::ffi::OsString>) {
+    use std::path::Component;
+    let mut prefix: Option<std::ffi::OsString> = None;
+    let mut has_root = false;
+    let mut parts: Vec<std::ffi::OsString> = Vec::new();
+    for c in p.components() {
+        match c {
+            Component::Prefix(pr) => {
+                prefix = Some(pr.as_os_str().to_os_string());
+            }
+            Component::RootDir => {
+                has_root = true;
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                parts.push(std::ffi::OsString::from(".."));
+            }
+            Component::Normal(s) => {
+                parts.push(s.to_os_string());
+            }
+        }
+    }
+    (prefix, has_root, parts)
+}
+
+fn build_normalized_path(
+    prefix: &Option<std::ffi::OsString>,
+    has_root: bool,
+    segments: &[std::ffi::OsString],
+) -> std::path::PathBuf {
+    let mut out = std::path::PathBuf::new();
+    if let Some(pr) = prefix {
+        out.push(pr);
+    }
+    if has_root {
+        out.push(std::path::Component::RootDir.as_os_str());
+    }
+    for seg in segments {
+        out.push(seg);
+    }
+    if out.as_os_str().is_empty() {
+        out.push(".");
+    }
+    out
+}
+
+fn eq_path_component(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
+    #[cfg(windows)]
+    {
+        a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+fn opt_prefix_eq(a: &Option<std::ffi::OsString>, b: &Option<std::ffi::OsString>) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) => eq_path_component(x, y),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn parts_within_root(
+    prefix: &Option<std::ffi::OsString>,
+    has_root: bool,
+    segs: &[std::ffi::OsString],
+    b_prefix: &Option<std::ffi::OsString>,
+    b_has_root: bool,
+    b_segs: &[std::ffi::OsString],
+) -> bool {
+    // Relative "." boundary contains any non-escaping relative path
+    if b_prefix.is_none() && !b_has_root && b_segs.is_empty() {
+        return prefix.is_none() && !has_root && !segs.first().is_some_and(|s| s == "..");
+    }
+    if has_root != b_has_root || !opt_prefix_eq(prefix, b_prefix) || segs.len() < b_segs.len() {
+        return false;
+    }
+    segs.iter()
+        .zip(b_segs.iter())
+        .all(|(a, b)| eq_path_component(a, b))
+}
+
+fn parts_are_ancestor_prefix_of_root(
+    prefix: &Option<std::ffi::OsString>,
+    has_root: bool,
+    segs: &[std::ffi::OsString],
+    b_prefix: &Option<std::ffi::OsString>,
+    b_has_root: bool,
+    b_segs: &[std::ffi::OsString],
+) -> bool {
+    if has_root != b_has_root || !opt_prefix_eq(prefix, b_prefix) || segs.len() >= b_segs.len() {
+        return false;
+    }
+    segs.iter()
+        .zip(b_segs.iter())
+        .all(|(a, b)| eq_path_component(a, b))
+}
+
+/// Pure lexical path normalization without filesystem I/O:
+/// strips Windows `\\?\` / `\\?\UNC\` verbatim prefixes, removes `.`, and
+/// collapses `..` components.
+pub fn lex_normalize_path(p: &std::path::Path) -> std::path::PathBuf {
+    let clean = strip_verbatim_prefix(p.to_path_buf());
+    let (prefix, has_root, parts) = split_path_parts(&clean);
+    let mut stack: Vec<std::ffi::OsString> = Vec::with_capacity(parts.len());
+    for part in parts {
+        if part == ".." {
+            if stack.last().is_some_and(|s| s != "..") {
+                stack.pop();
+            } else if !has_root {
+                stack.push(part);
+            }
+        } else {
+            stack.push(part);
+        }
+    }
+    build_normalized_path(&prefix, has_root, &stack)
+}
+
+/// Return `true` if `cand` is lexically equal to or inside `root`.
+pub fn path_is_within_root(cand: &std::path::Path, root: &std::path::Path) -> bool {
+    let c_norm = lex_normalize_path(cand);
+    let r_norm = lex_normalize_path(root);
+    let (cp, chr, csegs) = split_path_parts(&c_norm);
+    let (rp, rhr, rsegs) = split_path_parts(&r_norm);
+    parts_within_root(&cp, chr, &csegs, &rp, rhr, &rsegs)
+}
+
+/// Pure lexical path normalization + recursive `fs::read_link()` resolution
+/// with symlink-cycle protection (`MAX_SYMLINK_RESOLVE_DEPTH`) and optional
+/// root-escape boundary enforcement.
+///
+/// Works reliably on `wasm32-wasip1` (including WASI runtimes where
+/// `fs::canonicalize()` returns `Unsupported` or fails on symlinks, and under
+/// sandboxed preopens whose ancestor directories above the preopen cannot be
+/// stat'd).
+pub fn resolve_path_lexically(
+    path: &std::path::Path,
+    boundary_root: Option<&std::path::Path>,
+) -> std::io::Result<std::path::PathBuf> {
+    use std::collections::VecDeque;
+    use std::ffi::OsString;
+    use std::io;
+
+    let clean_in = strip_verbatim_prefix(path.to_path_buf());
+    let (mut prefix, mut has_root, init_parts) = split_path_parts(&clean_in);
+    let mut segments: Vec<OsString> = Vec::new();
+    let mut pending: VecDeque<OsString> = init_parts.into_iter().collect();
+
+    let bound_parts = boundary_root.map(|b| split_path_parts(&lex_normalize_path(b)));
+    let mut entered_accessible = false;
+
+    // Fast-forward directly past `boundary_root` when the input already begins
+    // with it so WASI sandboxes never attempt to stat inaccessible parent paths
+    // above the preopened root (e.g. `/private/var/mobile/...` in iOS sandboxes).
+    if let Some((ref bp, bhr, ref bsegs)) = bound_parts {
+        if has_root == bhr
+            && opt_prefix_eq(&prefix, bp)
+            && !bsegs.is_empty()
+            && pending.len() >= bsegs.len()
+            && pending
+                .iter()
+                .take(bsegs.len())
+                .zip(bsegs.iter())
+                .all(|(a, b)| eq_path_component(a, b))
+        {
+            for _ in 0..bsegs.len() {
+                if let Some(seg) = pending.pop_front() {
+                    segments.push(seg);
+                }
+            }
+            entered_accessible = true;
+        }
+    }
+
+    let mut symlinks_followed: usize = 0;
+
+    while let Some(comp) = pending.pop_front() {
+        if comp == "." {
+            continue;
+        }
+        if comp == ".." {
+            if segments.last().is_some_and(|s| s != "..") {
+                segments.pop();
+            } else if !has_root {
+                segments.push(OsString::from(".."));
+            }
+            continue;
+        }
+
+        segments.push(comp);
+        if let Some((ref bp, bhr, ref bsegs)) = bound_parts {
+            let inside = parts_within_root(&prefix, has_root, &segments, bp, bhr, bsegs);
+            let ancestor_of_bound =
+                parts_are_ancestor_prefix_of_root(&prefix, has_root, &segments, bp, bhr, bsegs);
+            if !inside && !ancestor_of_bound {
+                let bad = build_normalized_path(&prefix, has_root, &segments);
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "symlink or path escapes boundary root: {} outside {}",
+                        bad.display(),
+                        build_normalized_path(bp, bhr, bsegs).display()
+                    ),
+                ));
+            }
+        }
+
+        let candidate = build_normalized_path(&prefix, has_root, &segments);
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(meta) => {
+                entered_accessible = true;
+                if meta.file_type().is_symlink() {
+                    if let Some((ref bp, bhr, ref bsegs)) = bound_parts {
+                        if !parts_within_root(&prefix, has_root, &segments, bp, bhr, bsegs) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                format!(
+                                    "symlink escapes boundary root: {} outside {}",
+                                    candidate.display(),
+                                    build_normalized_path(bp, bhr, bsegs).display()
+                                ),
+                            ));
+                        }
+                    }
+
+                    symlinks_followed += 1;
+                    if symlinks_followed > MAX_SYMLINK_RESOLVE_DEPTH {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!(
+                                "too many levels of symbolic links while resolving {}",
+                                path.display()
+                            ),
+                        ));
+                    }
+
+                    let target = strip_verbatim_prefix(std::fs::read_link(&candidate)?);
+                    // Pop the symlink component itself; target resolves relative to its parent.
+                    segments.pop();
+
+                    let (tp, thr, tparts) = split_path_parts(&target);
+                    if tp.is_some() || thr {
+                        prefix = tp;
+                        has_root = thr;
+                        segments.clear();
+                        for part in tparts.into_iter().rev() {
+                            pending.push_front(part);
+                        }
+                        if let Some((ref bp, bhr, ref bsegs)) = bound_parts {
+                            if has_root == bhr
+                                && opt_prefix_eq(&prefix, bp)
+                                && !bsegs.is_empty()
+                                && pending.len() >= bsegs.len()
+                                && pending
+                                    .iter()
+                                    .take(bsegs.len())
+                                    .zip(bsegs.iter())
+                                    .all(|(a, b)| eq_path_component(a, b))
+                            {
+                                for _ in 0..bsegs.len() {
+                                    if let Some(seg) = pending.pop_front() {
+                                        segments.push(seg);
+                                    }
+                                }
+                            } else {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::PermissionDenied,
+                                    format!(
+                                        "absolute symlink target escapes boundary root: {} -> {}",
+                                        candidate.display(),
+                                        target.display()
+                                    ),
+                                ));
+                            }
+                        }
+                    } else {
+                        for part in tparts.into_iter().rev() {
+                            pending.push_front(part);
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                // Before we enter an accessible preopen root on WASI, parent
+                // prefixes (e.g. `/work` when `/work/sub/dir` is preopened) may
+                // return NotFound/PermissionDenied even though deeper paths work.
+                if !entered_accessible && !pending.is_empty() {
+                    continue;
+                }
+                return Err(e);
+            }
+        }
+    }
+
+    let final_path = build_normalized_path(&prefix, has_root, &segments);
+    if let Some((ref bp, bhr, ref bsegs)) = bound_parts {
+        if !parts_within_root(&prefix, has_root, &segments, bp, bhr, bsegs) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "resolved path escapes boundary root: {} outside {}",
+                    final_path.display(),
+                    build_normalized_path(bp, bhr, bsegs).display()
+                ),
+            ));
+        }
+    }
+    let _ = std::fs::symlink_metadata(&final_path)?;
+    Ok(final_path)
+}
+
+/// Canonicalize a path with automatic WASI / `ErrorKind::Unsupported` fallback
+/// to pure lexical normalization + recursive `fs::read_link()` resolution.
+pub fn resolve_path_with_fallback(
+    path: &std::path::Path,
+    boundary_root: Option<&std::path::Path>,
+) -> std::io::Result<std::path::PathBuf> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        resolve_path_lexically(path, boundary_root)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        match std::fs::canonicalize(path) {
+            Ok(canon) => Ok(strip_verbatim_prefix(canon)),
+            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+                resolve_path_lexically(path, boundary_root)
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
 /// Canonicalize a path when possible while stripping any Windows `\\?\`
 /// verbatim prefix so returned SDK/manifest paths never break Windows Clang
 /// `-isysroot` header resolution (F32).
 pub fn canonicalize_clean(p: &std::path::Path) -> std::path::PathBuf {
-    let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let canon = resolve_path_with_fallback(p, None).unwrap_or_else(|_| lex_normalize_path(p));
     strip_verbatim_prefix(canon)
+}
+
+/// 8 MiB worker thread stack size for all `rayon` pools so HarmonyOS `musl`
+/// (128 KiB default pthread stack) never overflows during deep directory walks
+/// or 86k+ `.tbd` / `.swiftinterface` synthesis.
+pub const RAYON_WORKER_STACK_SIZE: usize = 8 * 1024 * 1024;
+
+/// Build a dedicated local `rayon::ThreadPool` with an 8 MiB worker stack.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn build_rayon_pool(
+    num_threads: Option<usize>,
+) -> Result<rayon::ThreadPool, rayon::ThreadPoolBuildError> {
+    let mut builder = rayon::ThreadPoolBuilder::new().stack_size(RAYON_WORKER_STACK_SIZE);
+    let eff_threads = num_threads.or_else(|| {
+        std::env::var("RAYON_NUM_THREADS")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+    });
+    if let Some(n) = eff_threads {
+        if n > 0 {
+            builder = builder.num_threads(n);
+        }
+    }
+    builder.build()
+}
+
+/// Initialize the global `rayon` thread pool with an 8 MiB worker stack.
+/// Safe to call multiple times (subsequent calls are no-ops if already initialized).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn init_rayon_global_pool(num_threads: Option<usize>) {
+    let mut builder = rayon::ThreadPoolBuilder::new().stack_size(RAYON_WORKER_STACK_SIZE);
+    if let Some(n) = num_threads {
+        if n > 0 {
+            builder = builder.num_threads(n);
+        }
+    }
+    let _ = builder.build_global();
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn init_rayon_global_pool(_num_threads: Option<usize>) {}
+
+/// Return true if a `uname -s` kernel name indicates HarmonyOS / OpenHarmony.
+pub fn is_harmonyos_uname(uname_s: &str) -> bool {
+    let lower = uname_s.trim().to_ascii_lowercase();
+    lower == "harmonyos" || lower == "openharmony"
+}
+
+#[cfg(unix)]
+fn host_uname_is_harmonyos() -> bool {
+    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        let Ok(out) = std::process::Command::new("uname").arg("-s").output() else {
+            return false;
+        };
+        if !out.status.success() {
+            return false;
+        }
+        is_harmonyos_uname(&String::from_utf8_lossy(&out.stdout))
+    })
+}
+
+#[cfg(not(unix))]
+fn host_uname_is_harmonyos() -> bool {
+    false
+}
+
+/// Detect whether the current host is HarmonyOS 7 / OpenHarmony (`ohos-musl`),
+/// checking `APPLE_CROSS_HARMONYOS`, `/storage/Users/currentUser/.harmonybrew`,
+/// `/system/etc/param`, and `uname -s` (`HarmonyOS` / `OpenHarmony`).
+pub fn is_harmonyos_environment_with(env_map: &std::collections::HashMap<String, String>) -> bool {
+    if let Some(raw) = env_map.get("APPLE_CROSS_HARMONYOS") {
+        let v = raw.trim().to_ascii_lowercase();
+        if matches!(v.as_str(), "1" | "true" | "yes" | "on") {
+            return true;
+        }
+        if matches!(v.as_str(), "0" | "false" | "no" | "off") {
+            return false;
+        }
+    }
+    #[cfg(unix)]
+    {
+        if std::path::Path::new("/storage/Users/currentUser/.harmonybrew").exists()
+            || std::path::Path::new("/system/etc/param").exists()
+        {
+            return true;
+        }
+        if host_uname_is_harmonyos() {
+            return true;
+        }
+    }
+    let _ = host_uname_is_harmonyos;
+    false
+}
+
+/// Convenience wrapper for `is_harmonyos_environment_with` using process env.
+pub fn is_harmonyos_environment() -> bool {
+    let env_map: std::collections::HashMap<String, String> = std::env::vars().collect();
+    is_harmonyos_environment_with(&env_map)
+}
+
+/// Return true if a tool path belongs to an older `ohos-sdk` LLVM 15 bundle
+/// so Harmonybrew LLVM 19+ (`opt/llvm/bin`, `opt/lld/bin`, `bin`) is preferred.
+pub fn is_ohos_sdk_legacy_llvm_path(p: &std::path::Path) -> bool {
+    let s = p.to_string_lossy().to_ascii_lowercase().replace('\\', "/");
+    s.contains("ohos-sdk")
+        || s.contains("/native/llvm/")
+        || s.contains("/llvm-15/")
+        || s.contains("/llvm@15/")
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct HarmonybrewPaths {
+    pub roots: Vec<std::path::PathBuf>,
+    pub bin_dirs: Vec<std::path::PathBuf>,
+    pub lib_dirs: Vec<std::path::PathBuf>,
+}
+
+fn push_unique_dir(dst: &mut Vec<std::path::PathBuf>, cand: std::path::PathBuf) {
+    if cand.is_dir() && !dst.contains(&cand) {
+        dst.push(cand);
+    }
+}
+
+/// Discover Harmonybrew roots, split `llvm` + `lld` binary directories, and
+/// runtime shared-library directories (`opt/llvm/lib`, `musl-compat`, `lib`).
+pub fn discover_harmonybrew_paths_with(
+    env_map: &std::collections::HashMap<String, String>,
+) -> HarmonybrewPaths {
+    let mut result = HarmonybrewPaths::default();
+    let mut candidate_roots: Vec<std::path::PathBuf> = Vec::new();
+
+    if let Some(prefix) = env_map.get("HARMONYBREW_PREFIX") {
+        let trimmed = prefix.trim();
+        if !trimmed.is_empty() {
+            candidate_roots.push(std::path::PathBuf::from(trimmed));
+        }
+    }
+    candidate_roots.push(std::path::PathBuf::from(
+        "/storage/Users/currentUser/.harmonybrew",
+    ));
+    if let Some(home) = env_map.get("HOME").or_else(|| env_map.get("USERPROFILE")) {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            candidate_roots.push(std::path::Path::new(trimmed).join(".harmonybrew"));
+        }
+    }
+
+    for root in candidate_roots {
+        if !root.is_dir() || result.roots.contains(&root) {
+            continue;
+        }
+        result.roots.push(root.clone());
+
+        // Prefer explicit versioned LLVM 21/20/19/18 installs under opt/llvm@*
+        let opt_dir = root.join("opt");
+        if let Ok(rd) = std::fs::read_dir(&opt_dir) {
+            let mut ver_bins: Vec<(u32, std::path::PathBuf)> = Vec::new();
+            let mut ver_libs: Vec<(u32, std::path::PathBuf)> = Vec::new();
+            for entry in rd.filter_map(|e| e.ok()) {
+                let name = entry.file_name();
+                let Some(ns) = name.to_str() else {
+                    continue;
+                };
+                if let Some(ver_str) = ns
+                    .strip_prefix("llvm@")
+                    .or_else(|| ns.strip_prefix("lld@"))
+                {
+                    if let Ok(ver_num) = ver_str.parse::<u32>() {
+                        if ver_num >= 18 {
+                            let bdir = entry.path().join("bin");
+                            if bdir.is_dir() {
+                                ver_bins.push((ver_num, bdir));
+                            }
+                            let ldir = entry.path().join("lib");
+                            if ldir.is_dir() {
+                                ver_libs.push((ver_num, ldir));
+                            }
+                        }
+                    }
+                }
+            }
+            ver_bins.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            for (_, b) in ver_bins {
+                push_unique_dir(&mut result.bin_dirs, b);
+            }
+            ver_libs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            for (_, l) in ver_libs {
+                push_unique_dir(&mut result.lib_dirs, l);
+            }
+        }
+
+        // Standard split Harmonybrew layout: opt/llvm/bin + opt/lld/bin + bin
+        push_unique_dir(&mut result.bin_dirs, root.join("opt/llvm/bin"));
+        push_unique_dir(&mut result.bin_dirs, root.join("opt/lld/bin"));
+        push_unique_dir(&mut result.bin_dirs, root.join("bin"));
+
+        // Shared libraries for dynamic musl host tools (opt/llvm/lib + musl-compat)
+        push_unique_dir(&mut result.lib_dirs, root.join("opt/llvm/lib"));
+        push_unique_dir(&mut result.lib_dirs, root.join("opt/lld/lib"));
+        push_unique_dir(&mut result.lib_dirs, root.join("musl-compat"));
+        push_unique_dir(&mut result.lib_dirs, root.join("opt/musl-compat/lib"));
+        push_unique_dir(&mut result.lib_dirs, root.join("lib"));
+    }
+
+    result
+}
+
+/// Locate a host tool inside discovered Harmonybrew split `llvm`/`lld`/`bin` dirs.
+pub fn find_harmonybrew_tool(
+    names: &[&str],
+    env_map: &std::collections::HashMap<String, String>,
+) -> Option<std::path::PathBuf> {
+    let hb = discover_harmonybrew_paths_with(env_map);
+    for dir in &hb.bin_dirs {
+        for &name in names {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+            if cfg!(windows) && !name.to_ascii_lowercase().ends_with(".exe") {
+                let exe = dir.join(format!("{name}.exe"));
+                if exe.is_file() {
+                    return Some(exe);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Prepend `lib_dirs` to an existing `LD_LIBRARY_PATH` value, deduplicating entries.
+pub fn prepend_ld_library_path(
+    existing: Option<&str>,
+    lib_dirs: &[std::path::PathBuf],
+) -> Option<String> {
+    if lib_dirs.is_empty() {
+        return existing.map(|s| s.to_string());
+    }
+    let sep = if cfg!(windows) { ';' } else { ':' };
+    let mut ordered: Vec<String> = Vec::new();
+    for d in lib_dirs {
+        let s = d.to_string_lossy().into_owned();
+        if !s.is_empty() && !ordered.contains(&s) {
+            ordered.push(s);
+        }
+    }
+    if let Some(raw) = existing {
+        for part in raw.split(sep) {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() && !ordered.iter().any(|x| x == trimmed) {
+                ordered.push(trimmed.to_string());
+            }
+        }
+    }
+    if ordered.is_empty() {
+        None
+    } else {
+        Some(ordered.join(&sep.to_string()))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2229,5 +2847,247 @@ mod tests {
             "canonicalize_clean leaked verbatim prefix: {}",
             cleaned.display()
         );
+    }
+
+    #[test]
+    fn harmonyos_detection_split_harmonybrew_discovery_and_rayon_8mib_pool() {
+        use std::collections::HashMap;
+        use std::fs;
+
+        assert!(is_harmonyos_uname("HarmonyOS"));
+        assert!(is_harmonyos_uname("OpenHarmony"));
+        assert!(is_harmonyos_uname("harmonyos\n"));
+        assert!(!is_harmonyos_uname("Linux"));
+        assert!(!is_harmonyos_uname("Darwin"));
+
+        let mut env_on = HashMap::new();
+        env_on.insert("APPLE_CROSS_HARMONYOS".to_string(), "1".to_string());
+        assert!(is_harmonyos_environment_with(&env_on));
+
+        let mut env_off = HashMap::new();
+        env_off.insert("APPLE_CROSS_HARMONYOS".to_string(), "0".to_string());
+        assert!(!is_harmonyos_environment_with(&env_off));
+
+        assert!(is_ohos_sdk_legacy_llvm_path(std::path::Path::new(
+            "/opt/ohos-sdk/linux/native/llvm/bin/clang"
+        )));
+        assert!(!is_ohos_sdk_legacy_llvm_path(std::path::Path::new(
+            "/storage/Users/currentUser/.harmonybrew/opt/llvm/bin/clang"
+        )));
+
+        // Simulate split Harmonybrew llvm + lld + musl-compat install
+        let tmp = std::env::temp_dir().join(format!(
+            "apple-cross-hbrew-test-{}",
+            safe_process_id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let llvm_bin = tmp.join("opt/llvm/bin");
+        let lld_bin = tmp.join("opt/lld/bin");
+        let llvm_lib = tmp.join("opt/llvm/lib");
+        let musl_compat = tmp.join("musl-compat");
+        fs::create_dir_all(&llvm_bin).unwrap();
+        fs::create_dir_all(&lld_bin).unwrap();
+        fs::create_dir_all(&llvm_lib).unwrap();
+        fs::create_dir_all(&musl_compat).unwrap();
+        fs::write(llvm_bin.join("clang"), b"#!/bin/sh\n").unwrap();
+        fs::write(llvm_bin.join("llvm-ar"), b"#!/bin/sh\n").unwrap();
+        fs::write(llvm_bin.join("llvm-lipo"), b"#!/bin/sh\n").unwrap();
+        fs::write(lld_bin.join("ld64.lld"), b"#!/bin/sh\n").unwrap();
+
+        let mut env_hb = HashMap::new();
+        env_hb.insert("APPLE_CROSS_HARMONYOS".to_string(), "1".to_string());
+        env_hb.insert(
+            "HARMONYBREW_PREFIX".to_string(),
+            tmp.to_string_lossy().into_owned(),
+        );
+        let hb = discover_harmonybrew_paths_with(&env_hb);
+        assert!(hb.bin_dirs.contains(&llvm_bin));
+        assert!(hb.bin_dirs.contains(&lld_bin));
+        assert!(hb.lib_dirs.contains(&llvm_lib));
+        assert!(hb.lib_dirs.contains(&musl_compat));
+
+        assert_eq!(
+            find_harmonybrew_tool(&["clang-19", "clang"], &env_hb),
+            Some(llvm_bin.join("clang"))
+        );
+        assert_eq!(
+            find_harmonybrew_tool(&["ld64.lld-19", "ld64.lld"], &env_hb),
+            Some(lld_bin.join("ld64.lld"))
+        );
+
+        let ld_path = prepend_ld_library_path(Some("/usr/lib"), &hb.lib_dirs).unwrap();
+        assert!(ld_path.contains(&llvm_lib.to_string_lossy().into_owned()));
+        assert!(ld_path.contains(&musl_compat.to_string_lossy().into_owned()));
+        assert!(ld_path.ends_with("/usr/lib"));
+
+        // Verify 8 MiB rayon pool constructs cleanly and executes work
+        assert_eq!(RAYON_WORKER_STACK_SIZE, 8 * 1024 * 1024);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let pool = build_rayon_pool(Some(2)).unwrap();
+            let sum: usize = pool.install(|| {
+                use rayon::prelude::*;
+                (1..=100usize).into_par_iter().sum()
+            });
+            assert_eq!(sum, 5050);
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn safe_process_id_and_lexical_path_normalization_work() {
+        use std::path::{Path, PathBuf};
+
+        let pid = safe_process_id();
+        assert!(pid > 0, "safe_process_id must be non-zero");
+        #[cfg(target_arch = "wasm32")]
+        assert_eq!(pid, 1);
+
+        assert_eq!(
+            lex_normalize_path(Path::new("/work/MacOSX.sdk/usr/lib/../lib/./libSystem.B.tbd")),
+            PathBuf::from("/work/MacOSX.sdk/usr/lib/libSystem.B.tbd")
+        );
+        assert_eq!(
+            lex_normalize_path(Path::new("/../../work/sdk")),
+            PathBuf::from("/work/sdk")
+        );
+        assert_eq!(
+            lex_normalize_path(Path::new("a/b/../c/./d")),
+            PathBuf::from("a/c/d")
+        );
+        assert_eq!(
+            lex_normalize_path(Path::new("a/..")),
+            PathBuf::from(".")
+        );
+        assert!(path_is_within_root(
+            Path::new("/work/MacOSX.sdk/usr/lib/libSystem.B.tbd"),
+            Path::new("/work/MacOSX.sdk")
+        ));
+        assert!(!path_is_within_root(
+            Path::new("/work/MacOSX.sdk/usr/lib/../../../../etc/passwd"),
+            Path::new("/work/MacOSX.sdk")
+        ));
+        assert!(!path_is_within_root(
+            Path::new("/work/MacOSX.sdk2/usr/lib"),
+            Path::new("/work/MacOSX.sdk")
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_path_lexically_handles_chains_cycles_and_escape_guard() {
+        use std::fs;
+        use std::io::ErrorKind;
+        use std::os::unix::fs::symlink;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "apple-cross-lex-symlink-test-{}",
+            safe_process_id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let sdk = tmp.join("MacOSX.sdk");
+        let usr_lib = sdk.join("usr/lib");
+        let fw_a = sdk.join("System/Library/Frameworks/UIKit.framework/Versions/A");
+        fs::create_dir_all(&usr_lib).unwrap();
+        fs::create_dir_all(fw_a.join("Headers")).unwrap();
+
+        let outside = tmp.join("outside_secret.txt");
+        fs::write(&outside, "secret\n").unwrap();
+
+        // 1. Direct relative file symlink
+        let sys_b = usr_lib.join("libSystem.B.tbd");
+        fs::write(&sys_b, "--- !tapi-tbd\n...\n").unwrap();
+        let sys_link = usr_lib.join("libSystem.tbd");
+        symlink("libSystem.B.tbd", &sys_link).unwrap();
+
+        // 2. Multi-hop framework symlink traversing intermediate directory symlink
+        let uikit_tbd_real = fw_a.join("UIKit.tbd");
+        fs::write(&uikit_tbd_real, "--- !tapi-tbd\n...\n").unwrap();
+        let fw_root = sdk.join("System/Library/Frameworks/UIKit.framework");
+        symlink("A", fw_root.join("Versions/Current")).unwrap();
+        let uikit_tbd_link = fw_root.join("UIKit.tbd");
+        symlink("Versions/Current/UIKit.tbd", &uikit_tbd_link).unwrap();
+
+        // 3. Cross-subtree relative symlink staying inside MacOSX.sdk
+        let cross_dir = sdk.join("System/iOSSupport/System/Library/Frameworks");
+        fs::create_dir_all(&cross_dir).unwrap();
+        let cross_link = cross_dir.join("UIKit.framework");
+        symlink("../../../../../System/Library/Frameworks/UIKit.framework", &cross_link).unwrap();
+
+        // 4. Symlink cycle (mutual + self)
+        let loop_a = usr_lib.join("loop_a.tbd");
+        let loop_b = usr_lib.join("loop_b.tbd");
+        let loop_self = usr_lib.join("loop_self.tbd");
+        symlink("loop_b.tbd", &loop_a).unwrap();
+        symlink("loop_a.tbd", &loop_b).unwrap();
+        symlink("loop_self.tbd", &loop_self).unwrap();
+
+        // 5. Boundary escape symlinks (relative & absolute)
+        let esc_rel = usr_lib.join("escape_rel.tbd");
+        symlink("../../../outside_secret.txt", &esc_rel).unwrap();
+        let esc_abs = usr_lib.join("escape_abs.tbd");
+        symlink(&outside, &esc_abs).unwrap();
+
+        // 6. Broken symlink
+        let broken = usr_lib.join("broken.tbd");
+        symlink("does_not_exist.tbd", &broken).unwrap();
+
+        // 7. Internal absolute symlink staying inside boundary
+        let int_abs = usr_lib.join("internal_abs.tbd");
+        symlink(&sys_b, &int_abs).unwrap();
+
+        let sdk_real = resolve_path_lexically(&sdk, None).unwrap();
+        assert_eq!(
+            resolve_path_lexically(&sdk_real.join("usr/lib/libSystem.tbd"), Some(&sdk_real))
+                .unwrap(),
+            sdk_real.join("usr/lib/libSystem.B.tbd")
+        );
+        assert_eq!(
+            resolve_path_lexically(
+                &sdk_real.join("System/Library/Frameworks/UIKit.framework/UIKit.tbd"),
+                Some(&sdk_real)
+            )
+            .unwrap(),
+            sdk_real.join("System/Library/Frameworks/UIKit.framework/Versions/A/UIKit.tbd")
+        );
+        assert_eq!(
+            resolve_path_lexically(
+                &sdk_real.join("System/iOSSupport/System/Library/Frameworks/UIKit.framework"),
+                Some(&sdk_real)
+            )
+            .unwrap(),
+            sdk_real.join("System/Library/Frameworks/UIKit.framework")
+        );
+        assert_eq!(
+            resolve_path_lexically(&sdk_real.join("usr/lib/internal_abs.tbd"), Some(&sdk_real))
+                .unwrap(),
+            sdk_real.join("usr/lib/libSystem.B.tbd")
+        );
+
+        let err_mut =
+            resolve_path_lexically(&sdk_real.join("usr/lib/loop_a.tbd"), Some(&sdk_real))
+                .unwrap_err();
+        assert_eq!(err_mut.kind(), ErrorKind::InvalidInput);
+        let err_self =
+            resolve_path_lexically(&sdk_real.join("usr/lib/loop_self.tbd"), Some(&sdk_real))
+                .unwrap_err();
+        assert_eq!(err_self.kind(), ErrorKind::InvalidInput);
+
+        let err_rel =
+            resolve_path_lexically(&sdk_real.join("usr/lib/escape_rel.tbd"), Some(&sdk_real))
+                .unwrap_err();
+        assert_eq!(err_rel.kind(), ErrorKind::PermissionDenied);
+        let err_abs =
+            resolve_path_lexically(&sdk_real.join("usr/lib/escape_abs.tbd"), Some(&sdk_real))
+                .unwrap_err();
+        assert_eq!(err_abs.kind(), ErrorKind::PermissionDenied);
+
+        let err_broken =
+            resolve_path_lexically(&sdk_real.join("usr/lib/broken.tbd"), Some(&sdk_real))
+                .unwrap_err();
+        assert_eq!(err_broken.kind(), ErrorKind::NotFound);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

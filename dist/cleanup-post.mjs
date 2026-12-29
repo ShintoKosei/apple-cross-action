@@ -85,6 +85,8 @@ function isSafeToScrub(targetPath, env = process.env) {
     env.RUNNER_TEMP,
     env.GITHUB_WORKSPACE,
     env.RUNNER_TOOL_CACHE,
+    env.HARMONYBREW_PREFIX,
+    env.APPLE_CROSS_HARMONYBREW_ROOT,
     env.SystemRoot,
     env.WINDIR,
     env.ProgramFiles,
@@ -119,10 +121,22 @@ function isSafeToScrub(targetPath, env = process.env) {
       "/System",
       "/Library",
       "/Applications",
+      "/storage",
+      "/storage/Users",
+      "/storage/Users/currentUser",
+      "/storage/Users/currentUser/.harmonybrew",
+      "/system",
+      "/data",
+      "/vendor",
     ];
     const normResolved = normalizeForCompare(resolved);
     if (posixSystemDirs.includes(normResolved)) {
       return false;
+    }
+    if (process.platform === "openharmony") {
+      if (isSameOrAncestor(resolved, "/storage/Users/currentUser/.harmonybrew")) {
+        return false;
+      }
     }
   }
 

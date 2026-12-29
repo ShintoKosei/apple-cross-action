@@ -3,17 +3,9 @@
 //! dispatch, Mach-O alignment & verification, parallel UDZO DMG compression, and
 //! quantitative LRU cache garbage collection.
 
-pub mod cache_gc;
-pub mod certs;
-pub mod constants;
+pub use core_archive::{cache_gc, fetch_range, udzo};
+pub use core_crypto::{asc_jwt, certs, codesign, entitlements};
+pub use core_macho::{constants, framework_symlinks, macho, xcfw};
+pub use core_sdk::{driver, swiftinterface, synth_sdks, tbd};
+
 pub mod doctor;
-pub mod driver;
-pub mod entitlements;
-pub mod fetch_range;
-pub mod framework_symlinks;
-pub mod macho;
-pub mod swiftinterface;
-pub mod synth_sdks;
-pub mod tbd;
-pub mod udzo;
-pub mod xcfw;

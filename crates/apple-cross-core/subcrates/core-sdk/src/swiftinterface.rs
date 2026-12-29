@@ -3,7 +3,7 @@
 //! SDKs (`iOS`, `watchOS`, `tvOS`, `visionOS`, and their Simulators) from
 //! Apple CLT `MacOSX.sdk` MacCatalyst/macOS Swift module interfaces.
 
-use crate::constants::{VISIONOS_REALITYKIT_SWIFTUI_OVERLAY, VISIONOS_SWIFTUI_SPATIAL_OVERLAY};
+use core_macho::constants::{VISIONOS_REALITYKIT_SWIFTUI_OVERLAY, VISIONOS_SWIFTUI_SPATIAL_OVERLAY};
 use crate::tbd::strip_iossupport_and_flatten_versions;
 use aho_corasick::AhoCorasick;
 use memchr::memmem;
@@ -1483,12 +1483,7 @@ pub fn rewrite_swiftinterface_for_ios(
     }
 
     if llvm_sys == "watchos" && fw_stem == "SwiftUI" {
-        let mut joined = out_lines.join("\n");
-        joined = joined
-            .replace("get { .navigationBarLeading }", "get")
-            .replace("get { .navigationBarTrailing }", "get")
-            .replace("get {.navigationBarLeading}", "get")
-            .replace("get {.navigationBarTrailing}", "get");
+        let mut joined = collapse_watchos_nav_bar_getter(&out_lines.join("\n"));
         if !joined.contains("import WatchKit") {
             joined = joined.replacen(
                 "import Swift\n",
@@ -1568,6 +1563,63 @@ pub fn rewrite_swiftinterface_for_ios(
         res.push('\n');
     }
     res
+}
+
+/// Collapse single-line or multi-line watchOS SwiftUI `get { .navigationBarLeading }`
+/// / `get { .navigationBarTrailing }` getter bodies to `get`, matching Python's
+/// `re.sub(r"get\s*\{\s*\.navigationBar(?:Leading|Trailing)\s*\}", "get", ...)`.
+fn collapse_watchos_nav_bar_getter(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let n = bytes.len();
+    let mut out = String::with_capacity(n);
+    let mut last = 0usize;
+    let mut i = 0usize;
+
+    while i + 3 <= n {
+        if &bytes[i..i + 3] == b"get" {
+            let left_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            if left_ok {
+                let mut j = i + 3;
+                while j < n && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < n && bytes[j] == b'{' {
+                    j += 1;
+                    while j < n && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    let rest = &input[j..];
+                    let matched_len = if rest.starts_with(".navigationBarLeading") {
+                        Some(".navigationBarLeading".len())
+                    } else if rest.starts_with(".navigationBarTrailing") {
+                        Some(".navigationBarTrailing".len())
+                    } else {
+                        None
+                    };
+                    if let Some(mlen) = matched_len {
+                        j += mlen;
+                        while j < n && bytes[j].is_ascii_whitespace() {
+                            j += 1;
+                        }
+                        if j < n && bytes[j] == b'}' {
+                            out.push_str(&input[last..i]);
+                            out.push_str("get");
+                            i = j + 1;
+                            last = i;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+
+    if last == 0 {
+        return input.to_string();
+    }
+    out.push_str(&input[last..]);
+    out
 }
 
 #[cfg(test)]
@@ -1679,5 +1731,47 @@ extension NSControl.ControlSizeStyle {
         assert!(!out.contains("public func run() throws"));
         assert!(!out.contains("extension XPC::XPCPeerRequirement {"));
         assert!(!out.contains("extension NSControl.ControlSize {"));
+    }
+
+    #[test]
+    fn watchos_swiftui_collapses_multiline_navigation_bar_getters() {
+        let sample = "\
+// swift-interface-format-version: 1.0
+// swift-module-flags: -target arm64-apple-ios18.0-macabi
+import Swift
+extension SwiftUI.ToolbarItemPlacement {
+  public static var topBarLeading: SwiftUI.ToolbarItemPlacement {
+    get {
+        .navigationBarLeading
+    }
+  }
+  public static var topBarTrailing: SwiftUI.ToolbarItemPlacement {
+    get {
+      .navigationBarTrailing
+    }
+  }
+  public static var inlineLead: SwiftUI.ToolbarItemPlacement { get { .navigationBarLeading } }
+  public static var primary: SwiftUI.ToolbarItemPlacement { get { .primaryAction } }
+}
+";
+        let out = rewrite_swiftinterface_for_ios(
+            sample,
+            "arm64",
+            "11.0",
+            false,
+            "10.0",
+            "watchos",
+            "watchOS",
+            "SwiftUI",
+        );
+        assert!(out.contains("@_exported import WatchKit"));
+        assert!(!out.contains(".navigationBarLeading"));
+        assert!(!out.contains(".navigationBarTrailing"));
+        assert!(out.contains("get { .primaryAction }"));
+        // Verify word-boundary safety: `target { .navigationBarLeading }` is untouched
+        assert_eq!(
+            collapse_watchos_nav_bar_getter("target { .navigationBarLeading }"),
+            "target { .navigationBarLeading }"
+        );
     }
 }

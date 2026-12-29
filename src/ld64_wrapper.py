@@ -19,7 +19,7 @@ import sys
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Mapping, Sequence
+from typing import Any, Mapping, Sequence
 
 # Match Xcode.app SDK paths (including versioned Xcode_16.2.app etc.).
 _XCODE_SDK_RE = re.compile(
@@ -60,6 +60,9 @@ _DROPPED_FLAGS = frozenset({"-ld_classic", "-ld_new"})
 _FRAMEWORK_LINK_FLAGS = frozenset(
     {"-framework", "-weak_framework", "-reexport_framework", "-upward_framework", "-needed_framework"}
 )
+# F35: Frameworks resolved dynamically via objc_getClass() (e.g. objc2-web-kit / wry / Dioxus / Tauri)
+# have zero direct C symbol refs and get stripped by `-dead_strip_dylibs` unless promoted to `-needed_framework`.
+_DEAD_STRIP_PROTECTED_FRAMEWORKS: frozenset[str] = frozenset({"WebKit"})
 _MACOS_ONLY_FRAMEWORKS: frozenset[str] = frozenset({
     "AppKit",
     "AppleScriptKit",
@@ -97,6 +100,194 @@ _MACOS_ONLY_FRAMEWORKS: frozenset[str] = frozenset({
 _MACOS_ONLY_FW_PATH_RE = re.compile(r"/Frameworks/([^/]+)\.framework/(?:Versions/[^/]+/)?\1(?:\.tbd)?$")
 _PROBE_FLAGS = frozenset({"--version", "-v", "-V", "--help", "-h"})
 _LLVM_PREFERRED_VERSIONS: tuple[str, ...] = ("21", "20", "19", "18")
+_LLD_HELP_THREADS_RE = re.compile(r"(?:^|[\s,])--threads(?:=|\s|$)", re.MULTILINE)
+_LLD_HELP_THINLTO_RE = re.compile(r"(?:^|[\s,])--thinlto-jobs(?:=|\s|$)", re.MULTILINE)
+_LLD_PROBE_CACHE: dict[tuple[tuple[str, ...], int], dict[str, int | bool]] = {}
+
+
+def default_lld_thread_count() -> int:
+    """Return bounded default parallel thread count `min(cpu_count or 4, 16)` for ld64.lld."""
+    return max(1, min(os.cpu_count() or 4, 16))
+
+
+def clear_ld64_probe_cache() -> None:
+    """Clear memoized `ld64.lld --help` capability probe cache (for unit tests)."""
+    _LLD_PROBE_CACHE.clear()
+
+
+def probe_ld64_lld_parallel_flags(
+    ld64_bin: str | Path | Sequence[str] | None,
+    *,
+    env: Mapping[str, str] | None = None,
+    timeout: float = 3.0,
+) -> dict[str, int | bool]:
+    """Probe `ld64.lld --help` (LLVM 18-23) for `--threads` and `--thinlto-jobs` support.
+
+    Returns `{"supports_threads": bool, "supports_thinlto_jobs": bool, "threads": N}`
+    where `N = min(os.cpu_count() or 4, 16)`. Silently falls back to False on timeout,
+    missing binary, or unsupported legacy linkers.
+    """
+    n_threads = default_lld_thread_count()
+    fallback: dict[str, int | bool] = {
+        "supports_threads": False,
+        "supports_thinlto_jobs": False,
+        "threads": n_threads,
+    }
+    if not ld64_bin:
+        return fallback
+    if isinstance(ld64_bin, (str, Path)):
+        cmd_str = str(ld64_bin).strip()
+        if not cmd_str:
+            return fallback
+        cmd = [cmd_str]
+    else:
+        cmd = [str(x).strip() for x in ld64_bin if str(x).strip()]
+        if not cmd:
+            return fallback
+
+    exe_path = Path(cmd[0])
+    try:
+        mtime_ns = exe_path.stat().st_mtime_ns if exe_path.is_file() else 0
+    except OSError:
+        mtime_ns = 0
+    cache_key = (tuple(cmd), mtime_ns)
+    cached = _LLD_PROBE_CACHE.get(cache_key)
+    if cached is not None:
+        return dict(cached)
+
+    try:
+        child_env = dict(os.environ if env is None else env)
+        if "PATH" in child_env:
+            child_env["PATH"] = sanitize_wsl_path(child_env["PATH"], environ=child_env)
+        proc = subprocess.run(
+            [*cmd, "--help"],
+            env=child_env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            check=False,
+        )
+        help_txt = f"{proc.stdout or ''}\n{proc.stderr or ''}"
+        result: dict[str, int | bool] = {
+            "supports_threads": bool(_LLD_HELP_THREADS_RE.search(help_txt)),
+            "supports_thinlto_jobs": bool(_LLD_HELP_THINLTO_RE.search(help_txt)),
+            "threads": n_threads,
+        }
+    except (OSError, subprocess.SubprocessError):
+        result = dict(fallback)
+
+    _LLD_PROBE_CACHE[cache_key] = dict(result)
+    return result
+
+
+def deduplicate_linker_args(tokens: Sequence[str]) -> list[str]:
+    """Safely deduplicate repeated `-framework <X>`, `-L <dir>`, and `-F <dir>` while preserving first-seen order."""
+    out: list[str] = []
+    seen_l: set[str] = set()
+    seen_f: set[str] = set()
+    seen_fw: set[str] = set()
+    i = 0
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i]
+        if tok == "-L" and i + 1 < n:
+            raw_dir = tokens[i + 1]
+            key = raw_dir.rstrip("/\\") or raw_dir
+            if key not in seen_l:
+                seen_l.add(key)
+                out.extend([tok, raw_dir])
+            i += 2
+            continue
+        if tok.startswith("-L") and len(tok) > 2:
+            raw_dir = tok[2:]
+            key = raw_dir.rstrip("/\\") or raw_dir
+            if key not in seen_l:
+                seen_l.add(key)
+                out.append(tok)
+            i += 1
+            continue
+        if tok == "-F" and i + 1 < n:
+            raw_dir = tokens[i + 1]
+            key = raw_dir.rstrip("/\\") or raw_dir
+            if key not in seen_f:
+                seen_f.add(key)
+                out.extend([tok, raw_dir])
+            i += 2
+            continue
+        if tok.startswith("-F") and len(tok) > 2:
+            raw_dir = tok[2:]
+            key = raw_dir.rstrip("/\\") or raw_dir
+            if key not in seen_f:
+                seen_f.add(key)
+                out.append(tok)
+            i += 1
+            continue
+        if tok == "-framework" and i + 1 < n:
+            fw_name = tokens[i + 1]
+            if fw_name not in seen_fw:
+                seen_fw.add(fw_name)
+                out.extend([tok, fw_name])
+            i += 2
+            continue
+        out.append(tok)
+        i += 1
+    return out
+
+
+def _probe_from_env_hints(env: Mapping[str, str]) -> dict[str, int | bool] | None:
+    st_raw = env.get("APPLE_CROSS_LLD_SUPPORTS_THREADS", "").strip().lower()
+    tl_raw = env.get("APPLE_CROSS_LLD_SUPPORTS_THINLTO_JOBS", "").strip().lower()
+    if not st_raw and not tl_raw:
+        return None
+    tr_raw = env.get("APPLE_CROSS_LLD_THREADS", "").strip()
+    n_threads = int(tr_raw) if tr_raw.isdigit() and int(tr_raw) > 0 else default_lld_thread_count()
+    return {
+        "supports_threads": st_raw in ("1", "true", "yes", "on"),
+        "supports_thinlto_jobs": tl_raw in ("1", "true", "yes", "on"),
+        "threads": n_threads,
+    }
+
+
+def inject_ld64_parallel_flags(
+    args: Sequence[str],
+    *,
+    probe: Mapping[str, Any] | None = None,
+    ld64_cmd: Sequence[str] | str | Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> list[str]:
+    """Inject `--threads=N` / `--thinlto-jobs=N` when supported without overriding user-explicit flags."""
+    out = list(args)
+    if not out or "-r" in out or _is_probe_invocation(out):
+        return out
+    environ = os.environ if env is None else env
+    if environ.get("APPLE_CROSS_DISABLE_LLD_THREADS", "").strip().lower() in ("1", "true", "yes", "on"):
+        return out
+
+    eff_probe: Mapping[str, Any] | None = probe
+    if eff_probe is None:
+        eff_probe = _probe_from_env_hints(environ)
+    if eff_probe is None and ld64_cmd:
+        eff_probe = probe_ld64_lld_parallel_flags(ld64_cmd, env=environ)
+    if not eff_probe:
+        return out
+
+    inspected = _collect_all_tokens_for_inspection(out)
+    has_threads = any(t == "--threads" or t.startswith("--threads=") for t in inspected)
+    has_thinlto = any(t == "--thinlto-jobs" or t.startswith("--thinlto-jobs=") for t in inspected)
+
+    raw_n = eff_probe.get("threads")
+    n_threads = int(raw_n) if isinstance(raw_n, int) and raw_n > 0 else default_lld_thread_count()
+
+    extra: list[str] = []
+    if eff_probe.get("supports_threads") and not has_threads:
+        extra.append(f"--threads={n_threads}")
+    if eff_probe.get("supports_thinlto_jobs") and not has_thinlto:
+        extra.append(f"--thinlto-jobs={n_threads}")
+    if not extra:
+        return out
+    return [*extra, *out]
 
 _VERSION_MIN_TO_PLATFORM_META: dict[str, tuple[str, str]] = {
     "-macos_version_min": ("macos", "13.0"),
@@ -1055,9 +1246,68 @@ def _expand_xcframeworks_and_thin_fat_archives(
     return res_tokens
 
 
+def _promote_needed_frameworks_for_dead_strip(
+    tokens: Sequence[str],
+    ctx: LinkerContext,
+) -> list[str]:
+    """Promote `-framework WebKit` -> `-needed_framework WebKit` (inline & inside @rsp) when `-dead_strip_dylibs` is active."""
+
+    def _rewrite_seq(seq: Sequence[str], depth: int = 0) -> tuple[list[str], bool]:
+        out_local: list[str] = []
+        changed = False
+        prev: str | None = None
+        i = 0
+        while i < len(seq):
+            tok = seq[i]
+            if _is_response_file_arg(tok, prev) and depth < 16:
+                rsp_p = Path(tok[1:])
+                try:
+                    inner_toks = _split_response_tokens(
+                        rsp_p.read_text(encoding="utf-8", errors="surrogateescape")
+                    )
+                    new_inner, inner_changed = _rewrite_seq(inner_toks, depth + 1)
+                    if inner_changed:
+                        fd, tmp_rsp = tempfile.mkstemp(prefix="ld64-neededfw-rsp-", suffix=".rsp")
+                        os.close(fd)
+                        tmp_rsp_p = Path(tmp_rsp)
+                        tmp_rsp_p.write_text(
+                            "\n".join(_format_response_token(x) for x in new_inner) + "\n",
+                            encoding="utf-8",
+                            newline="\n",
+                        )
+                        ctx.temp_files.append(tmp_rsp_p)
+                        out_local.append(f"@{tmp_rsp_p}")
+                        changed = True
+                        prev = tok
+                        i += 1
+                        continue
+                except OSError:
+                    pass
+                out_local.append(tok)
+                prev = tok
+                i += 1
+                continue
+            if tok == "-framework" and i + 1 < len(seq) and seq[i + 1] in _DEAD_STRIP_PROTECTED_FRAMEWORKS:
+                out_local.extend(["-needed_framework", seq[i + 1]])
+                changed = True
+                prev = seq[i + 1]
+                i += 2
+                continue
+            out_local.append(tok)
+            prev = tok
+            i += 1
+        return out_local, changed
+
+    res_tokens, _ = _rewrite_seq(tokens, 0)
+    return res_tokens
+
+
 def build_linker_args(
     argv: Sequence[str],
     env: Mapping[str, str] | None = None,
+    *,
+    lld_probe: Mapping[str, Any] | None = None,
+    ld64_cmd: Sequence[str] | str | Path | None = None,
 ) -> tuple[list[str], LinkerContext]:
     """Rewrite argv and append SDK/toolchain Swift lib paths and libclang_rt.osx.a."""
     ctx = build_context(argv, env=env)
@@ -1173,11 +1423,22 @@ def build_linker_args(
         ):
             rewritten.append("-dead_strip_dylibs")
 
+    if "-dead_strip_dylibs" in inspected or "-dead_strip_dylibs" in rewritten:
+        rewritten = _promote_needed_frameworks_for_dead_strip(rewritten, ctx)
+
     inferred_pv = _infer_platform_version_from_legacy_flags(inspected, sdk)
     if inferred_pv is not None:
         rewritten = [*inferred_pv, *_strip_legacy_version_min_flags(rewritten)]
     elif "-platform_version" in inspected:
         rewritten = _strip_legacy_version_min_flags(rewritten)
+
+    rewritten = deduplicate_linker_args(rewritten)
+    rewritten = inject_ld64_parallel_flags(
+        rewritten,
+        probe=lld_probe,
+        ld64_cmd=ld64_cmd,
+        env=env,
+    )
 
     return rewritten, ctx
 
@@ -1334,6 +1595,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         child_env = dict(os.environ)
         if "PATH" in child_env:
             child_env["PATH"] = sanitize_wsl_path(child_env["PATH"], environ=child_env)
+        rewritten = inject_ld64_parallel_flags(rewritten, ld64_cmd=lld_cmd, env=child_env)
         raw_thresh = child_env.get("APPLE_CROSS_RSP_THRESHOLD", "").strip()
         threshold = int(raw_thresh) if raw_thresh.isdigit() else 24000
         est_len = sum(len(tok) + 3 for tok in [*lld_cmd, *rewritten])

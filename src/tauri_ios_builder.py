@@ -42,6 +42,8 @@ from src.macho_align import align_bundle_machos, align_macho64_linkedit_stroff_f
 from src.package_ios import package_ios, sanitize_entitlements_for_signing
 from src.package_macos import SigningConfig, package_macos
 
+DEFAULT_TAURI_IOS_NEEDED_FRAMEWORKS: tuple[str, ...] = ("WebKit",)
+
 DEFAULT_TAURI_IOS_FRAMEWORKS: tuple[str, ...] = (
     "WebKit",
     "UIKit",
@@ -170,9 +172,26 @@ def parse_tauri_config(
     bundle_cfg = conf_data.get("bundle") or (conf_data.get("tauri") or {}).get("bundle") or {}
     for icon_rel in bundle_cfg.get("icon") or []:
         cand = (src_tauri / str(icon_rel)).resolve()
-        if cand.is_file() and cand.suffix.lower() in (".png", ".icns"):
+        if cand.is_file() and cand.suffix.lower() in (".png", ".icns", ".webp", ".jpg", ".jpeg"):
             icon_path = cand
             break
+    if icon_path is None:
+        # F43: Auto-discover default Tauri icon paths when bundle.icon is omitted.
+        for fallback in (
+            src_tauri / "icons" / "icon.png",
+            src_tauri / "icons" / "128x128@2x.png",
+            src_tauri / "icons" / "icon.icns",
+        ):
+            if fallback.is_file():
+                icon_path = fallback.resolve()
+                break
+    if icon_path is None and (src_tauri / "gen" / "apple").is_dir():
+        for appicon in sorted((src_tauri / "gen" / "apple").rglob("AppIcon.appiconset")):
+            if appicon.is_dir() and any(
+                p.is_file() and p.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp") for p in appicon.iterdir()
+            ):
+                icon_path = appicon.resolve()
+                break
 
     return TauriProjectConfig(
         project_root=root,
@@ -478,7 +497,13 @@ def build_tauri_ios(
         *[str(o) for o in compiled_objs],
         "-Wl,-force_load",
         str(rust_a),
-        *[arg for fw in DEFAULT_TAURI_IOS_FRAMEWORKS for arg in ("-framework", fw)],
+        *[f"-Wl,-needed_framework,{fw}" for fw in DEFAULT_TAURI_IOS_NEEDED_FRAMEWORKS],
+        *[
+            arg
+            for fw in DEFAULT_TAURI_IOS_FRAMEWORKS
+            if fw not in DEFAULT_TAURI_IOS_NEEDED_FRAMEWORKS
+            for arg in ("-framework", fw)
+        ],
         "-lc++",
         "-lz",
         "-liconv",

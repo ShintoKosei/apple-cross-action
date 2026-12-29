@@ -141,11 +141,31 @@ def run_setup() -> dict[str, str]:
 
     if tool_cache_dir is not None:
         os.environ["APPLE_CROSS_TOOL_CACHE"] = str(tool_cache_dir)
-    rust_core_path = install_rust_core(
-        tool_cache_dir=tool_cache_dir, work_dir=work_dir
-    )
-    if rust_core_path is not None:
-        os.environ["APPLE_CROSS_RUST_CORE_BIN"] = str(rust_core_path)
+    from src.host_adapter import detect_host_environment
+
+    host = detect_host_environment()
+    rust_core_path: Path | None = None
+    if host.is_ios_native:
+        from src.rust_core import find_native_ios_rust_core_binary
+
+        rust_core_path = find_native_ios_rust_core_binary(procursus_prefix=host.procursus_prefix)
+        if rust_core_path is not None:
+            os.environ["APPLE_CROSS_RUST_CORE_BIN"] = str(rust_core_path)
+            log_info(
+                f"Track B native iOS POSIX host detected: bypassing Wasm sandbox and using native Mach-O core {rust_core_path}."
+            )
+        else:
+            rust_core_path = install_rust_core(tool_cache_dir=tool_cache_dir, work_dir=work_dir)
+            if rust_core_path is not None:
+                os.environ["APPLE_CROSS_RUST_CORE_BIN"] = str(rust_core_path)
+    elif host.is_ashell:
+        log_info("Track A iOS/iPadOS a-Shell WASI host detected: skipping native cargo build (delegating to apple-cross-core.wasm).")
+    else:
+        rust_core_path = install_rust_core(
+            tool_cache_dir=tool_cache_dir, work_dir=work_dir
+        )
+        if rust_core_path is not None:
+            os.environ["APPLE_CROSS_RUST_CORE_BIN"] = str(rust_core_path)
 
     staged = stage_sdk(
         work_dir,
@@ -529,6 +549,15 @@ def main(argv: list[str] | None = None) -> int:
         mod = importlib.import_module("src.asc_upload")
         mod.run()
         return 0
+    if mode in ("ashell-wasi", "wasi"):
+        mod = importlib.import_module("src.ashell_wasi_driver")
+        if hasattr(mod, "main"):
+            return int(mod.main(args[1:]))
+        mod.run()
+        return 0
+    if mode == "ashell-relay-init":
+        mod = importlib.import_module("src.ashell_wasi_driver")
+        return int(mod.main(["ashell-relay-init", *args[1:]]))
     if mode == "doctor":
         run_doctor()
         return 0

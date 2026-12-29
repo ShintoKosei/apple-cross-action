@@ -58,6 +58,327 @@ from src.xcframework_resolver import resolve_xcframework_slice
 # Official Hermes bytecode magic (64-bit little-endian 0x1f1903c103bc1fc6)
 HERMES_HBC_MAGIC = b"\xc6\x1f\xbc\x03\xc1\x03\x19\x1f"
 
+# F41: Native UIFont / UIFontDescriptor alias bridge for @expo/vector-icons TTF families.
+# Maps logical JS font names (e.g. 'material', 'material-community', 'FontAwesome5Free-Brand',
+# 'ionicons', 'anticon', 'foundation') to real OpenType family & PostScript names bundled in UIAppFonts.
+EXPO_VECTOR_ICON_FONT_ALIAS_OBJC = r"""#import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
+#import <CoreText/CoreText.h>
+#import <objc/runtime.h>
+
+static NSDictionary<NSString *, NSString *> *_acExpoPostScriptAliasMap(void) {
+    static NSDictionary<NSString *, NSString *> *map = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        map = @{
+            @"antdesign": @"AntDesign",
+            @"anticon": @"AntDesign",
+            @"entypo": @"Entypo",
+            @"evilicons": @"EvilIcons",
+            @"feather": @"Feather",
+            @"fontawesome": @"FontAwesome",
+            @"fontawesome5_brands": @"FontAwesome5Brands-Regular",
+            @"fontawesome5brands": @"FontAwesome5Brands-Regular",
+            @"fontawesome5brands-regular": @"FontAwesome5Brands-Regular",
+            @"fontawesome5free-brand": @"FontAwesome5Brands-Regular",
+            @"font awesome 5 brands": @"FontAwesome5Brands-Regular",
+            @"font awesome 5 brands regular": @"FontAwesome5Brands-Regular",
+            @"fontawesome5_regular": @"FontAwesome5Free-Regular",
+            @"fontawesome5free": @"FontAwesome5Free-Regular",
+            @"fontawesome5free-regular": @"FontAwesome5Free-Regular",
+            @"fontawesome5free-light": @"FontAwesome5Free-Regular",
+            @"font awesome 5 free": @"FontAwesome5Free-Regular",
+            @"font awesome 5 free regular": @"FontAwesome5Free-Regular",
+            @"fontawesome5_solid": @"FontAwesome5Free-Solid",
+            @"fontawesome5free-solid": @"FontAwesome5Free-Solid",
+            @"font awesome 5 free solid": @"FontAwesome5Free-Solid",
+            @"fontawesome6_brands": @"FontAwesome6Brands-Regular",
+            @"fontawesome6brands": @"FontAwesome6Brands-Regular",
+            @"fontawesome6brands-regular": @"FontAwesome6Brands-Regular",
+            @"fontawesome6free-brand": @"FontAwesome6Brands-Regular",
+            @"font awesome 6 brands": @"FontAwesome6Brands-Regular",
+            @"font awesome 6 brands regular": @"FontAwesome6Brands-Regular",
+            @"fontawesome6_regular": @"FontAwesome6Free-Regular",
+            @"fontawesome6free": @"FontAwesome6Free-Regular",
+            @"fontawesome6free-regular": @"FontAwesome6Free-Regular",
+            @"fontawesome6free-light": @"FontAwesome6Free-Regular",
+            @"font awesome 6 free": @"FontAwesome6Free-Regular",
+            @"font awesome 6 free regular": @"FontAwesome6Free-Regular",
+            @"fontawesome6_solid": @"FontAwesome6Free-Solid",
+            @"fontawesome6free-solid": @"FontAwesome6Free-Solid",
+            @"font awesome 6 free solid": @"FontAwesome6Free-Solid",
+            @"fontisto": @"fontisto",
+            @"foundation": @"fontcustom",
+            @"fontcustom": @"fontcustom",
+            @"ionicons": @"Ionicons",
+            @"material": @"MaterialIcons-Regular",
+            @"materialicons": @"MaterialIcons-Regular",
+            @"material icons": @"MaterialIcons-Regular",
+            @"materialicons-regular": @"MaterialIcons-Regular",
+            @"material-community": @"MaterialDesignIcons",
+            @"materialcommunityicons": @"MaterialDesignIcons",
+            @"material design icons": @"MaterialDesignIcons",
+            @"materialdesignicons": @"MaterialDesignIcons",
+            @"octicons": @"Octicons",
+            @"simple-line-icons": @"simple-line-icons",
+            @"simplelineicons": @"simple-line-icons",
+            @"zocial": @"zocial",
+        };
+    });
+    return map;
+}
+
+static NSDictionary<NSString *, NSString *> *_acExpoFamilyAliasMap(void) {
+    static NSDictionary<NSString *, NSString *> *map = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        map = @{
+            @"antdesign": @"AntDesign",
+            @"anticon": @"AntDesign",
+            @"entypo": @"Entypo",
+            @"evilicons": @"EvilIcons",
+            @"feather": @"Feather",
+            @"fontawesome": @"FontAwesome",
+            @"fontawesome5_brands": @"Font Awesome 5 Brands Regular",
+            @"fontawesome5brands": @"Font Awesome 5 Brands Regular",
+            @"fontawesome5brands-regular": @"Font Awesome 5 Brands Regular",
+            @"fontawesome5free-brand": @"Font Awesome 5 Brands Regular",
+            @"fontawesome5_regular": @"Font Awesome 5 Free Regular",
+            @"fontawesome5free": @"Font Awesome 5 Free Regular",
+            @"fontawesome5free-regular": @"Font Awesome 5 Free Regular",
+            @"fontawesome5free-light": @"Font Awesome 5 Free Regular",
+            @"fontawesome5_solid": @"Font Awesome 5 Free Solid",
+            @"fontawesome5free-solid": @"Font Awesome 5 Free Solid",
+            @"fontawesome6_brands": @"Font Awesome 6 Brands Regular",
+            @"fontawesome6brands": @"Font Awesome 6 Brands Regular",
+            @"fontawesome6brands-regular": @"Font Awesome 6 Brands Regular",
+            @"fontawesome6free-brand": @"Font Awesome 6 Brands Regular",
+            @"fontawesome6_regular": @"Font Awesome 6 Free Regular",
+            @"fontawesome6free": @"Font Awesome 6 Free Regular",
+            @"fontawesome6free-regular": @"Font Awesome 6 Free Regular",
+            @"fontawesome6free-light": @"Font Awesome 6 Free Regular",
+            @"fontawesome6_solid": @"Font Awesome 6 Free Solid",
+            @"fontawesome6free-solid": @"Font Awesome 6 Free Solid",
+            @"fontisto": @"fontisto",
+            @"foundation": @"fontcustom",
+            @"ionicons": @"Ionicons",
+            @"material": @"Material Icons",
+            @"materialicons": @"Material Icons",
+            @"materialicons-regular": @"Material Icons",
+            @"material-community": @"Material Design Icons",
+            @"materialcommunityicons": @"Material Design Icons",
+            @"materialdesignicons": @"Material Design Icons",
+            @"octicons": @"Octicons",
+            @"simple-line-icons": @"simple-line-icons",
+            @"simplelineicons": @"simple-line-icons",
+            @"zocial": @"zocial",
+        };
+    });
+    return map;
+}
+
+static NSString *_acExpoResolvePostScriptName(NSString *rawName) {
+    if (!rawName || rawName.length == 0) {
+        return nil;
+    }
+    return _acExpoPostScriptAliasMap()[rawName.lowercaseString];
+}
+
+static NSString *_acExpoResolveFamilyName(NSString *rawName) {
+    if (!rawName || rawName.length == 0) {
+        return nil;
+    }
+    return _acExpoFamilyAliasMap()[rawName.lowercaseString];
+}
+
+static void _acExpoRegisterBundledFonts(void) {
+    NSBundle *bundle = [NSBundle mainBundle];
+    NSArray<NSString *> *exts = @[@"ttf", @"otf"];
+    NSArray<NSString *> *subdirs = @[@"Fonts", @""];
+    for (NSString *sub in subdirs) {
+        for (NSString *ext in exts) {
+            NSArray<NSURL *> *urls = (sub.length > 0)
+                ? [bundle URLsForResourcesWithExtension:ext subdirectory:sub]
+                : [bundle URLsForResourcesWithExtension:ext subdirectory:nil];
+            for (NSURL *url in urls) {
+                CTFontManagerRegisterFontsForURL((__bridge CFURLRef)url, kCTFontManagerScopeProcess, NULL);
+            }
+        }
+    }
+}
+
+@implementation UIFont (__AppleCrossExpoVectorIconAlias)
+
++ (nullable UIFont *)_acExpo_fontWithName:(NSString *)fontName size:(CGFloat)fontSize {
+    UIFont *font = [self _acExpo_fontWithName:fontName size:fontSize];
+    if (font || !fontName || fontName.length == 0) {
+        return font;
+    }
+    NSString *psAlias = _acExpoResolvePostScriptName(fontName);
+    if (psAlias && ![psAlias isEqualToString:fontName]) {
+        font = [self _acExpo_fontWithName:psAlias size:fontSize];
+        if (font) {
+            return font;
+        }
+    }
+    NSString *famAlias = _acExpoResolveFamilyName(fontName);
+    if (famAlias) {
+        NSArray<NSString *> *names = [self _acExpo_fontNamesForFamilyName:famAlias];
+        if (names.count > 0) {
+            font = [self _acExpo_fontWithName:names.firstObject size:fontSize];
+            if (font) {
+                return font;
+            }
+        }
+    }
+    NSString *lower = fontName.lowercaseString;
+    for (NSString *fam in [UIFont familyNames]) {
+        if ([fam.lowercaseString isEqualToString:lower]) {
+            NSArray<NSString *> *names = [self _acExpo_fontNamesForFamilyName:fam];
+            if (names.count > 0) {
+                font = [self _acExpo_fontWithName:names.firstObject size:fontSize];
+                if (font) {
+                    return font;
+                }
+            }
+        }
+        for (NSString *cand in [self _acExpo_fontNamesForFamilyName:fam]) {
+            if ([cand.lowercaseString isEqualToString:lower]) {
+                font = [self _acExpo_fontWithName:cand size:fontSize];
+                if (font) {
+                    return font;
+                }
+            }
+        }
+    }
+    return nil;
+}
+
++ (NSArray<NSString *> *)_acExpo_fontNamesForFamilyName:(NSString *)familyName {
+    NSArray<NSString *> *names = [self _acExpo_fontNamesForFamilyName:familyName];
+    if (names.count > 0 || !familyName || familyName.length == 0) {
+        return names;
+    }
+    NSString *famAlias = _acExpoResolveFamilyName(familyName);
+    if (famAlias && ![famAlias isEqualToString:familyName]) {
+        names = [self _acExpo_fontNamesForFamilyName:famAlias];
+        if (names.count > 0) {
+            return names;
+        }
+    }
+    NSString *psAlias = _acExpoResolvePostScriptName(familyName);
+    if (psAlias) {
+        if ([self _acExpo_fontWithName:psAlias size:12.0] != nil) {
+            return @[psAlias];
+        }
+    }
+    NSString *lower = familyName.lowercaseString;
+    for (NSString *fam in [UIFont familyNames]) {
+        if ([fam.lowercaseString isEqualToString:lower]) {
+            names = [self _acExpo_fontNamesForFamilyName:fam];
+            if (names.count > 0) {
+                return names;
+            }
+        }
+    }
+    return @[];
+}
+
+@end
+
+@implementation UIFontDescriptor (__AppleCrossExpoVectorIconAlias)
+
++ (UIFontDescriptor *)_acExpo_fontDescriptorWithName:(NSString *)fontName size:(CGFloat)size {
+    NSString *psAlias = _acExpoResolvePostScriptName(fontName);
+    if (psAlias && ![psAlias isEqualToString:fontName] &&
+        [UIFont _acExpo_fontWithName:fontName size:12.0] == nil &&
+        [UIFont _acExpo_fontWithName:psAlias size:12.0] != nil) {
+        return [self _acExpo_fontDescriptorWithName:psAlias size:size];
+    }
+    return [self _acExpo_fontDescriptorWithName:fontName size:size];
+}
+
++ (UIFontDescriptor *)_acExpo_fontDescriptorWithFontAttributes:(NSDictionary<UIFontDescriptorAttributeName, id> *)attributes {
+    if (!attributes || attributes.count == 0) {
+        return [self _acExpo_fontDescriptorWithFontAttributes:attributes];
+    }
+    NSMutableDictionary<UIFontDescriptorAttributeName, id> *mut = nil;
+    id rawFam = attributes[UIFontDescriptorFamilyAttribute];
+    if ([rawFam isKindOfClass:[NSString class]]) {
+        NSString *famStr = (NSString *)rawFam;
+        NSString *mappedFam = _acExpoResolveFamilyName(famStr);
+        NSString *mappedPS = _acExpoResolvePostScriptName(famStr);
+        if (mappedPS && [UIFont _acExpo_fontWithName:mappedPS size:12.0] != nil) {
+            mut = [attributes mutableCopy];
+            [mut removeObjectForKey:UIFontDescriptorFamilyAttribute];
+            mut[UIFontDescriptorNameAttribute] = mappedPS;
+        } else if (mappedFam && ![mappedFam isEqualToString:famStr]) {
+            mut = [attributes mutableCopy];
+            mut[UIFontDescriptorFamilyAttribute] = mappedFam;
+        } else if (famStr.length > 0 && [UIFont _acExpo_fontNamesForFamilyName:famStr].count == 0) {
+            NSString *lower = famStr.lowercaseString;
+            for (NSString *fam in [UIFont familyNames]) {
+                if ([fam.lowercaseString isEqualToString:lower]) {
+                    mut = [attributes mutableCopy];
+                    mut[UIFontDescriptorFamilyAttribute] = fam;
+                    break;
+                }
+            }
+        }
+    }
+    id rawName = (mut ?: attributes)[UIFontDescriptorNameAttribute];
+    if ([rawName isKindOfClass:[NSString class]]) {
+        NSString *nameStr = (NSString *)rawName;
+        NSString *mappedPS = _acExpoResolvePostScriptName(nameStr);
+        if (mappedPS && ![mappedPS isEqualToString:nameStr]) {
+            if (!mut) {
+                mut = [attributes mutableCopy];
+            }
+            mut[UIFontDescriptorNameAttribute] = mappedPS;
+        }
+    }
+    return [self _acExpo_fontDescriptorWithFontAttributes:(mut ?: attributes)];
+}
+
+@end
+
+@interface __AppleCrossExpoFontAliasLoader : NSObject
+@end
+
+@implementation __AppleCrossExpoFontAliasLoader
+
++ (void)load {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        _acExpoRegisterBundledFonts();
+        Class uiFontCls = [UIFont class];
+        Method f1 = class_getClassMethod(uiFontCls, @selector(fontWithName:size:));
+        Method f2 = class_getClassMethod(uiFontCls, @selector(_acExpo_fontWithName:size:));
+        if (f1 && f2) {
+            method_exchangeImplementations(f1, f2);
+        }
+        Method n1 = class_getClassMethod(uiFontCls, @selector(fontNamesForFamilyName:));
+        Method n2 = class_getClassMethod(uiFontCls, @selector(_acExpo_fontNamesForFamilyName:));
+        if (n1 && n2) {
+            method_exchangeImplementations(n1, n2);
+        }
+        Class descCls = [UIFontDescriptor class];
+        Method d1 = class_getClassMethod(descCls, @selector(fontDescriptorWithName:size:));
+        Method d2 = class_getClassMethod(descCls, @selector(_acExpo_fontDescriptorWithName:size:));
+        if (d1 && d2) {
+            method_exchangeImplementations(d1, d2);
+        }
+        Method a1 = class_getClassMethod(descCls, @selector(fontDescriptorWithFontAttributes:));
+        Method a2 = class_getClassMethod(descCls, @selector(_acExpo_fontDescriptorWithFontAttributes:));
+        if (a1 && a2) {
+            method_exchangeImplementations(a1, a2);
+        }
+    });
+}
+
+@end
+"""
+
 DEFAULT_HERMES_SOURCE_TAG = "v0.12.0"
 DEFAULT_RN_VERSION = "0.79.0"
 MIN_AUTHENTIC_RN_IPA_BYTES = 6 * 1024 * 1024
@@ -822,10 +1143,12 @@ def discover_rn_native_modules(project_dir: Path) -> list[ReactNativeModuleInfo]
     seen_roots: set[Path] = set()
 
     for podspec in sorted(nm.rglob("*.podspec")):
-        if "node_modules" in podspec.relative_to(nm).parts[2:]:
+        rel_parts = podspec.relative_to(nm).parts
+        if "node_modules" in rel_parts[2:]:
             continue
+        top_pkg = rel_parts[0] if rel_parts else ""
         mod_root = podspec.parent.resolve()
-        if mod_root in seen_roots or mod_root.name in ("react-native", "hermes-engine"):
+        if mod_root in seen_roots or top_pkg in ("react-native", "hermes-engine") or mod_root.name in ("react-native", "hermes-engine"):
             continue
         seen_roots.add(mod_root)
         text = podspec.read_text(encoding="utf-8", errors="replace")
@@ -852,6 +1175,23 @@ def discover_rn_native_modules(project_dir: Path) -> list[ReactNativeModuleInfo]
             )
         )
     return modules
+
+
+def _is_objc_autolinkable_rn_module(mod: ReactNativeModuleInfo) -> bool:
+    """Return True if a discovered RN pod can be compiled directly as pure C/ObjC without Expo Swift bridges (F48).
+
+    Mixed Swift + ObjC++ Expo pods (`expo`, `expo-modules-core`, `expo-font`, etc.) import
+    generated CocoaPods umbrella headers (`<Expo/...>`, `*-Swift.h`) that cannot compile
+    when only ObjC/C++ files are passed into a prebuilt `RCTAppDelegate` link.
+    """
+    if mod.root_dir.name.lower() in ("expo", "expo-modules-core") or mod.name.lower() in (
+        "expo",
+        "expomodulescore",
+    ):
+        return False
+    if any(p.suffix.lower() == ".swift" for p in mod.source_files):
+        return False
+    return True
 
 
 def verify_rn_ipa_authenticity(
@@ -919,6 +1259,81 @@ def _find_ios_clang(cxx: bool = True) -> str:
     raise ReactNativeIosBuildError(f"Required iOS compiler not found on PATH: {names[0]}")
 
 
+def discover_rn_expo_ios_icon(project_dir: Path, app_src_dir: Path | None = None) -> Path | None:
+    """Auto-discover React Native / Expo iOS app icon (`app.json` `expo.icon` or `AppIcon.appiconset`) (F43)."""
+    app_json = project_dir / "app.json"
+    if app_json.is_file():
+        try:
+            raw = json.loads(app_json.read_text(encoding="utf-8"))
+            expo_cfg = raw.get("expo") if isinstance(raw.get("expo"), dict) else raw
+            ios_cfg = expo_cfg.get("ios") if isinstance(expo_cfg.get("ios"), dict) else {}
+            for raw_ic in (ios_cfg.get("icon"), expo_cfg.get("icon"), raw.get("icon")):
+                if isinstance(raw_ic, str) and raw_ic.strip():
+                    cand = (project_dir / raw_ic.strip()).resolve()
+                    if cand.is_file():
+                        return cand
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    search_dirs: list[Path] = []
+    if app_src_dir is not None and app_src_dir.is_dir():
+        search_dirs.append(app_src_dir / "Images.xcassets" / "AppIcon.appiconset")
+        search_dirs.append(app_src_dir / "Assets.xcassets" / "AppIcon.appiconset")
+    search_dirs.extend(
+        [
+            project_dir / "assets" / "icon.png",
+            project_dir / "assets" / "images" / "icon.png",
+        ]
+    )
+    for cand in search_dirs:
+        if cand.is_dir():
+            if any(p.is_file() and p.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp") for p in cand.iterdir()):
+                return cand
+        elif cand.is_file():
+            return cand
+    return None
+
+
+def stage_rn_expo_fonts(project_dir: Path, resources_dir: Path) -> list[str]:
+    """Flatten Metro/Expo `.ttf`/`.otf` fonts into `<resources>/Fonts/` and return `UIAppFonts` entries (F47).
+
+    `expo export:embed --assets-dest` places `@expo/vector-icons` TTFs deep under
+    `assets/node_modules/@expo/vector-icons/.../Fonts/`, outside `NSBundle`'s `Fonts`
+    subdirectory and absent from `Info.plist` `UIAppFonts`. Staging a clean zero-symlink
+    copy into `Fonts/` and returning relative `Fonts/<name>` paths ensures iOS CoreText
+    and the F41 `UIFont` alias bridge always discover every vector-icon and custom font.
+    """
+    font_candidates: list[Path] = []
+    if resources_dir.is_dir():
+        for p in sorted(resources_dir.rglob("*")):
+            if p.is_file() and p.suffix.lower() in (".ttf", ".otf"):
+                font_candidates.append(p)
+    for extra_dir in (
+        project_dir / "node_modules" / "@expo" / "vector-icons" / "build" / "vendor" / "react-native-vector-icons" / "Fonts",
+        project_dir / "assets" / "fonts",
+        project_dir / "src" / "assets" / "fonts",
+    ):
+        if extra_dir.is_dir():
+            for p in sorted(extra_dir.rglob("*")):
+                if p.is_file() and p.suffix.lower() in (".ttf", ".otf"):
+                    font_candidates.append(p)
+
+    if not font_candidates:
+        return []
+
+    fonts_out = resources_dir / "Fonts"
+    fonts_out.mkdir(parents=True, exist_ok=True)
+    staged: dict[str, Path] = {}
+    for src_font in font_candidates:
+        if src_font.name in staged:
+            continue
+        dst_font = fonts_out / src_font.name
+        if src_font.resolve() != dst_font.resolve():
+            shutil.copy2(src_font, dst_font)
+        staged[src_font.name] = dst_font
+    return [f"Fonts/{name}" for name in sorted(staged)]
+
+
 def build_rn_ios(
     *,
     project_dir: str | Path = ".",
@@ -928,6 +1343,7 @@ def build_rn_ios(
     version: str = "1",
     short_version: str = "1.0.0",
     min_ios_version: str = "16.0",
+    icon_path: str = "",
     build_mode: str = "release",
     react_native_version: str = "",
     hermes_version: str = "",
@@ -1083,7 +1499,20 @@ def build_rn_ios(
     for src in sorted(app_src_dir.rglob("*")):
         if src.is_file() and src.suffix.lower() in (".m", ".mm", ".c", ".cpp"):
             all_c_sources.append(("app", src, [app_src_dir]))
+    # F41: Auto-compile @expo/vector-icons UIFont/UIFontDescriptor alias bridge when Expo / icon fonts are present
+    has_vector_icons = bool(meta.get("is_expo")) or (proj / "node_modules" / "@expo" / "vector-icons").is_dir() or any(
+        res_stage.rglob("*.ttf")
+    )
+    if has_vector_icons:
+        alias_m = wd / "AppleCrossExpoVectorIconAlias.m"
+        alias_m.write_text(EXPO_VECTOR_ICON_FONT_ALIAS_OBJC, encoding="utf-8", newline="\n")
+        all_c_sources.append(("expo_font_alias", alias_m, []))
     for mod in native_modules:
+        if not _is_objc_autolinkable_rn_module(mod):
+            log_info(
+                f"Skipping Swift/ExpoModulesCore bridge pod '{mod.name}' during prebuilt RCTAppDelegate ObjC link (F48)."
+            )
+            continue
         for src in mod.source_files:
             if src.suffix.lower() in (".m", ".mm", ".c", ".cpp"):
                 all_c_sources.append((mod.name, src, mod.include_dirs))
@@ -1181,6 +1610,15 @@ def build_rn_ios(
 
         compile_ib_asset(sb, res_stage, module_name=meta["app_name"], platform="ios")
 
+    eff_icon = icon_path.strip()
+    if not eff_icon:
+        discovered_icon = discover_rn_expo_ios_icon(proj, app_src_dir=app_src_dir)
+        if discovered_icon is not None:
+            eff_icon = str(discovered_icon)
+
+    staged_fonts = stage_rn_expo_fonts(proj, res_stage)
+    extra_plist: dict[str, object] | None = {"UIAppFonts": staged_fonts} if staged_fonts else None
+
     pkg_res = package_ios(
         app_name=meta["app_name"],
         bundle_id=meta["bundle_id"],
@@ -1189,8 +1627,10 @@ def build_rn_ios(
         short_version=short_version,
         min_ios_version=min_ios_version,
         arm64_binary=str(rn_bin),
+        icon_path=eff_icon,
         resources_dir=str(res_stage),
         frameworks_dir="\n".join(str(p) for p in embed_fws),
+        extra_info_plist_keys=extra_plist,
         strip_symbols=strip_symbols,
         codesign_identity=codesign_identity,
         p12_file=p12_file,

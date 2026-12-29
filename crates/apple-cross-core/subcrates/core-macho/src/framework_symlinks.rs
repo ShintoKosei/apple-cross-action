@@ -12,8 +12,11 @@
 //!   `0o120777 << 16` framework symlinks directly in memory with zero on-disk
 //!   symlinks or NTFS reparse points.
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::constants::build_rayon_pool;
 use flate2::write::DeflateEncoder;
 use flate2::Compression;
+#[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
 use serde::Serialize;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -455,75 +458,90 @@ pub fn run_zip_pack(cfg: &ZipPackConfig) -> Result<ZipPackReport, String> {
     let comp_level = Compression::new(cfg.compression_level.min(9));
     let use_deflate = cfg.compression_level > 0;
 
-    // Parallel zlib-rs DEFLATE compression & CRC-32 across all cores
-    let prepared: Result<Vec<PreparedZipEntry>, String> = jobs
-        .into_par_iter()
-        .map(|job| match job {
-            RawZipJob::Dir { arc_name } => Ok(PreparedZipEntry {
-                arc_name,
-                method: 0,
-                crc32: 0,
-                uncomp_size: 0,
-                data: Vec::new(),
-                external_attr: (0o040755u32 << 16) | 0x10,
-                dos_time: det_time,
-                dos_date: det_date,
-            }),
-            RawZipJob::Symlink { arc_name, target } => {
-                let payload = target.into_bytes();
-                let crc = crc32fast::hash(&payload);
-                let len = payload.len() as u64;
-                Ok(PreparedZipEntry {
+    // Parallel zlib-rs DEFLATE compression & CRC-32 across all cores (8 MiB rayon worker stack; sequential on wasm32)
+    let compress_jobs = || -> Result<Vec<PreparedZipEntry>, String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let job_iter = jobs.into_par_iter();
+        #[cfg(target_arch = "wasm32")]
+        let job_iter = jobs.into_iter();
+        job_iter
+            .map(|job| match job {
+                RawZipJob::Dir { arc_name } => Ok(PreparedZipEntry {
                     arc_name,
                     method: 0,
-                    crc32: crc,
-                    uncomp_size: len,
-                    data: payload,
-                    external_attr: 0o120777u32 << 16,
+                    crc32: 0,
+                    uncomp_size: 0,
+                    data: Vec::new(),
+                    external_attr: (0o040755u32 << 16) | 0x10,
                     dos_time: det_time,
                     dos_date: det_date,
-                })
-            }
-            RawZipJob::File {
-                arc_name,
-                disk_path,
-                external_attr,
-                dos_time,
-                dos_date,
-            } => {
-                let raw = fs::read(&disk_path)
-                    .map_err(|e| format!("Failed reading {}: {e}", disk_path.display()))?;
-                let crc = crc32fast::hash(&raw);
-                let uncomp_size = raw.len() as u64;
-                let (method, data) = if use_deflate && !raw.is_empty() {
-                    let mut enc = DeflateEncoder::new(Vec::with_capacity(raw.len() / 2 + 32), comp_level);
-                    enc.write_all(&raw)
-                        .map_err(|e| format!("DEFLATE error on {}: {e}", disk_path.display()))?;
-                    let deflated = enc
-                        .finish()
-                        .map_err(|e| format!("DEFLATE finish error on {}: {e}", disk_path.display()))?;
-                    if deflated.len() < raw.len() {
-                        (8u16, deflated)
-                    } else {
-                        (0u16, raw)
-                    }
-                } else {
-                    (0u16, raw)
-                };
-                Ok(PreparedZipEntry {
+                }),
+                RawZipJob::Symlink { arc_name, target } => {
+                    let payload = target.into_bytes();
+                    let crc = crc32fast::hash(&payload);
+                    let len = payload.len() as u64;
+                    Ok(PreparedZipEntry {
+                        arc_name,
+                        method: 0,
+                        crc32: crc,
+                        uncomp_size: len,
+                        data: payload,
+                        external_attr: 0o120777u32 << 16,
+                        dos_time: det_time,
+                        dos_date: det_date,
+                    })
+                }
+                RawZipJob::File {
                     arc_name,
-                    method,
-                    crc32: crc,
-                    uncomp_size,
-                    data,
+                    disk_path,
                     external_attr,
                     dos_time,
                     dos_date,
-                })
-            }
-        })
-        .collect();
-    let prepared = prepared?;
+                } => {
+                    let raw = fs::read(&disk_path)
+                        .map_err(|e| format!("Failed reading {}: {e}", disk_path.display()))?;
+                    let crc = crc32fast::hash(&raw);
+                    let uncomp_size = raw.len() as u64;
+                    let (method, data) = if use_deflate && !raw.is_empty() {
+                        let mut enc = DeflateEncoder::new(
+                            Vec::with_capacity(raw.len() / 2 + 32),
+                            comp_level,
+                        );
+                        enc.write_all(&raw)
+                            .map_err(|e| format!("DEFLATE error on {}: {e}", disk_path.display()))?;
+                        let deflated = enc.finish().map_err(|e| {
+                            format!("DEFLATE finish error on {}: {e}", disk_path.display())
+                        })?;
+                        if deflated.len() < raw.len() {
+                            (8u16, deflated)
+                        } else {
+                            (0u16, raw)
+                        }
+                    } else {
+                        (0u16, raw)
+                    };
+                    Ok(PreparedZipEntry {
+                        arc_name,
+                        method,
+                        crc32: crc,
+                        uncomp_size,
+                        data,
+                        external_attr,
+                        dos_time,
+                        dos_date,
+                    })
+                }
+            })
+            .collect()
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let prepared: Vec<PreparedZipEntry> = if let Ok(pool) = build_rayon_pool(None) {
+        pool.install(compress_jobs)?
+    } else {
+        compress_jobs()?
+    };
+    #[cfg(target_arch = "wasm32")]
+    let prepared: Vec<PreparedZipEntry> = compress_jobs()?;
 
     if let Some(parent) = cfg.output.parent() {
         if !parent.as_os_str().is_empty() {
@@ -778,7 +796,7 @@ mod tests {
     fn scans_flattened_framework_and_packs_zip_with_symlinks_and_macho_exec_bits() {
         let tmp = std::env::temp_dir().join(format!(
             "apple-cross-fwsym-test-{}-{}",
-            std::process::id(),
+            crate::constants::safe_process_id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()

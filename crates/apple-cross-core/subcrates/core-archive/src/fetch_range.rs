@@ -6,6 +6,7 @@
 //! when an origin does not support `206 Partial Content`, and strict streaming
 //! SHA-256 verification.
 
+use core_macho::constants::{safe_process_id, ENGINE_VERSION};
 use flate2::read::ZlibDecoder;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -209,7 +210,7 @@ fn http_get_plain(url: &str, range: Option<(u64, u64)>, redirects: usize) -> Res
     let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
 
     let mut req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nUser-Agent: apple-cross-core/1.8.9\r\nConnection: close\r\n"
+        "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nUser-Agent: apple-cross-core/{ENGINE_VERSION}\r\nConnection: close\r\n"
     );
     if let Some((start, end)) = range {
         req.push_str(&format!("Range: bytes={start}-{end}\r\n"));
@@ -291,11 +292,11 @@ fn fetch_bytes_via_curl(url: &str, range: Option<(u64, u64)>) -> Result<HttpResp
         .unwrap_or(0);
     let tmp_hdr = std::env::temp_dir().join(format!(
         "apple-cross-curl-hdr-{}-{stamp}.txt",
-        std::process::id()
+        safe_process_id()
     ));
     let tmp_body = std::env::temp_dir().join(format!(
         "apple-cross-curl-body-{}-{stamp}.bin",
-        std::process::id()
+        safe_process_id()
     ));
 
     let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
@@ -584,7 +585,7 @@ mod tests {
     fn range_xar_partial_fetch_fallback_and_sha256_verification() {
         let tmp = std::env::temp_dir().join(format!(
             "apple-cross-fetch-test-{}-{}",
-            std::process::id(),
+            safe_process_id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()

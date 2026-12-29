@@ -518,7 +518,7 @@ mod tests {
     fn resolves_xcframework_slice_and_thins_fat_archive() {
         let tmp = std::env::temp_dir().join(format!(
             "apple-cross-xcfw-test-{}",
-            std::process::id()
+            crate::constants::safe_process_id()
         ));
         let _ = fs::remove_dir_all(&tmp);
         let xcfw = tmp.join("Demo.xcframework");

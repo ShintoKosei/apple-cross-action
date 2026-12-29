@@ -276,13 +276,14 @@ def test_flutter_gen_snapshot_three_tiers_and_aot_debug_paths(
     assert r1.strategy == "explicit"
     assert r1.binary_path == explicit_bin.resolve()
 
-    # Tier 2: Dual-SHA256 verified fetch from ShintoKosei/dart-ios-gen-snapshot
+    # Tier 2: Dual-SHA256 verified fetch from an explicitly configured companion repo
     snap_bytes = b"FAKE-IOS-GEN-SNAPSHOT-BINARY"
     snap_sha = hashlib.sha256(snap_bytes).hexdigest()
     asset_name = flutter_ios_builder._host_gen_snapshot_asset_name()
+    custom_repo = "example-org/custom-gen-snapshot"
 
     def _fake_http(url: str, **kwargs: Any) -> _MockHTTPResponse:
-        assert "ShintoKosei/dart-ios-gen-snapshot" in url
+        assert custom_repo in url
         assert f"engine-{eng}" in url
         return _MockHTTPResponse(f"{snap_sha}  {asset_name}\n".encode("utf-8"))
 
@@ -295,6 +296,7 @@ def test_flutter_gen_snapshot_three_tiers_and_aot_debug_paths(
     monkeypatch.setattr(flutter_ios_builder, "download_file", _fake_dl)
     r2 = flutter_ios_builder.resolve_ios_gen_snapshot(
         eng,
+        companion_repo=custom_repo,
         gen_snapshot_sha256=snap_sha,
         tool_cache_dir=tmp_path / "tc-tier2",
     )
@@ -305,15 +307,19 @@ def test_flutter_gen_snapshot_three_tiers_and_aot_debug_paths(
     with pytest.raises(flutter_ios_builder.FlutterIosBuildError):
         flutter_ios_builder.resolve_ios_gen_snapshot(
             eng,
+            companion_repo=custom_repo,
             gen_snapshot_sha256="0" * 64,
             tool_cache_dir=tmp_path / "tc-mismatch",
         )
 
-    # Tier 3: ARM64 ikernel + official gen_snapshot_arm64 fallback
-    def _fail_http(url: str, **kwargs: Any) -> _MockHTTPResponse:
-        raise OSError("offline")
+    # Default empty gen_snapshot_url + empty companion_repo must skip Tier 2 HTTP completely
+    http_called: list[str] = []
 
-    monkeypatch.setattr(flutter_ios_builder, "http_request_with_retry", _fail_http)
+    def _forbid_http(url: str, **kwargs: Any) -> _MockHTTPResponse:
+        http_called.append(url)
+        raise AssertionError(f"Tier 2 HTTP must not run when repo and url are empty: {url}")
+
+    monkeypatch.setattr(flutter_ios_builder, "http_request_with_retry", _forbid_http)
     monkeypatch.setattr(flutter_ios_builder, "get_host_arch", lambda: "aarch64")
     ikernel_bin = tmp_path / "ikernel"
     ikernel_bin.write_bytes(b"ikernel")
@@ -321,6 +327,20 @@ def test_flutter_gen_snapshot_three_tiers_and_aot_debug_paths(
     eng_cache.mkdir()
     darwin_snap = eng_cache / "gen_snapshot_arm64"
     darwin_snap.write_bytes(b"darwin-snap")
+    r3 = flutter_ios_builder.resolve_ios_gen_snapshot(
+        eng,
+        tool_cache_dir=tmp_path / "tc-tier3",
+        flutter_engine_cache_dir=eng_cache,
+        ikernel_path=str(ikernel_bin),
+    )
+    assert r3.strategy == "ikernel"
+    assert http_called == []
+
+    # Restore offline fallback test check if needed below
+    def _fail_http(url: str, **kwargs: Any) -> _MockHTTPResponse:
+        raise OSError("offline")
+
+    monkeypatch.setattr(flutter_ios_builder, "http_request_with_retry", _fail_http)
     r3 = flutter_ios_builder.resolve_ios_gen_snapshot(
         eng,
         tool_cache_dir=tmp_path / "tc-tier3",
@@ -471,6 +491,44 @@ def test_flutter_plugins_swiftpm_podspec_cargokit_and_registrant(tmp_path: Path)
     assert "SharedPreferencesPlugin registerWithRegistrar" in reg_src
 
 
+def test_f37_cargokit_dylib_framework_wrap_and_embed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    static_a = tmp_path / "librust_lib_localsend_app.a"
+    static_a.write_bytes(b"!<arch>\nFAKE_RUST_LIB")
+    cmds: list[list[str]] = []
+
+    def _fake_run(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        cmds.append(list(args))
+        if "-o" in args:
+            out_p = Path(args[args.index("-o") + 1])
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_bytes(_make_thin_arm64_macho_dylib())
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr(flutter_ios_builder, "run_cmd", _fake_run)
+    fw_dir = flutter_ios_builder.build_cargokit_dylib_framework(
+        static_a,
+        framework_name="rust_lib_localsend_app",
+        output_dir=tmp_path / "fw-stage",
+        bundle_id="org.localsend.localsendApp.rust_lib_localsend_app",
+        version="1.19.1",
+        min_ios_version="16.0",
+        clang_bin="ios-arm64-clang",
+    )
+    assert fw_dir == (tmp_path / "fw-stage" / "rust_lib_localsend_app.framework").resolve()
+    assert (fw_dir / "rust_lib_localsend_app").is_file()
+    info = plistlib.loads((fw_dir / "Info.plist").read_bytes())
+    assert info["CFBundleExecutable"] == "rust_lib_localsend_app"
+    assert info["CFBundlePackageType"] == "FMWK"
+    assert info["CFBundleIdentifier"] == "org.localsend.localsendApp.rust_lib_localsend_app"
+    assert len(cmds) == 1
+    assert "-dynamiclib" in cmds[0]
+    assert "-Wl,-install_name,@rpath/rust_lib_localsend_app.framework/rust_lib_localsend_app" in cmds[0]
+    assert "-Wl,-force_load" in cmds[0]
+    assert str(static_a.resolve()) in cmds[0]
+
+
 def test_flutter_assets_font_subset_and_impellerc(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -532,6 +590,556 @@ def test_flutter_assets_font_subset_and_impellerc(
     assert (out_assets / "assets" / "fonts" / "Icons.ttf").read_bytes() == b"SUBSET-TTF"
     assert (out_assets / "shaders" / "blur.frag").read_bytes() == b"IPLR-METAL-SHADER"
     assert json.loads((out_assets / "AssetManifest.json").read_text(encoding="utf-8"))
+
+
+def test_f39_federated_dart_plugin_discovery_and_registrant_generation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proj = tmp_path / "federated-app"
+    (proj / "lib").mkdir(parents=True)
+    (proj / ".dart_tool").mkdir(parents=True)
+    entry_dart = proj / "lib" / "main.dart"
+    entry_dart.write_text(
+        "Future<void> main(List<String> args) async {\n  // app start\n}\n",
+        encoding="utf-8",
+    )
+    (proj / "pubspec.yaml").write_text(
+        "name: sample_app\n"
+        "version: 1.0.0+1\n"
+        "dependencies:\n"
+        "  flutter:\n"
+        "    sdk: flutter\n"
+        "  shared_preferences: ^2.3.0\n"
+        "  path_provider: ^2.1.0\n"
+        "  url_launcher: ^6.3.0\n",
+        encoding="utf-8",
+    )
+
+    pkgs_root = tmp_path / "pub-pkgs"
+
+    def _write_pkg(name: str, pubspec_body: str) -> Path:
+        p = pkgs_root / name
+        (p / "lib").mkdir(parents=True, exist_ok=True)
+        (p / "pubspec.yaml").write_text(pubspec_body, encoding="utf-8")
+        (p / "lib" / f"{name}.dart").write_text(f"// {name}\n", encoding="utf-8")
+        return p
+
+    sp_iface = _write_pkg(
+        "shared_preferences",
+        "name: shared_preferences\n"
+        "flutter:\n"
+        "  plugin:\n"
+        "    platforms:\n"
+        "      ios:\n"
+        "        default_package: shared_preferences_foundation\n",
+    )
+    sp_ios = _write_pkg(
+        "shared_preferences_foundation",
+        "name: shared_preferences_foundation\n"
+        "flutter:\n"
+        "  plugin:\n"
+        "    implements: shared_preferences\n"
+        "    platforms:\n"
+        "      ios:\n"
+        "        pluginClass: SharedPreferencesPlugin\n"
+        "        dartPluginClass: SharedPreferencesFoundation\n"
+        "        sharedDarwinSource: true\n",
+    )
+    pp_ios = _write_pkg(
+        "path_provider_foundation",
+        "name: path_provider_foundation\n"
+        "flutter:\n"
+        "  plugin:\n"
+        "    implements: path_provider\n"
+        "    platforms:\n"
+        "      ios:\n"
+        "        dartPluginClass: PathProviderFoundation\n",
+    )
+    ul_ios = _write_pkg(
+        "url_launcher_ios",
+        "name: url_launcher_ios\n"
+        "flutter:\n"
+        "  plugin:\n"
+        "    implements: url_launcher\n"
+        "    platforms:\n"
+        "      ios:\n"
+        "        pluginClass: URLLauncherPlugin\n"
+        "        dartPluginClass: UrlLauncherIOS\n",
+    )
+    ul_android = _write_pkg(
+        "url_launcher_android",
+        "name: url_launcher_android\n"
+        "flutter:\n"
+        "  plugin:\n"
+        "    implements: url_launcher\n"
+        "    platforms:\n"
+        "      android:\n"
+        "        dartPluginClass: UrlLauncherAndroid\n",
+    )
+    dev_only_ios = _write_pkg(
+        "dev_only_ios",
+        "name: dev_only_ios\n"
+        "flutter:\n"
+        "  plugin:\n"
+        "    platforms:\n"
+        "      ios:\n"
+        "        dartPluginClass: DevOnlyIOS\n",
+    )
+
+    rel_pp_uri = os.path.relpath(pp_ios, proj / ".dart_tool").replace("\\", "/")
+    (proj / ".dart_tool" / "package_config.json").write_text(
+        json.dumps(
+            {
+                "configVersion": 2,
+                "packages": [
+                    {"name": "sample_app", "rootUri": "../", "packageUri": "lib/", "languageVersion": "3.5"},
+                    {"name": "shared_preferences", "rootUri": sp_iface.as_uri(), "packageUri": "lib/"},
+                    {"name": "shared_preferences_foundation", "rootUri": sp_ios.as_uri(), "packageUri": "lib/"},
+                    {"name": "path_provider_foundation", "rootUri": rel_pp_uri, "packageUri": "lib/"},
+                    {"name": "url_launcher_ios", "rootUri": ul_ios.as_uri(), "packageUri": "lib/"},
+                    {"name": "url_launcher_android", "rootUri": ul_android.as_uri(), "packageUri": "lib/"},
+                    {"name": "dev_only_ios", "rootUri": dev_only_ios.as_uri(), "packageUri": "lib/"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (proj / "pubspec.lock").write_text(
+        "packages:\n"
+        "  shared_preferences_foundation:\n"
+        "    dependency: transitive\n"
+        "    source: hosted\n"
+        '    version: "2.5.6"\n'
+        "  path_provider_foundation:\n"
+        "    dependency: transitive\n"
+        "    source: hosted\n"
+        '    version: "2.6.0"\n'
+        "  url_launcher_ios:\n"
+        "    dependency: transitive\n"
+        "    source: hosted\n"
+        '    version: "6.4.1"\n'
+        "  dev_only_ios:\n"
+        "    dependency: \"direct dev\"\n"
+        "    source: hosted\n"
+        '    version: "0.1.0"\n',
+        encoding="utf-8",
+    )
+
+    discovered = flutter_ios_builder.discover_ios_dart_plugins(proj)
+    assert [(p.package_name, p.dart_plugin_class) for p in discovered] == [
+        ("path_provider_foundation", "PathProviderFoundation"),
+        ("shared_preferences_foundation", "SharedPreferencesFoundation"),
+        ("url_launcher_ios", "UrlLauncherIOS"),
+    ]
+
+    # Exercise compile_kernel_dill end-to-end (with mocked frontend_server invocation)
+    tools = flutter_ios_builder.FlutterHostTools(
+        flutter_sdk=tmp_path / "sdk",
+        engine_version="b" * 40,
+        dart_bin=tmp_path / "dart",
+        dartaotruntime_bin=None,
+        frontend_server_snapshot=tmp_path / "frontend_server.dart.snapshot",
+        frontend_server_is_aot=False,
+        patched_sdk_dir=tmp_path / "patched",
+        font_subset_bin=None,
+        impellerc_bin=None,
+        host_artifact_dir=tmp_path,
+    )
+    captured_cmds: list[list[str]] = []
+
+    def _fake_run_cmd(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        captured_cmds.append(list(args))
+        out_idx = args.index("--output-dill") + 1
+        Path(args[out_idx]).write_bytes(b"\x90\xab\xcd\xefDILL")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr(flutter_ios_builder, "run_cmd", _fake_run_cmd)
+    out_dill = tmp_path / "out" / "app.dill"
+    flutter_ios_builder.compile_kernel_dill(
+        tools,
+        project_dir=proj,
+        entry_dart=entry_dart,
+        output_dill=out_dill,
+        build_mode="release",
+    )
+
+    reg_file = proj / ".dart_tool" / "flutter_build" / "dart_plugin_registrant.dart"
+    wrapper_file = proj / ".dart_tool" / "flutter_build" / "main_ios_with_registrant.dart"
+    assert reg_file.is_file() and wrapper_file.is_file()
+
+    reg_bytes = reg_file.read_bytes()
+    wrapper_bytes = wrapper_file.read_bytes()
+    assert b"\r" not in reg_bytes and b"\r" not in wrapper_bytes
+
+    reg_text = reg_bytes.decode("utf-8")
+    assert "// @dart = 3.5" in reg_text
+    assert "@pragma('vm:entry-point')" in reg_text
+    assert "class _PluginRegistrant" in reg_text
+    assert "static void register()" in reg_text
+    assert "if (Platform.isIOS)" in reg_text
+    assert "PathProviderFoundation.registerWith();" in reg_text
+    assert "SharedPreferencesFoundation.registerWith();" in reg_text
+    assert "UrlLauncherIOS.registerWith();" in reg_text
+    assert "DevOnlyIOS" not in reg_text
+    assert "UrlLauncherAndroid" not in reg_text
+
+    wrapper_text = wrapper_bytes.decode("utf-8")
+    assert "import 'dart_plugin_registrant.dart' as _registrant;" in wrapper_text
+    assert "import 'package:sample_app/main.dart' as _entrypoint;" in wrapper_text
+    assert "Future<void> main(List<String> args) async {" in wrapper_text
+    assert wrapper_text.index("_registrant.registerIosDartPlugins();") < wrapper_text.index(
+        "await _entrypoint.main(args);"
+    )
+
+    assert len(captured_cmds) == 1
+    cmd = captured_cmds[0]
+    reg_uri = reg_file.resolve().as_uri()
+    assert "--aot" in cmd and "--tfa" in cmd
+    assert "--source" in cmd and reg_uri in cmd
+    assert "package:flutter/src/dart_plugin_registrant.dart" in cmd
+    assert f"-Dflutter.dart_plugin_registrant={reg_uri}" in cmd
+    assert cmd[-1] == str(wrapper_file.resolve())
+
+    # Verify idempotent re-run & synchronous void main() signature adaptation
+    entry_dart.write_text("void main() {\n  // sync main\n}\n", encoding="utf-8")
+    res_sync = flutter_ios_builder.prepare_dart_plugin_registrant(
+        project_dir=proj, entry_dart=entry_dart, wrap_entrypoint=True
+    )
+    assert res_sync.generated and res_sync.wrapped_entrypoint and not res_sync.preserved_existing
+    sync_wrapper = wrapper_file.read_text(encoding="utf-8")
+    assert "void main() {" in sync_wrapper
+    assert "_entrypoint.main();" in sync_wrapper
+    assert "await _entrypoint.main" not in sync_wrapper
+
+
+def test_f39_dart_plugin_registrant_non_federated_skip_and_custom_preserve(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tools = flutter_ios_builder.FlutterHostTools(
+        flutter_sdk=tmp_path / "sdk",
+        engine_version="c" * 40,
+        dart_bin=tmp_path / "dart",
+        dartaotruntime_bin=None,
+        frontend_server_snapshot=tmp_path / "frontend_server.dart.snapshot",
+        frontend_server_is_aot=False,
+        patched_sdk_dir=tmp_path / "patched",
+        font_subset_bin=None,
+        impellerc_bin=None,
+        host_artifact_dir=tmp_path,
+    )
+    captured_cmds: list[list[str]] = []
+
+    def _fake_run_cmd(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        captured_cmds.append(list(args))
+        out_idx = args.index("--output-dill") + 1
+        Path(args[out_idx]).write_bytes(b"\x90\xab\xcd\xefDILL")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr(flutter_ios_builder, "run_cmd", _fake_run_cmd)
+
+    # 1. Non-federated project: safely skips without creating any registrant files
+    plain_proj = tmp_path / "plain-app"
+    (plain_proj / "lib").mkdir(parents=True)
+    (plain_proj / ".dart_tool").mkdir(parents=True)
+    plain_entry = plain_proj / "lib" / "main.dart"
+    plain_entry.write_text("void main() {}\n", encoding="utf-8")
+    (plain_proj / "pubspec.yaml").write_text("name: plain_app\n", encoding="utf-8")
+    plain_dep = tmp_path / "plain-dep"
+    plain_dep.mkdir()
+    (plain_dep / "pubspec.yaml").write_text("name: collection\n", encoding="utf-8")
+    (plain_proj / ".dart_tool" / "package_config.json").write_text(
+        json.dumps(
+            {
+                "configVersion": 2,
+                "packages": [
+                    {"name": "plain_app", "rootUri": "../", "packageUri": "lib/"},
+                    {"name": "collection", "rootUri": plain_dep.as_uri(), "packageUri": "lib/"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    plain_res = flutter_ios_builder.prepare_dart_plugin_registrant(
+        project_dir=plain_proj, entry_dart=plain_entry
+    )
+    assert plain_res.plugins == ()
+    assert plain_res.registrant_path is None
+    assert plain_res.effective_entry_dart == plain_entry.resolve()
+    assert not plain_res.generated and not plain_res.preserved_existing and not plain_res.wrapped_entrypoint
+    assert not (plain_proj / ".dart_tool" / "flutter_build" / "dart_plugin_registrant.dart").exists()
+
+    flutter_ios_builder.compile_kernel_dill(
+        tools,
+        project_dir=plain_proj,
+        entry_dart=plain_entry,
+        output_dill=tmp_path / "plain.dill",
+        build_mode="release",
+    )
+    assert "--source" not in captured_cmds[-1]
+    assert not any(tok.startswith("-Dflutter.dart_plugin_registrant=") for tok in captured_cmds[-1])
+    assert captured_cmds[-1][-1] == str(plain_entry.resolve())
+
+    # 2. Existing custom registrant: preserved untouched and still wired into frontend_server
+    custom_proj = tmp_path / "custom-app"
+    (custom_proj / "lib").mkdir(parents=True)
+    (custom_proj / ".dart_tool" / "flutter_build").mkdir(parents=True)
+    custom_entry = custom_proj / "lib" / "main.dart"
+    custom_entry.write_text("void main() {}\n", encoding="utf-8")
+    (custom_proj / "pubspec.yaml").write_text("name: custom_app\n", encoding="utf-8")
+
+    fed_pkg = tmp_path / "fed-pkg"
+    fed_pkg.mkdir()
+    (fed_pkg / "pubspec.yaml").write_text(
+        "name: shared_preferences_foundation\n"
+        "flutter:\n"
+        "  plugin:\n"
+        "    platforms:\n"
+        "      ios:\n"
+        "        dartPluginClass: SharedPreferencesFoundation\n",
+        encoding="utf-8",
+    )
+    (custom_proj / ".dart_tool" / "package_config.json").write_text(
+        json.dumps(
+            {
+                "configVersion": 2,
+                "packages": [
+                    {"name": "custom_app", "rootUri": "../", "packageUri": "lib/"},
+                    {"name": "shared_preferences_foundation", "rootUri": fed_pkg.as_uri(), "packageUri": "lib/"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    custom_reg = custom_proj / ".dart_tool" / "flutter_build" / "dart_plugin_registrant.dart"
+    custom_body = (
+        "// Custom project-owned Dart plugin registrant\n"
+        "@pragma('vm:entry-point')\n"
+        "class _PluginRegistrant {\n"
+        "  @pragma('vm:entry-point')\n"
+        "  static void register() {}\n"
+        "}\n"
+    )
+    custom_reg.write_bytes(custom_body.encode("utf-8"))
+
+    res_custom = flutter_ios_builder.prepare_dart_plugin_registrant(
+        project_dir=custom_proj, entry_dart=custom_entry
+    )
+    assert res_custom.preserved_existing is True
+    assert res_custom.generated is False
+    assert res_custom.wrapped_entrypoint is False
+    assert res_custom.registrant_path == custom_reg.resolve()
+    assert res_custom.effective_entry_dart == custom_entry.resolve()
+    assert custom_reg.read_text(encoding="utf-8") == custom_body
+    assert not (custom_proj / ".dart_tool" / "flutter_build" / "main_ios_with_registrant.dart").exists()
+
+    flutter_ios_builder.compile_kernel_dill(
+        tools,
+        project_dir=custom_proj,
+        entry_dart=custom_entry,
+        output_dill=tmp_path / "custom.dill",
+        build_mode="release",
+    )
+    cmd_custom = captured_cmds[-1]
+    custom_uri = custom_reg.resolve().as_uri()
+    assert "--source" in cmd_custom and custom_uri in cmd_custom
+    assert f"-Dflutter.dart_plugin_registrant={custom_uri}" in cmd_custom
+    assert cmd_custom[-1] == str(custom_entry.resolve())
+    assert custom_reg.read_text(encoding="utf-8") == custom_body
+
+
+def test_f40_material_icons_pub_workspace_package_fonts_and_asset_manifest_bin(
+    tmp_path: Path,
+) -> None:
+    # Dart Pub Workspace layout: parent workspace holds `.dart_tool/package_config.json` & `pubspec.lock`
+    ws_root = tmp_path / "pub-workspace"
+    app_dir = ws_root / "app"
+    (app_dir / "assets").mkdir(parents=True)
+    (ws_root / ".dart_tool").mkdir(parents=True)
+    (ws_root / "pubspec.yaml").write_text(
+        "name: ws_root\nworkspace:\n  - app\n",
+        encoding="utf-8",
+    )
+    (app_dir / "assets" / "brand.png").write_bytes(b"\x89PNG\r\n\x1a\nBRAND")
+    (app_dir / "pubspec.yaml").write_text(
+        "name: ws_app\n"
+        "dependencies:\n"
+        "  cupertino_icons: ^1.0.8\n"
+        "  yaru: ^5.0.0\n"
+        "flutter:\n"
+        "  uses-material-design: true\n"
+        "  assets:\n"
+        "    - assets/brand.png\n",
+        encoding="utf-8",
+    )
+
+    # Dependency packages declaring `flutter.fonts` and `flutter.assets`
+    pkgs_root = tmp_path / "pub-cache-pkgs"
+    cup_dir = pkgs_root / "cupertino_icons"
+    (cup_dir / "assets").mkdir(parents=True)
+    (cup_dir / "assets" / "CupertinoIcons.ttf").write_bytes(b"CUPERTINO-TTF-DATA")
+    (cup_dir / "pubspec.yaml").write_text(
+        "name: cupertino_icons\n"
+        "flutter:\n"
+        "  fonts:\n"
+        "    - family: CupertinoIcons\n"
+        "      fonts:\n"
+        "        - asset: assets/CupertinoIcons.ttf\n",
+        encoding="utf-8",
+    )
+
+    yaru_dir = pkgs_root / "yaru"
+    (yaru_dir / "assets" / "icons").mkdir(parents=True)
+    (yaru_dir / "assets" / "icons" / "badge.svg").write_bytes(b"<svg/>")
+    (yaru_dir / "fonts").mkdir(parents=True)
+    (yaru_dir / "fonts" / "YaruIcons.ttf").write_bytes(b"YARU-TTF-DATA")
+    (yaru_dir / "pubspec.yaml").write_text(
+        "name: yaru\n"
+        "flutter:\n"
+        "  assets:\n"
+        "    - assets/icons/\n"
+        "  fonts:\n"
+        "    - family: YaruIcons\n"
+        "      fonts:\n"
+        "        - asset: fonts/YaruIcons.ttf\n"
+        "          weight: 400\n",
+        encoding="utf-8",
+    )
+
+    dev_pkg_dir = pkgs_root / "dev_theme_pkg"
+    (dev_pkg_dir / "assets").mkdir(parents=True)
+    (dev_pkg_dir / "assets" / "dev_only.png").write_bytes(b"DEV-ONLY")
+    (dev_pkg_dir / "pubspec.yaml").write_text(
+        "name: dev_theme_pkg\n"
+        "flutter:\n"
+        "  assets:\n"
+        "    - assets/dev_only.png\n",
+        encoding="utf-8",
+    )
+
+    (ws_root / ".dart_tool" / "package_config.json").write_text(
+        json.dumps(
+            {
+                "configVersion": 2,
+                "packages": [
+                    {"name": "ws_app", "rootUri": "../app", "packageUri": "lib/"},
+                    {"name": "cupertino_icons", "rootUri": cup_dir.as_uri(), "packageUri": "lib/"},
+                    {"name": "yaru", "rootUri": yaru_dir.as_uri(), "packageUri": "lib/"},
+                    {"name": "dev_theme_pkg", "rootUri": dev_pkg_dir.as_uri(), "packageUri": "lib/"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (ws_root / "pubspec.lock").write_text(
+        "packages:\n"
+        "  cupertino_icons:\n"
+        '    dependency: "direct main"\n'
+        "    source: hosted\n"
+        '    version: "1.0.8"\n'
+        "  yaru:\n"
+        '    dependency: "direct main"\n'
+        "    source: hosted\n"
+        '    version: "5.0.0"\n'
+        "  dev_theme_pkg:\n"
+        '    dependency: "direct dev"\n'
+        "    source: hosted\n"
+        '    version: "0.1.0"\n',
+        encoding="utf-8",
+    )
+
+    # Mock Flutter SDK with MaterialIcons-Regular.otf
+    sdk = tmp_path / "flutter-sdk"
+    mat_otf = sdk / "bin" / "cache" / "artifacts" / "material_fonts" / "MaterialIcons-Regular.otf"
+    mat_otf.parent.mkdir(parents=True)
+    mat_otf.write_bytes(b"OTTO-FAKE-MATERIAL-ICONS-OTF")
+
+    tools = flutter_ios_builder.FlutterHostTools(
+        flutter_sdk=sdk,
+        engine_version="d" * 40,
+        dart_bin=tmp_path / "dart",
+        dartaotruntime_bin=None,
+        frontend_server_snapshot=tmp_path / "frontend_server.dart.snapshot",
+        frontend_server_is_aot=False,
+        patched_sdk_dir=tmp_path / "patched",
+        font_subset_bin=None,
+        impellerc_bin=None,
+        host_artifact_dir=tmp_path,
+    )
+
+    out_assets = tmp_path / "flutter_assets_out"
+    res = flutter_ios_builder.build_flutter_assets(
+        app_dir,
+        out_assets,
+        tools=tools,
+        tree_shake_icons=False,
+    )
+
+    assert res["material_icons_bundled"] is True
+    assert res["package_assets_bundled"] == 3
+    assert (out_assets / "fonts" / "MaterialIcons-Regular.otf").read_bytes() == b"OTTO-FAKE-MATERIAL-ICONS-OTF"
+    assert (
+        out_assets / "packages" / "cupertino_icons" / "assets" / "CupertinoIcons.ttf"
+    ).read_bytes() == b"CUPERTINO-TTF-DATA"
+    assert (
+        out_assets / "packages" / "yaru" / "fonts" / "YaruIcons.ttf"
+    ).read_bytes() == b"YARU-TTF-DATA"
+    assert (
+        out_assets / "packages" / "yaru" / "assets" / "icons" / "badge.svg"
+    ).read_bytes() == b"<svg/>"
+    assert not (out_assets / "packages" / "dev_theme_pkg").exists()
+
+    # Verify FontManifest.json (pure LF)
+    font_manifest_bytes = (out_assets / "FontManifest.json").read_bytes()
+    assert b"\r" not in font_manifest_bytes
+    font_manifest = json.loads(font_manifest_bytes.decode("utf-8"))
+    by_family = {entry["family"]: entry["fonts"] for entry in font_manifest}
+    assert by_family["MaterialIcons"] == [{"asset": "fonts/MaterialIcons-Regular.otf"}]
+    assert by_family["packages/cupertino_icons/CupertinoIcons"] == [
+        {"asset": "packages/cupertino_icons/assets/CupertinoIcons.ttf"}
+    ]
+    assert by_family["packages/yaru/YaruIcons"] == [
+        {"asset": "packages/yaru/fonts/YaruIcons.ttf", "weight": 400}
+    ]
+
+    # Verify AssetManifest.json & StandardMessageCodec binary AssetManifest.bin round-trip
+    json_manifest_bytes = (out_assets / "AssetManifest.json").read_bytes()
+    assert b"\r" not in json_manifest_bytes
+    json_manifest = json.loads(json_manifest_bytes.decode("utf-8"))
+    assert "fonts/MaterialIcons-Regular.otf" in json_manifest
+    assert "packages/cupertino_icons/assets/CupertinoIcons.ttf" in json_manifest
+    assert "packages/yaru/fonts/YaruIcons.ttf" in json_manifest
+    assert "packages/yaru/assets/icons/badge.svg" in json_manifest
+    assert "assets/brand.png" in json_manifest
+
+    bin_path = out_assets / "AssetManifest.bin"
+    assert bin_path.is_file() and bin_path.stat().st_size > 0
+    decoded = flutter_ios_builder.decode_standard_message_codec(bin_path.read_bytes())
+    assert isinstance(decoded, dict)
+    assert decoded["fonts/MaterialIcons-Regular.otf"] == [
+        {"asset": "fonts/MaterialIcons-Regular.otf"}
+    ]
+    assert decoded["packages/cupertino_icons/assets/CupertinoIcons.ttf"] == [
+        {"asset": "packages/cupertino_icons/assets/CupertinoIcons.ttf"}
+    ]
+    assert decoded["packages/yaru/assets/icons/badge.svg"] == [
+        {"asset": "packages/yaru/assets/icons/badge.svg"}
+    ]
+    assert decoded["assets/brand.png"] == [{"asset": "assets/brand.png"}]
+
+    # Also verify StandardMessageCodec handles all primitive/nested types cleanly
+    sample = {
+        "flag_t": True,
+        "flag_f": False,
+        "nil": None,
+        "i32": 42,
+        "i64": 1 << 40,
+        "dpr": 2.0,
+        "items": ["a", "b"],
+    }
+    encoded = flutter_ios_builder.encode_standard_message_codec(sample)
+    assert flutter_ios_builder.decode_standard_message_codec(encoded) == sample
 
 
 # ---------------------------------------------------------------------------

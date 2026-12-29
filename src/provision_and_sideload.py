@@ -77,18 +77,37 @@ def build_asc_es256_jwt(
     issuer_id: str,
     private_key_pem: str,
     now_epoch: int | None = None,
+    ttl: int = 900,
 ) -> str:
-    """Build a 15-minute ES256 App Store Connect API v1 bearer JWT using `openssl` CLI."""
+    """Build an ES256 App Store Connect API v1 bearer JWT via pure-Rust `asc-jwt` (zero OpenSSL) or OpenSSL fallback."""
+    if now_epoch is None:
+        try:
+            from src.rust_core import run_rust_asc_jwt
+
+            rust_jwt = run_rust_asc_jwt(
+                key_id=key_id,
+                issuer_id=issuer_id,
+                private_key_pem=private_key_pem,
+                audience="appstoreconnect-v1",
+                ttl=ttl,
+            )
+            if isinstance(rust_jwt, dict) and isinstance(rust_jwt.get("token"), str) and rust_jwt["token"]:
+                return str(rust_jwt["token"])
+        except Exception:
+            pass
+
     openssl_bin = shutil.which("openssl")
     if not openssl_bin:
-        raise RuntimeError("OpenSSL CLI ('openssl') is required on PATH for zero-Keychain provisioning")
+        raise RuntimeError(
+            "Pure-Rust `apple-cross-core asc-jwt` unavailable and OpenSSL CLI ('openssl') not found on PATH."
+        )
 
     iat = int(now_epoch if now_epoch is not None else time.time())
     header = {"alg": "ES256", "kid": key_id.strip(), "typ": "JWT"}
     payload = {
         "iss": issuer_id.strip(),
         "iat": iat,
-        "exp": iat + 900,
+        "exp": iat + int(ttl),
         "aud": "appstoreconnect-v1",
     }
     signing_input = (

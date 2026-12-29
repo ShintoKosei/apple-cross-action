@@ -8,10 +8,15 @@
 //! (`0x00000000`), and emits exact `mish` chunk tables + XML `<plist>` + 512-byte
 //! `koly` v4 trailer verified by `src/udif_dmg_writer.py::verify_udzo_payload`.
 
+#[cfg(not(target_arch = "wasm32"))]
+use core_macho::constants::build_rayon_pool;
+use core_macho::constants::safe_process_id;
 use crc32fast::Hasher as Crc32Hasher;
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
+#[cfg(not(target_arch = "wasm32"))]
 use memmap2::Mmap;
+#[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -268,7 +273,7 @@ fn deterministic_or_time_uuid(deterministic: bool) -> [u8; 16] {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let mut b = nanos.to_be_bytes();
-    let pid = std::process::id().to_be_bytes();
+    let pid = safe_process_id().to_be_bytes();
     b[0] ^= pid[0];
     b[1] ^= pid[1];
     b[2] ^= pid[2];
@@ -325,7 +330,8 @@ pub fn run_udzo_compress(cfg: &UdzoCompressConfig) -> Result<UdzoCompressReport,
     let total_iso_sectors = (padded_size / ISO_SECTOR_SIZE as u64) as usize;
     let total_udif_sectors = (total_iso_sectors as u64) * ISO_TO_UDIF_SECTORS;
 
-    // Memory-map input file when non-empty (zero-copy parallel read across all cores)
+    // Memory-map input file on native hosts; read into Vec on wasm32-wasip1
+    #[cfg(not(target_arch = "wasm32"))]
     let mmap_opt = if raw_size > 0 {
         Some(
             unsafe { Mmap::map(&in_file) }
@@ -334,21 +340,49 @@ pub fn run_udzo_compress(cfg: &UdzoCompressConfig) -> Result<UdzoCompressReport,
     } else {
         None
     };
+    #[cfg(not(target_arch = "wasm32"))]
     let raw_slice: &[u8] = mmap_opt.as_deref().unwrap_or(&[]);
 
-    // Step 1: Parallel zero-sector detection across all ISO sectors
-    let zero_flags: Vec<bool> = (0..total_iso_sectors)
-        .into_par_iter()
-        .map(|sec_idx| {
-            let start = sec_idx * ISO_SECTOR_SIZE;
-            if start >= raw_slice.len() {
-                true
-            } else {
-                let end = (start + ISO_SECTOR_SIZE).min(raw_slice.len());
-                is_all_zero(&raw_slice[start..end])
-            }
-        })
-        .collect();
+    #[cfg(target_arch = "wasm32")]
+    let raw_vec: Vec<u8> = if raw_size > 0 {
+        drop(in_file);
+        fs::read(&cfg.input)
+            .map_err(|e| format!("Failed reading {}: {e}", cfg.input.display()))?
+    } else {
+        Vec::new()
+    };
+    #[cfg(target_arch = "wasm32")]
+    let raw_slice: &[u8] = &raw_vec;
+
+    // Local 8 MiB worker-stack rayon pool for musl / HarmonyOS stack safety
+    #[cfg(not(target_arch = "wasm32"))]
+    let local_pool = build_rayon_pool(None).ok();
+
+    // Step 1: Zero-sector detection across all ISO sectors
+    let detect_zeros = || -> Vec<bool> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let sec_iter = (0..total_iso_sectors).into_par_iter();
+        #[cfg(target_arch = "wasm32")]
+        let sec_iter = 0..total_iso_sectors;
+        sec_iter
+            .map(|sec_idx| {
+                let start = sec_idx * ISO_SECTOR_SIZE;
+                if start >= raw_slice.len() {
+                    true
+                } else {
+                    let end = (start + ISO_SECTOR_SIZE).min(raw_slice.len());
+                    is_all_zero(&raw_slice[start..end])
+                }
+            })
+            .collect()
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let zero_flags: Vec<bool> = match local_pool {
+        Some(ref pool) => pool.install(detect_zeros),
+        None => detect_zeros(),
+    };
+    #[cfg(target_arch = "wasm32")]
+    let zero_flags: Vec<bool> = detect_zeros();
 
     // Step 2: Partition into exact same sparse zero runs (>= 32 KiB) & <= 1 MiB zlib runs as Python
     let mut planned: Vec<PlannedRun> = Vec::with_capacity(total_iso_sectors / 256 + 16);
@@ -478,70 +512,82 @@ pub fn run_udzo_compress(cfg: &UdzoCompressConfig) -> Result<UdzoCompressReport,
         compressed: Option<(Vec<u8>, Crc32Hasher)>,
     }
 
-    let encoded: Result<Vec<EncodedRun>, String> = planned
-        .into_par_iter()
-        .map(|run| match run {
-            PlannedRun::Zero {
-                start_iso,
-                count_iso,
-            } => {
-                let raw_crc = crc32_zeros(count_iso * ISO_SECTOR_SIZE);
-                Ok(EncodedRun {
-                    is_zero: true,
-                    udif_start: (start_iso as u64) * ISO_TO_UDIF_SECTORS,
-                    udif_count: (count_iso as u64) * ISO_TO_UDIF_SECTORS,
-                    raw_crc,
-                    compressed: None,
-                })
-            }
-            PlannedRun::Zlib {
-                start_iso,
-                count_iso,
-            } => {
-                let byte_start = start_iso * ISO_SECTOR_SIZE;
-                let byte_len = count_iso * ISO_SECTOR_SIZE;
-                let mut raw_crc = Crc32Hasher::new();
-                let mut encoder = ZlibEncoder::new(Vec::with_capacity(byte_len / 2 + 64), level);
-
-                let avail_start = byte_start.min(raw_slice.len());
-                let avail_end = (byte_start + byte_len).min(raw_slice.len());
-                let real_part = &raw_slice[avail_start..avail_end];
-                if !real_part.is_empty() {
-                    raw_crc.update(real_part);
-                    encoder
-                        .write_all(real_part)
-                        .map_err(|e| format!("zlib write error: {e}"))?;
+    let encode_runs = || -> Result<Vec<EncodedRun>, String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let plan_iter = planned.into_par_iter();
+        #[cfg(target_arch = "wasm32")]
+        let plan_iter = planned.into_iter();
+        plan_iter
+            .map(|run| match run {
+                PlannedRun::Zero {
+                    start_iso,
+                    count_iso,
+                } => {
+                    let raw_crc = crc32_zeros(count_iso * ISO_SECTOR_SIZE);
+                    Ok(EncodedRun {
+                        is_zero: true,
+                        udif_start: (start_iso as u64) * ISO_TO_UDIF_SECTORS,
+                        udif_count: (count_iso as u64) * ISO_TO_UDIF_SECTORS,
+                        raw_crc,
+                        compressed: None,
+                    })
                 }
-                let pad_rem = byte_len - real_part.len();
-                if pad_rem > 0 {
-                    static ZEROS: [u8; 4096] = [0u8; 4096];
-                    let mut rem = pad_rem;
-                    while rem > 0 {
-                        let step = rem.min(ZEROS.len());
-                        raw_crc.update(&ZEROS[..step]);
+                PlannedRun::Zlib {
+                    start_iso,
+                    count_iso,
+                } => {
+                    let byte_start = start_iso * ISO_SECTOR_SIZE;
+                    let byte_len = count_iso * ISO_SECTOR_SIZE;
+                    let mut raw_crc = Crc32Hasher::new();
+                    let mut encoder =
+                        ZlibEncoder::new(Vec::with_capacity(byte_len / 2 + 64), level);
+
+                    let avail_start = byte_start.min(raw_slice.len());
+                    let avail_end = (byte_start + byte_len).min(raw_slice.len());
+                    let real_part = &raw_slice[avail_start..avail_end];
+                    if !real_part.is_empty() {
+                        raw_crc.update(real_part);
                         encoder
-                            .write_all(&ZEROS[..step])
-                            .map_err(|e| format!("zlib pad write error: {e}"))?;
-                        rem -= step;
+                            .write_all(real_part)
+                            .map_err(|e| format!("zlib write error: {e}"))?;
                     }
-                }
-                let compressed = encoder
-                    .finish()
-                    .map_err(|e| format!("zlib finish error: {e}"))?;
-                let mut comp_crc = Crc32Hasher::new();
-                comp_crc.update(&compressed);
+                    let pad_rem = byte_len - real_part.len();
+                    if pad_rem > 0 {
+                        static ZEROS: [u8; 4096] = [0u8; 4096];
+                        let mut rem = pad_rem;
+                        while rem > 0 {
+                            let step = rem.min(ZEROS.len());
+                            raw_crc.update(&ZEROS[..step]);
+                            encoder
+                                .write_all(&ZEROS[..step])
+                                .map_err(|e| format!("zlib pad write error: {e}"))?;
+                            rem -= step;
+                        }
+                    }
+                    let compressed = encoder
+                        .finish()
+                        .map_err(|e| format!("zlib finish error: {e}"))?;
+                    let mut comp_crc = Crc32Hasher::new();
+                    comp_crc.update(&compressed);
 
-                Ok(EncodedRun {
-                    is_zero: false,
-                    udif_start: (start_iso as u64) * ISO_TO_UDIF_SECTORS,
-                    udif_count: (count_iso as u64) * ISO_TO_UDIF_SECTORS,
-                    raw_crc,
-                    compressed: Some((compressed, comp_crc)),
-                })
-            }
-        })
-        .collect();
-    let encoded = encoded?;
+                    Ok(EncodedRun {
+                        is_zero: false,
+                        udif_start: (start_iso as u64) * ISO_TO_UDIF_SECTORS,
+                        udif_count: (count_iso as u64) * ISO_TO_UDIF_SECTORS,
+                        raw_crc,
+                        compressed: Some((compressed, comp_crc)),
+                    })
+                }
+            })
+            .collect()
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let encoded: Vec<EncodedRun> = match local_pool {
+        Some(ref pool) => pool.install(encode_runs)?,
+        None => encode_runs()?,
+    };
+    #[cfg(target_arch = "wasm32")]
+    let encoded: Vec<EncodedRun> = encode_runs()?;
 
     // Step 4: Combine CRCs and stream compressed data fork + XML mish plist + koly v4 trailer
     let out_file = File::create(&cfg.output)
@@ -663,7 +709,7 @@ mod tests {
 
     #[test]
     fn compresses_sparse_and_multi_megabyte_image_with_exact_mish_and_koly_v4() {
-        let tmp = std::env::temp_dir().join(format!("apple-cross-udzo-test-{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("apple-cross-udzo-test-{}", safe_process_id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
 
@@ -738,7 +784,7 @@ mod tests {
     fn compresses_all_zero_image_with_non_empty_data_fork() {
         let tmp = std::env::temp_dir().join(format!(
             "apple-cross-udzo-zero-test-{}",
-            std::process::id()
+            safe_process_id()
         ));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();

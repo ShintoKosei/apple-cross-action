@@ -66,11 +66,11 @@ jobs:
       - name: Run pre-release verification suite
         run: |
           cargo build --release --locked --manifest-path crates/apple-cross-core/Cargo.toml
-          cargo test --release --locked --manifest-path crates/apple-cross-core/Cargo.toml
+          cargo test --workspace --release --locked --manifest-path crates/apple-cross-core/Cargo.toml
           python3 -m pip install --upgrade pytest Pillow pyyaml
           APPLE_CROSS_RUST_CORE_BIN="$PWD/crates/apple-cross-core/target/release/apple-cross-core" pytest -q
           node --check dist/*.mjs
-          bash -n bin/macos-cross scripts/install.sh
+          bash -n bin/apple-cross bin/macos-cross scripts/install.sh
 
       - name: Extract release notes from CHANGELOG.md
         env:

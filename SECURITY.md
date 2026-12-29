@@ -4,8 +4,8 @@
 
 | Version | Supported |
 | --- | --- |
-| `v1` (floating major tag) | Yes |
-| `v1.0.x` | Yes |
+| `v2` (floating major tag) / `2.0.x` | Yes |
+| `v1` (floating legacy tag) / `1.8.x` | Security fixes |
 
 ## Reporting a Vulnerability
 
@@ -13,18 +13,19 @@ Please **do not** open a public GitHub issue for security vulnerabilities.
 
 Instead, submit a confidential report using GitHub Private Vulnerability Reporting:
 
-- **Report privately**: https://github.com/ShintoKosei/macos-cross-action/security/advisories/new
+- **Report privately**: https://github.com/ShintoKosei/apple-cross-action/security/advisories/new
 
 Please include:
 - A clear description of the issue and potential impact (e.g., signing credential exposure, archive extraction path traversal, checksum bypass, or workflow injection).
 - Steps to reproduce or a minimal proof-of-concept workflow/command.
-- The affected tag or commit SHA and runner/OS environment (`ubuntu-24.04`, `ubuntu-24.04-arm`, or WSL2).
+- The affected tag or commit SHA and host platform across any of the **5 non-Mac host platforms (6 execution environments including Windows Native & WSL2)**: Linux (`ubuntu-24.04`, `ubuntu-24.04-arm`, Docker), Windows (Native NTFS or WSL2), Android Termux (`aarch64`), HarmonyOS 7 (`ohos-musl`), or `iOS/iPadOS a-Shell` / native iOS.
 
 We aim to acknowledge reports within 72 hours and coordinate a fix and advisory before public disclosure.
 
 ## Security Design Highlights
 
-- **Zero Redistribution**: No Apple binaries, SDK archives, or pre-patched JetBrains binaries are committed to this repository.
-- **Pinned Integrity Verification**: `rcodesign` binaries are verified against pinned SHA-256 digests, and `libdmg-hfsplus` and upstream Kotlin patch sources are pinned by exact commit SHA.
-- **Unconditional Teardown Scrubbing**: On GitHub Actions, `dist/post.mjs` runs unconditionally (even on job failure or cancellation) to remove temporary SDK directories, staging directories, `.p12` certificates, `.p8` keys, and password files.
-- **Safe Archive Extraction**: All `xar`/`cpio` and tarball extractors reject absolute paths, `..` traversal components, and unsafe symlink targets.
+- **Zero Redistribution**: No Apple proprietary binaries, SDK archives, `.tbd` stubs, or pre-patched third-party binaries are committed to this repository or attached to GitHub Releases (`assets: []`).
+- **Pure-Rust `apple-cross-core` Engine**: Zero C build dependencies (`edition = "2024"`, `rustc >= 1.85.0`), providing native pure-Rust `codesign` (ASN.1 DER entitlements) and pure-Rust `asc-jwt` (ES256 via `p256`) without external `openssl` or untrusted signing daemons.
+- **Unconditional Secret Shredding (`actions/cleanup-guard@v2` & `dist/post.mjs`)**: Zero-npm `node24` teardown runs unconditionally (`post-if: "always()"`) to overwrite-shred `.p12`, `.p8`, `.mobileprovision`, `.key`, `.pem`, and password files (cryptographic random pass + zero pass + `fsyncSync` + `ftruncateSync(0)` + `unlinkSync`) and remove temporary SDK staging directories while refusing to touch root, `$HOME`, `$GITHUB_WORKSPACE`, ancestor directories, or `$RUNNER_TEMP`.
+- **Pinned Integrity Verification**: Optional external tools (e.g., `rcodesign`, `ShintoKosei/llvm-apple-wasi` WASI archives) are verified against pinned SHA-256 digests, and all `APPSTORE_*` / certificate secrets are masked via `::add-mask::` and passed via `0o600` files rather than CLI arguments.
+- **Safe Archive Extraction & Zero-Symlink Guard**: All `xar`/`cpio` and tarball extractors reject absolute paths, `..` traversal components, and escaping symlink targets (including lexical cycle/boundary guards in WASI `synth-sdks`).

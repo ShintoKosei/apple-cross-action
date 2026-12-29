@@ -1,6 +1,23 @@
+[workspace]
+members = [
+    ".",
+    "subcrates/core-crypto",
+    "subcrates/core-archive",
+    "subcrates/core-macho",
+    "subcrates/core-sdk",
+]
+default-members = [
+    ".",
+    "subcrates/core-crypto",
+    "subcrates/core-archive",
+    "subcrates/core-macho",
+    "subcrates/core-sdk",
+]
+resolver = "3"
+
 [package]
 name = "apple-cross-core"
-version = "1.8.9"
+version = "2.0.0"
 edition = "2024"
 rust-version = "1.85"
 license = "Apache-2.0"
@@ -11,16 +28,26 @@ name = "apple-cross-core"
 path = "src/main.rs"
 
 [dependencies]
-aho-corasick = "1.1"
-crc32fast = "1.5"
-flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
-memchr = "2.7"
-memmap2 = "0.9"
-rayon = "1.10"
+core-archive = { path = "subcrates/core-archive" }
+core-crypto = { path = "subcrates/core-crypto" }
+core-macho = { path = "subcrates/core-macho" }
+core-sdk = { path = "subcrates/core-sdk" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-sha2 = "0.10"
 walkdir = "2.5"
+
+[dev-dependencies]
+p256 = { version = "0.13", default-features = false, features = ["ecdsa", "pkcs8", "pem", "std"] }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+[profile.test]
+debug = "line-tables-only"
 
 [profile.release]
 opt-level = 3

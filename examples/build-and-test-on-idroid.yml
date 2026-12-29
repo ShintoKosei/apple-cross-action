@@ -20,7 +20,7 @@ jobs:
           targets: aarch64-apple-darwin
 
       - name: Setup macOS cross-compilation toolchain
-        uses: ShintoKosei/macos-cross-action/actions/setup@v1
+        uses: ShintoKosei/apple-cross-action/actions/setup@v2
         with:
           accept-apple-sdk-license: "true"
 

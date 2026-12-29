@@ -9,10 +9,13 @@
 //!   units in strict LRU order (`.last_used` mtime preferred, else newest mtime)
 //! - Emits single-line structured JSON with reclaimed bytes and statistics.
 
+use core_macho::constants::safe_process_id;
+#[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
 use serde::Serialize;
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
+#[cfg(any(unix, windows))]
 use std::process::Command;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use walkdir::WalkDir;
@@ -106,6 +109,11 @@ pub fn try_lock_exclusive(file: &File) -> std::io::Result<bool> {
             }
         }
     }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        Ok(true)
+    }
 }
 
 /// Blocking OS exclusive file lock compatible with Rust 1.85+.
@@ -148,6 +156,11 @@ pub fn lock_exclusive(file: &File) -> std::io::Result<()> {
             Err(std::io::Error::last_os_error())
         }
     }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        Ok(())
+    }
 }
 
 /// Release an OS exclusive file lock compatible with Rust 1.85+.
@@ -179,6 +192,11 @@ pub fn unlock_file(file: &File) -> std::io::Result<()> {
         } else {
             Err(std::io::Error::last_os_error())
         }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        Ok(())
     }
 }
 
@@ -260,7 +278,7 @@ fn is_pid_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
-    if pid == std::process::id() {
+    if pid == safe_process_id() {
         return true;
     }
     #[cfg(unix)]
@@ -285,6 +303,10 @@ fn is_pid_alive(pid: u32) -> bool {
                 out.contains(&format!("\"{pid}\""))
             })
             .unwrap_or(false)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        false
     }
 }
 
@@ -452,8 +474,11 @@ pub fn run_cache_gc(cfg: &CacheGcConfig) -> Result<CacheGcReport, String> {
         .filter_map(|e| e.ok().map(|x| x.path()))
         .collect();
 
-    let units: Vec<CacheUnit> = raw_entries
-        .into_par_iter()
+    #[cfg(not(target_arch = "wasm32"))]
+    let raw_iter = raw_entries.into_par_iter();
+    #[cfg(target_arch = "wasm32")]
+    let raw_iter = raw_entries.into_iter();
+    let units: Vec<CacheUnit> = raw_iter
         .filter_map(|p| inspect_unit(&cfg.cache_dir, p))
         .collect();
 
@@ -542,7 +567,7 @@ mod tests {
     fn evicts_lru_and_respects_active_os_file_lock_and_pid_lock() {
         let tmp = std::env::temp_dir().join(format!(
             "apple-cross-gc-test-{}-{}",
-            std::process::id(),
+            safe_process_id(),
             system_time_to_secs(SystemTime::now())
         ));
         let _ = fs::remove_dir_all(&tmp);
@@ -579,7 +604,7 @@ mod tests {
 
         // 4. Old PID-locked unit (6 days old, 2500 B + .lock bytes) -> MUST be skipped!
         let u_pid_locked = make_unit("unit-pid-locked", 2500, 6 * 86400);
-        let pid_lock_payload = format!("{{\"pid\":{}}}", std::process::id());
+        let pid_lock_payload = format!("{{\"pid\":{}}}", safe_process_id());
         let pid_lock_len = pid_lock_payload.len() as u64;
         fs::write(u_pid_locked.join(".lock"), &pid_lock_payload).unwrap();
 

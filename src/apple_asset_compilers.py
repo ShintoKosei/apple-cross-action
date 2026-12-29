@@ -143,6 +143,16 @@ class NSKeyedArchiverBuilder:
         }
         return plistlib.dumps(top_archive, fmt=plistlib.FMT_BINARY)
 
+    def finalize_top(self, top_dict: dict[str, plistlib.UID]) -> bytes:
+        """Finalize a multi-root `NSKeyedArchiver` archive (e.g. iOS `UINib` `keyedobjects.nib`)."""
+        top_archive = {
+            "$version": 100000,
+            "$archiver": "NSKeyedArchiver",
+            "$top": dict(top_dict),
+            "$objects": self._objects,
+        }
+        return plistlib.dumps(top_archive, fmt=plistlib.FMT_BINARY)
+
 
 # ---------------------------------------------------------------------------
 # 2. Full Interactive `.xib` & `.storyboard` Compiler (Replaces `ibtool`)
@@ -274,6 +284,7 @@ def _compile_objects_to_keyed_nib(
     *,
     platform: str,
     module_name: str,
+    storyboard_vc_id: str = "",
 ) -> bytes:
     """Compile a slice of XIB/Storyboard `<objects>` XML nodes into a `keyedobjects.nib` `bplist00`."""
     is_macos = platform == "macos"
@@ -287,6 +298,19 @@ def _compile_objects_to_keyed_nib(
     action_specs: list[tuple[str, str, str, str]] = []
     segue_uids: list[plistlib.UID] = []
     constraint_specs: list[tuple[plistlib.UID, ET.Element]] = []
+    files_owner_uid: plistlib.UID | None = None
+
+    if not is_macos and storyboard_vc_id:
+        # F36: Apple UIStoryboardScene expects an IBFilesOwner UIProxyObject in the scene nib
+        # wired to the scene's primary view controller via a `sceneViewController` outlet.
+        files_owner_uid = arch.add_raw_object(
+            {
+                "$class": arch.uid_for_class(("UIProxyObject", "NSObject")),
+                "UIProxiedObjectIdentifier": arch.uid_for_string("IBFilesOwner"),
+            }
+        )
+        top_level_uids.append(files_owner_uid)
+        all_object_uids.append(files_owner_uid)
 
     def _visit_node(elem: ET.Element, *, is_top: bool) -> plistlib.UID | None:
         tag = elem.tag
@@ -419,7 +443,9 @@ def _compile_objects_to_keyed_nib(
                     obj_dict["UITitle"] = arch.uid_for_string(elem.attrib["title"])
                 if "storyboardIdentifier" in elem.attrib:
                     obj_dict["UIStoryboardIdentifier"] = arch.uid_for_string(elem.attrib["storyboardIdentifier"])
-                if vc_view_uid is not None:
+                # Leave FlutterViewController (and custom loadView controllers) without a pre-attached
+                # plain UIView so UIKit invokes `-[FlutterViewController loadView]` to create FlutterView.
+                if vc_view_uid is not None and not (storyboard_vc_id and custom_cls == "FlutterViewController"):
                     obj_dict["UIView"] = vc_view_uid
 
         arch.set_slot(slot_idx, obj_dict)
@@ -462,6 +488,19 @@ def _compile_objects_to_keyed_nib(
 
     # Encode connections
     conn_uids: list[plistlib.UID] = []
+    if not is_macos and storyboard_vc_id and files_owner_uid is not None:
+        scene_vc_uid = id_to_uid.get(storyboard_vc_id)
+        if scene_vc_uid is not None:
+            scene_conn_uid = arch.add_raw_object(
+                {
+                    "$class": arch.uid_for_class(("UIRuntimeOutletConnection", "UIRuntimeConnection", "NSObject")),
+                    "UISource": files_owner_uid,
+                    "UIDestination": scene_vc_uid,
+                    "UILabel": arch.uid_for_string("sceneViewController"),
+                }
+            )
+            conn_uids.append(scene_conn_uid)
+            all_object_uids.append(scene_conn_uid)
     for src_id, dst_id, prop in outlet_specs:
         s_uid = id_to_uid.get(src_id)
         d_uid = id_to_uid.get(dst_id)
@@ -558,22 +597,22 @@ def _compile_objects_to_keyed_nib(
                 "NSFramework": arch.uid_for_string("AppKit"),
             }
         )
-    else:
-        root_dict: dict[str, Any] = {
-            "$class": arch.uid_for_class(("UINibEncoderEmptyKey", "NSObject")),
-            "UINibTopLevelObjectsKey": arch.add_nsarray(top_level_uids),
-            "UINibObjectsKey": arch.add_nsarray(all_object_uids),
-            "UINibConnectionsKey": arch.add_nsarray(conn_uids),
-            "UINibVisibleWindowsKey": arch.add_nsarray([]),
-            "UINibAccessibilityConfigurationsKey": arch.add_nsarray([]),
-            "UINibTraitStorageListsKey": arch.add_nsarray([]),
-            "UINibKeyValuePairsKey": arch.add_nsarray([]),
-        }
-        if segue_uids:
-            root_dict["UIStoryboardSegueTemplates"] = arch.add_nsarray(segue_uids)
-        root_uid = arch.add_raw_object(root_dict)
+        return arch.finalize(root_uid)
 
-    return arch.finalize(root_uid)
+    # F36: iOS UINib decodes UINibTopLevelObjectsKey / UINibConnectionsKey / UINibObjectsKey
+    # directly from the NSKeyedArchiver `$top` dictionary (not nested under `"root"`).
+    top_dict: dict[str, plistlib.UID] = {
+        "UINibTopLevelObjectsKey": arch.add_nsarray(top_level_uids),
+        "UINibObjectsKey": arch.add_nsarray(all_object_uids),
+        "UINibConnectionsKey": arch.add_nsarray(conn_uids),
+        "UINibVisibleWindowsKey": arch.add_nsarray([]),
+        "UINibAccessibilityConfigurationsKey": arch.add_nsarray([]),
+        "UINibTraitStorageListsKey": arch.add_nsarray([]),
+        "UINibKeyValuePairsKey": arch.add_nsarray([]),
+    }
+    if segue_uids:
+        top_dict["UIStoryboardSegueTemplates"] = arch.add_nsarray(segue_uids)
+    return arch.finalize_top(top_dict)
 
 
 def compile_ib_asset(
@@ -640,13 +679,21 @@ def compile_ib_asset(
             obj_children,
             platform=platform,
             module_name=module_name,
+            storyboard_vc_id=vc_xml_id,
         )
         (sbc_dir / f"{nib_stem}.nib").write_bytes(nib_bytes)
+        # F34: UIStoryboard looks up UIStoryboardDesignatedEntryPointIdentifier (nib_stem)
+        # directly as a key in UIViewControllerIdentifiersToNibNames, alongside raw XML id
+        # and explicit storyboardIdentifier.
+        vc_map[nib_stem] = nib_stem
         vc_map[sb_ident] = nib_stem
         if vc_xml_id not in vc_map:
             vc_map[vc_xml_id] = nib_stem
         if (initial_vc_id and vc_xml_id == initial_vc_id) or not designated_entry:
             designated_entry = nib_stem
+
+    if designated_entry and designated_entry not in vc_map:
+        vc_map[designated_entry] = designated_entry
 
     sb_plist: dict[str, Any] = {
         "UIStoryboardVersion": 1,

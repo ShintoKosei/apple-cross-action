@@ -5,6 +5,9 @@ on:
     branches: [main]
     paths:
       - "crates/apple-cross-core/**"
+      - "src/common.py"
+      - "src/host_adapter.py"
+      - "src/provision_and_sideload.py"
       - "src/rust_core.py"
       - "src/export_env.py"
       - "src/udif_dmg_writer.py"
@@ -18,10 +21,14 @@ on:
       - "src/fetch_apple_clt.py"
       - "tests/test_v180_rust_core_and_eco.py"
       - "tests/test_v200_core_and_compliance.py"
+      - "tests/test_v200_harmonyos_and_codesign.py"
       - ".github/workflows/rust-core.yml"
   pull_request:
     paths:
       - "crates/apple-cross-core/**"
+      - "src/common.py"
+      - "src/host_adapter.py"
+      - "src/provision_and_sideload.py"
       - "src/rust_core.py"
       - "src/export_env.py"
       - "src/udif_dmg_writer.py"
@@ -35,6 +42,7 @@ on:
       - "src/fetch_apple_clt.py"
       - "tests/test_v180_rust_core_and_eco.py"
       - "tests/test_v200_core_and_compliance.py"
+      - "tests/test_v200_harmonyos_and_codesign.py"
       - ".github/workflows/rust-core.yml"
   workflow_dispatch:
 
@@ -72,13 +80,13 @@ jobs:
           workspaces: crates/apple-cross-core
 
       - name: Run cargo clippy (-D warnings)
-        run: cargo clippy --manifest-path crates/apple-cross-core/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --workspace --manifest-path crates/apple-cross-core/Cargo.toml --all-targets --locked -- -D warnings
 
       - name: Build apple-cross-core (--release --locked)
         run: cargo build --release --locked --manifest-path crates/apple-cross-core/Cargo.toml
 
       - name: Test apple-cross-core (--release --locked)
-        run: cargo test --release --locked --manifest-path crates/apple-cross-core/Cargo.toml
+        run: cargo test --workspace --release --locked --manifest-path crates/apple-cross-core/Cargo.toml
 
       - name: Setup Python 3.14
         uses: actions/setup-python@v7
@@ -95,8 +103,95 @@ jobs:
           CORE_BIN="$(python -c "import os, pathlib, sys; sys.stdout.write(pathlib.Path('crates/apple-cross-core/target/release/apple-cross-core' + ('.exe' if os.name == 'nt' else '')).resolve().as_posix())")"
           echo "Using built Rust core: $CORE_BIN"
           test -f "$CORE_BIN"
-          APPLE_CROSS_RUST_CORE_BIN="$CORE_BIN" python -m pytest -v tests/test_v180_rust_core_and_eco.py tests/test_v200_core_and_compliance.py
-          APPLE_CROSS_DISABLE_RUST_CORE=1 python -m pytest -v tests/test_v180_rust_core_and_eco.py tests/test_v200_core_and_compliance.py
+          APPLE_CROSS_RUST_CORE_BIN="$CORE_BIN" python -m pytest -v tests/test_v180_rust_core_and_eco.py tests/test_v200_core_and_compliance.py tests/test_v200_harmonyos_and_codesign.py
+          APPLE_CROSS_DISABLE_RUST_CORE=1 python -m pytest -v tests/test_v180_rust_core_and_eco.py tests/test_v200_core_and_compliance.py tests/test_v200_harmonyos_and_codesign.py
+
+  rust-core-wasi:
+    name: Rust Core WASI (wasm32-wasip1 +simd128)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust 1.101.0 with wasm32-wasip1 target
+        uses: dtolnay/rust-toolchain@1.101.0
+        with:
+          targets: wasm32-wasip1
+
+      - name: Cache Rust WASI build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/apple-cross-core
+          key: wasi-simd128-1.101.0
+
+      - name: Build apple-cross-core.wasm (wasm32-wasip1 +simd128)
+        env:
+          RUSTFLAGS: "-C target-feature=+simd128"
+        run: |
+          cargo build --release --locked --target wasm32-wasip1 --manifest-path crates/apple-cross-core/Cargo.toml
+          ls -lh crates/apple-cross-core/target/wasm32-wasip1/release/apple-cross-core.wasm
+
+      - name: Install wasmtime CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL https://wasmtime.dev/install.sh | bash
+          echo "$HOME/.wasmtime/bin" >> "$GITHUB_PATH"
+
+      - name: Run wasmtime CLI E2E smoke tests (version, synth-sdks, macho-align, codesign, asc-jwt, udzo-compress)
+        shell: bash
+        run: |
+          set -euo pipefail
+          WASM="crates/apple-cross-core/target/wasm32-wasip1/release/apple-cross-core.wasm"
+          WORK="$(mktemp -d)"
+          trap 'rm -rf "$WORK"' EXIT
+
+          # 1. version
+          VER_OUT="$(wasmtime run "$WASM" version)"
+          echo "version: $VER_OUT"
+          python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["ok"] and "codesign" in d["subcommands"] and "asc-jwt" in d["subcommands"]' "$VER_OUT"
+
+          # 2. synth-sdks (mini .tbd fixture)
+          mkdir -p "$WORK/macos.sdk/usr/lib" "$WORK/out-sdks"
+          printf -- "--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-macos, x86_64-macos ]\ninstall-name: '/usr/lib/libSystem.B.dylib'\nexports:\n  - targets: [ arm64-macos, x86_64-macos ]\n    symbols: [ _printf ]\n...\n" > "$WORK/macos.sdk/usr/lib/libSystem.B.tbd"
+          SYNTH_OUT="$(wasmtime run --dir="$WORK" "$WASM" synth-sdks --macos-sdk "$WORK/macos.sdk" --output-dir "$WORK/out-sdks" --platforms ios)"
+          echo "synth-sdks: $SYNTH_OUT"
+          python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["ok"] is True' "$SYNTH_OUT"
+
+          # 3 & 4. macho-align + codesign (synthetic 64-bit Mach-O)
+          python3 - "$WORK/demo_arm64" <<'PY'
+          import struct, sys
+          cmds = bytearray()
+          def seg(name, vm, vs, fo, fs, mp, ip):
+              return struct.pack("<II16sQQQQIIII", 0x19, 72, name.encode().ljust(16, b"\x00"), vm, vs, fo, fs, mp, ip, 0, 0)
+          cmds += seg("__PAGEZERO", 0, 0x100000000, 0, 0, 0, 0)
+          cmds += seg("__TEXT", 0x100000000, 0x4000, 0, 0x4000, 7, 5)
+          cmds += seg("__LINKEDIT", 0x100004000, 0x4000, 0x4000, 0x100, 7, 1)
+          cmds += struct.pack("<IIIIII", 0x32, 24, 1, 0x000D0000, 0x000F0000, 0)
+          hdr = struct.pack("<IIIIIIII", 0xFEEDFACF, 0x0100000C, 0, 2, 4, len(cmds), 0x00200085, 0)
+          buf = bytearray(0x4100)
+          buf[0:32] = hdr
+          buf[32:32+len(cmds)] = cmds
+          open(sys.argv[1], "wb").write(buf)
+          PY
+          ALIGN_OUT="$(wasmtime run --dir="$WORK" "$WASM" macho-align "$WORK/demo_arm64")"
+          echo "macho-align: $ALIGN_OUT"
+          CS_OUT="$(wasmtime run --dir="$WORK" "$WASM" codesign "$WORK/demo_arm64" --identifier com.example.wasi --hardened-runtime)"
+          echo "codesign: $CS_OUT"
+          python3 -c 'import json,pathlib,sys; d=json.loads(sys.argv[1]); assert d["ok"] is True; raw=pathlib.Path(sys.argv[2]).read_bytes(); assert b"\xfa\xde\x0c\xc0" in raw and b"\xfa\xde\x0c\x02" in raw' "$CS_OUT" "$WORK/demo_arm64"
+
+          # 5. asc-jwt (ephemeral P-256 PKCS#8 PEM)
+          openssl ecparam -name prime256v1 -genkey -noout | openssl pkcs8 -topk8 -nocrypt -out "$WORK/AuthKey.p8"
+          JWT_OUT="$(wasmtime run --dir="$WORK" "$WASM" asc-jwt --key-id TESTKID123 --issuer-id 00000000-0000-0000-0000-000000000000 --private-key-file "$WORK/AuthKey.p8" --ttl 600)"
+          echo "asc-jwt ok"
+          python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["ok"] is True and d["algorithm"]=="ES256" and len(d["token"].split("."))==3' "$JWT_OUT"
+
+          # 6. udzo-compress (64 KiB raw image -> UDIF koly .dmg)
+          dd if=/dev/zero of="$WORK/raw.img" bs=1024 count=64 status=none
+          UDZO_OUT="$(wasmtime run --dir="$WORK" "$WASM" udzo-compress --input "$WORK/raw.img" --output "$WORK/out.dmg" --volume-name WasiTest)"
+          echo "udzo-compress: $UDZO_OUT"
+          python3 -c 'import json,pathlib,sys; d=json.loads(sys.argv[1]); assert d["ok"] is True; raw=pathlib.Path(sys.argv[2]).read_bytes(); assert raw[-512:-508]==b"koly"' "$UDZO_OUT" "$WORK/out.dmg"
 
   rust-core-msrv:
     name: Rust Core MSRV (rustc 1.85.0)
@@ -108,6 +203,8 @@ jobs:
 
       - name: Install Rust MSRV 1.85.0
         uses: dtolnay/rust-toolchain@1.85.0
+        with:
+          targets: wasm32-wasip1
 
       - name: Cache Rust MSRV build artifacts
         uses: Swatinem/rust-cache@v2
@@ -115,7 +212,8 @@ jobs:
           workspaces: crates/apple-cross-core
           key: msrv-1.85.0
 
-      - name: Build and test apple-cross-core under MSRV 1.85.0
+      - name: Build and test apple-cross-core under MSRV 1.85.0 (native + wasm32-wasip1)
         run: |
           cargo build --release --locked --manifest-path crates/apple-cross-core/Cargo.toml
-          cargo test --release --locked --manifest-path crates/apple-cross-core/Cargo.toml
+          cargo test --workspace --release --locked --manifest-path crates/apple-cross-core/Cargo.toml
+          RUSTFLAGS="-C target-feature=+simd128" cargo build --release --locked --target wasm32-wasip1 --manifest-path crates/apple-cross-core/Cargo.toml

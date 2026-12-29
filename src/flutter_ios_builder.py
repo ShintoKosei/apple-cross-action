@@ -8,10 +8,13 @@ without macOS, Xcode, or CocoaPods:
     permission repair and zero-symlink NTFS-safe extraction.
   - Invokes host Flutter SDK `frontend_server.dart.snapshot`, `font-subset`, and `impellerc`
     to produce `app.dill` and `flutter_assets` (including Impeller Metal shaders).
-  - Supports Release/Profile AOT (`--ios-gen-snapshot`, dual-SHA256 verified fetch from
-    `BSD-3-Clause` `ShintoKosei/dart-ios-gen-snapshot`, or ARM64 `ikernel` executing
-    official `gen_snapshot_arm64` -> `snapshot_assembly.S` -> Clang cross-compile/link
-    `App.framework` + 8-byte `LC_SYMTAB.stroff` alignment) and Debug JIT (`kernel_blob.bin`).
+  - Supports Release/Profile AOT (pass a host or upstream Flutter Engine matching
+    `gen_snapshot_arm64` via `--ios-gen-snapshot` / `--gen-snapshot-bin`, optional
+    dual-SHA256 verified `--gen-snapshot-url` / `--gen-snapshot-repo`, or ARM64
+    `ikernel` executing official `gen_snapshot_arm64` -> `snapshot_assembly.S` ->
+    Clang cross-compile/link `App.framework` + 8-byte `LC_SYMTAB.stroff` alignment)
+    and Debug JIT (`build-mode: "debug"` / `kernel_blob.bin` when AOT snapshotter
+    is not provided).
   - Parses and cross-compiles Flutter 3.44+ `FlutterGeneratedPluginSwiftPackage` (SwiftPM),
     legacy `.podspec` plugins, Cargokit Rust FFI crates (`rust_lib_*`),
     `GeneratedPluginRegistrant.m`, and upstream `ios/Runner/` -> packaged & signed `.ipa`.
@@ -28,6 +31,7 @@ import plistlib
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -35,6 +39,8 @@ import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, Sequence
+from urllib.parse import unquote, urlparse
+from urllib.request import url2pathname
 
 from src.common import (
     download_file,
@@ -61,7 +67,8 @@ from src.package_ios import package_ios
 from src.xcframework_resolver import resolve_xcframework_slice
 
 DEFAULT_FLUTTER_STORAGE_BASE = "https://storage.googleapis.com"
-DEFAULT_GEN_SNAPSHOT_REPO = "ShintoKosei/dart-ios-gen-snapshot"
+DEFAULT_GEN_SNAPSHOT_REPO = ""
+APPLE_CROSS_DART_REGISTRANT_MARKER = "apple-cross-action F39"
 _ENGINE_HASH_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
 
 _BUILD_MODE_BUCKETS: dict[str, str] = {
@@ -99,6 +106,29 @@ class GenSnapshotRunner:
     command_prefix: tuple[str, ...]
     binary_path: Path
     engine_version: str
+
+
+@dataclass(frozen=True)
+class DartPluginInfo:
+    """Metadata for a federated iOS Dart plugin resolved from package_config/pubspec."""
+
+    package_name: str
+    dart_plugin_class: str
+    dart_file_name: str
+    implements: str = ""
+    root_dir: Path | None = None
+
+
+@dataclass(frozen=True)
+class DartPluginRegistrantResult:
+    """Outcome of F39 iOS federated Dart plugin registrant discovery & generation."""
+
+    plugins: tuple[DartPluginInfo, ...]
+    registrant_path: Path | None
+    effective_entry_dart: Path
+    generated: bool
+    preserved_existing: bool
+    wrapped_entrypoint: bool
 
 
 @dataclass
@@ -466,6 +496,648 @@ def locate_flutter_host_tools(
 
 
 # ---------------------------------------------------------------------------
+# F39: Federated iOS Dart Plugin Discovery & `dart_plugin_registrant.dart`
+# ---------------------------------------------------------------------------
+
+
+def _resolve_package_config_uri(root_uri: str, package_config_path: Path) -> Path | None:
+    """Resolve a `package_config.json` `rootUri` (`file://` or relative) to a filesystem Path."""
+    raw = (root_uri or "").strip()
+    if not raw:
+        return None
+    if raw.lower().startswith("file://"):
+        parsed = urlparse(raw)
+        path_part = url2pathname(unquote(parsed.path))
+        if parsed.netloc and parsed.netloc.lower() != "localhost":
+            path_part = f"//{parsed.netloc}{path_part}"
+        return Path(path_part).resolve()
+    return (package_config_path.parent / unquote(raw)).resolve()
+
+
+def _resolve_pub_cache_dir() -> Path:
+    env_cache = os.environ.get("PUB_CACHE", "").strip()
+    if env_cache:
+        return Path(os.path.expanduser(env_cache)).resolve()
+    if os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_app:
+            win_pub = Path(local_app) / "Pub" / "Cache"
+            if win_pub.is_dir():
+                return win_pub.resolve()
+    return (Path.home() / ".pub-cache").resolve()
+
+
+def _find_dart_package_config(project_dir: Path, *, max_depth: int = 8) -> Path | None:
+    """Locate `.dart_tool/package_config.json`, walking upward for Dart Pub Workspaces."""
+    proj = project_dir.resolve()
+    direct = proj / ".dart_tool" / "package_config.json"
+    if direct.is_file():
+        return direct
+
+    app_name = str(_parse_pubspec(proj).get("name") or "").strip()
+    cur = proj.parent
+    for _ in range(max_depth):
+        cand = cur / ".dart_tool" / "package_config.json"
+        if cand.is_file():
+            # Confirm ancestor workspace owns project_dir (via workspace: pubspec or package entry)
+            ws_pub = _parse_pubspec(cur)
+            if isinstance(ws_pub.get("workspace"), list):
+                return cand
+            ws_pub_path = cur / "pubspec.yaml"
+            if ws_pub_path.is_file():
+                raw_ws = ws_pub_path.read_text(encoding="utf-8", errors="replace")
+                if re.search(r"(?m)^workspace:\s*$", raw_ws):
+                    return cand
+            try:
+                cfg = json.loads(cand.read_text(encoding="utf-8"))
+                for item in cfg.get("packages") or []:
+                    if not isinstance(item, dict):
+                        continue
+                    name = str(item.get("name") or "").strip()
+                    root_uri = str(item.get("rootUri") or "").strip()
+                    resolved = _resolve_package_config_uri(root_uri, cand)
+                    if resolved is not None and (resolved == proj or (app_name and name == app_name)):
+                        return cand
+            except (OSError, json.JSONDecodeError):
+                pass
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return None
+
+
+def _find_pubspec_lock(project_dir: Path) -> Path | None:
+    """Locate `pubspec.lock` in `project_dir` or its enclosing Dart Pub Workspace root."""
+    proj = project_dir.resolve()
+    direct = proj / "pubspec.lock"
+    if direct.is_file():
+        return direct
+    pkg_cfg = _find_dart_package_config(proj)
+    if pkg_cfg is not None:
+        ws_lock = pkg_cfg.parent.parent / "pubspec.lock"
+        if ws_lock.is_file():
+            return ws_lock
+    return None
+
+
+def _parse_pubspec_lock(project_dir: Path) -> dict[str, dict[str, Any]]:
+    """Parse `pubspec.lock` packages map (dependency type, source, description, version)."""
+    lock_path = _find_pubspec_lock(project_dir)
+    if lock_path is None or not lock_path.is_file():
+        return {}
+    raw = lock_path.read_text(encoding="utf-8", errors="replace")
+    try:
+        import yaml
+
+        loaded = yaml.safe_load(raw)
+        if isinstance(loaded, dict) and isinstance(loaded.get("packages"), dict):
+            return {
+                str(k): v
+                for k, v in loaded["packages"].items()
+                if isinstance(v, dict)
+            }
+    except Exception:
+        pass
+
+    # Minimal stdlib fallback when PyYAML is unavailable
+    packages: dict[str, dict[str, Any]] = {}
+    in_packages = False
+    cur_pkg = ""
+    for line in raw.splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if not line.startswith(" "):
+            in_packages = line.strip() == "packages:"
+            cur_pkg = ""
+            continue
+        if not in_packages:
+            continue
+        m_pkg = re.match(r"^  ([A-Za-z0-9_.\-]+):\s*$", line)
+        if m_pkg:
+            cur_pkg = m_pkg.group(1)
+            packages[cur_pkg] = {}
+            continue
+        if cur_pkg:
+            m_kv = re.match(r"^    (dependency|source|version):\s*['\"]?([^'\"#]+?)['\"]?\s*$", line)
+            if m_kv:
+                packages[cur_pkg][m_kv.group(1)] = m_kv.group(2).strip()
+            m_path = re.match(r"^      path:\s*['\"]?([^'\"#]+?)['\"]?\s*$", line)
+            if m_path:
+                desc = packages[cur_pkg].setdefault("description", {})
+                if isinstance(desc, dict):
+                    desc["path"] = m_path.group(1).strip()
+    return packages
+
+
+def _extract_ios_dart_plugin_meta(
+    pkg_name: str,
+    pkg_root: Path,
+) -> tuple[DartPluginInfo | None, str]:
+    """Read a package's `pubspec.yaml` and extract iOS `dartPluginClass` + `default_package`."""
+    pubspec_path = pkg_root / "pubspec.yaml"
+    if not pubspec_path.is_file():
+        return None, ""
+
+    pub = _parse_pubspec(pkg_root)
+    implements = ""
+    dart_cls = ""
+    dart_file = ""
+    default_pkg = ""
+
+    flutter_sec = pub.get("flutter") if isinstance(pub.get("flutter"), dict) else {}
+    plugin_sec = flutter_sec.get("plugin") if isinstance(flutter_sec.get("plugin"), dict) else {}
+    if plugin_sec:
+        implements = str(plugin_sec.get("implements") or "").strip()
+        platforms = plugin_sec.get("platforms") if isinstance(plugin_sec.get("platforms"), dict) else {}
+        ios_plat = platforms.get("ios") if isinstance(platforms.get("ios"), dict) else {}
+        if ios_plat:
+            dart_cls = str(ios_plat.get("dartPluginClass") or "").strip()
+            dart_file = str(ios_plat.get("dartFileName") or "").strip()
+            default_pkg = str(ios_plat.get("default_package") or "").strip()
+    else:
+        # Fallback regex parse if PyYAML was unavailable in _parse_pubspec
+        raw = pubspec_path.read_text(encoding="utf-8", errors="replace")
+        imp_m = re.search(r"(?m)^\s+implements:\s*([A-Za-z0-9_]+)\s*$", raw)
+        if imp_m:
+            implements = imp_m.group(1).strip()
+        ios_sec_m = re.search(
+            r"(?ms)^([ \t]+)ios:\s*\n((?:\1[ \t]+[^\n]*\n?)*)",
+            raw,
+        )
+        if ios_sec_m:
+            ios_block = ios_sec_m.group(2)
+            cls_m = re.search(r"(?m)^\s+dartPluginClass:\s*([A-Za-z0-9_]+)\s*$", ios_block)
+            if cls_m:
+                dart_cls = cls_m.group(1).strip()
+            file_m = re.search(r"(?m)^\s+dartFileName:\s*([^\s#]+)\s*$", ios_block)
+            if file_m:
+                dart_file = file_m.group(1).strip().strip("'\"")
+            def_m = re.search(r"(?m)^\s+default_package:\s*([A-Za-z0-9_]+)\s*$", ios_block)
+            if def_m:
+                default_pkg = def_m.group(1).strip()
+
+    if dart_cls and dart_cls.lower() != "none":
+        info = DartPluginInfo(
+            package_name=pkg_name,
+            dart_plugin_class=dart_cls,
+            dart_file_name=dart_file or f"{pkg_name}.dart",
+            implements=implements,
+            root_dir=pkg_root,
+        )
+        return info, default_pkg
+    return None, default_pkg
+
+
+def discover_ios_dart_plugins(project_dir: Path) -> list[DartPluginInfo]:
+    """Discover federated iOS Dart plugins (`dartPluginClass`) via package_config & pubspec.lock."""
+    proj = project_dir.resolve()
+    app_pub = _parse_pubspec(proj)
+    app_name = str(app_pub.get("name") or "").strip()
+    raw_deps = app_pub.get("dependencies")
+    direct_deps = set(raw_deps.keys()) if isinstance(raw_deps, dict) else set()
+    locked_pkgs = _parse_pubspec_lock(proj)
+
+    candidate_roots: dict[str, Path] = {}
+
+    # 1. Primary source: `.dart_tool/package_config.json` (including Dart Pub Workspace ancestors)
+    pkg_cfg_path = _find_dart_package_config(proj)
+    if pkg_cfg_path is not None and pkg_cfg_path.is_file():
+        try:
+            cfg_data = json.loads(pkg_cfg_path.read_text(encoding="utf-8"))
+            for item in cfg_data.get("packages") or []:
+                if not isinstance(item, dict):
+                    continue
+                name = str(item.get("name") or "").strip()
+                root_uri = str(item.get("rootUri") or "").strip()
+                if not name or not root_uri:
+                    continue
+                resolved = _resolve_package_config_uri(root_uri, pkg_cfg_path)
+                if resolved is not None and resolved.is_dir():
+                    candidate_roots[name] = resolved
+        except (OSError, json.JSONDecodeError) as exc:
+            log_warn(f"Failed to parse {pkg_cfg_path} for federated Dart plugins: {exc}")
+
+    # 2. Secondary source: `.flutter-plugins-dependencies` / `.flutter-plugins`
+    deps_json = proj / ".flutter-plugins-dependencies"
+    if deps_json.is_file():
+        try:
+            data = json.loads(deps_json.read_text(encoding="utf-8"))
+            for item in (data.get("plugins") or {}).get("ios") or []:
+                if not isinstance(item, dict):
+                    continue
+                name = str(item.get("name") or "").strip()
+                p_str = str(item.get("path") or "").strip()
+                if name and p_str and name not in candidate_roots:
+                    p = Path(p_str)
+                    if not p.is_absolute():
+                        p = (proj / p).resolve()
+                    if p.is_dir():
+                        candidate_roots[name] = p
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    legacy_plugins = proj / ".flutter-plugins"
+    if legacy_plugins.is_file():
+        for raw_line in legacy_plugins.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            name, raw_p = line.split("=", 1)
+            name = name.strip()
+            if name and name not in candidate_roots:
+                p = Path(raw_p.strip())
+                if not p.is_absolute():
+                    p = (proj / p).resolve()
+                if p.is_dir():
+                    candidate_roots[name] = p
+
+    # 3. Tertiary fallback: resolve remaining `pubspec.lock` path/hosted packages
+    if locked_pkgs:
+        pub_cache = _resolve_pub_cache_dir()
+        for name, entry in locked_pkgs.items():
+            if name in candidate_roots:
+                continue
+            source = str(entry.get("source") or "").strip().lower()
+            desc = entry.get("description")
+            if source == "path" and isinstance(desc, dict) and desc.get("path"):
+                p = Path(str(desc["path"]))
+                if not p.is_absolute():
+                    p = (proj / p).resolve()
+                if p.is_dir():
+                    candidate_roots[name] = p
+            elif source == "hosted" and entry.get("version"):
+                ver = str(entry["version"]).strip()
+                for host_dir in ("pub.dev", "pub.dartlang.org"):
+                    cand = pub_cache / "hosted" / host_dir / f"{name}-{ver}"
+                    if cand.is_dir():
+                        candidate_roots[name] = cand
+                        break
+
+    default_packages: dict[str, str] = {}
+    discovered_raw: list[DartPluginInfo] = []
+    for pkg_name, pkg_root in sorted(candidate_roots.items()):
+        if app_name and pkg_name == app_name and pkg_root == proj:
+            continue
+        lock_meta = locked_pkgs.get(pkg_name)
+        if (
+            isinstance(lock_meta, dict)
+            and str(lock_meta.get("dependency") or "").strip().lower() == "direct dev"
+            and pkg_name not in direct_deps
+        ):
+            continue
+        info, default_pkg = _extract_ios_dart_plugin_meta(pkg_name, pkg_root)
+        if default_pkg:
+            default_packages[pkg_name] = default_pkg
+        if info is not None:
+            discovered_raw.append(info)
+
+    # Resolve federated interface overrides cleanly (direct dependency > default_package)
+    standalone: list[DartPluginInfo] = []
+    by_interface: dict[str, list[DartPluginInfo]] = {}
+    for info in discovered_raw:
+        if info.implements:
+            by_interface.setdefault(info.implements, []).append(info)
+        else:
+            standalone.append(info)
+
+    resolved_plugins: list[DartPluginInfo] = list(standalone)
+    for iface, impls in sorted(by_interface.items()):
+        if len(impls) == 1:
+            resolved_plugins.append(impls[0])
+            continue
+        direct_hits = [
+            p
+            for p in impls
+            if p.package_name in direct_deps
+            or str((locked_pkgs.get(p.package_name) or {}).get("dependency") or "").strip().lower()
+            == "direct main"
+        ]
+        if direct_hits:
+            resolved_plugins.extend(sorted(direct_hits, key=lambda p: p.package_name))
+            continue
+        preferred = default_packages.get(iface, "")
+        endorsed = [p for p in impls if p.package_name == preferred]
+        if endorsed:
+            resolved_plugins.extend(endorsed)
+        else:
+            resolved_plugins.extend(sorted(impls, key=lambda p: p.package_name))
+
+    deduped: list[DartPluginInfo] = []
+    seen: set[tuple[str, str]] = set()
+    for p in sorted(resolved_plugins, key=lambda item: (item.package_name, item.dart_plugin_class)):
+        key = (p.package_name, p.dart_plugin_class)
+        if key not in seen:
+            seen.add(key)
+            deduped.append(p)
+    return deduped
+
+
+def _detect_project_dart_language_version(project_dir: Path, app_name: str = "") -> str:
+    pkg_cfg_path = _find_dart_package_config(project_dir)
+    if pkg_cfg_path is not None and pkg_cfg_path.is_file():
+        try:
+            cfg = json.loads(pkg_cfg_path.read_text(encoding="utf-8"))
+            proj_abs = project_dir.resolve()
+            for item in cfg.get("packages") or []:
+                if not isinstance(item, dict):
+                    continue
+                name = str(item.get("name") or "").strip()
+                root_uri = str(item.get("rootUri") or "").strip()
+                lang_ver = str(item.get("languageVersion") or "").strip()
+                resolved = _resolve_package_config_uri(root_uri, pkg_cfg_path)
+                if (
+                    lang_ver
+                    and re.fullmatch(r"\d+\.\d+", lang_ver)
+                    and (
+                        (app_name and name == app_name)
+                        or root_uri in ("../", "..")
+                        or (resolved is not None and resolved == proj_abs)
+                    )
+                ):
+                    return lang_ver
+        except (OSError, json.JSONDecodeError):
+            pass
+    return "3.0"
+
+
+def _detect_dart_main_signature(entry_dart: Path) -> tuple[bool, bool]:
+    """Inspect a Dart entrypoint file to determine `(takes_args, is_async_or_future)`."""
+    if not entry_dart.is_file():
+        return False, False
+    src = entry_dart.read_text(encoding="utf-8", errors="replace")
+    # Strip block and line comments so commented declarations are ignored
+    stripped = re.sub(r"/\*.*?\*/", "", src, flags=re.DOTALL)
+    stripped = re.sub(r"//[^\n]*", "", stripped)
+    m = re.search(
+        r"(?m)^\s*(?:(Future(?:Or)?\s*(?:<[^>]+>)?|void|dynamic)\s+)?main\s*\(([^)]*)\)\s*(async\b)?",
+        stripped,
+    )
+    if not m:
+        return False, False
+    ret_type = (m.group(1) or "").strip()
+    params = (m.group(2) or "").strip()
+    async_kw = (m.group(3) or "").strip()
+    takes_args = bool(params)
+    is_async_or_future = bool(async_kw) or ret_type.startswith("Future")
+    return takes_args, is_async_or_future
+
+
+def _resolve_dart_entry_import_uri(project_dir: Path, entry_dart: Path) -> str:
+    """Resolve `entry_dart` to a portable `package:<app>/...` URI when under `lib/`, else `file://`."""
+    proj = project_dir.resolve()
+    entry_abs = entry_dart.resolve()
+    lib_dir = proj / "lib"
+    app_pub = _parse_pubspec(proj)
+    app_name = str(app_pub.get("name") or "").strip()
+
+    if app_name and lib_dir.is_dir():
+        try:
+            rel_lib = entry_abs.relative_to(lib_dir)
+            pkg_cfg_path = _find_dart_package_config(proj)
+            pkg_known = True
+            if pkg_cfg_path is not None and pkg_cfg_path.is_file():
+                try:
+                    cfg = json.loads(pkg_cfg_path.read_text(encoding="utf-8"))
+                    pkg_names = {
+                        str(item.get("name") or "").strip()
+                        for item in (cfg.get("packages") or [])
+                        if isinstance(item, dict)
+                    }
+                    pkg_known = app_name in pkg_names
+                except (OSError, json.JSONDecodeError):
+                    pkg_known = False
+            if pkg_known:
+                return f"package:{app_name}/{rel_lib.as_posix()}"
+        except ValueError:
+            pass
+    return entry_abs.as_uri()
+
+
+def _safe_dart_import_alias(package_name: str) -> str:
+    clean = re.sub(r"[^A-Za-z0-9_]", "_", package_name)
+    return f"_plugin_{clean}"
+
+
+def generate_dart_plugin_registrant_source(
+    plugins: Sequence[DartPluginInfo],
+    *,
+    dart_language_version: str = "3.0",
+) -> str:
+    """Render `dart_plugin_registrant.dart` with `@pragma('vm:entry-point')` `_PluginRegistrant`."""
+    imports = [
+        f"import 'package:{p.package_name}/{p.dart_file_name}' as {_safe_dart_import_alias(p.package_name)};"
+        for p in plugins
+    ]
+    calls: list[str] = []
+    for p in plugins:
+        alias = _safe_dart_import_alias(p.package_name)
+        calls.append(
+            "    try {\n"
+            f"      {alias}.{p.dart_plugin_class}.registerWith();\n"
+            "    } catch (err) {\n"
+            f"      print('`{p.package_name}` threw an error: $err.');\n"
+            "    }"
+        )
+
+    lines = [
+        "//",
+        f"// Auto-emitted file. Do not edit. ({APPLE_CROSS_DART_REGISTRANT_MARKER})",
+        "//",
+        "",
+        f"// @dart = {dart_language_version}",
+        "",
+        "import 'dart:io'; // flutter_ignore: dart_io_import.",
+        *imports,
+        "",
+        "bool _iosDartPluginsRegistered = false;",
+        "",
+        "void registerIosDartPlugins() {",
+        "  if (_iosDartPluginsRegistered) {",
+        "    return;",
+        "  }",
+        "  _iosDartPluginsRegistered = true;",
+        "  if (Platform.isIOS) {",
+        *calls,
+        "  }",
+        "}",
+        "",
+        "@pragma('vm:entry-point')",
+        "class _PluginRegistrant {",
+        "  @pragma('vm:entry-point')",
+        "  static void register() {",
+        "    registerIosDartPlugins();",
+        "  }",
+        "}",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def generate_ios_entrypoint_wrapper_source(
+    *,
+    entry_import_uri: str,
+    registrant_import_uri: str = "dart_plugin_registrant.dart",
+    dart_language_version: str = "3.0",
+    takes_args: bool = False,
+    is_async_or_future: bool = False,
+) -> str:
+    """Render pre-startup wrapper entrypoint calling `registerIosDartPlugins()` before `main()`."""
+    lines = [
+        f"// Auto-emitted iOS entrypoint wrapper ({APPLE_CROSS_DART_REGISTRANT_MARKER}).",
+        f"// @dart = {dart_language_version}",
+        "",
+        f"import '{registrant_import_uri}' as _registrant;",
+        f"import '{entry_import_uri}' as _entrypoint;",
+        "",
+    ]
+    if is_async_or_future:
+        if takes_args:
+            lines.extend(
+                [
+                    "Future<void> main(List<String> args) async {",
+                    "  _registrant.registerIosDartPlugins();",
+                    "  await _entrypoint.main(args);",
+                    "}",
+                ]
+            )
+        else:
+            lines.extend(
+                [
+                    "Future<void> main() async {",
+                    "  _registrant.registerIosDartPlugins();",
+                    "  await _entrypoint.main();",
+                    "}",
+                ]
+            )
+    else:
+        if takes_args:
+            lines.extend(
+                [
+                    "void main(List<String> args) {",
+                    "  _registrant.registerIosDartPlugins();",
+                    "  _entrypoint.main(args);",
+                    "}",
+                ]
+            )
+        else:
+            lines.extend(
+                [
+                    "void main() {",
+                    "  _registrant.registerIosDartPlugins();",
+                    "  _entrypoint.main();",
+                    "}",
+                ]
+            )
+    lines.append("")
+    return "\n".join(lines)
+
+
+def prepare_dart_plugin_registrant(
+    *,
+    project_dir: Path,
+    entry_dart: Path,
+    output_dir: Path | None = None,
+    wrap_entrypoint: bool = True,
+    force_overwrite: bool = False,
+) -> DartPluginRegistrantResult:
+    """Discover federated iOS Dart plugins and emit `dart_plugin_registrant.dart` + wrapper (F39).
+
+    Guarantees:
+      - Existing project-supplied custom `dart_plugin_registrant.dart` files are preserved
+        untouched and wired into `frontend_server` via `--source` / `-Dflutter.dart_plugin_registrant`.
+      - Non-federated projects with zero iOS Dart plugins are safely skipped without creating files.
+      - Federated projects receive both `@pragma('vm:entry-point') _PluginRegistrant.register()`
+        (for Flutter engine / background Isolate initialization) and an explicit pre-startup
+        wrapper entrypoint (preventing `--tfa` tree-shaking or pre-`runApp()` `MissingPluginException`).
+    """
+    proj = project_dir.resolve()
+    entry_abs = entry_dart.resolve()
+    default_out_dir = proj / ".dart_tool" / "flutter_build"
+    out_dir = output_dir.resolve() if output_dir is not None else default_out_dir
+    registrant_path = out_dir / "dart_plugin_registrant.dart"
+    wrapper_path = out_dir / "main_ios_with_registrant.dart"
+
+    # Check both target path and canonical project registrant path for custom user registrants
+    existing_candidates = [default_out_dir / "dart_plugin_registrant.dart"]
+    if registrant_path != existing_candidates[0]:
+        existing_candidates.insert(0, registrant_path)
+
+    if not force_overwrite:
+        for cand in existing_candidates:
+            if cand.is_file():
+                existing_text = cand.read_text(encoding="utf-8", errors="replace")
+                if existing_text.strip() and APPLE_CROSS_DART_REGISTRANT_MARKER not in existing_text:
+                    plugins = tuple(discover_ios_dart_plugins(proj))
+                    log_info(f"Preserving existing dart_plugin_registrant.dart: {cand}")
+                    return DartPluginRegistrantResult(
+                        plugins=plugins,
+                        registrant_path=cand,
+                        effective_entry_dart=entry_abs,
+                        generated=False,
+                        preserved_existing=True,
+                        wrapped_entrypoint=False,
+                    )
+
+    plugins = tuple(discover_ios_dart_plugins(proj))
+    if not plugins:
+        # Clean up any stale auto-emitted files from a prior federated build; leave custom files alone
+        for stale in (registrant_path, wrapper_path):
+            if stale.is_file():
+                txt = stale.read_text(encoding="utf-8", errors="replace")
+                if APPLE_CROSS_DART_REGISTRANT_MARKER in txt:
+                    stale.unlink(missing_ok=True)
+        return DartPluginRegistrantResult(
+            plugins=(),
+            registrant_path=None,
+            effective_entry_dart=entry_abs,
+            generated=False,
+            preserved_existing=False,
+            wrapped_entrypoint=False,
+        )
+
+    app_name = str(_parse_pubspec(proj).get("name") or "").strip()
+    lang_ver = _detect_project_dart_language_version(proj, app_name=app_name)
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    reg_source = generate_dart_plugin_registrant_source(
+        plugins, dart_language_version=lang_ver
+    )
+    registrant_path.write_bytes(reg_source.encode("utf-8"))
+    log_info(
+        f"Emitted F39 dart_plugin_registrant.dart ({len(plugins)} iOS Dart plugin(s)): {registrant_path}"
+    )
+
+    if wrap_entrypoint:
+        takes_args, is_async_or_future = _detect_dart_main_signature(entry_abs)
+        entry_import_uri = _resolve_dart_entry_import_uri(proj, entry_abs)
+        wrapper_source = generate_ios_entrypoint_wrapper_source(
+            entry_import_uri=entry_import_uri,
+            registrant_import_uri=registrant_path.name,
+            dart_language_version=lang_ver,
+            takes_args=takes_args,
+            is_async_or_future=is_async_or_future,
+        )
+        wrapper_path.write_bytes(wrapper_source.encode("utf-8"))
+        return DartPluginRegistrantResult(
+            plugins=plugins,
+            registrant_path=registrant_path,
+            effective_entry_dart=wrapper_path,
+            generated=True,
+            preserved_existing=False,
+            wrapped_entrypoint=True,
+        )
+
+    return DartPluginRegistrantResult(
+        plugins=plugins,
+        registrant_path=registrant_path,
+        effective_entry_dart=entry_abs,
+        generated=True,
+        preserved_existing=False,
+        wrapped_entrypoint=False,
+    )
+
+
+# ---------------------------------------------------------------------------
 # Dart Kernel (`app.dill`) & Flutter Assets (`font-subset`, `impellerc`)
 # ---------------------------------------------------------------------------
 
@@ -478,6 +1150,7 @@ def build_frontend_server_command(
     output_dill: Path,
     build_mode: str = "release",
     dart_defines: Sequence[str] = (),
+    dart_plugin_registrant: Path | None = None,
 ) -> list[str]:
     """Construct the host `frontend_server.dart.snapshot` compilation command."""
     mode = (build_mode or "release").strip().lower()
@@ -507,9 +1180,21 @@ def build_frontend_server_command(
         if clean:
             cmd.append(f"-D{clean}" if not clean.startswith("-D") else clean)
 
-    pkg_config = project_dir / ".dart_tool" / "package_config.json"
-    if pkg_config.is_file():
+    pkg_config = _find_dart_package_config(project_dir)
+    if pkg_config is not None and pkg_config.is_file():
         cmd.extend(["--packages", str(pkg_config)])
+
+    if dart_plugin_registrant is not None and dart_plugin_registrant.is_file():
+        reg_uri = dart_plugin_registrant.resolve().as_uri()
+        cmd.extend(
+            [
+                "--source",
+                reg_uri,
+                "--source",
+                "package:flutter/src/dart_plugin_registrant.dart",
+                f"-Dflutter.dart_plugin_registrant={reg_uri}",
+            ]
+        )
 
     cmd.extend(["--output-dill", str(output_dill), str(entry_dart)])
     return cmd
@@ -523,18 +1208,34 @@ def compile_kernel_dill(
     output_dill: Path,
     build_mode: str = "release",
     dart_defines: Sequence[str] = (),
+    dart_plugin_registrant: Path | None = None,
+    auto_dart_plugin_registrant: bool = True,
+    registrant_output_dir: Path | None = None,
 ) -> Path:
     """Compile Dart sources into `app.dill` using host Flutter `frontend_server`."""
     output_dill.parent.mkdir(parents=True, exist_ok=True)
+    effective_entry = entry_dart
+    effective_registrant = dart_plugin_registrant
+    if auto_dart_plugin_registrant and effective_registrant is None:
+        reg_res = prepare_dart_plugin_registrant(
+            project_dir=project_dir,
+            entry_dart=entry_dart,
+            output_dir=registrant_output_dir,
+            wrap_entrypoint=True,
+        )
+        effective_entry = reg_res.effective_entry_dart
+        effective_registrant = reg_res.registrant_path
+
     cmd = build_frontend_server_command(
         tools,
         project_dir=project_dir,
-        entry_dart=entry_dart,
+        entry_dart=effective_entry,
         output_dill=output_dill,
         build_mode=build_mode,
         dart_defines=dart_defines,
+        dart_plugin_registrant=effective_registrant,
     )
-    log_info(f"Compiling Dart kernel ({build_mode}): {entry_dart.name} -> {output_dill.name}")
+    log_info(f"Compiling Dart kernel ({build_mode}): {effective_entry.name} -> {output_dill.name}")
     run_cmd(cmd, cwd=project_dir)
     if not output_dill.is_file():
         raise FlutterIosBuildError(f"frontend_server did not emit output dill: {output_dill}")
@@ -565,6 +1266,354 @@ def _parse_pubspec(project_dir: Path) -> dict[str, Any]:
     return meta
 
 
+# ---------------------------------------------------------------------------
+# F40: Pure-Python Flutter `StandardMessageCodec` & `AssetManifest.bin`
+# ---------------------------------------------------------------------------
+
+_SMC_NULL = 0
+_SMC_TRUE = 1
+_SMC_FALSE = 2
+_SMC_INT32 = 3
+_SMC_INT64 = 4
+_SMC_FLOAT64 = 6
+_SMC_STRING = 7
+_SMC_LIST = 12
+_SMC_MAP = 13
+
+
+def _smc_write_size(buf: bytearray, size: int) -> None:
+    if size < 0 or size > 0xFFFFFFFF:
+        raise ValueError(f"StandardMessageCodec size out of range: {size}")
+    if size < 254:
+        buf.append(size)
+    elif size <= 0xFFFF:
+        buf.extend(struct.pack("<BH", 254, size))
+    else:
+        buf.extend(struct.pack("<BI", 255, size))
+
+
+def _smc_write_value(buf: bytearray, value: Any) -> None:
+    if value is None:
+        buf.append(_SMC_NULL)
+    elif isinstance(value, bool):
+        buf.append(_SMC_TRUE if value else _SMC_FALSE)
+    elif isinstance(value, int):
+        if -0x80000000 <= value <= 0x7FFFFFFF:
+            buf.append(_SMC_INT32)
+            buf.extend(struct.pack("<i", value))
+        else:
+            buf.append(_SMC_INT64)
+            buf.extend(struct.pack("<q", value))
+    elif isinstance(value, float):
+        buf.append(_SMC_FLOAT64)
+        rem = len(buf) % 8
+        if rem:
+            buf.extend(b"\x00" * (8 - rem))
+        buf.extend(struct.pack("<d", value))
+    elif isinstance(value, str):
+        raw = value.encode("utf-8")
+        buf.append(_SMC_STRING)
+        _smc_write_size(buf, len(raw))
+        buf.extend(raw)
+    elif isinstance(value, (list, tuple)):
+        buf.append(_SMC_LIST)
+        _smc_write_size(buf, len(value))
+        for item in value:
+            _smc_write_value(buf, item)
+    elif isinstance(value, Mapping):
+        buf.append(_SMC_MAP)
+        _smc_write_size(buf, len(value))
+        for k, v in value.items():
+            _smc_write_value(buf, k)
+            _smc_write_value(buf, v)
+    else:
+        raise TypeError(f"Unsupported value type for StandardMessageCodec: {type(value).__name__}")
+
+
+def encode_standard_message_codec(value: Any) -> bytes:
+    """Encode a Python object into Flutter's little-endian `StandardMessageCodec` binary format."""
+    buf = bytearray()
+    _smc_write_value(buf, value)
+    return bytes(buf)
+
+
+def decode_standard_message_codec(data: bytes | bytearray | memoryview) -> Any:
+    """Decode a Flutter little-endian `StandardMessageCodec` buffer back into Python values."""
+    mv = memoryview(data)
+    pos = 0
+
+    def _read_u8() -> int:
+        nonlocal pos
+        if pos >= len(mv):
+            raise ValueError("Truncated StandardMessageCodec stream")
+        b = mv[pos]
+        pos += 1
+        return int(b)
+
+    def _read_size() -> int:
+        nonlocal pos
+        first = _read_u8()
+        if first < 254:
+            return first
+        if first == 254:
+            val = struct.unpack_from("<H", mv, pos)[0]
+            pos += 2
+            return int(val)
+        val = struct.unpack_from("<I", mv, pos)[0]
+        pos += 4
+        return int(val)
+
+    def _read_value() -> Any:
+        nonlocal pos
+        tag = _read_u8()
+        if tag == _SMC_NULL:
+            return None
+        if tag == _SMC_TRUE:
+            return True
+        if tag == _SMC_FALSE:
+            return False
+        if tag == _SMC_INT32:
+            val = struct.unpack_from("<i", mv, pos)[0]
+            pos += 4
+            return int(val)
+        if tag == _SMC_INT64:
+            val = struct.unpack_from("<q", mv, pos)[0]
+            pos += 8
+            return int(val)
+        if tag == _SMC_FLOAT64:
+            rem = pos % 8
+            if rem:
+                pos += 8 - rem
+            val = struct.unpack_from("<d", mv, pos)[0]
+            pos += 8
+            return float(val)
+        if tag == _SMC_STRING:
+            length = _read_size()
+            raw = bytes(mv[pos : pos + length])
+            pos += length
+            return raw.decode("utf-8")
+        if tag == _SMC_LIST:
+            count = _read_size()
+            return [_read_value() for _ in range(count)]
+        if tag == _SMC_MAP:
+            count = _read_size()
+            out: dict[Any, Any] = {}
+            for _ in range(count):
+                k = _read_value()
+                v = _read_value()
+                out[k] = v
+            return out
+        raise ValueError(f"Unsupported StandardMessageCodec type tag: {tag}")
+
+    return _read_value()
+
+
+def build_asset_manifest_bin(asset_manifest: Mapping[str, Sequence[str]]) -> bytes:
+    """Serialize an asset manifest dict into Flutter 3.24+ `AssetManifest.bin` binary format."""
+    structured: dict[str, list[dict[str, Any]]] = {}
+    for key in sorted(asset_manifest.keys()):
+        variants = list(dict.fromkeys(asset_manifest[key]))
+        structured[key] = [{"asset": variant} for variant in variants]
+    return encode_standard_message_codec(structured)
+
+
+def _stage_font_file(
+    src_font: Path,
+    dst_font: Path,
+    *,
+    asset_key: str,
+    tools: FlutterHostTools,
+    tree_shake_icons: bool,
+    used_codepoints: Sequence[int],
+    subset_fonts: list[str],
+) -> None:
+    dst_font.parent.mkdir(parents=True, exist_ok=True)
+    did_subset = False
+    if (
+        tree_shake_icons
+        and tools.font_subset_bin is not None
+        and src_font.suffix.lower() in (".ttf", ".otf")
+        and used_codepoints
+    ):
+        cmd = [str(tools.font_subset_bin), str(dst_font), str(src_font)]
+        cp_stdin = " ".join(str(cp) for cp in used_codepoints) + "\n"
+        proc = subprocess.run(
+            cmd,
+            input=cp_stdin,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        if proc.returncode == 0 and dst_font.is_file():
+            did_subset = True
+            subset_fonts.append(asset_key)
+    if not did_subset:
+        shutil.copy2(src_font, dst_font)
+
+
+def _register_asset_entry(asset_manifest: dict[str, list[str]], key: str) -> None:
+    variants = asset_manifest.setdefault(key, [])
+    if key not in variants:
+        variants.append(key)
+
+
+def _bundle_dependency_package_assets_and_fonts(
+    project_dir: Path,
+    output_assets_dir: Path,
+    *,
+    app_pubspec: Mapping[str, Any],
+    tools: FlutterHostTools,
+    tree_shake_icons: bool,
+    used_codepoints: Sequence[int],
+    asset_manifest: dict[str, list[str]],
+    font_manifest: list[dict[str, Any]],
+    subset_fonts: list[str],
+) -> int:
+    """Scan `.dart_tool/package_config.json` (incl. Pub Workspace parents) for package fonts/assets."""
+    proj = project_dir.resolve()
+    pkg_cfg_path = _find_dart_package_config(proj)
+    if pkg_cfg_path is None or not pkg_cfg_path.is_file():
+        return 0
+
+    try:
+        cfg_data = json.loads(pkg_cfg_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        log_warn(f"Failed to read {pkg_cfg_path} while bundling package assets: {exc}")
+        return 0
+
+    app_name = str(app_pubspec.get("name") or "").strip()
+    raw_deps = app_pubspec.get("dependencies")
+    direct_deps = set(raw_deps.keys()) if isinstance(raw_deps, dict) else set()
+    locked_pkgs = _parse_pubspec_lock(proj)
+
+    pkg_roots: list[tuple[str, Path]] = []
+    seen_pkgs: set[str] = set()
+    for item in cfg_data.get("packages") or []:
+        if not isinstance(item, dict):
+            continue
+        pkg_name = str(item.get("name") or "").strip()
+        root_uri = str(item.get("rootUri") or "").strip()
+        if not pkg_name or not root_uri or pkg_name in seen_pkgs:
+            continue
+        pkg_root = _resolve_package_config_uri(root_uri, pkg_cfg_path)
+        if pkg_root is None or not pkg_root.is_dir() or pkg_root == proj:
+            continue
+        if app_name and pkg_name == app_name:
+            continue
+        lock_meta = locked_pkgs.get(pkg_name)
+        if (
+            isinstance(lock_meta, dict)
+            and str(lock_meta.get("dependency") or "").strip().lower() == "direct dev"
+            and pkg_name not in direct_deps
+        ):
+            continue
+        seen_pkgs.add(pkg_name)
+        pkg_roots.append((pkg_name, pkg_root))
+
+    staged_pkg_items = 0
+    existing_families = {str(item.get("family") or "") for item in font_manifest}
+
+    for pkg_name, pkg_root in sorted(pkg_roots, key=lambda pair: pair[0]):
+        pkg_pub = _parse_pubspec(pkg_root)
+        pkg_flutter = pkg_pub.get("flutter") if isinstance(pkg_pub.get("flutter"), dict) else {}
+        if not pkg_flutter:
+            continue
+
+        pkg_prefix = f"packages/{pkg_name}/"
+
+        # Package flutter.assets -> packages/<pkg>/<asset>
+        for entry in pkg_flutter.get("assets") or []:
+            rel_raw = str(entry.get("path") if isinstance(entry, dict) else entry).strip().lstrip("/")
+            if not rel_raw:
+                continue
+            rel_norm = rel_raw[len(pkg_prefix) :] if rel_raw.startswith(pkg_prefix) else rel_raw
+            src = (pkg_root / rel_norm).resolve()
+            src_base = pkg_root
+            if not src.exists():
+                lib_alt = (pkg_root / "lib" / rel_norm).resolve()
+                if lib_alt.exists():
+                    src = lib_alt
+                    src_base = pkg_root / "lib"
+                else:
+                    continue
+            if src.is_dir():
+                for fp in sorted(src.rglob("*")):
+                    if not fp.is_file():
+                        continue
+                    rel_posix = fp.relative_to(src_base).as_posix()
+                    if rel_posix.startswith("lib/"):
+                        rel_posix = rel_posix[4:]
+                    bundle_rel = (
+                        rel_posix if rel_posix.startswith(pkg_prefix) else f"{pkg_prefix}{rel_posix}"
+                    )
+                    dst = output_assets_dir / bundle_rel
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(fp, dst)
+                    _register_asset_entry(asset_manifest, bundle_rel)
+                    staged_pkg_items += 1
+            elif src.is_file():
+                rel_posix = src.relative_to(src_base).as_posix()
+                if rel_posix.startswith("lib/"):
+                    rel_posix = rel_posix[4:]
+                bundle_rel = (
+                    rel_posix if rel_posix.startswith(pkg_prefix) else f"{pkg_prefix}{rel_posix}"
+                )
+                dst = output_assets_dir / bundle_rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
+                _register_asset_entry(asset_manifest, bundle_rel)
+                staged_pkg_items += 1
+
+        # Package flutter.fonts -> family: packages/<pkg>/<family>, asset: packages/<pkg>/<asset>
+        for fam_entry in pkg_flutter.get("fonts") or []:
+            if not isinstance(fam_entry, dict):
+                continue
+            raw_family = str(fam_entry.get("family") or "").strip()
+            if not raw_family:
+                continue
+            pkg_family = raw_family if raw_family.startswith(pkg_prefix) else f"{pkg_prefix}{raw_family}"
+            fam_fonts: list[dict[str, Any]] = []
+            for font_item in fam_entry.get("fonts") or []:
+                if not isinstance(font_item, dict):
+                    continue
+                asset_raw = str(font_item.get("asset") or "").strip().lstrip("/")
+                if not asset_raw:
+                    continue
+                asset_norm = asset_raw[len(pkg_prefix) :] if asset_raw.startswith(pkg_prefix) else asset_raw
+                src_font = (pkg_root / asset_norm).resolve()
+                if not src_font.is_file():
+                    lib_alt = (pkg_root / "lib" / asset_norm).resolve()
+                    if lib_alt.is_file():
+                        src_font = lib_alt
+                    else:
+                        continue
+                bundle_sub = asset_norm[4:] if asset_norm.startswith("lib/") else asset_norm
+                bundle_rel = (
+                    bundle_sub if bundle_sub.startswith(pkg_prefix) else f"{pkg_prefix}{bundle_sub}"
+                )
+                _stage_font_file(
+                    src_font,
+                    output_assets_dir / bundle_rel,
+                    asset_key=bundle_rel,
+                    tools=tools,
+                    tree_shake_icons=tree_shake_icons,
+                    used_codepoints=used_codepoints,
+                    subset_fonts=subset_fonts,
+                )
+                font_meta: dict[str, Any] = {"asset": bundle_rel}
+                for k in ("weight", "style"):
+                    if k in font_item:
+                        font_meta[k] = font_item[k]
+                fam_fonts.append(font_meta)
+                _register_asset_entry(asset_manifest, bundle_rel)
+                staged_pkg_items += 1
+            if fam_fonts and pkg_family not in existing_families:
+                font_manifest.append({"family": pkg_family, "fonts": fam_fonts})
+                existing_families.add(pkg_family)
+
+    return staged_pkg_items
+
+
 def build_flutter_assets(
     project_dir: Path,
     output_assets_dir: Path,
@@ -573,7 +1622,7 @@ def build_flutter_assets(
     tree_shake_icons: bool = True,
     used_codepoints: Sequence[int] = (),
 ) -> dict[str, Any]:
-    """Assemble `flutter_assets` with AssetManifest, FontManifest, `font-subset`, and `impellerc`."""
+    """Assemble `flutter_assets` with Material/package fonts, AssetManifest.json/.bin, and `impellerc`."""
     output_assets_dir.mkdir(parents=True, exist_ok=True)
     pubspec = _parse_pubspec(project_dir)
     flutter_cfg = pubspec.get("flutter") if isinstance(pubspec.get("flutter"), dict) else {}
@@ -582,8 +1631,9 @@ def build_flutter_assets(
     font_manifest: list[dict[str, Any]] = []
     compiled_shaders: list[str] = []
     subset_fonts: list[str] = []
+    material_icons_bundled = False
 
-    # 1. Stage declared assets
+    # 1. Stage declared app assets
     raw_assets = flutter_cfg.get("assets") or []
     for entry in raw_assets:
         rel_str = str(entry.get("path") if isinstance(entry, dict) else entry).strip()
@@ -597,15 +1647,15 @@ def build_flutter_assets(
                     dst = output_assets_dir / rel
                     dst.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(fp, dst)
-                    asset_manifest.setdefault(rel, []).append(rel)
+                    _register_asset_entry(asset_manifest, rel)
         elif src.is_file():
             rel = src.relative_to(project_dir).as_posix()
             dst = output_assets_dir / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dst)
-            asset_manifest.setdefault(rel, []).append(rel)
+            _register_asset_entry(asset_manifest, rel)
 
-    # 2. Stage declared fonts (+ optional font-subset icon tree-shaking)
+    # 2. Stage declared app fonts (+ optional font-subset icon tree-shaking)
     raw_fonts = flutter_cfg.get("fonts") or []
     for fam_entry in raw_fonts:
         if not isinstance(fam_entry, dict):
@@ -623,37 +1673,74 @@ def build_flutter_assets(
             src_font = (project_dir / asset_rel).resolve()
             if not src_font.is_file():
                 continue
-            dst_font = output_assets_dir / asset_rel
-            dst_font.parent.mkdir(parents=True, exist_ok=True)
-            did_subset = False
-            if (
-                tree_shake_icons
-                and tools.font_subset_bin is not None
-                and src_font.suffix.lower() == ".ttf"
-                and used_codepoints
-            ):
-                cmd = [str(tools.font_subset_bin), str(dst_font), str(src_font)]
-                cp_stdin = " ".join(str(cp) for cp in used_codepoints) + "\n"
-                proc = subprocess.run(
-                    cmd,
-                    input=cp_stdin,
-                    text=True,
-                    capture_output=True,
-                    check=False,
-                )
-                if proc.returncode == 0 and dst_font.is_file():
-                    did_subset = True
-                    subset_fonts.append(asset_rel)
-            if not did_subset:
-                shutil.copy2(src_font, dst_font)
+            _stage_font_file(
+                src_font,
+                output_assets_dir / asset_rel,
+                asset_key=asset_rel,
+                tools=tools,
+                tree_shake_icons=tree_shake_icons,
+                used_codepoints=used_codepoints,
+                subset_fonts=subset_fonts,
+            )
             font_meta: dict[str, Any] = {"asset": asset_rel}
             for k in ("weight", "style"):
                 if k in font_item:
                     font_meta[k] = font_item[k]
             fam_fonts.append(font_meta)
-            asset_manifest.setdefault(asset_rel, []).append(asset_rel)
+            _register_asset_entry(asset_manifest, asset_rel)
         if fam_fonts:
             font_manifest.append({"family": family, "fonts": fam_fonts})
+
+    # 2b. F40: Auto-bundle MaterialIcons-Regular.otf when `flutter.uses-material-design: true`
+    uses_material = bool(flutter_cfg.get("uses-material-design"))
+    if not uses_material and not flutter_cfg:
+        pubspec_path = project_dir / "pubspec.yaml"
+        if pubspec_path.is_file():
+            raw_pub = pubspec_path.read_text(encoding="utf-8", errors="replace")
+            uses_material = bool(re.search(r"(?m)^\s+uses-material-design:\s*true\b", raw_pub))
+    if uses_material:
+        mat_src = (
+            tools.flutter_sdk
+            / "bin"
+            / "cache"
+            / "artifacts"
+            / "material_fonts"
+            / "MaterialIcons-Regular.otf"
+        )
+        mat_rel = "fonts/MaterialIcons-Regular.otf"
+        if mat_src.is_file():
+            _stage_font_file(
+                mat_src,
+                output_assets_dir / mat_rel,
+                asset_key=mat_rel,
+                tools=tools,
+                tree_shake_icons=tree_shake_icons,
+                used_codepoints=used_codepoints,
+                subset_fonts=subset_fonts,
+            )
+            if not any(f.get("family") == "MaterialIcons" for f in font_manifest):
+                font_manifest.append(
+                    {"family": "MaterialIcons", "fonts": [{"asset": mat_rel}]}
+                )
+            _register_asset_entry(asset_manifest, mat_rel)
+            material_icons_bundled = True
+        else:
+            log_warn(
+                f"uses-material-design is true but MaterialIcons-Regular.otf not found at {mat_src}"
+            )
+
+    # 2c. F40: Auto-bundle dependency package `flutter.fonts` & `flutter.assets` (`packages/<pkg>/...`)
+    package_assets_bundled = _bundle_dependency_package_assets_and_fonts(
+        project_dir,
+        output_assets_dir,
+        app_pubspec=pubspec,
+        tools=tools,
+        tree_shake_icons=tree_shake_icons,
+        used_codepoints=used_codepoints,
+        asset_manifest=asset_manifest,
+        font_manifest=font_manifest,
+        subset_fonts=subset_fonts,
+    )
 
     # 3. Compile Impeller Metal shaders with impellerc when declared
     raw_shaders = flutter_cfg.get("shaders") or []
@@ -692,13 +1779,15 @@ def build_flutter_assets(
                     shutil.copy2(src_shader, dst_shader)
             else:
                 shutil.copy2(src_shader, dst_shader)
-            asset_manifest.setdefault(rel_shader, []).append(rel_shader)
+            _register_asset_entry(asset_manifest, rel_shader)
 
-    (output_assets_dir / "AssetManifest.json").write_text(
-        json.dumps(asset_manifest, sort_keys=True) + "\n", encoding="utf-8"
+    (output_assets_dir / "AssetManifest.json").write_bytes(
+        (json.dumps(asset_manifest, sort_keys=True) + "\n").encode("utf-8")
     )
-    (output_assets_dir / "FontManifest.json").write_text(
-        json.dumps(font_manifest, sort_keys=True) + "\n", encoding="utf-8"
+    asset_manifest_bin_path = output_assets_dir / "AssetManifest.bin"
+    asset_manifest_bin_path.write_bytes(build_asset_manifest_bin(asset_manifest))
+    (output_assets_dir / "FontManifest.json").write_bytes(
+        (json.dumps(font_manifest, sort_keys=True) + "\n").encode("utf-8")
     )
     return {
         "assets_dir": str(output_assets_dir),
@@ -706,6 +1795,9 @@ def build_flutter_assets(
         "font_families": len(font_manifest),
         "subset_fonts": subset_fonts,
         "compiled_shaders": compiled_shaders,
+        "material_icons_bundled": material_icons_bundled,
+        "package_assets_bundled": package_assets_bundled,
+        "asset_manifest_bin": str(asset_manifest_bin_path),
     }
 
 
@@ -760,10 +1852,13 @@ def resolve_ios_gen_snapshot(
 ) -> GenSnapshotRunner:
     """Resolve host-runnable iOS ARM64 Dart AOT `gen_snapshot` via 3-tier priority chain.
 
-    1. Explicit `--ios-gen-snapshot` / `FLUTTER_IOS_GEN_SNAPSHOT` path.
-    2. Dual-SHA256 verified fetch from `BSD-3-Clause` `ShintoKosei/dart-ios-gen-snapshot`
-       (or explicit `gen_snapshot_url`) pinned by `<engine_hash>`.
-    3. ARM64 `ikernel` running official Apple Darwin `gen_snapshot_arm64`.
+    1. Explicit `--ios-gen-snapshot` / `--gen-snapshot-bin` / `FLUTTER_IOS_GEN_SNAPSHOT`
+       pointing to a local or upstream Flutter Engine matching `gen_snapshot_arm64`.
+    2. Optional dual-SHA256 verified fetch from an explicit `gen_snapshot_url` or
+       user-configured `gen_snapshot_repo` pinned by `<engine_hash>` (skipped when
+       both are empty).
+    3. ARM64 `ikernel` running official Apple Darwin `gen_snapshot_arm64` (otherwise
+       use `build-mode: "debug"` JIT `kernel_blob.bin` mode).
     """
     eng = engine_version.strip().lower()
 
@@ -781,80 +1876,82 @@ def resolve_ios_gen_snapshot(
             engine_version=eng,
         )
 
-    # Tier 2: Dual-SHA256 verified companion repo (`ShintoKosei/dart-ios-gen-snapshot`)
-    tc = _resolve_tool_cache_dir(tool_cache_dir)
-    asset_name = _host_gen_snapshot_asset_name()
-    snap_cache_dir = tc / "dart-ios-gen-snapshot" / eng
-    cached_bin = snap_cache_dir / asset_name
-    cached_sha_file = snap_cache_dir / f"{asset_name}.sha256"
-
-    if cached_bin.is_file() and cached_sha_file.is_file():
-        saved_sha = cached_sha_file.read_text(encoding="utf-8").strip().lower()
-        if len(saved_sha) == 64:
-            if gen_snapshot_sha256.strip() and not hmac.compare_digest(
-                saved_sha, gen_snapshot_sha256.strip().lower()
-            ):
-                log_warn("Cached gen_snapshot SHA-256 differs from pinned digest; re-fetching.")
-            else:
-                verify_sha256(cached_bin, saved_sha)
-                ensure_executable([cached_bin])
-                return GenSnapshotRunner(
-                    strategy="companion-dual-sha256",
-                    command_prefix=(str(cached_bin),),
-                    binary_path=cached_bin,
-                    engine_version=eng,
-                )
-
+    # Tier 2: Optional dual-SHA256 verified remote fetch (skipped when both url and repo are empty)
     companion_error: str = ""
     repo_slug = companion_repo.strip() or DEFAULT_GEN_SNAPSHOT_REPO
-    sums_url = f"https://github.com/{repo_slug}/releases/download/engine-{eng}/SHA256SUMS.txt"
-    asset_url = (
-        gen_snapshot_url.strip()
-        or f"https://github.com/{repo_slug}/releases/download/engine-{eng}/{asset_name}"
-    )
-    try:
-        validate_https_url(asset_url, "gen-snapshot-url")
-        snap_cache_dir.mkdir(parents=True, exist_ok=True)
-        manifest_sha = ""
-        if not gen_snapshot_url.strip():
-            validate_https_url(sums_url, "gen-snapshot-sums-url")
-            with http_request_with_retry(sums_url, timeout=30.0, max_retries=2) as resp:
-                sums_text = resp.read().decode("utf-8", errors="replace")
-            sums_map = _parse_sha256sums_text(sums_text)
-            manifest_sha = sums_map.get(asset_name, "")
-            if not manifest_sha:
+    explicit_url = gen_snapshot_url.strip()
+    if explicit_url or repo_slug:
+        tc = _resolve_tool_cache_dir(tool_cache_dir)
+        asset_name = _host_gen_snapshot_asset_name()
+        snap_cache_dir = tc / "dart-ios-gen-snapshot" / eng
+        cached_bin = snap_cache_dir / asset_name
+        cached_sha_file = snap_cache_dir / f"{asset_name}.sha256"
+
+        if cached_bin.is_file() and cached_sha_file.is_file():
+            saved_sha = cached_sha_file.read_text(encoding="utf-8").strip().lower()
+            if len(saved_sha) == 64:
+                if gen_snapshot_sha256.strip() and not hmac.compare_digest(
+                    saved_sha, gen_snapshot_sha256.strip().lower()
+                ):
+                    log_warn("Cached gen_snapshot SHA-256 differs from pinned digest; re-fetching.")
+                else:
+                    verify_sha256(cached_bin, saved_sha)
+                    ensure_executable([cached_bin])
+                    return GenSnapshotRunner(
+                        strategy="companion-dual-sha256",
+                        command_prefix=(str(cached_bin),),
+                        binary_path=cached_bin,
+                        engine_version=eng,
+                    )
+
+        sums_url = f"https://github.com/{repo_slug}/releases/download/engine-{eng}/SHA256SUMS.txt" if repo_slug else ""
+        asset_url = (
+            explicit_url
+            or f"https://github.com/{repo_slug}/releases/download/engine-{eng}/{asset_name}"
+        )
+        try:
+            validate_https_url(asset_url, "gen-snapshot-url")
+            snap_cache_dir.mkdir(parents=True, exist_ok=True)
+            manifest_sha = ""
+            if not explicit_url:
+                validate_https_url(sums_url, "gen-snapshot-sums-url")
+                with http_request_with_retry(sums_url, timeout=30.0, max_retries=2) as resp:
+                    sums_text = resp.read().decode("utf-8", errors="replace")
+                sums_map = _parse_sha256sums_text(sums_text)
+                manifest_sha = sums_map.get(asset_name, "")
+                if not manifest_sha:
+                    raise FlutterIosBuildError(
+                        f"Asset {asset_name!r} missing in {sums_url}"
+                    )
+
+            pinned_sha = gen_snapshot_sha256.strip().lower()
+            if pinned_sha and manifest_sha and not hmac.compare_digest(pinned_sha, manifest_sha):
                 raise FlutterIosBuildError(
-                    f"Asset {asset_name!r} missing in {sums_url}"
+                    f"Dual-SHA256 conflict for {asset_name}: pinned {pinned_sha} != manifest {manifest_sha}"
+                )
+            effective_sha = pinned_sha or manifest_sha
+            if not effective_sha:
+                raise FlutterIosBuildError(
+                    "Dual-SHA256 verification requires a SHA-256 digest from SHA256SUMS.txt or --gen-snapshot-sha256."
                 )
 
-        pinned_sha = gen_snapshot_sha256.strip().lower()
-        if pinned_sha and manifest_sha and not hmac.compare_digest(pinned_sha, manifest_sha):
-            raise FlutterIosBuildError(
-                f"Dual-SHA256 conflict for {asset_name}: pinned {pinned_sha} != manifest {manifest_sha}"
+            download_file(asset_url, cached_bin, expected_sha256=effective_sha)
+            # Second independent verification pass against persisted digest
+            actual_sha = hashlib.sha256(cached_bin.read_bytes()).hexdigest().lower()
+            if not hmac.compare_digest(actual_sha, effective_sha):
+                cached_bin.unlink(missing_ok=True)
+                raise FlutterIosBuildError(f"Secondary SHA-256 check failed for {cached_bin}")
+            cached_sha_file.write_text(actual_sha + "\n", encoding="utf-8")
+            ensure_executable([cached_bin])
+            return GenSnapshotRunner(
+                strategy="companion-dual-sha256",
+                command_prefix=(str(cached_bin),),
+                binary_path=cached_bin,
+                engine_version=eng,
             )
-        effective_sha = pinned_sha or manifest_sha
-        if not effective_sha:
-            raise FlutterIosBuildError(
-                "Dual-SHA256 verification requires a SHA-256 digest from SHA256SUMS.txt or --gen-snapshot-sha256."
-            )
-
-        download_file(asset_url, cached_bin, expected_sha256=effective_sha)
-        # Second independent verification pass against persisted digest
-        actual_sha = hashlib.sha256(cached_bin.read_bytes()).hexdigest().lower()
-        if not hmac.compare_digest(actual_sha, effective_sha):
-            cached_bin.unlink(missing_ok=True)
-            raise FlutterIosBuildError(f"Secondary SHA-256 check failed for {cached_bin}")
-        cached_sha_file.write_text(actual_sha + "\n", encoding="utf-8")
-        ensure_executable([cached_bin])
-        return GenSnapshotRunner(
-            strategy="companion-dual-sha256",
-            command_prefix=(str(cached_bin),),
-            binary_path=cached_bin,
-            engine_version=eng,
-        )
-    except Exception as exc:
-        companion_error = str(exc)
-        log_warn(f"Companion gen_snapshot fetch unavailable ({companion_error}); checking ARM64 ikernel fallback.")
+        except Exception as exc:
+            companion_error = str(exc)
+            log_warn(f"Remote gen_snapshot fetch unavailable ({companion_error}); checking ARM64 ikernel fallback.")
 
     # Tier 3: ARM64 ikernel executing official Apple Darwin gen_snapshot_arm64
     ikernel_bin = (
@@ -879,10 +1976,11 @@ def resolve_ios_gen_snapshot(
             engine_version=eng,
         )
 
+    tier2_hint = f" (remote fetch failed: {companion_error})" if companion_error else ""
     raise FlutterIosBuildError(
-        f"Unable to resolve iOS ARM64 gen_snapshot for engine {eng}. "
-        f"Provide --ios-gen-snapshot, ensure {repo_slug} publishes engine-{eng} ({companion_error}), "
-        f"or use --build-mode debug (JIT kernel_blob.bin) or ARM64 ikernel + gen_snapshot_arm64."
+        f"Unable to resolve iOS ARM64 gen_snapshot for engine {eng}{tier2_hint}. "
+        f"Pass a matching local or upstream Flutter Engine gen_snapshot_arm64 via --ios-gen-snapshot / --gen-snapshot-bin, "
+        f"configure --gen-snapshot-url / --gen-snapshot-repo, or use --build-mode debug (JIT kernel_blob.bin)."
     )
 
 
@@ -1426,6 +2524,82 @@ def compile_cargokit_rust_crate(
     return static_lib
 
 
+def build_cargokit_dylib_framework(
+    static_lib: str | Path,
+    *,
+    framework_name: str,
+    output_dir: str | Path,
+    bundle_id: str = "",
+    version: str = "1.0.0",
+    min_ios_version: str = "16.0",
+    ios_sdk: Path | None = None,
+    clang_bin: str = "",
+    extra_frameworks: Sequence[str] = (
+        "Foundation",
+        "Security",
+        "SystemConfiguration",
+        "CFNetwork",
+        "Network",
+    ),
+) -> Path:
+    """Wrap a Cargokit Rust FFI static archive (`librust_lib_*.a`) into an embedded `.framework` dylib (F37).
+
+    `flutter_rust_bridge` v2 opens Rust libraries on iOS at runtime via
+    `DynamicLibrary.open('<crate>.framework/<crate>')`. Linking the staticlib into
+    `<output_dir>/<framework_name>.framework/<framework_name>` with `-dynamiclib`,
+    `-Wl,-install_name,@rpath/<name>.framework/<name>`, and `-Wl,-force_load` makes
+    runtime `dlopen` succeed cleanly alongside main-binary exports.
+    """
+    src_a = Path(os.path.abspath(str(static_lib)))
+    if not src_a.is_file():
+        raise FileNotFoundError(f"Cargokit static archive not found: {src_a}")
+    fw_name = framework_name.strip().replace("-", "_")
+    if not fw_name:
+        raise ValueError("framework_name must be non-empty")
+
+    out_root = Path(os.path.abspath(str(output_dir)))
+    fw_dir = out_root / f"{fw_name}.framework"
+    fw_dir.mkdir(parents=True, exist_ok=True)
+    dylib_path = fw_dir / fw_name
+
+    clang = clang_bin.strip() or _find_ios_clang(cxx=False)
+    base_flags = _ios_clang_base_flags(clang, ios_sdk=ios_sdk, min_ios_version=min_ios_version)
+    cmd = [
+        clang,
+        *base_flags,
+        "-dynamiclib",
+        f"-Wl,-install_name,@rpath/{fw_name}.framework/{fw_name}",
+        "-Wl,-force_load",
+        str(src_a),
+        *[arg for fw in extra_frameworks for arg in ("-framework", fw)],
+        "-lc++",
+        "-lresolv",
+        "-o",
+        str(dylib_path),
+    ]
+    log_info(f"Wrapping Cargokit FFI staticlib into embedded framework: {fw_name}.framework")
+    run_cmd(cmd)
+    ensure_executable([dylib_path])
+    align_macho64_linkedit_stroff_file(dylib_path)
+
+    eff_bid = bundle_id.strip() or f"org.applecross.cargokit.{fw_name}"
+    fw_plist = {
+        "CFBundleDevelopmentRegion": "en",
+        "CFBundleExecutable": fw_name,
+        "CFBundleIdentifier": eff_bid,
+        "CFBundleInfoDictionaryVersion": "6.0",
+        "CFBundleName": fw_name,
+        "CFBundlePackageType": "FMWK",
+        "CFBundleShortVersionString": version or "1.0.0",
+        "CFBundleSupportedPlatforms": ["iPhoneOS"],
+        "CFBundleVersion": "1",
+        "MinimumOSVersion": min_ios_version,
+        "UIDeviceFamily": [1, 2],
+    }
+    (fw_dir / "Info.plist").write_bytes(plistlib.dumps(fw_plist, fmt=plistlib.FMT_XML, sort_keys=True))
+    return fw_dir
+
+
 # ---------------------------------------------------------------------------
 # Upstream `ios/Runner/` Metadata & Cross-Compilation
 # ---------------------------------------------------------------------------
@@ -1485,6 +2659,25 @@ def _infer_runner_metadata(
     }
 
 
+def discover_flutter_ios_icon(project_dir: Path) -> Path | None:
+    """Auto-discover a Flutter iOS app icon (AppIcon.appiconset or high-res asset logo) (F43)."""
+    candidates = [
+        project_dir / "ios" / "Runner" / "Assets.xcassets" / "AppIcon.appiconset",
+        project_dir / "assets" / "img" / "logo-512.png",
+        project_dir / "assets" / "icon" / "icon.png",
+        project_dir / "assets" / "icons" / "icon.png",
+        project_dir / "assets" / "logo.png",
+        project_dir / "assets" / "icon.png",
+    ]
+    for cand in candidates:
+        if cand.is_dir():
+            if any(p.is_file() and p.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp") for p in cand.iterdir()):
+                return cand
+        elif cand.is_file():
+            return cand
+    return None
+
+
 def build_flutter_ios(
     *,
     project_dir: str | Path = ".",
@@ -1496,6 +2689,7 @@ def build_flutter_ios(
     version: str = "",
     short_version: str = "",
     min_ios_version: str = "16.0",
+    icon_path: str = "",
     ios_gen_snapshot: str = "",
     gen_snapshot_url: str = "",
     gen_snapshot_sha256: str = "",
@@ -1549,18 +2743,25 @@ def build_flutter_ios(
     )
     flutter_slice = resolve_xcframework_slice(flutter_xcfw, platform="ios", arch="arm64", simulator=False)
 
-    # 2. Compile Dart kernel (app.dill) and Flutter assets
+    # 2. Prepare F39 federated Dart plugin registrant, compile app.dill and Flutter assets
     entry_path = (proj / target).resolve()
     if not entry_path.is_file():
         raise FileNotFoundError(f"Flutter entry Dart target not found: {entry_path}")
     dill_path = wd / "app.dill"
+    registrant_res = prepare_dart_plugin_registrant(
+        project_dir=proj,
+        entry_dart=entry_path,
+        wrap_entrypoint=True,
+    )
     compile_kernel_dill(
         tools,
         project_dir=proj,
-        entry_dart=entry_path,
+        entry_dart=registrant_res.effective_entry_dart,
         output_dill=dill_path,
         build_mode=mode,
         dart_defines=dart_defines,
+        dart_plugin_registrant=registrant_res.registrant_path,
+        auto_dart_plugin_registrant=False,
     )
     assets_dir = wd / "flutter_assets"
     build_flutter_assets(proj, assets_dir, tools=tools, tree_shake_icons=tree_shake_icons)
@@ -1631,6 +2832,20 @@ def build_flutter_ios(
                 release=(mode != "debug"),
             )
             force_load_libs.append(static_a)
+            cargokit_fw_name = (
+                plugin.rust_lib_name or plugin.rust_crate_name or plugin.name
+            ).replace("-", "_")
+            cargokit_fw = build_cargokit_dylib_framework(
+                static_a,
+                framework_name=cargokit_fw_name,
+                output_dir=fw_stage,
+                bundle_id=f"{meta['bundle_id']}.{cargokit_fw_name}",
+                version=meta["short_version"],
+                min_ios_version=min_ios_version,
+                ios_sdk=ios_sdk,
+                clang_bin=clang,
+            )
+            embed_fw_paths.append(cargokit_fw)
             continue
 
         for fw in plugin.frameworks:
@@ -1812,6 +3027,11 @@ def build_flutter_ios(
         compile_ib_asset(sb, res_stage, module_name=meta["app_name"], platform="ios")
 
     # 8. Package and sign .ipa via package_ios
+    eff_icon = icon_path.strip()
+    if not eff_icon:
+        discovered_icon = discover_flutter_ios_icon(proj)
+        if discovered_icon is not None:
+            eff_icon = str(discovered_icon)
     fw_list_str = "\n".join(str(p) for p in embed_fw_paths)
     pkg_res = package_ios(
         app_name=meta["app_name"],
@@ -1821,6 +3041,7 @@ def build_flutter_ios(
         short_version=meta["short_version"],
         min_ios_version=min_ios_version,
         arm64_binary=str(runner_bin),
+        icon_path=eff_icon,
         info_plist_path=expanded_plist_path,
         resources_dir=str(res_stage),
         frameworks_dir=fw_list_str,
@@ -1849,6 +3070,7 @@ def build_flutter_ios(
         "flutter-xcframework-path": str(flutter_xcfw),
         "app-framework-path": str(app_fw),
         "plugins-count": str(len(plugins)),
+        "dart-plugins-count": str(len(registrant_res.plugins)),
     }
 
 
@@ -1914,7 +3136,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--version", default="")
     parser.add_argument("--short-version", default="")
     parser.add_argument("--min-ios-version", default="16.0")
-    parser.add_argument("--ios-gen-snapshot", default="")
+    parser.add_argument("--ios-gen-snapshot", "--gen-snapshot-bin", dest="ios_gen_snapshot", default="")
     parser.add_argument("--gen-snapshot-url", default="")
     parser.add_argument("--gen-snapshot-sha256", default="")
     parser.add_argument("--gen-snapshot-repo", default=DEFAULT_GEN_SNAPSHOT_REPO)

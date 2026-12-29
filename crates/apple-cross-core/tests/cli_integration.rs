@@ -4,12 +4,46 @@
 use apple_cross_core::cache_gc::{lock_exclusive, unlock_file};
 use serde_json::{json, Value};
 use std::fs::{self, File, OpenOptions};
-use std::path::PathBuf;
-use std::process::Command;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::thread;
 use std::time::{Duration, SystemTime};
 
 fn bin_path() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_apple-cross-core"))
+}
+
+/// Stage an `argv[0]` alias of the compiled `apple-cross-core` test binary without
+/// triggering Linux multithreaded `fork()` + `fs::copy()` `ETXTBSY` races:
+/// on Unix prefer `hard_link` (never opens `dst` writable), falling back to `copy`.
+fn stage_test_alias_binary(src: &Path, dst: &Path) {
+    #[cfg(unix)]
+    {
+        if fs::hard_link(src, dst).is_ok() {
+            return;
+        }
+    }
+    fs::copy(src, dst).unwrap();
+}
+
+/// Execute `cmd.output()` with short backoff retry on Linux `ETXTBSY`
+/// (`ExecutableFileBusy` / errno 26) in case a cross-device copy collided with
+/// a concurrent `fork()` in another test thread.
+fn run_command_retry_etxtbsy(cmd: &mut Command) -> Output {
+    for attempt in 0..30 {
+        match cmd.output() {
+            Ok(out) => return out,
+            Err(e)
+                if (e.kind() == ErrorKind::ExecutableFileBusy || e.raw_os_error() == Some(26))
+                    && attempt < 29 =>
+            {
+                thread::sleep(Duration::from_millis(15));
+            }
+            Err(e) => panic!("failed spawning test command {cmd:?}: {e}"),
+        }
+    }
+    unreachable!()
 }
 
 fn make_tmp_dir(tag: &str) -> PathBuf {
@@ -32,7 +66,7 @@ fn cli_version_reports_schema_40_and_all_subcommands() {
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["ok"], true);
     assert_eq!(v["name"], "apple-cross-core");
-    assert_eq!(v["version"], "1.8.9");
+    assert_eq!(v["version"], "2.0.0");
     assert_eq!(v["schema_version"], 40);
     let subs: Vec<&str> = v["subcommands"]
         .as_array()
@@ -53,9 +87,13 @@ fn cli_version_reports_schema_40_and_all_subcommands() {
         "doctor",
         "framework-symlinks",
         "zip-pack",
+        "codesign",
+        "codesign-adhoc",
+        "asc-jwt",
     ] {
         assert!(subs.contains(&expected), "missing subcommand {expected}");
     }
+    assert_eq!(subs.len(), 15);
 }
 
 #[test]
@@ -65,8 +103,8 @@ fn cli_argv0_multicall_dispatches_via_shared_drivers_json() {
 
     let clang_alias = tmp.join(format!("ios-arm64-clang{exe_suffix}"));
     let ld_alias = tmp.join(format!("ld64.lld{exe_suffix}"));
-    fs::copy(bin_path(), &clang_alias).unwrap();
-    fs::copy(bin_path(), &ld_alias).unwrap();
+    stage_test_alias_binary(&bin_path(), &clang_alias);
+    stage_test_alias_binary(&bin_path(), &ld_alias);
 
     let sdk_dir = tmp.join("iPhoneOS.sdk");
     fs::create_dir_all(sdk_dir.join("usr/lib")).unwrap();
@@ -96,11 +134,11 @@ fn cli_argv0_multicall_dispatches_via_shared_drivers_json() {
     .unwrap();
 
     // 1. Invoke copied ios-arm64-clang directly (argv[0] multicall!)
-    let out_cc = Command::new(&clang_alias)
+    let mut cc_cmd = Command::new(&clang_alias);
+    cc_cmd
         .env("APPLE_CROSS_DRIVER_DRY_RUN", "1")
-        .args(["-c", "main.c", "-o", "main.o"])
-        .output()
-        .unwrap();
+        .args(["-c", "main.c", "-o", "main.o"]);
+    let out_cc = run_command_retry_etxtbsy(&mut cc_cmd);
     assert!(
         out_cc.status.success(),
         "stderr: {}",
@@ -119,23 +157,21 @@ fn cli_argv0_multicall_dispatches_via_shared_drivers_json() {
     assert!(cc_args.contains(&"-isysroot"));
 
     // 2. Invoke copied ld64.lld directly with ApplicationServices (F25 remap!)
-    let out_ld = Command::new(&ld_alias)
-        .env("APPLE_CROSS_DRIVER_DRY_RUN", "1")
-        .args([
-            "-arch",
-            "arm64",
-            "-platform_version",
-            "ios",
-            "16.0",
-            "18.0",
-            "-framework",
-            "ApplicationServices",
-            "-framework",
-            "Cocoa",
-            "main.o",
-        ])
-        .output()
-        .unwrap();
+    let mut ld_cmd = Command::new(&ld_alias);
+    ld_cmd.env("APPLE_CROSS_DRIVER_DRY_RUN", "1").args([
+        "-arch",
+        "arm64",
+        "-platform_version",
+        "ios",
+        "16.0",
+        "18.0",
+        "-framework",
+        "ApplicationServices",
+        "-framework",
+        "Cocoa",
+        "main.o",
+    ]);
+    let out_ld = run_command_retry_etxtbsy(&mut ld_cmd);
     assert!(
         out_ld.status.success(),
         "stderr: {}",
@@ -155,6 +191,28 @@ fn cli_argv0_multicall_dispatches_via_shared_drivers_json() {
     assert!(ld_args.contains(&"CoreText"));
     assert!(ld_args.contains(&"ImageIO"));
     assert!(ld_args.contains(&"-dead_strip_dylibs"));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cli_platform_suffixed_core_stem_runs_cli_not_driver() {
+    let tmp = make_tmp_dir("platform-stem");
+    let exe_suffix = if cfg!(windows) { ".exe" } else { "" };
+    let ios_named = tmp.join(format!("apple-cross-core-ios-arm64{exe_suffix}"));
+    stage_test_alias_binary(&bin_path(), &ios_named);
+
+    let mut ver_cmd = Command::new(&ios_named);
+    ver_cmd.arg("version");
+    let out = run_command_retry_etxtbsy(&mut ver_cmd);
+    assert!(
+        out.status.success(),
+        "platform-suffixed core stem must not enter multicall driver; stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["version"], "2.0.0");
 
     let _ = fs::remove_dir_all(&tmp);
 }
@@ -690,6 +748,228 @@ fn cli_v200_entitlements_doctor_and_authentic_ui() {
     assert_eq!(zpv["symlinks"], 3);
     assert_eq!(zpv["suppressed"], 1);
     assert!(zip_p.is_file());
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cli_codesign_adhoc_signs_bundle_and_passes_strict_macho_verify() {
+    let tmp = make_tmp_dir("codesign-adhoc");
+
+    fn build_unsigned_exec(cputype: u32, filetype: u32) -> Vec<u8> {
+        let mut cmds: Vec<u8> = Vec::new();
+        let text_sz = 0x4000u64;
+        let mut c_text = vec![0u8; 72 + 80];
+        c_text[0..4].copy_from_slice(&0x19u32.to_le_bytes());
+        c_text[4..8].copy_from_slice(&152u32.to_le_bytes());
+        c_text[8..14].copy_from_slice(b"__TEXT");
+        c_text[24..32].copy_from_slice(&0x1_0000_0000u64.to_le_bytes());
+        c_text[32..40].copy_from_slice(&text_sz.to_le_bytes());
+        c_text[48..56].copy_from_slice(&text_sz.to_le_bytes());
+        c_text[64..68].copy_from_slice(&1u32.to_le_bytes());
+        c_text[72..78].copy_from_slice(b"__text");
+        c_text[88..94].copy_from_slice(b"__TEXT");
+        c_text[72 + 40..72 + 48].copy_from_slice(&0x100u64.to_le_bytes());
+        c_text[72 + 48..72 + 52].copy_from_slice(&0x1000u32.to_le_bytes());
+        cmds.extend_from_slice(&c_text);
+
+        let mut c_bv = vec![0u8; 24];
+        c_bv[0..4].copy_from_slice(&0x32u32.to_le_bytes());
+        c_bv[4..8].copy_from_slice(&24u32.to_le_bytes());
+        c_bv[8..12].copy_from_slice(&2u32.to_le_bytes()); // iOS
+        c_bv[12..16].copy_from_slice(&0x0010_0000u32.to_le_bytes());
+        c_bv[16..20].copy_from_slice(&0x0010_0000u32.to_le_bytes());
+        cmds.extend_from_slice(&c_bv);
+
+        let symoff = text_sz as usize;
+        let stroff = symoff + 19; // intentionally misaligned for F24 auto-align
+        let strtab = b"\x00_main\x00";
+        let le_fs = (stroff - symoff) + strtab.len();
+        let mut c_le = vec![0u8; 72];
+        c_le[0..4].copy_from_slice(&0x19u32.to_le_bytes());
+        c_le[4..8].copy_from_slice(&72u32.to_le_bytes());
+        c_le[8..18].copy_from_slice(b"__LINKEDIT");
+        c_le[24..32].copy_from_slice(&(0x1_0000_0000u64 + text_sz).to_le_bytes());
+        c_le[32..40].copy_from_slice(&0x4000u64.to_le_bytes());
+        c_le[40..48].copy_from_slice(&text_sz.to_le_bytes());
+        c_le[48..56].copy_from_slice(&(le_fs as u64).to_le_bytes());
+        cmds.extend_from_slice(&c_le);
+
+        let mut c_sym = vec![0u8; 24];
+        c_sym[0..4].copy_from_slice(&0x02u32.to_le_bytes());
+        c_sym[4..8].copy_from_slice(&24u32.to_le_bytes());
+        c_sym[8..12].copy_from_slice(&(symoff as u32).to_le_bytes());
+        c_sym[12..16].copy_from_slice(&1u32.to_le_bytes());
+        c_sym[16..20].copy_from_slice(&(stroff as u32).to_le_bytes());
+        c_sym[20..24].copy_from_slice(&(strtab.len() as u32).to_le_bytes());
+        cmds.extend_from_slice(&c_sym);
+
+        let mut buf = vec![0u8; text_sz as usize + le_fs];
+        buf[0..4].copy_from_slice(&0xFEED_FACFu32.to_le_bytes());
+        buf[4..8].copy_from_slice(&cputype.to_le_bytes());
+        buf[12..16].copy_from_slice(&filetype.to_le_bytes());
+        buf[16..20].copy_from_slice(&4u32.to_le_bytes());
+        buf[20..24].copy_from_slice(&(cmds.len() as u32).to_le_bytes());
+        buf[32..32 + cmds.len()].copy_from_slice(&cmds);
+        buf[stroff..stroff + strtab.len()].copy_from_slice(strtab);
+        buf
+    }
+
+    let app_dir = tmp.join("CliSignApp.app");
+    let fw_dir = app_dir.join("Frameworks/Sub.framework");
+    fs::create_dir_all(&fw_dir).unwrap();
+    fs::write(
+        app_dir.join("Info.plist"),
+        "<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>com.example.clisign</string><key>CFBundleExecutable</key><string>CliSignApp</string></dict></plist>\n",
+    )
+    .unwrap();
+    fs::write(
+        app_dir.join("CliSignApp"),
+        build_unsigned_exec(0x0100_000C, 2),
+    )
+    .unwrap();
+    fs::write(
+        fw_dir.join("Info.plist"),
+        "<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>com.example.sub</string><key>CFBundleExecutable</key><string>Sub</string></dict></plist>\n",
+    )
+    .unwrap();
+    fs::write(fw_dir.join("Sub"), build_unsigned_exec(0x0100_000C, 6)).unwrap();
+
+    let ent_path = tmp.join("ent.plist");
+    fs::write(
+        &ent_path,
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict><key>com.apple.security.application-groups</key><array><string>group.com.example.clisign</string></array></dict></plist>\n",
+    )
+    .unwrap();
+
+    let cs_out = Command::new(bin_path())
+        .args([
+            "codesign-adhoc",
+            app_dir.to_str().unwrap(),
+            "--entitlements-xml-file",
+            ent_path.to_str().unwrap(),
+            "--hardened-runtime",
+            "--deep",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        cs_out.status.success(),
+        "codesign-adhoc failed: {}",
+        String::from_utf8_lossy(&cs_out.stderr)
+    );
+    let csv: Value = serde_json::from_slice(&cs_out.stdout).unwrap();
+    assert_eq!(csv["ok"], true);
+    assert_eq!(csv["signed_targets"].as_array().unwrap().len(), 2);
+    assert!(!csv["code_resources"].as_str().unwrap().is_empty());
+
+    let mv_out = Command::new(bin_path())
+        .args([
+            "macho-verify",
+            app_dir.to_str().unwrap(),
+            "--arch",
+            "arm64",
+            "--platform",
+            "ios",
+            "--require-codesign",
+            "--strict-codesign",
+            "--check-linkage",
+            "--check-nested",
+            "--entitlements",
+            ent_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        mv_out.status.success(),
+        "macho-verify failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&mv_out.stdout),
+        String::from_utf8_lossy(&mv_out.stderr)
+    );
+    let mvv: Value = serde_json::from_slice(&mv_out.stdout).unwrap();
+    assert_eq!(mvv["ok"], true);
+
+    // Also test `codesign` primary subcommand alias & `--p12-file` fallback JSON
+    let cs_alias = Command::new(bin_path())
+        .args(["codesign", app_dir.to_str().unwrap(), "--deep"])
+        .output()
+        .unwrap();
+    assert!(cs_alias.status.success());
+    let csav: Value = serde_json::from_slice(&cs_alias.stdout).unwrap();
+    assert_eq!(csav["ok"], true);
+
+    let dummy_p12 = tmp.join("dummy.p12");
+    fs::write(&dummy_p12, b"DUMMYP12").unwrap();
+    let cs_p12 = Command::new(bin_path())
+        .args([
+            "codesign",
+            app_dir.to_str().unwrap(),
+            "--p12-file",
+            dummy_p12.to_str().unwrap(),
+            "--p12-password",
+            "secret",
+            "--cert-sha1",
+            "0123456789ABCDEF0123456789ABCDEF01234567",
+        ])
+        .output()
+        .unwrap();
+    assert!(!cs_p12.status.success());
+    let p12v: Value = serde_json::from_slice(&cs_p12.stdout).unwrap();
+    assert_eq!(p12v["ok"], false);
+    assert_eq!(p12v["fallback"], "rcodesign");
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cli_asc_jwt_generates_and_verifies_es256_signature() {
+    use apple_cross_core::asc_jwt::base64_decode_any;
+    use p256::ecdsa::signature::Verifier;
+    use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
+    use p256::pkcs8::{EncodePrivateKey, LineEnding};
+    use p256::SecretKey;
+
+    let tmp = make_tmp_dir("asc-jwt-cli");
+    let secret = SecretKey::from_slice(&[0x5Au8; 32]).unwrap();
+    let signing = SigningKey::from(&secret);
+    let verifying = VerifyingKey::from(&signing);
+    let pem = secret.to_pkcs8_pem(LineEnding::LF).unwrap();
+    let p8_path = tmp.join("AuthKey_CLIKEY9999.p8");
+    fs::write(&p8_path, pem.as_bytes()).unwrap();
+
+    let out = Command::new(bin_path())
+        .args([
+            "asc-jwt",
+            "--key-id",
+            "CLIKEY9999",
+            "--issuer-id",
+            "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            "--private-key-file",
+            p8_path.to_str().unwrap(),
+            "--audience",
+            "appstoreconnect-v1",
+            "--ttl",
+            "1140",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "asc-jwt failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["algorithm"], "ES256");
+    let token = v["token"].as_str().unwrap();
+    let parts: Vec<&str> = token.split('.').collect();
+    assert_eq!(parts.len(), 3);
+    let sig_raw = base64_decode_any(parts[2]).unwrap();
+    assert_eq!(sig_raw.len(), 64);
+    let sig = Signature::from_slice(&sig_raw).unwrap();
+    verifying
+        .verify(format!("{}.{}", parts[0], parts[1]).as_bytes(), &sig)
+        .expect("CLI ES256 JWT signature must verify");
 
     let _ = fs::remove_dir_all(&tmp);
 }

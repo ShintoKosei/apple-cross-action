@@ -85,6 +85,7 @@ _SCENE_DELEGATE_TOKEN_RE = re.compile(r"^(?:[A-Za-z_][A-Za-z0-9_.]*)?SceneDelega
 IOS_SCENE_BRIDGE_OBJC_SRC = r"""#import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <dispatch/dispatch.h>
+#import <objc/runtime.h>
 
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -94,15 +95,192 @@ IOS_SCENE_BRIDGE_OBJC_SRC = r"""#import <Foundation/Foundation.h>
 @property (weak, nonatomic) UIWindowScene *activeScene;
 @end
 
-@implementation __AppleCrossSceneBridgeDelegate {
-    BOOL _acsbObservingWindows;
-    BOOL _acsbCreatedFallbackWindow;
+static NSHashTable<UIWindow *> *gAcsbTrackedWindows = nil;
+static __weak UIWindowScene *gAcsbActiveScene = nil;
+static __weak __AppleCrossSceneBridgeDelegate *gAcsbActiveDelegate = nil;
+static __weak UIWindow *gAcsbFallbackWindow = nil;
+static BOOL gAcsbInAdopt = NO;
+
+static BOOL _acsbIsInternalSystemWindow(UIWindow *win) {
+    if (!win) {
+        return YES;
+    }
+    NSString *clsName = NSStringFromClass([win class]) ?: @"";
+    return [clsName hasPrefix:@"_UI"] ||
+           [clsName hasPrefix:@"UITextEffects"] ||
+           [clsName hasPrefix:@"UIRemoteKeyboard"] ||
+           [clsName hasPrefix:@"UIAutoRotating"] ||
+           [clsName hasPrefix:@"UIPeripheralHost"] ||
+           [clsName hasPrefix:@"_FBS"];
 }
 
-- (void)_acsbBindWindow:(UIWindow *)win toScene:(UIWindowScene *)windowScene {
-    if (!win || !windowScene) {
+static BOOL _acsbIsWinitManagedView(UIView *view) {
+    if (!view) {
+        return NO;
+    }
+    NSString *clsName = NSStringFromClass([view class]) ?: @"";
+    return [clsName containsString:@"WinitUIView"] ||
+           [clsName containsString:@"WinitView"] ||
+           [clsName containsString:@"WinitViewController"];
+}
+
+static BOOL _acsbIsWinitManagedWindow(UIWindow *win) {
+    if (!win) {
+        return NO;
+    }
+    NSString *clsName = NSStringFromClass([win class]) ?: @"";
+    if ([clsName containsString:@"WinitUIWindow"] || [clsName containsString:@"WinitWindow"]) {
+        return YES;
+    }
+    UIViewController *rvc = win.rootViewController;
+    if (rvc) {
+        NSString *rvcName = NSStringFromClass([rvc class]) ?: @"";
+        if ([rvcName containsString:@"Winit"]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static BOOL _acsbIsMetalOrGameView(UIView *view) {
+    if (!view) {
+        return NO;
+    }
+    NSString *clsName = NSStringFromClass([view class]) ?: @"";
+    if ([clsName containsString:@"GDTView"] ||
+        [clsName containsString:@"GodotView"] ||
+        [clsName containsString:@"MetalView"] ||
+        [clsName containsString:@"WinitView"] ||
+        [clsName containsString:@"WinitUIView"]) {
+        return YES;
+    }
+    Class metalLayerCls = NSClassFromString(@"CAMetalLayer");
+    Class layerCls = [[view class] layerClass];
+    if (metalLayerCls && layerCls && [layerCls isSubclassOfClass:metalLayerCls]) {
+        return YES;
+    }
+    return NO;
+}
+
+static BOOL _acsbIsFullBleedCandidateView(UIView *sub) {
+    if (!sub) {
+        return NO;
+    }
+    NSString *clsName = NSStringFromClass([sub class]) ?: @"";
+    if ([clsName containsString:@"KeyboardInput"]) {
+        return NO;
+    }
+    Class wkCls = NSClassFromString(@"WKWebView");
+    if (wkCls && [sub isKindOfClass:wkCls]) {
+        return YES;
+    }
+    if ([clsName containsString:@"WKWebView"] || _acsbIsMetalOrGameView(sub)) {
+        return YES;
+    }
+    // F42: wry-0.53.5 hardcodes UIViewAutoresizing::from_bits(31) (missing FlexibleBottomMargin=32),
+    // causing WKWebView to shrink into a small strip at the bottom when window grows to full screen.
+    if (sub.autoresizingMask == (UIViewAutoresizing)31) {
+        return YES;
+    }
+    return NO;
+}
+
+static void _acsbSyncFullBleedSubviews(UIView *rootView) {
+    if (!rootView || !rootView.window) {
         return;
     }
+    if (_acsbIsWinitManagedView(rootView)) {
+        [rootView setNeedsLayout];
+        return;
+    }
+    CGRect bounds = rootView.bounds;
+    if (bounds.size.width <= 0.0 || bounds.size.height <= 0.0) {
+        return;
+    }
+    rootView.autoresizingMask = (UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight);
+    if (_acsbIsMetalOrGameView(rootView)) {
+        rootView.userInteractionEnabled = YES;
+        rootView.multipleTouchEnabled = YES;
+        if (rootView.layer) {
+            rootView.layer.frame = bounds;
+        }
+    }
+    NSArray<UIView *> *subviews = [rootView.subviews copy];
+    for (UIView *sub in subviews) {
+        if (_acsbIsWinitManagedView(sub) || !_acsbIsFullBleedCandidateView(sub)) {
+            continue;
+        }
+        sub.autoresizingMask = (UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight);
+        CGRect cur = sub.frame;
+        if (cur.origin.x != bounds.origin.x || cur.origin.y != bounds.origin.y ||
+            cur.size.width != bounds.size.width || cur.size.height != bounds.size.height) {
+            sub.frame = bounds;
+        }
+        NSString *clsName = NSStringFromClass([sub class]) ?: @"";
+        Class wkCls = NSClassFromString(@"WKWebView");
+        BOOL isWebView = (wkCls && [sub isKindOfClass:wkCls]) || [clsName containsString:@"WKWebView"];
+        if (isWebView && [sub respondsToSelector:@selector(scrollView)]) {
+            id svObj = [sub performSelector:@selector(scrollView)];
+            if ([svObj isKindOfClass:[UIScrollView class]]) {
+                UIScrollView *sv = (UIScrollView *)svObj;
+                if ([sv respondsToSelector:@selector(setContentInsetAdjustmentBehavior:)]) {
+                    sv.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentAutomatic;
+                }
+            }
+        }
+        if (_acsbIsMetalOrGameView(sub)) {
+            sub.userInteractionEnabled = YES;
+            sub.multipleTouchEnabled = YES;
+            if (sub.layer) {
+                sub.layer.frame = sub.bounds;
+            }
+        }
+        [sub setNeedsLayout];
+        if (sub.window != nil) {
+            [sub layoutIfNeeded];
+        }
+    }
+}
+
+static void _acsbScheduleFullBleedSync(UIWindow *win) {
+    if (!win || win == gAcsbFallbackWindow || _acsbIsInternalSystemWindow(win) || _acsbIsWinitManagedWindow(win)) {
+        return;
+    }
+    __weak UIWindow *weakWin = win;
+    int64_t delaysMs[2] = {50, 250};
+    for (int i = 0; i < 2; i++) {
+        dispatch_after(
+            dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delaysMs[i] * NSEC_PER_MSEC)),
+            dispatch_get_main_queue(),
+            ^{
+                UIWindow *strongWin = weakWin;
+                if (strongWin && strongWin != gAcsbFallbackWindow &&
+                    !_acsbIsInternalSystemWindow(strongWin) &&
+                    !_acsbIsWinitManagedWindow(strongWin) &&
+                    strongWin.rootViewController &&
+                    strongWin.rootViewController.isViewLoaded &&
+                    strongWin.rootViewController.view.window == strongWin) {
+                    _acsbSyncFullBleedSubviews(strongWin.rootViewController.view);
+                }
+            }
+        );
+    }
+}
+
+static void _acsbAdoptRealWindow(UIWindow *win) {
+    if (!win || gAcsbInAdopt || win == gAcsbFallbackWindow || _acsbIsInternalSystemWindow(win)) {
+        return;
+    }
+    if (!gAcsbTrackedWindows) {
+        gAcsbTrackedWindows = [NSHashTable weakObjectsHashTable];
+    }
+    [gAcsbTrackedWindows addObject:win];
+
+    UIWindowScene *windowScene = gAcsbActiveScene;
+    if (!windowScene) {
+        return;
+    }
+    gAcsbInAdopt = YES;
     if (win.windowScene != windowScene) {
         win.windowScene = windowScene;
     }
@@ -113,16 +291,136 @@ IOS_SCENE_BRIDGE_OBJC_SRC = r"""#import <Foundation/Foundation.h>
             cur.size.width != bounds.size.width || cur.size.height != bounds.size.height) {
             win.frame = bounds;
         }
-        if (win.rootViewController && win.rootViewController.view) {
-            win.rootViewController.view.frame = bounds;
+        UIViewController *rvc = win.rootViewController;
+        if (rvc && rvc.isViewLoaded) {
+            UIView *rv = rvc.view;
+            if (rv && rv.window == win) {
+                if (_acsbIsWinitManagedWindow(win) || _acsbIsWinitManagedView(rv)) {
+                    CGRect rvCur = rv.frame;
+                    if (rvCur.origin.x != bounds.origin.x || rvCur.origin.y != bounds.origin.y ||
+                        rvCur.size.width != bounds.size.width || rvCur.size.height != bounds.size.height) {
+                        rv.frame = bounds;
+                    }
+                    [rv setNeedsLayout];
+                } else {
+                    rv.frame = bounds;
+                    _acsbSyncFullBleedSubviews(rv);
+                    [rv setNeedsLayout];
+                    [rv layoutIfNeeded];
+                }
+            }
         }
     }
+    UIWindow *fb = gAcsbFallbackWindow;
+    if (fb && fb != win) {
+        fb.hidden = YES;
+        fb.windowScene = nil;
+        gAcsbFallbackWindow = nil;
+    }
+    __AppleCrossSceneBridgeDelegate *del = gAcsbActiveDelegate;
+    if (del && (!del.window || del.window == fb)) {
+        del.window = win;
+    }
+    gAcsbInAdopt = NO;
+    _acsbScheduleFullBleedSync(win);
+}
+
+@implementation UIView (__AppleCrossSceneBridgeFullBleed)
+
+- (void)_acsb_didAddSubview:(UIView *)subview {
+    [self _acsb_didAddSubview:subview];
+    if (!subview || !gAcsbActiveScene) {
+        return;
+    }
+    UIWindow *win = self.window;
+    if (!win || win == gAcsbFallbackWindow || _acsbIsInternalSystemWindow(win) || _acsbIsWinitManagedWindow(win)) {
+        return;
+    }
+    if (_acsbIsWinitManagedView(subview)) {
+        return;
+    }
+    if (_acsbIsFullBleedCandidateView(subview)) {
+        _acsbSyncFullBleedSubviews(self);
+        __weak UIView *weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            UIView *strongSelf = weakSelf;
+            if (strongSelf && strongSelf.window) {
+                _acsbSyncFullBleedSubviews(strongSelf);
+            }
+        });
+    }
+}
+
+@end
+
+@implementation UIWindow (__AppleCrossSceneBridgeSwizzle)
+
+- (void)_acsb_makeKeyAndVisible {
+    _acsbAdoptRealWindow(self);
+    [self _acsb_makeKeyAndVisible];
+    if (!_acsbIsInternalSystemWindow(self) && self != gAcsbFallbackWindow &&
+        !_acsbIsWinitManagedWindow(self) &&
+        self.rootViewController &&
+        self.rootViewController.isViewLoaded &&
+        self.rootViewController.view.window == self) {
+        _acsbSyncFullBleedSubviews(self.rootViewController.view);
+    }
+}
+
+- (void)_acsb_setHidden:(BOOL)hidden {
+    if (!hidden && !_acsbIsInternalSystemWindow(self)) {
+        _acsbAdoptRealWindow(self);
+    }
+    [self _acsb_setHidden:hidden];
+}
+
+@end
+
+@implementation __AppleCrossSceneBridgeDelegate {
+    BOOL _acsbObservingWindows;
+    BOOL _acsbCreatedFallbackWindow;
+}
+
++ (void)load {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        gAcsbTrackedWindows = [NSHashTable weakObjectsHashTable];
+        Class cls = [UIWindow class];
+        Method m1 = class_getInstanceMethod(cls, @selector(makeKeyAndVisible));
+        Method m2 = class_getInstanceMethod(cls, @selector(_acsb_makeKeyAndVisible));
+        if (m1 && m2) {
+            method_exchangeImplementations(m1, m2);
+        }
+        Method h1 = class_getInstanceMethod(cls, @selector(setHidden:));
+        Method h2 = class_getInstanceMethod(cls, @selector(_acsb_setHidden:));
+        if (h1 && h2) {
+            method_exchangeImplementations(h1, h2);
+        }
+        Class viewCls = [UIView class];
+        Method v1 = class_getInstanceMethod(viewCls, @selector(didAddSubview:));
+        Method v2 = class_getInstanceMethod(viewCls, @selector(_acsb_didAddSubview:));
+        if (v1 && v2) {
+            method_exchangeImplementations(v1, v2);
+        }
+    });
+}
+
+- (void)_acsbBindWindow:(UIWindow *)win toScene:(UIWindowScene *)windowScene {
+    if (!win || !windowScene) {
+        return;
+    }
+    if (win == gAcsbFallbackWindow) {
+        return;
+    }
+    _acsbAdoptRealWindow(win);
     if (!self.window || _acsbCreatedFallbackWindow) {
         if (_acsbCreatedFallbackWindow && self.window && self.window != win) {
             self.window.hidden = YES;
+            self.window.windowScene = nil;
         }
         self.window = win;
         _acsbCreatedFallbackWindow = NO;
+        gAcsbFallbackWindow = nil;
     }
     [win makeKeyAndVisible];
 }
@@ -131,19 +429,30 @@ IOS_SCENE_BRIDGE_OBJC_SRC = r"""#import <Foundation/Foundation.h>
     if (!windowScene) {
         return NO;
     }
+    gAcsbActiveScene = windowScene;
+    gAcsbActiveDelegate = self;
     BOOL adopted = NO;
     UIApplication *app = [UIApplication sharedApplication];
     id<UIApplicationDelegate> appDel = app.delegate;
     if (appDel && [appDel respondsToSelector:@selector(window)]) {
         UIWindow *delWin = [appDel window];
-        if (delWin) {
+        if (delWin && delWin != gAcsbFallbackWindow) {
             [self _acsbBindWindow:delWin toScene:windowScene];
             adopted = YES;
         }
     }
+    if (gAcsbTrackedWindows) {
+        NSArray<UIWindow *> *tracked = [gAcsbTrackedWindows allObjects];
+        for (UIWindow *w in tracked) {
+            if (w && w != gAcsbFallbackWindow && !_acsbIsInternalSystemWindow(w)) {
+                [self _acsbBindWindow:w toScene:windowScene];
+                adopted = YES;
+            }
+        }
+    }
     NSArray<UIWindow *> *allWindows = app.windows;
     for (UIWindow *w in allWindows) {
-        if (w == self.window && _acsbCreatedFallbackWindow) {
+        if (w == gAcsbFallbackWindow || _acsbIsInternalSystemWindow(w) || (w == self.window && _acsbCreatedFallbackWindow)) {
             continue;
         }
         if (w.windowScene == nil || w.windowScene == windowScene) {
@@ -151,7 +460,7 @@ IOS_SCENE_BRIDGE_OBJC_SRC = r"""#import <Foundation/Foundation.h>
             adopted = YES;
         }
     }
-    if (self.window && !_acsbCreatedFallbackWindow) {
+    if (self.window && !_acsbCreatedFallbackWindow && self.window != gAcsbFallbackWindow) {
         [self _acsbBindWindow:self.window toScene:windowScene];
         adopted = YES;
     }
@@ -165,8 +474,11 @@ IOS_SCENE_BRIDGE_OBJC_SRC = r"""#import <Foundation/Foundation.h>
     if ([self _acsbAttachWindowsToScene:windowScene]) {
         return;
     }
-    if (self.window) {
+    if (self.window && !_acsbCreatedFallbackWindow) {
         [self _acsbBindWindow:self.window toScene:windowScene];
+        return;
+    }
+    if (gAcsbFallbackWindow) {
         return;
     }
     UIWindow *fallback = [[UIWindow alloc] initWithWindowScene:windowScene];
@@ -177,21 +489,22 @@ IOS_SCENE_BRIDGE_OBJC_SRC = r"""#import <Foundation/Foundation.h>
     fallback.rootViewController = [[UIViewController alloc] init];
     self.window = fallback;
     _acsbCreatedFallbackWindow = YES;
+    gAcsbFallbackWindow = fallback;
     [fallback makeKeyAndVisible];
 }
 
 - (void)_acsbWindowDidBecomeVisible:(NSNotification *)note {
-    UIWindowScene *ws = self.activeScene;
+    UIWindowScene *ws = self.activeScene ?: gAcsbActiveScene;
     if (!ws) {
         return;
     }
     id obj = note.object;
     if ([obj isKindOfClass:[UIWindow class]]) {
         UIWindow *win = (UIWindow *)obj;
-        if (win == self.window && _acsbCreatedFallbackWindow) {
+        if (win == gAcsbFallbackWindow || (win == self.window && _acsbCreatedFallbackWindow)) {
             return;
         }
-        if (win.windowScene == nil || _acsbCreatedFallbackWindow) {
+        if (win.windowScene == nil || _acsbCreatedFallbackWindow || win.windowScene != ws) {
             [self _acsbBindWindow:win toScene:ws];
         }
     }
@@ -207,6 +520,8 @@ IOS_SCENE_BRIDGE_OBJC_SRC = r"""#import <Foundation/Foundation.h>
     }
     UIWindowScene *windowScene = (UIWindowScene *)scene;
     self.activeScene = windowScene;
+    gAcsbActiveScene = windowScene;
+    gAcsbActiveDelegate = self;
     if (!_acsbObservingWindows) {
         _acsbObservingWindows = YES;
         [[NSNotificationCenter defaultCenter] addObserver:self
@@ -221,6 +536,13 @@ IOS_SCENE_BRIDGE_OBJC_SRC = r"""#import <Foundation/Foundation.h>
         __AppleCrossSceneBridgeDelegate *strongSelf = weakSelf;
         UIWindowScene *strongScene = weakScene;
         if (strongSelf && strongScene) {
+            [strongSelf _acsbAttachWindowsToScene:strongScene];
+        }
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(300 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+        __AppleCrossSceneBridgeDelegate *strongSelf = weakSelf;
+        UIWindowScene *strongScene = weakScene;
+        if (strongSelf && strongScene) {
             [strongSelf _acsbEnsureFallbackWindowIfNeeded:strongScene];
         }
     });
@@ -228,6 +550,9 @@ IOS_SCENE_BRIDGE_OBJC_SRC = r"""#import <Foundation/Foundation.h>
 
 - (void)sceneDidDisconnect:(UIScene *)scene {
     (void)scene;
+    if (gAcsbActiveScene == scene) {
+        gAcsbActiveScene = nil;
+    }
     if (_acsbObservingWindows) {
         _acsbObservingWindows = NO;
         [[NSNotificationCenter defaultCenter] removeObserver:self
@@ -240,6 +565,8 @@ IOS_SCENE_BRIDGE_OBJC_SRC = r"""#import <Foundation/Foundation.h>
     if ([scene isKindOfClass:[UIWindowScene class]]) {
         UIWindowScene *ws = (UIWindowScene *)scene;
         self.activeScene = ws;
+        gAcsbActiveScene = ws;
+        gAcsbActiveDelegate = self;
         [self _acsbAttachWindowsToScene:ws];
     }
     UIApplication *app = [UIApplication sharedApplication];

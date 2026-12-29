@@ -579,6 +579,168 @@ def has_segment_after_linkedit(binary_path: Path) -> bool:
     return _slice_has_segment_after_linkedit(data, 0, len(data))
 
 
+_LC_CODE_SIGNATURE = 0x1D
+_LC_FUNCTION_STARTS = 0x26
+_LC_DATA_IN_CODE = 0x29
+_RECLAIMABLE_EMPTY_LINKEDIT_CMDS = frozenset({_LC_FUNCTION_STARTS, _LC_DATA_IN_CODE})
+
+
+def _reclaim_slice_codesig_headerpad(buf: bytearray, offset: int, size: int) -> bool:
+    """Reclaim >=16 bytes of Mach-O header padding for LC_CODE_SIGNATURE when free pad < 16.
+
+    Zig's x86_64-macos Mach-O linker omits LC_CODE_SIGNATURE, packs __TEXT,__text with <16 bytes
+    of headerpad (typically 8 bytes), and emits an empty 16-byte LC_FUNCTION_STARTS (datasize=0).
+    Dropping that empty zero-byte metadata command frees 16 bytes for LC_CODE_SIGNATURE without
+    shifting any segment, section, symbol, relocation, or fat slice offset.
+    """
+    if size < 32 or offset + size > len(buf):
+        return False
+    raw_le = struct.unpack_from("<I", buf, offset)[0]
+    raw_be = struct.unpack_from(">I", buf, offset)[0]
+    if raw_le == MH_MAGIC_64:
+        endian = "<"
+    elif raw_be == MH_MAGIC_64:
+        endian = ">"
+    else:
+        return False
+
+    _, _, _, _, ncmds, sizeofcmds, _, _ = struct.unpack_from(f"{endian}IIIIIIII", buf, offset)
+    cmds_start = offset + 32
+    cmds_end = cmds_start + sizeofcmds
+    if cmds_end > offset + size:
+        return False
+
+    pos = cmds_start
+    min_sec_off = size
+    cmd_spans: list[tuple[int, int, int, bool]] = []
+    for _ in range(ncmds):
+        if pos + 8 > cmds_end:
+            return False
+        cmd, cmdsize = struct.unpack_from(f"{endian}II", buf, pos)
+        if cmdsize < 8 or pos + cmdsize > cmds_end:
+            return False
+        if cmd == _LC_CODE_SIGNATURE:
+            return False
+        if cmd == LC_SEGMENT_64 and cmdsize >= 72:
+            seg_fileoff, seg_filesize = struct.unpack_from(f"{endian}QQ", buf, pos + 40)
+            if seg_fileoff > 0 and seg_filesize > 0:
+                min_sec_off = min(min_sec_off, seg_fileoff)
+            nsects = struct.unpack_from(f"{endian}I", buf, pos + 64)[0]
+            spos = pos + 72
+            for _s in range(nsects):
+                if spos + 80 > pos + cmdsize:
+                    break
+                sec_size = struct.unpack_from(f"{endian}Q", buf, spos + 40)[0]
+                sec_off = struct.unpack_from(f"{endian}I", buf, spos + 48)[0]
+                if sec_size > 0 and sec_off > 0:
+                    min_sec_off = min(min_sec_off, sec_off)
+                spos += 80
+        reclaimable = False
+        if cmd in _RECLAIMABLE_EMPTY_LINKEDIT_CMDS and cmdsize == 16:
+            _dataoff, datasize = struct.unpack_from(f"{endian}II", buf, pos + 8)
+            if datasize == 0:
+                reclaimable = True
+        cmd_spans.append((pos, cmdsize, cmd, reclaimable))
+        pos += cmdsize
+
+    free_pad = min_sec_off - (32 + sizeofcmds)
+    if free_pad >= 16:
+        return False
+
+    needed = 16 - free_pad
+    reclaimed = 0
+    kept_chunks: list[bytes] = []
+    dropped_count = 0
+    for cpos, csz, _cmd, is_reclaimable in cmd_spans:
+        if is_reclaimable and reclaimed < needed:
+            reclaimed += csz
+            dropped_count += 1
+            continue
+        kept_chunks.append(bytes(buf[cpos : cpos + csz]))
+
+    if reclaimed < needed or dropped_count == 0:
+        return False
+
+    new_cmds_bytes = b"".join(kept_chunks)
+    new_ncmds = ncmds - dropped_count
+    new_sizeofcmds = len(new_cmds_bytes)
+    buf[cmds_start : cmds_start + new_sizeofcmds] = new_cmds_bytes
+    buf[cmds_start + new_sizeofcmds : cmds_end] = b"\x00" * (sizeofcmds - new_sizeofcmds)
+    struct.pack_into(f"{endian}II", buf, offset + 16, new_ncmds, new_sizeofcmds)
+    return True
+
+
+def ensure_macho64_codesig_headerpad(binary_path: Path) -> bool:
+    """Ensure thin or Universal 64-bit Mach-O slices have >=16 bytes headerpad for LC_CODE_SIGNATURE."""
+    try:
+        raw = binary_path.read_bytes()
+    except OSError:
+        return False
+    if len(raw) < 32:
+        return False
+
+    buf = bytearray(raw)
+    modified = False
+    be_magic = struct.unpack_from(">I", buf, 0)[0]
+    le_magic = struct.unpack_from("<I", buf, 0)[0]
+    if be_magic in (FAT_MAGIC, FAT_MAGIC_64) or le_magic in (FAT_MAGIC, FAT_MAGIC_64):
+        fat_endian = ">" if be_magic in (FAT_MAGIC, FAT_MAGIC_64) else "<"
+        is_fat64 = (be_magic == FAT_MAGIC_64) or (le_magic == FAT_MAGIC_64)
+        _, nfat_arch = struct.unpack_from(f"{fat_endian}II", buf, 0)
+        entry_size = 32 if is_fat64 else 20
+        for idx in range(min(nfat_arch, 64)):
+            entry_off = 8 + idx * entry_size
+            if entry_off + entry_size > len(buf):
+                break
+            if is_fat64:
+                _, _, slice_off, slice_sz, _, _ = struct.unpack_from(
+                    f"{fat_endian}IIQQII", buf, entry_off
+                )
+            else:
+                _, _, slice_off, slice_sz, _ = struct.unpack_from(
+                    f"{fat_endian}IIIII", buf, entry_off
+                )
+            if _reclaim_slice_codesig_headerpad(buf, slice_off, slice_sz):
+                modified = True
+    else:
+        modified = _reclaim_slice_codesig_headerpad(buf, 0, len(buf))
+
+    if modified:
+        binary_path.write_bytes(bytes(buf))
+    return modified
+
+
+def ensure_bundle_macho_codesig_headerpad(app_bundle: Path) -> list[Path]:
+    """Reclaim LC_CODE_SIGNATURE header padding on all Mach-O binaries inside a bundle."""
+    reclaimed: list[Path] = []
+    for fpath in sorted(app_bundle.rglob("*")):
+        if fpath.is_symlink() or not fpath.is_file():
+            continue
+        if fpath.name.lower().endswith(".a") or not is_macho_file(fpath):
+            continue
+        if ensure_macho64_codesig_headerpad(fpath):
+            reclaimed.append(fpath)
+    return reclaimed
+
+
+def _ensure_bundle_icon_plist_key(app_bundle: Path, icon_name: str = "AppIcon") -> bool:
+    """Ensure Contents/Info.plist declares CFBundleIconFile when AppIcon.icns was injected."""
+    plist_path = app_bundle / "Contents" / "Info.plist"
+    if not plist_path.is_file() or plist_path.is_symlink():
+        return False
+    try:
+        data = plistlib.loads(plist_path.read_bytes())
+    except Exception:
+        return False
+    if not isinstance(data, dict):
+        return False
+    if str(data.get("CFBundleIconFile") or "").strip():
+        return False
+    data["CFBundleIconFile"] = icon_name
+    plist_path.write_bytes(plistlib.dumps(data, fmt=plistlib.FMT_XML, sort_keys=True))
+    return True
+
+
 def extract_dsym_archive(
     binary_path: Path,
     output_zip: Path,
@@ -880,6 +1042,8 @@ def assemble_native_app_bundle(
         if not src_plist.is_file():
             raise FileNotFoundError(f"info-plist-path not found: {src_plist}")
         shutil.copy2(src_plist, contents / "Info.plist")
+        if has_icon:
+            _ensure_bundle_icon_plist_key(app_bundle)
     else:
         plist_bytes = build_info_plist(
             app_name=app_name,
@@ -1457,16 +1621,37 @@ def _prepare_signing_credentials(
     return p12_path, pw_path
 
 
+def _resolve_rcodesign_tool() -> str:
+    """Locate rcodesign with a HarmonyOS-specific guidance message if missing."""
+    from src.host_adapter import detect_host_environment
+
+    try:
+        return _find_tool(("rcodesign",), env_var="RCODESIGN_PATH")
+    except FileNotFoundError as exc:
+        if detect_host_environment().is_harmonyos:
+            raise FileNotFoundError(
+                f"{exc} On HarmonyOS, ad-hoc signing uses built-in apple-cross-core codesign-adhoc; "
+                "for .p12 signing or notarization, build rcodesign natively (`cargo install --locked apple-codesign`) "
+                "or set RCODESIGN_PATH."
+            ) from exc
+        raise
+
+
 def sign_app_bundle(
     app_bundle: Path,
     cfg: SigningConfig,
     work_dir: Path,
 ) -> list[Path]:
-    """Sign an .app bundle bottom-up using rcodesign (ad-hoc or Developer ID .p12)."""
-    rcodesign = _find_tool(("rcodesign",), env_var="RCODESIGN_PATH")
+    """Sign an .app bundle bottom-up using built-in codesign-adhoc (ad-hoc) or rcodesign."""
+    from src.rust_core import run_rust_codesign_adhoc
+
+    allow_rust_adhoc = cfg.is_adhoc and (run_cmd is _common.run_cmd)
+    rcodesign: str | None = None if allow_rust_adhoc else _resolve_rcodesign_tool()
     targets = collect_sign_targets(app_bundle)
     for aligned_p in align_bundle_machos(app_bundle):
         log_info(f"Aligned 64-bit Mach-O LC_SYMTAB.stroff to 8-byte boundary: {aligned_p.name}")
+    for padded_p in ensure_bundle_macho_codesig_headerpad(app_bundle):
+        log_info(f"Reclaimed Mach-O header padding for LC_CODE_SIGNATURE: {padded_p.name}")
 
     secrets_dir = work_dir / "signing-secrets"
     secrets_dir.mkdir(parents=True, exist_ok=True)
@@ -1489,6 +1674,34 @@ def sign_app_bundle(
 
     try:
         for target in targets:
+            is_entitleable = target.is_dir() and target.suffix.lower() in (".app", ".xpc", ".appex")
+            is_electron_helper_exe = (
+                electron_app
+                and target.is_file()
+                and (target.name in _ELECTRON_HELPER_EXE_NAMES or target.parent.name == "Helpers")
+            )
+            effective_ent: Path | None = None
+            if cfg.entitlements_path.strip() and is_entitleable:
+                ent_path = Path(cfg.entitlements_path).resolve()
+                if not ent_path.is_file():
+                    raise FileNotFoundError(f"entitlements-path not found: {ent_path}")
+                effective_ent = ent_path
+            elif electron_ent_path is not None and (is_entitleable or is_electron_helper_exe):
+                effective_ent = electron_ent_path
+
+            if allow_rust_adhoc:
+                rust_res = run_rust_codesign_adhoc(
+                    target,
+                    entitlements_xml_file=str(effective_ent) if effective_ent is not None else "",
+                    hardened_runtime=False,
+                    deep=False,
+                )
+                if rust_res is not None:
+                    log_info(f"Signing (adhoc, rust-core): {target.name}")
+                    continue
+
+            if rcodesign is None:
+                rcodesign = _resolve_rcodesign_tool()
             cmd: list[str] = [rcodesign, "sign"]
             if p12_path is not None:
                 cmd.extend(["--p12-file", str(p12_path)])
@@ -1507,19 +1720,8 @@ def sign_app_bundle(
                     ]
                 )
 
-            is_entitleable = target.is_dir() and target.suffix.lower() in (".app", ".xpc", ".appex")
-            is_electron_helper_exe = (
-                electron_app
-                and target.is_file()
-                and (target.name in _ELECTRON_HELPER_EXE_NAMES or target.parent.name == "Helpers")
-            )
-            if cfg.entitlements_path.strip() and is_entitleable:
-                ent_path = Path(cfg.entitlements_path).resolve()
-                if not ent_path.is_file():
-                    raise FileNotFoundError(f"entitlements-path not found: {ent_path}")
-                cmd.extend(["--entitlements-xml-file", _common.format_rcodesign_entitlements_arg(ent_path)])
-            elif electron_ent_path is not None and (is_entitleable or is_electron_helper_exe):
-                cmd.extend(["--entitlements-xml-file", _common.format_rcodesign_entitlements_arg(electron_ent_path)])
+            if effective_ent is not None:
+                cmd.extend(["--entitlements-xml-file", _common.format_rcodesign_entitlements_arg(effective_ent)])
 
             cmd.append(str(target))
             log_info(f"Signing ({'adhoc' if cfg.is_adhoc else 'Developer ID'}): {target.name}")
@@ -1543,6 +1745,8 @@ def sign_xcframework_bundle(
     does not support ad-hoc signing of `.xcframework` wrappers; under ad-hoc identity only
     nested Mach-O `.dylib` and `.framework` slices are signed.
     """
+    from src.rust_core import run_rust_codesign_adhoc
+
     resolved_root = xcf_dir.resolve()
     nested_targets = [
         t for t in collect_sign_targets(resolved_root) if t.resolve() != resolved_root
@@ -1560,7 +1764,8 @@ def sign_xcframework_bundle(
 
     for aligned_p in align_bundle_machos(resolved_root):
         log_info(f"Aligned XCFramework Mach-O LC_SYMTAB.stroff to 8-byte boundary: {aligned_p.name}")
-    rcodesign = _find_tool(("rcodesign",), env_var="RCODESIGN_PATH")
+    allow_rust_adhoc = cfg.is_adhoc and (run_cmd is _common.run_cmd)
+    rcodesign: str | None = None if allow_rust_adhoc else _resolve_rcodesign_tool()
     secrets_dir = work_dir / "xcframework-signing-secrets"
     secrets_dir.mkdir(parents=True, exist_ok=True)
     register_scrub_path(secrets_dir)
@@ -1568,6 +1773,13 @@ def sign_xcframework_bundle(
     p12_path, pw_path = _prepare_signing_credentials(cfg, secrets_dir)
     try:
         for target in targets:
+            if allow_rust_adhoc:
+                rust_res = run_rust_codesign_adhoc(target, deep=False)
+                if rust_res is not None:
+                    log_info(f"Signing XCFramework target (adhoc, rust-core): {target.name}")
+                    continue
+            if rcodesign is None:
+                rcodesign = _resolve_rcodesign_tool()
             cmd: list[str] = [rcodesign, "sign"]
             if p12_path is not None:
                 cmd.extend(["--p12-file", str(p12_path)])
@@ -2289,12 +2501,14 @@ def package_macos(
             if dst_app.exists():
                 shutil.rmtree(dst_app)
             shutil.copytree(src_app, dst_app, symlinks=True)
-            _apply_optional_bundle_assets(
+            has_mode2_icon = _apply_optional_bundle_assets(
                 dst_app,
                 icon_path=icon_path,
                 resources_dir=resources_dir,
                 frameworks_dir=frameworks_dir,
             )
+            if has_mode2_icon:
+                _ensure_bundle_icon_plist_key(dst_app)
             fixed_execs = normalize_bundle_executables(dst_app)
             if fixed_execs:
                 log_info(f"Normalized 0o755 permissions on {fixed_execs} Contents/MacOS executable(s)")
@@ -2364,7 +2578,10 @@ def package_macos(
 
             if norm_btype == "binary":
                 # Zero-bundle <1s standalone Mach-O CLI binary signing & delivery mode.
-                rcodesign = _find_tool(("rcodesign",), env_var="RCODESIGN_PATH")
+                from src.rust_core import run_rust_codesign_adhoc
+
+                allow_rust_adhoc = cfg.is_adhoc and (run_cmd is _common.run_cmd)
+                rcodesign_bin: str | None = None if allow_rust_adhoc else _resolve_rcodesign_tool()
                 secrets_dir = work_dir / "binary-signing-secrets"
                 secrets_dir.mkdir(parents=True, exist_ok=True)
                 register_scrub_path(secrets_dir)
@@ -2391,30 +2608,47 @@ def package_macos(
                         from src.macho_align import align_macho64_linkedit_stroff_file
 
                         align_macho64_linkedit_stroff_file(bin_p)
-                        scmd: list[str] = [rcodesign, "sign"]
-                        if p12_path is not None:
-                            scmd.extend(["--p12-file", str(p12_path)])
-                            if pw_path is not None:
-                                scmd.extend(["--p12-password-file", str(pw_path)])
-                            scmd.extend(["--code-signature-flags", "runtime"])
-                        elif cfg.windows_cert_thumbprint.strip():
-                            scmd.extend(
-                                [
-                                    "--windows-store-name",
-                                    "My",
-                                    "--windows-store-sha1-fingerprint",
-                                    cfg.windows_cert_thumbprint.strip(),
-                                    "--code-signature-flags",
-                                    "runtime",
-                                ]
+                        if ensure_macho64_codesig_headerpad(bin_p):
+                            log_info(f"Reclaimed Mach-O header padding for LC_CODE_SIGNATURE: {bin_p.name}")
+                        signed_via_rust = False
+                        if allow_rust_adhoc:
+                            ent_arg = str(Path(cfg.entitlements_path).resolve()) if cfg.entitlements_path.strip() else ""
+                            rust_res = run_rust_codesign_adhoc(
+                                bin_p,
+                                entitlements_xml_file=ent_arg,
+                                hardened_runtime=False,
+                                deep=False,
                             )
-                        if cfg.entitlements_path.strip():
-                            scmd.extend([
-                                "--entitlements-xml-file",
-                                _common.format_rcodesign_entitlements_arg(Path(cfg.entitlements_path).resolve()),
-                            ])
-                        scmd.append(str(bin_p))
-                        run_cmd(scmd, env=_common.strip_rcodesign_figment_env())
+                            if rust_res is not None:
+                                log_info(f"Signing standalone binary (adhoc, rust-core): {bin_p.name}")
+                                signed_via_rust = True
+                        if not signed_via_rust:
+                            if rcodesign_bin is None:
+                                rcodesign_bin = _resolve_rcodesign_tool()
+                            scmd: list[str] = [rcodesign_bin, "sign"]
+                            if p12_path is not None:
+                                scmd.extend(["--p12-file", str(p12_path)])
+                                if pw_path is not None:
+                                    scmd.extend(["--p12-password-file", str(pw_path)])
+                                scmd.extend(["--code-signature-flags", "runtime"])
+                            elif cfg.windows_cert_thumbprint.strip():
+                                scmd.extend(
+                                    [
+                                        "--windows-store-name",
+                                        "My",
+                                        "--windows-store-sha1-fingerprint",
+                                        cfg.windows_cert_thumbprint.strip(),
+                                        "--code-signature-flags",
+                                        "runtime",
+                                    ]
+                                )
+                            if cfg.entitlements_path.strip():
+                                scmd.extend([
+                                    "--entitlements-xml-file",
+                                    _common.format_rcodesign_entitlements_arg(Path(cfg.entitlements_path).resolve()),
+                                ])
+                            scmd.append(str(bin_p))
+                            run_cmd(scmd, env=_common.strip_rcodesign_figment_env())
                         if check_linkage:
                             va_mod = importlib.import_module("src.verify_artifacts")
                             va_mod.verify_artifact_path(

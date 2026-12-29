@@ -11,13 +11,20 @@
 //!   `_MACOS_ONLY_FRAMEWORKS` blocking, and `CSMAGIC_EMBEDDED_SIGNATURE` (`0xFADE0CC0`)
 //!   + `CodeDirectory` (`0xFADE0C02`) + optional `CSSLOT_ENTITLEMENTS` (`0xFADE7171`).
 
-use crate::constants::{is_macos_only_framework, strip_verbatim_prefix};
+use crate::constants::{
+    is_macos_only_framework, lex_normalize_path, resolve_path_with_fallback, safe_process_id,
+    strip_verbatim_prefix,
+};
 use memchr::memchr;
+#[cfg(not(target_arch = "wasm32"))]
 use memmap2::Mmap;
+#[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
 use serde::Serialize;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fs::{self, File};
+use std::fs;
+#[cfg(not(target_arch = "wasm32"))]
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Instant;
@@ -711,12 +718,24 @@ pub fn is_linked_macho_file(path: &Path) -> bool {
         
         }
     }
-    let Ok(fh) = File::open(path) else {
+    #[cfg(not(target_arch = "wasm32"))]
+    let raw_map = {
+        let Ok(fh) = File::open(path) else {
+            return false;
+        };
+        let Ok(mmap) = (unsafe { Mmap::map(&fh) }) else {
+            return false;
+        };
+        mmap
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let mmap: &[u8] = &raw_map;
+    #[cfg(target_arch = "wasm32")]
+    let Ok(raw_vec) = fs::read(path) else {
         return false;
     };
-    let Ok(mmap) = (unsafe { Mmap::map(&fh) }) else {
-        return false;
-    };
+    #[cfg(target_arch = "wasm32")]
+    let mmap: &[u8] = &raw_vec;
     let magic_le = u32::from_le_bytes(mmap[0..4].try_into().unwrap());
     let magic_be = u32::from_be_bytes(mmap[0..4].try_into().unwrap());
     if magic_le == MH_MAGIC_64 {
@@ -731,14 +750,14 @@ pub fn is_linked_macho_file(path: &Path) -> bool {
     {
         let fat_be = matches!(magic_be, FAT_MAGIC | FAT_MAGIC_64);
         let is_fat64 = magic_be == FAT_MAGIC_64 || magic_le == FAT_MAGIC_64;
-        let nfat = read_u32(&mmap, 4, fat_be) as usize;
+        let nfat = read_u32(mmap, 4, fat_be) as usize;
         if nfat == 0 || nfat > 16 {
             return false;
         }
         let sl_off = if is_fat64 && mmap.len() >= 24 {
-            read_u64(&mmap, 16, fat_be) as usize
+            read_u64(mmap, 16, fat_be) as usize
         } else if !is_fat64 && mmap.len() >= 20 {
-            read_u32(&mmap, 16, fat_be) as usize
+            read_u32(mmap, 16, fat_be) as usize
         } else {
             return false;
         };
@@ -765,12 +784,19 @@ pub fn align_macho_file_in_place(path: &Path, check_only: bool) -> Result<bool, 
         return Ok(false);
     }
     // Map, inspect/align, and drop Mmap BEFORE replacing on Windows!
+    #[cfg(not(target_arch = "wasm32"))]
     let updated_opt = {
         let fh = File::open(path)
             .map_err(|e| format!("Failed opening {}: {e}", path.display()))?;
         let mmap = unsafe { Mmap::map(&fh) }
             .map_err(|e| format!("Failed mmap on {}: {e}", path.display()))?;
         align_macho64_linkedit_stroff_bytes(&mmap)?
+    };
+    #[cfg(target_arch = "wasm32")]
+    let updated_opt = {
+        let data = fs::read(path)
+            .map_err(|e| format!("Failed reading {}: {e}", path.display()))?;
+        align_macho64_linkedit_stroff_bytes(&data)?
     };
 
     let Some(updated) = updated_opt else {
@@ -788,7 +814,7 @@ pub fn align_macho_file_in_place(path: &Path, check_only: bool) -> Result<bool, 
         .unwrap_or("macho");
     let tmp = parent.join(format!(
         ".{fname}.align.{}.{}",
-        std::process::id(),
+        safe_process_id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -861,8 +887,11 @@ pub fn run_macho_align(paths: &[PathBuf], check_only: bool) -> Result<MachoAlign
     candidates.sort();
     let scanned = candidates.len() as u64;
 
-    let results: Vec<Result<Option<String>, String>> = candidates
-        .par_iter()
+    #[cfg(not(target_arch = "wasm32"))]
+    let cand_iter = candidates.par_iter();
+    #[cfg(target_arch = "wasm32")]
+    let cand_iter = candidates.iter();
+    let results: Vec<Result<Option<String>, String>> = cand_iter
         .map(|p| {
             let changed = align_macho_file_in_place(p, check_only)?;
             Ok(if changed {
@@ -1317,21 +1346,40 @@ fn parse_macho_file(
     if !file_path.is_file() {
         return Err(format!("Mach-O file does not exist: {}", file_path.display()));
     }
-    let fh = File::open(file_path)
-        .map_err(|e| format!("Failed opening {}: {e}", file_path.display()))?;
-    let meta = fh
-        .metadata()
-        .map_err(|e| format!("Failed stat {}: {e}", file_path.display()))?;
-    if meta.len() < 8 {
-        return Err(format!(
-            "{}: file too small to be Mach-O ({} bytes)",
-            file_path.display(),
-            meta.len()
-        ));
-    }
-    let mmap = unsafe { Mmap::map(&fh) }
-        .map_err(|e| format!("Failed mmap {}: {e}", file_path.display()))?;
+    #[cfg(not(target_arch = "wasm32"))]
+    let mmap = {
+        let fh = File::open(file_path)
+            .map_err(|e| format!("Failed opening {}: {e}", file_path.display()))?;
+        let meta = fh
+            .metadata()
+            .map_err(|e| format!("Failed stat {}: {e}", file_path.display()))?;
+        if meta.len() < 8 {
+            return Err(format!(
+                "{}: file too small to be Mach-O ({} bytes)",
+                file_path.display(),
+                meta.len()
+            ));
+        }
+        unsafe { Mmap::map(&fh) }
+            .map_err(|e| format!("Failed mmap {}: {e}", file_path.display()))?
+    };
+    #[cfg(not(target_arch = "wasm32"))]
     let data: &[u8] = &mmap;
+    #[cfg(target_arch = "wasm32")]
+    let raw_vec = {
+        let raw = fs::read(file_path)
+            .map_err(|e| format!("Failed reading {}: {e}", file_path.display()))?;
+        if raw.len() < 8 {
+            return Err(format!(
+                "{}: file too small to be Mach-O ({} bytes)",
+                file_path.display(),
+                raw.len()
+            ));
+        }
+        raw
+    };
+    #[cfg(target_arch = "wasm32")]
+    let data: &[u8] = &raw_vec;
 
     let be_magic = u32::from_be_bytes(data[0..4].try_into().unwrap());
     let le_magic = u32::from_le_bytes(data[0..4].try_into().unwrap());
@@ -1532,7 +1580,8 @@ fn read_macho_cputypes(
     path: &Path,
     cache: &Mutex<HashMap<PathBuf, HashSet<u32>>>,
 ) -> Result<HashSet<u32>, String> {
-    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let resolved = resolve_path_with_fallback(path, None)
+        .unwrap_or_else(|_| lex_normalize_path(path));
     if let Some(hit) = cache.lock().unwrap().get(&resolved) {
         return Ok(hit.clone());
     }
@@ -1769,7 +1818,7 @@ fn locate_bundle_main_executable(bundle: &Path, machos: &[PathBuf]) -> Option<Pa
             bundle.join(&exec_name),
         ] {
             if cand.exists() {
-                let res = fs::canonicalize(&cand).unwrap_or(cand);
+                let res = resolve_path_with_fallback(&cand, None).unwrap_or(cand);
                 if is_linked_macho_file(&res) {
                     return Some(res);
                 }
@@ -2022,8 +2071,11 @@ pub fn run_macho_verify(opts: &MachoVerifyOptions) -> MachoVerifyReport {
 
             let main_canon = main_exe.as_ref().map(|p| canonicalize_lex(p));
 
-            let per_file: Vec<Result<MachoFileReport, String>> = scan_list
-                .par_iter()
+            #[cfg(not(target_arch = "wasm32"))]
+            let scan_iter = scan_list.par_iter();
+            #[cfg(target_arch = "wasm32")]
+            let scan_iter = scan_list.iter();
+            let per_file: Vec<Result<MachoFileReport, String>> = scan_iter
                 .map(|bin| {
                     let is_main = main_canon
                         .as_ref()
@@ -2486,7 +2538,7 @@ mod tests {
 
     #[test]
     fn f24_align_repairs_thin_and_universal_and_verify_blocks_f25_and_resolves_libjvm() {
-        let tmp = std::env::temp_dir().join(format!("apple-cross-macho-test-{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("apple-cross-macho-test-{}", safe_process_id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
 

@@ -34,11 +34,15 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from src.common import (
+    DEFAULT_HARMONYBREW_ROOT,
     LLVM_PREFERRED_VERSIONS,
     ensure_executable,
     find_llvm_tool,
+    find_wasi_runtime,
     get_host_arch,
+    is_ashell_environment,
     is_drvfs_or_9p_path,
+    is_harmonyos_environment,
     is_wsl_environment,
     log_info,
     log_warn,
@@ -46,6 +50,7 @@ from src.common import (
 )
 
 DEFAULT_TERMUX_PREFIX = "/data/data/com.termux/files/usr"
+DEFAULT_PROCURSUS_PREFIX = "/var/jb"
 DEFAULT_RSP_THRESHOLD_CHARS = 24000
 
 _ANDROID_FUSE_PREFIXES: tuple[str, ...] = (
@@ -72,7 +77,7 @@ _ANDROID_FUSE_FSTYPES: tuple[str, ...] = (
 class HostInfo:
     """Normalized execution host capabilities and paths."""
 
-    host_kind: str  # "linux" | "wsl2" | "windows" | "android-termux"
+    host_kind: str  # "linux" | "wsl2" | "windows" | "android-termux" | "harmonyos" | "ios-ashell" | "ios-native"
     arch: str
     is_windows: bool
     is_wsl: bool
@@ -80,6 +85,42 @@ class HostInfo:
     exe_suffix: str
     termux_prefix: Path | None = None
     tls_ca_bundle: Path | None = None
+    is_harmonyos: bool = False
+    uses_musl: bool = False
+    host_os: str = ""
+    host_tag: str = ""
+    harmonybrew_prefix: Path | None = None
+    ld_library_paths: tuple[Path, ...] = ()
+    is_ashell: bool = False
+    uses_wasi: bool = False
+    wasi_runtime: str = ""
+    max_concurrency: int = 0
+    allow_fork: bool = True
+    git_fallback: str = ""
+    is_ios_native: bool = False
+    ios_track: str = ""  # "ashell-wasi" | "ios-native" | ""
+    procursus_prefix: Path | None = None
+    is_idroid: bool = False
+
+    def __post_init__(self) -> None:
+        if not self.host_os:
+            object.__setattr__(self, "host_os", "ios" if (self.is_ashell or self.is_ios_native) else self.host_kind)
+        if not self.host_tag:
+            if self.is_ios_native:
+                arch_tag = "arm64" if self.arch in ("aarch64", "arm64") else self.arch
+                object.__setattr__(self, "host_tag", f"ios-native-{arch_tag}")
+            elif self.is_ashell:
+                object.__setattr__(self, "host_tag", "ios-ashell-wasi")
+            else:
+                arch_tag = "arm64" if self.arch in ("aarch64", "arm64") and self.is_harmonyos else self.arch
+                object.__setattr__(self, "host_tag", f"{self.host_os}-{arch_tag}")
+        if not self.ios_track:
+            if self.is_ios_native:
+                object.__setattr__(self, "ios_track", "ios-native")
+            elif self.is_ashell:
+                object.__setattr__(self, "ios_track", "ashell-wasi")
+        if self.is_windows and self.allow_fork:
+            object.__setattr__(self, "allow_fork", False)
 
 
 def is_termux_environment(
@@ -167,15 +208,459 @@ def configure_host_tls(environ: dict[str, str] | None = None) -> str | None:
     return ca_str
 
 
+def _detect_idroid_markers(
+    env: Mapping[str, str],
+    *,
+    uname_sysname: str | None = None,
+    uname_release: str | None = None,
+    idroid_marker_paths: Sequence[str | Path] = ("/etc/idroid-release", "/var/idroid"),
+) -> bool:
+    for key in ("IDROID_ROOT", "IDROID_KERNEL", "IKERNEL", "APPLE_CROSS_IDROID"):
+        if env.get(key, "").strip().lower() not in ("", "0", "false", "no", "off"):
+            return True
+    parts = [uname_sysname or "", uname_release or ""]
+    if not any(parts) and hasattr(os, "uname"):
+        try:
+            un = os.uname()
+            parts = [un.sysname, un.release, un.version]
+        except OSError:
+            pass
+    joined = " ".join(parts).lower()
+    if "ikernel" in joined or "idroid" in joined:
+        return True
+    for mp in idroid_marker_paths:
+        try:
+            if Path(mp).exists():
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _has_ashell_sandbox_markers(
+    env: Mapping[str, str],
+    *,
+    home_dir: str | Path | None = None,
+    cwd: str | Path | None = None,
+) -> bool:
+    """Return True if process env/paths exhibit unjailbroken `a-Shell` app-sandbox markers (ASHELL-HOST-05)."""
+    if (
+        env.get("APP_SANDBOX_CONTAINER_ID", "").strip()
+        or env.get("ASHELL_ENV", "").strip()
+        or env.get("ASHELL_VERSION", "").strip()
+        or env.get("IOS_SYSTEM", "").strip()
+    ):
+        return True
+    if "wasm32-wasip1" in env.get("CCC_OVERRIDE_OPTIONS", ""):
+        return True
+    if "a-Shell" in env.get("PYTHONHOME", "") or "a-Shell" in env.get("TMPDIR", ""):
+        return True
+    for candidate in (
+        env.get("HOME", ""),
+        env.get("PWD", ""),
+        env.get("TMPDIR", ""),
+        str(home_dir) if home_dir is not None else "",
+        str(cwd) if cwd is not None else "",
+    ):
+        if "/Containers/Data/Application/" in candidate.replace("\\", "/"):
+            return True
+    return False
+
+
+_DEFAULT_SYSTEM_VERSION_PLIST = "/System/Library/CoreServices/SystemVersion.plist"
+
+
+def _read_system_version_is_macos(plist_path: Path) -> bool:
+    """Return True if an Apple SystemVersion.plist exists and identifies macOS / Mac OS X."""
+    import plistlib
+
+    try:
+        if not plist_path.is_file():
+            return False
+        raw = plist_path.read_bytes()
+    except OSError:
+        return False
+    try:
+        parsed = plistlib.loads(raw)
+        if isinstance(parsed, dict):
+            prod = str(parsed.get("ProductName") or "").strip().lower()
+            if prod:
+                return ("macos" in prod) or ("mac os x" in prod)
+    except Exception:
+        pass
+    text = raw.decode("utf-8", errors="ignore").lower()
+    return ("macos" in text) or ("mac os x" in text)
+
+
+def _probe_darwin_hw_machine(
+    uname_machine: str | None,
+    hw_machine: str | None,
+    *,
+    real_is_darwin: bool,
+) -> str:
+    if hw_machine is not None and hw_machine.strip():
+        return hw_machine.strip()
+    if uname_machine and uname_machine.strip():
+        return uname_machine.strip()
+    if hasattr(os, "uname"):
+        try:
+            m = os.uname().machine.strip()
+            if m:
+                if m.startswith(("iPhone", "iPad", "iPod")) or not real_is_darwin:
+                    return m
+        except OSError:
+            pass
+    if real_is_darwin:
+        try:
+            res = subprocess.run(
+                ["sysctl", "-n", "hw.machine"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+                check=False,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                return res.stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return ""
+
+
+def is_ios_native_environment(
+    environ: Mapping[str, str] | None = None,
+    *,
+    sys_platform: str | None = None,
+    uname_sysname: str | None = None,
+    uname_release: str | None = None,
+    uname_machine: str | None = None,
+    hw_machine: str | None = None,
+    jb_root_path: str | Path = DEFAULT_PROCURSUS_PREFIX,
+    procursus_bin_path: str | Path = "/var/jb/usr/bin",
+    system_version_plist: str | Path = _DEFAULT_SYSTEM_VERSION_PLIST,
+    idroid_marker_paths: Sequence[str | Path] = ("/etc/idroid-release", "/var/idroid"),
+    home_dir: str | Path | None = None,
+    cwd: str | Path | None = None,
+) -> bool:
+    """Return True for Sixth Host Track B: Jailbroken iOS/iPadOS (Procursus/OpenSSH) or iDroid Root POSIX."""
+    env = os.environ if environ is None else environ
+    override = env.get("APPLE_CROSS_HOST_OVERRIDE", "").strip().lower()
+    if override:
+        return override in (
+            "ios-native",
+            "ios-jailbroken",
+            "ios-root",
+            "ios-ssh",
+            "ios-procursus",
+            "idroid",
+            "idroid-ios",
+        )
+
+    native_flag = env.get("APPLE_CROSS_IOS_NATIVE", "").strip().lower()
+    if native_flag in ("1", "true", "yes", "on"):
+        return True
+    if native_flag in ("0", "false", "no", "off"):
+        return False
+
+    ashell_flag = env.get("APPLE_CROSS_ASHELL", "").strip().lower()
+    if ashell_flag in ("1", "true", "yes", "on"):
+        return False
+
+    # Inside an unjailbroken App Store a-Shell container (even when running inside iDroid), stay on Track A WASI
+    if _has_ashell_sandbox_markers(env, home_dir=home_dir, cwd=cwd):
+        return False
+
+    eff_plat = (sys.platform if sys_platform is None else sys_platform).strip().lower()
+    if eff_plat.startswith("win"):
+        return False
+
+    if eff_plat == "ios":
+        return True
+
+    if _detect_idroid_markers(
+        env,
+        uname_sysname=uname_sysname,
+        uname_release=uname_release,
+        idroid_marker_paths=idroid_marker_paths,
+    ):
+        return True
+
+    has_procursus = False
+    for cand_dir in (
+        Path(env["PROCURSUS_PREFIX"]) if env.get("PROCURSUS_PREFIX", "").strip() else None,
+        Path(jb_root_path) if jb_root_path else None,
+        Path(procursus_bin_path) if procursus_bin_path else None,
+    ):
+        if cand_dir is None:
+            continue
+        try:
+            if cand_dir.is_dir():
+                has_procursus = True
+                break
+        except OSError:
+            continue
+    if has_procursus:
+        return True
+
+    real_sysname = ""
+    if hasattr(os, "uname"):
+        try:
+            real_sysname = os.uname().sysname
+        except OSError:
+            real_sysname = ""
+    real_is_darwin = real_sysname == "Darwin" or sys.platform == "darwin"
+    eff_sysname = uname_sysname if uname_sysname is not None else real_sysname
+    is_darwin = eff_sysname == "Darwin" or eff_plat == "darwin"
+
+    if is_darwin:
+        machine = _probe_darwin_hw_machine(uname_machine, hw_machine, real_is_darwin=real_is_darwin)
+        if machine.startswith(("iPhone", "iPad", "iPod")):
+            return True
+        sv_explicit = str(system_version_plist) != _DEFAULT_SYSTEM_VERSION_PLIST
+        if real_is_darwin or sv_explicit:
+            if not _read_system_version_is_macos(Path(system_version_plist)):
+                return True
+
+    return False
+
+
+def discover_ios_native_tools(
+    environ: Mapping[str, str] | None = None,
+    *,
+    procursus_prefix: str | Path | None = None,
+    home_dir: str | Path | None = None,
+) -> dict[str, str]:
+    """Discover native `aarch64-apple-ios` Mach-O `apple-cross-core` and Procursus/local tools."""
+    env = os.environ if environ is None else environ
+    prefix = (
+        Path(procursus_prefix)
+        if procursus_prefix is not None
+        else Path(env.get("PROCURSUS_PREFIX", "").strip() or DEFAULT_PROCURSUS_PREFIX)
+    )
+    home = Path(home_dir) if home_dir is not None else Path.home()
+    search_dirs: list[Path] = [
+        prefix / "usr" / "local" / "bin",
+        prefix / "usr" / "bin",
+        prefix / "bin",
+        home / ".local" / "bin",
+        home / "Library" / "bin",
+        Path("/usr/local/bin"),
+        Path("/usr/bin"),
+        Path("/bin"),
+    ]
+    for raw_p in env.get("PATH", "").split(os.pathsep):
+        if raw_p.strip():
+            cand = Path(raw_p.strip())
+            if cand not in search_dirs:
+                search_dirs.append(cand)
+
+    found: dict[str, str] = {}
+    for explicit_key in ("APPLE_CROSS_RUST_CORE_BIN", "APPLE_CROSS_IOS_CORE_BIN"):
+        exp = env.get(explicit_key, "").strip()
+        if exp and Path(exp).is_file():
+            found["apple-cross-core"] = exp
+            break
+
+    tool_names = (
+        "apple-cross-core",
+        "clang",
+        "clang++",
+        "ld64.lld",
+        "ld",
+        "llvm-ar",
+        "llvm-lipo",
+        "llvm-strip",
+        "ar",
+        "lipo",
+        "strip",
+        "codesign",
+        "ldid",
+        "git",
+        "python3",
+        "sshd",
+    )
+    for stem in tool_names:
+        if stem in found:
+            continue
+        aliases = ("apple-cross-core-ios-arm64", stem) if stem == "apple-cross-core" else (stem,)
+        for d in search_dirs:
+            hit_path: Path | None = None
+            for nm in aliases:
+                p = d / nm
+                try:
+                    if p.is_file():
+                        hit_path = p
+                        break
+                except OSError:
+                    continue
+            if hit_path is not None:
+                found[stem] = str(hit_path)
+                break
+    return found
+
+
+def _build_ios_native_host_info(
+    arch: str,
+    env: Mapping[str, str],
+    *,
+    jb_root_path: str | Path = DEFAULT_PROCURSUS_PREFIX,
+    procursus_bin_path: str | Path = "/var/jb/usr/bin",
+    is_idroid: bool = False,
+) -> HostInfo:
+    procursus_pref: Path | None = None
+    env_pref = env.get("PROCURSUS_PREFIX", "").strip()
+    if env_pref and Path(env_pref).is_dir():
+        procursus_pref = Path(env_pref)
+    elif jb_root_path and Path(jb_root_path).is_dir():
+        procursus_pref = Path(jb_root_path)
+    elif procursus_bin_path and Path(procursus_bin_path).is_dir():
+        procursus_pref = Path(procursus_bin_path).parent.parent
+    tag_arch = "arm64" if arch in ("aarch64", "arm64") else arch
+    return HostInfo(
+        host_kind="ios-native",
+        arch=arch or "arm64",
+        is_windows=False,
+        is_wsl=False,
+        is_termux=False,
+        exe_suffix="",
+        tls_ca_bundle=resolve_host_tls_ca_file(env),
+        is_harmonyos=False,
+        uses_musl=False,
+        host_os="ios",
+        host_tag=f"ios-native-{tag_arch}",
+        is_ashell=False,
+        uses_wasi=False,
+        wasi_runtime="",
+        max_concurrency=0,
+        allow_fork=True,
+        git_fallback="git",
+        is_ios_native=True,
+        ios_track="ios-native",
+        procursus_prefix=procursus_pref,
+        is_idroid=is_idroid,
+    )
+
+
+def _build_ashell_host_info(
+    arch: str,
+    env: Mapping[str, str],
+) -> HostInfo:
+    raw_engine = env.get("ASHELL_WASI_ENGINE", "").strip().lower()
+    default_rt = "ashell-wasmkit" if raw_engine in ("wasmkit", "wasmkitcommand", "native-wasmkit") else "ashell-wkwebview"
+    return HostInfo(
+        host_kind="ios-ashell",
+        arch=arch or "arm64",
+        is_windows=False,
+        is_wsl=False,
+        is_termux=False,
+        exe_suffix="",
+        tls_ca_bundle=resolve_host_tls_ca_file(env),
+        is_harmonyos=False,
+        uses_musl=False,
+        host_os="ios",
+        host_tag="ios-ashell-wasi",
+        is_ashell=True,
+        uses_wasi=True,
+        wasi_runtime=env.get("APPLE_CROSS_WASI_RUNTIME", "").strip() or default_rt,
+        max_concurrency=2,
+        allow_fork=False,
+        git_fallback="lg2",
+        is_ios_native=False,
+        ios_track="ashell-wasi",
+    )
+
+
+def _build_harmonyos_host_info(
+    arch: str,
+    env: Mapping[str, str],
+) -> HostInfo:
+    hb_root: Path | None = None
+    for raw_r in (
+        env.get("APPLE_CROSS_HARMONYBREW_ROOT", "").strip(),
+        env.get("HARMONYBREW_PREFIX", "").strip(),
+        DEFAULT_HARMONYBREW_ROOT,
+        str(Path(env.get("HOME", "").strip()) / ".harmonybrew") if env.get("HOME", "").strip() else "",
+    ):
+        if raw_r:
+            rp = Path(raw_r)
+            try:
+                if rp.is_dir():
+                    hb_root = rp
+                    break
+            except OSError:
+                continue
+    if hb_root is None:
+        hb_root = Path(DEFAULT_HARMONYBREW_ROOT)
+
+    lib_dirs: list[Path] = []
+    for rel in ("opt/llvm/lib", "opt/lld/lib", "musl-compat", "lib/musl-compat", "lib"):
+        cand = hb_root / rel
+        try:
+            if cand.is_dir() and cand not in lib_dirs:
+                lib_dirs.append(cand)
+        except OSError:
+            continue
+
+    # HarmonyOS Phone WASI fallback: when native LLVM 19+ clang or ld64.lld is absent,
+    # detect wasmtime / iwasm and automatically enable llvm-apple-wasi + apple-cross-core.wasm.
+    hb_tools = discover_harmonyos_tools(env, probe_versions=False)
+    native_clang = str(hb_tools.get("clang", "") or "")
+    native_ld64 = str(hb_tools.get("ld64.lld", "") or "")
+    has_native_llvm19 = bool(
+        native_clang
+        and native_ld64
+        and not _is_ohos_sdk_legacy_path(Path(native_clang))
+        and not _is_ohos_sdk_legacy_path(Path(native_ld64))
+    )
+    force_wasi = env.get("APPLE_CROSS_FORCE_WASI", "").strip().lower() in ("1", "true", "yes")
+    wasi_rt = find_wasi_runtime(env) or ""
+    uses_wasi = (not has_native_llvm19 and bool(wasi_rt)) or force_wasi
+    if uses_wasi and not wasi_rt:
+        wasi_rt = "wasmtime"
+
+    tag_arch = "arm64" if arch in ("aarch64", "arm64") else arch
+    return HostInfo(
+        host_kind="harmonyos",
+        arch=arch,
+        is_windows=False,
+        is_wsl=False,
+        is_termux=False,
+        exe_suffix="",
+        tls_ca_bundle=resolve_host_tls_ca_file(env),
+        is_harmonyos=True,
+        uses_musl=True,
+        host_os="harmonyos",
+        host_tag=f"harmonyos-{tag_arch}",
+        harmonybrew_prefix=hb_root,
+        ld_library_paths=tuple(lib_dirs),
+        is_ashell=False,
+        uses_wasi=uses_wasi,
+        wasi_runtime=wasi_rt if uses_wasi else "",
+        max_concurrency=2 if uses_wasi else 0,
+        allow_fork=True,
+    )
+
+
 def detect_host_environment(
     environ: Mapping[str, str] | None = None,
     *,
     os_name: str | None = None,
     sys_platform: str | None = None,
+    uname_sysname: str | None = None,
+    uname_release: str | None = None,
+    uname_machine: str | None = None,
+    hw_machine: str | None = None,
     interop_path: str | Path = "/proc/sys/fs/binfmt_misc/WSLInterop",
     proc_version_path: str | Path = "/proc/version",
+    harmonybrew_path: str | Path = DEFAULT_HARMONYBREW_ROOT,
+    system_param_dir: str | Path = "/system/etc/param",
+    jb_root_path: str | Path = DEFAULT_PROCURSUS_PREFIX,
+    procursus_bin_path: str | Path = "/var/jb/usr/bin",
+    system_version_plist: str | Path = _DEFAULT_SYSTEM_VERSION_PLIST,
+    idroid_marker_paths: Sequence[str | Path] = ("/etc/idroid-release", "/var/idroid"),
+    home_dir: str | Path | None = None,
+    cwd: str | Path | None = None,
 ) -> HostInfo:
-    """Detect whether the current host is Linux, WSL2, Native Windows, or Android Termux."""
+    """Detect Linux, WSL2, Native Windows, Android Termux, HarmonyOS, or Sixth Host Dual-Track iOS."""
     env = os.environ if environ is None else environ
     eff_os_name = os.name if os_name is None else os_name
     eff_platform = sys.platform if sys_platform is None else sys_platform
@@ -190,7 +675,44 @@ def detect_host_environment(
             is_wsl=False,
             is_termux=False,
             exe_suffix=".exe",
+            host_os="windows",
+            host_tag=f"windows-{arch}",
         )
+    if override in ("ios-native", "ios-jailbroken", "ios-root", "ios-ssh", "ios-procursus", "idroid", "idroid-ios"):
+        return _build_ios_native_host_info(
+            arch,
+            env,
+            jb_root_path=jb_root_path,
+            procursus_bin_path=procursus_bin_path,
+            is_idroid=override in ("idroid", "idroid-ios")
+            or _detect_idroid_markers(
+                env,
+                uname_sysname=uname_sysname,
+                uname_release=uname_release,
+                idroid_marker_paths=idroid_marker_paths,
+            ),
+        )
+    if not override and env.get("APPLE_CROSS_IOS_NATIVE", "").strip().lower() in ("1", "true", "yes", "on"):
+        return _build_ios_native_host_info(
+            arch,
+            env,
+            jb_root_path=jb_root_path,
+            procursus_bin_path=procursus_bin_path,
+            is_idroid=_detect_idroid_markers(
+                env,
+                uname_sysname=uname_sysname,
+                uname_release=uname_release,
+                idroid_marker_paths=idroid_marker_paths,
+            ),
+        )
+    if override in ("ios-ashell", "ios-ashell-wasi", "ashell", "a-shell"):
+        return _build_ashell_host_info(arch, env)
+    if not override and env.get("APPLE_CROSS_ASHELL", "").strip().lower() in ("1", "true", "yes", "on"):
+        return _build_ashell_host_info(arch, env)
+    if override in ("harmonyos", "openharmony", "harmonyos-arm64", "ohos"):
+        return _build_harmonyos_host_info(arch, env)
+    if not override and env.get("APPLE_CROSS_HARMONYOS", "").strip().lower() in ("1", "true", "yes", "on"):
+        return _build_harmonyos_host_info(arch, env)
     if override in ("android-termux", "termux", "android"):
         prefix = Path(env.get("PREFIX", "").strip() or DEFAULT_TERMUX_PREFIX)
         ca = resolve_host_tls_ca_file(env, termux_prefix=prefix)
@@ -203,6 +725,8 @@ def detect_host_environment(
             exe_suffix="",
             termux_prefix=prefix,
             tls_ca_bundle=ca,
+            host_os="android-termux",
+            host_tag=f"android-termux-{arch}",
         )
     if override in ("wsl", "wsl2"):
         return HostInfo(
@@ -212,6 +736,8 @@ def detect_host_environment(
             is_wsl=True,
             is_termux=False,
             exe_suffix="",
+            host_os="wsl2",
+            host_tag=f"wsl2-{arch}",
         )
     if override == "linux":
         return HostInfo(
@@ -221,6 +747,8 @@ def detect_host_environment(
             is_wsl=False,
             is_termux=False,
             exe_suffix="",
+            host_os="linux",
+            host_tag=f"linux-{arch}",
         )
 
     if eff_os_name == "nt" or eff_platform.startswith("win"):
@@ -231,7 +759,53 @@ def detect_host_environment(
             is_wsl=False,
             is_termux=False,
             exe_suffix=".exe",
+            host_os="windows",
+            host_tag=f"windows-{arch}",
         )
+
+    # ASHELL-HOST-05: prioritize a-Shell app-sandbox markers ahead of generic iOS/iDroid checks
+    # so `a-Shell` running inside `iDroid` always classifies as Track A (`ios-ashell`).
+    if _has_ashell_sandbox_markers(env, home_dir=home_dir, cwd=cwd):
+        return _build_ashell_host_info(arch, env)
+
+    if is_ios_native_environment(
+        env,
+        sys_platform=eff_platform,
+        uname_sysname=uname_sysname,
+        uname_release=uname_release,
+        uname_machine=uname_machine,
+        hw_machine=hw_machine,
+        jb_root_path=jb_root_path,
+        procursus_bin_path=procursus_bin_path,
+        system_version_plist=system_version_plist,
+        idroid_marker_paths=idroid_marker_paths,
+        home_dir=home_dir,
+        cwd=cwd,
+    ):
+        return _build_ios_native_host_info(
+            arch,
+            env,
+            jb_root_path=jb_root_path,
+            procursus_bin_path=procursus_bin_path,
+            is_idroid=_detect_idroid_markers(
+                env,
+                uname_sysname=uname_sysname,
+                uname_release=uname_release,
+                idroid_marker_paths=idroid_marker_paths,
+            ),
+        )
+
+    if is_ashell_environment(env, sys_platform=eff_platform):
+        return _build_ashell_host_info(arch, env)
+
+    if is_harmonyos_environment(
+        env,
+        sys_platform=eff_platform,
+        uname_sysname=uname_sysname,
+        harmonybrew_path=harmonybrew_path,
+        system_param_dir=system_param_dir,
+    ):
+        return _build_harmonyos_host_info(arch, env)
 
     if is_termux_environment(env):
         prefix = Path(env.get("PREFIX", "").strip() or DEFAULT_TERMUX_PREFIX)
@@ -245,6 +819,8 @@ def detect_host_environment(
             exe_suffix="",
             termux_prefix=prefix,
             tls_ca_bundle=ca,
+            host_os="android-termux",
+            host_tag=f"android-termux-{arch}",
         )
 
     if is_wsl_environment(
@@ -257,6 +833,8 @@ def detect_host_environment(
             is_wsl=True,
             is_termux=False,
             exe_suffix="",
+            host_os="wsl2",
+            host_tag=f"wsl2-{arch}",
         )
 
     return HostInfo(
@@ -267,6 +845,8 @@ def detect_host_environment(
         is_termux=False,
         exe_suffix="",
         tls_ca_bundle=resolve_host_tls_ca_file(env),
+        host_os="linux",
+        host_tag=f"linux-{arch}",
     )
 
 
@@ -727,6 +1307,345 @@ def discover_termux_tools(environ: Mapping[str, str] | None = None) -> dict[str,
                 if stem in found:
                     break
     return found
+
+
+def _probe_llvm_major_version(tool_path: Path, *, ld_library_path: str = "") -> int:
+    """Return the major LLVM version of `tool_path` (e.g. 21, 19, 15), or 0 if unknown."""
+    m = re.search(r"-(\d+)$", tool_path.name)
+    if m:
+        return int(m.group(1))
+    m_dir = re.search(r"llvm@?(\d+)", str(tool_path).replace("\\", "/"), re.IGNORECASE)
+    if m_dir:
+        return int(m_dir.group(1))
+    env = dict(os.environ)
+    if ld_library_path:
+        cur = env.get("LD_LIBRARY_PATH", "").strip()
+        env["LD_LIBRARY_PATH"] = f"{ld_library_path}:{cur}" if cur else ld_library_path
+    try:
+        res = subprocess.run(
+            [str(tool_path), "--version"],
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+            check=False,
+        )
+        out = f"{res.stdout}\n{res.stderr}"
+        for pat in (
+            r"(?:clang|LLD|LLVM)\s+version\s+(\d+)\.",
+            r"version\s+(\d+)\.\d+\.\d+",
+        ):
+            vm = re.search(pat, out, re.IGNORECASE)
+            if vm:
+                return int(vm.group(1))
+    except OSError:
+        pass
+    except subprocess.TimeoutExpired:
+        pass
+    return 0
+
+
+def _is_ohos_sdk_legacy_path(path: Path) -> bool:
+    norm = str(path).replace("\\", "/").lower()
+    return "ohos-sdk" in norm or "/native/llvm/bin" in norm
+
+
+def discover_harmonyos_tools(
+    environ: Mapping[str, str] | None = None,
+    *,
+    roots: Sequence[str | Path] | None = None,
+    probe_versions: bool = True,
+) -> dict[str, Any]:
+    """Locate HarmonyOS 7 (`ohos-musl`) split Harmonybrew LLVM 19+ / LLD / Rust / Node / Python tools.
+
+    Scans `/storage/Users/currentUser/.harmonybrew` and `~/.harmonybrew` (`opt/llvm/bin`,
+    `opt/lld/bin`, `bin`), supporting split `llvm` + `lld` installations, prioritizing
+    LLVM 19+ over older `ohos-sdk` LLVM 15, and returning `ld_library_paths` (`opt/llvm/lib`,
+    `musl-compat`, `lib`) required when spawning host tools on HarmonyOS.
+    """
+    env = os.environ if environ is None else environ
+    hb_roots: list[Path] = []
+    if roots is not None:
+        raw_roots = [str(r) for r in roots if str(r).strip()]
+    else:
+        home_dir = env.get("HOME", "").strip()
+        raw_roots = [
+            env.get("APPLE_CROSS_HARMONYBREW_ROOT", "").strip(),
+            env.get("HARMONYBREW_PREFIX", "").strip(),
+            DEFAULT_HARMONYBREW_ROOT,
+            str(Path(home_dir) / ".harmonybrew") if home_dir else "",
+            str(Path.home() / ".harmonybrew"),
+        ]
+    for raw_r in raw_roots:
+        if not raw_r:
+            continue
+        rp = Path(raw_r)
+        if rp not in hb_roots:
+            try:
+                if rp.is_dir():
+                    hb_roots.append(rp)
+            except OSError:
+                continue
+
+    ld_library_paths: list[str] = []
+    for extra_lib in env.get("APPLE_CROSS_HARMONYOS_LIB_DIRS", "").split(os.pathsep):
+        cleaned = extra_lib.strip()
+        if cleaned and Path(cleaned).is_dir() and cleaned not in ld_library_paths:
+            ld_library_paths.append(cleaned)
+    for root in hb_roots:
+        for rel in ("opt/llvm/lib", "opt/lld/lib", "musl-compat", "lib/musl-compat", "lib"):
+            cand = root / rel
+            try:
+                if cand.is_dir():
+                    cs = str(cand)
+                    if cs not in ld_library_paths:
+                        ld_library_paths.append(cs)
+            except OSError:
+                continue
+        # Also include versioned opt/llvm@*/lib directories (newest first)
+        opt_dir = root / "opt"
+        try:
+            if opt_dir.is_dir():
+                for child in sorted(opt_dir.iterdir(), reverse=True):
+                    if child.name.startswith(("llvm@", "lld@")) and (child / "lib").is_dir():
+                        cs = str(child / "lib")
+                        if cs not in ld_library_paths:
+                            ld_library_paths.append(cs)
+        except OSError:
+            continue
+
+    ld_path_str = ":".join(ld_library_paths)
+
+    hb_bin_dirs: list[Path] = []
+    for root in hb_roots:
+        opt_dir = root / "opt"
+        try:
+            if opt_dir.is_dir():
+                for child in sorted(opt_dir.iterdir(), reverse=True):
+                    if child.name.startswith(("llvm@", "lld@")) and (child / "bin").is_dir():
+                        b = child / "bin"
+                        if b not in hb_bin_dirs:
+                            hb_bin_dirs.append(b)
+        except OSError:
+            continue
+        for rel in ("opt/llvm/bin", "opt/lld/bin", "bin"):
+            b = root / rel
+            try:
+                if b.is_dir() and b not in hb_bin_dirs:
+                    hb_bin_dirs.append(b)
+            except OSError:
+                continue
+
+    path_dirs: list[Path] = []
+    for entry in env.get("PATH", "").split(os.pathsep):
+        cleaned = entry.strip()
+        if cleaned:
+            p = Path(cleaned)
+            if p not in hb_bin_dirs and p not in path_dirs:
+                path_dirs.append(p)
+
+    # Search Harmonybrew bins first, then non-ohos-sdk PATH dirs, then legacy ohos-sdk dirs last
+    regular_path_dirs = [p for p in path_dirs if not _is_ohos_sdk_legacy_path(p)]
+    legacy_path_dirs = [p for p in path_dirs if _is_ohos_sdk_legacy_path(p)]
+    ordered_dirs = [*hb_bin_dirs, *regular_path_dirs, *legacy_path_dirs]
+
+    llvm_stems = {
+        "clang",
+        "clang++",
+        "ld64.lld",
+        "lld",
+        "llvm-ar",
+        "llvm-ranlib",
+        "llvm-lipo",
+        "llvm-objcopy",
+        "llvm-strip",
+        "llvm-install-name-tool",
+        "dsymutil",
+    }
+    all_stems = (
+        "clang",
+        "clang++",
+        "ld64.lld",
+        "lld",
+        "llvm-ar",
+        "llvm-ranlib",
+        "llvm-lipo",
+        "llvm-objcopy",
+        "llvm-strip",
+        "llvm-install-name-tool",
+        "dsymutil",
+        "cmake",
+        "ninja",
+        "cargo",
+        "rustc",
+        "python3",
+        "node",
+        "rcodesign",
+        "bash",
+    )
+
+    def _is_exec(p: Path) -> bool:
+        try:
+            if not p.is_file():
+                return False
+            return True if os.name == "nt" else os.access(p, os.X_OK)
+        except OSError:
+            return False
+
+    found: dict[str, Any] = {}
+    for stem in all_stems:
+        candidates: list[tuple[int, int, int, str]] = []
+        for idx, d in enumerate(ordered_dirs):
+            names = [f"{stem}-{v}" for v in LLVM_PREFERRED_VERSIONS] + [stem] if stem in llvm_stems else [stem]
+            for nm in names:
+                cand = d / nm
+                if not _is_exec(cand):
+                    continue
+                is_legacy = _is_ohos_sdk_legacy_path(cand)
+                is_hb = d in hb_bin_dirs
+                ver = 0
+                if stem in llvm_stems:
+                    if probe_versions:
+                        ver = _probe_llvm_major_version(cand, ld_library_path=ld_path_str)
+                    else:
+                        m = re.search(r"-(\d+)$", cand.name)
+                        ver = int(m.group(1)) if m else (15 if is_legacy else (20 if is_hb else 0))
+                # Rank: prefer LLVM >= 19 over < 19, prefer Harmonybrew over non-HB, prefer higher version, avoid legacy ohos-sdk
+                tier_19_plus = 1 if (stem not in llvm_stems or ver >= 19 or (ver == 0 and not is_legacy)) else 0
+                not_legacy = 0 if is_legacy else 1
+                candidates.append((tier_19_plus, not_legacy, ver * 10 + (1 if is_hb else 0), -idx, str(cand)))
+                break
+        if candidates:
+            candidates.sort(reverse=True)
+            found[stem] = candidates[0][4]
+
+    found["ld_library_paths"] = ld_library_paths
+    found["harmonybrew_root"] = str(hb_roots[0]) if hb_roots else ""
+    found["bin_dirs"] = [str(d) for d in hb_bin_dirs]
+    return found
+
+
+def is_path_noexec(
+    path: str | Path,
+    *,
+    mounts_text: str | None = None,
+    run_exec_probe: bool = True,
+) -> bool:
+    """Return True if `path` resides on a `noexec` mount (inspected via `/proc/mounts` + exec probe)."""
+    raw = str(path).strip()
+    if not raw:
+        return False
+
+    if mounts_text is None and os.name == "nt":
+        return False
+
+    text = mounts_text
+    if text is None:
+        for cand in ("/proc/self/mountinfo", "/proc/mounts"):
+            try:
+                cp = Path(cand)
+                if cp.is_file():
+                    text = cp.read_text(encoding="utf-8", errors="ignore")
+                    break
+            except OSError:
+                continue
+
+    if text:
+        expanded = os.path.expanduser(raw).replace("\\", "/")
+        norm = posixpath.normpath(expanded) if expanded.startswith("/") else posixpath.normpath(os.path.abspath(expanded).replace("\\", "/"))
+        best_mp = ""
+        best_opts: list[str] = []
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if " - " in line:
+                left, right = line.split(" - ", 1)
+                lp = left.split()
+                rp = right.split()
+                if len(lp) >= 6:
+                    mp = posixpath.normpath(lp[4].replace("\\040", " "))
+                    opts = [o.strip() for o in lp[5].split(",") if o.strip()]
+                    if len(rp) >= 3:
+                        opts.extend(o.strip() for o in rp[2].split(",") if o.strip())
+                else:
+                    continue
+            else:
+                parts = line.split()
+                if len(parts) >= 4:
+                    mp = posixpath.normpath(parts[1].replace("\\040", " "))
+                    opts = [o.strip() for o in parts[3].split(",") if o.strip()]
+                else:
+                    continue
+            matched = True if mp == "/" else (norm == mp or norm.startswith(mp + "/"))
+            if matched and len(mp) >= len(best_mp):
+                best_mp = mp
+                best_opts = opts
+        if "noexec" in best_opts:
+            return True
+
+    if run_exec_probe and os.name != "nt" and mounts_text is None:
+        probe_dir = Path(raw)
+        try:
+            target_dir = probe_dir if probe_dir.is_dir() else probe_dir.parent
+            if not target_dir.is_dir():
+                target_dir.mkdir(parents=True, exist_ok=True)
+            probe_file = target_dir / f".apple-cross-execprobe-{uuid.uuid4().hex[:10]}.sh"
+            try:
+                shebang = "#!/bin/sh\n" if Path("/bin/sh").exists() else f"{posix_bash_shebang()}\n"
+                probe_file.write_text(f"{shebang}exit 0\n", encoding="utf-8", newline="\n")
+                probe_file.chmod(0o755)
+                res = subprocess.run([str(probe_file)], capture_output=True, timeout=5, check=False)
+                if res.returncode == 126:
+                    return True
+            except PermissionError:
+                return True
+            except OSError as exc:
+                if getattr(exc, "errno", None) in (13, 1):
+                    return True
+            finally:
+                try:
+                    probe_file.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        except OSError:
+            pass
+
+    return False
+
+
+def resolve_executable_work_dir(
+    preferred: str | Path,
+    fallbacks: Sequence[str | Path] = (),
+    *,
+    mounts_text: str | None = None,
+    run_exec_probe: bool = True,
+) -> Path:
+    """Return the first executable (`not is_path_noexec`) directory among `preferred` and `fallbacks`."""
+    candidates: list[Path] = [Path(preferred)]
+    for fb in fallbacks:
+        p = Path(fb)
+        if p not in candidates:
+            candidates.append(p)
+    default_fallbacks = [
+        Path.home() / ".cache" / "apple-cross-exec",
+        Path(tempfile.gettempdir()) / "apple-cross-exec",
+    ]
+    for df in default_fallbacks:
+        if df not in candidates:
+            candidates.append(df)
+
+    for cand in candidates:
+        if is_path_noexec(cand, mounts_text=mounts_text, run_exec_probe=run_exec_probe):
+            continue
+        try:
+            cand.mkdir(parents=True, exist_ok=True)
+            return cand
+        except OSError:
+            continue
+    return Path(preferred)
 
 
 def discover_host_swift_toolchain(
@@ -2092,6 +3011,13 @@ def collect_doctor_report(
         tools = discover_windows_tools(env)
     elif host.is_termux:
         tools = discover_termux_tools(env)
+    elif host.is_harmonyos:
+        raw_hb = discover_harmonyos_tools(env, probe_versions=False)
+        tools = {k: str(v) for k, v in raw_hb.items() if isinstance(v, str)}
+    elif host.is_ios_native:
+        tools = discover_ios_native_tools(env, procursus_prefix=host.procursus_prefix)
+    elif host.is_ashell:
+        tools = {"wasi_runtime": host.wasi_runtime, "git": host.git_fallback or "lg2"}
     else:
         tools = {}
         for stem in ("clang", "clang++", "ld64.lld", "llvm-ar", "llvm-lipo", "llvm-strip", "dsymutil"):
@@ -2106,7 +3032,19 @@ def collect_doctor_report(
     host_swift = discover_host_swift_toolchain(host, environ=env)
     recommendations: list[str] = []
     has_linker = ("ld64.lld" in tools) or ("lld" in tools)
-    if "clang" not in tools or not has_linker:
+    if host.is_ios_native:
+        recommendations.append(
+            "Using Track B native iOS/iPadOS POSIX fast-path (OpenSSH/Procursus/iDroid): bypassing Wasm sandbox and invoking native aarch64-apple-ios Mach-O `apple-cross-core` directly."
+        )
+    elif host.is_ashell:
+        recommendations.append(
+            "Using Track A unjailbroken iOS/iPadOS a-Shell WASI sandbox (`llvm-apple-wasi` + `apple-cross-core.wasm`, auto `wasm`->`wasmkit` fallback, max_concurrency=2, zero fork, lg2 fallback)."
+        )
+    elif host.is_harmonyos and host.uses_wasi:
+        recommendations.append(
+            f"Native Harmonybrew LLVM 19+ absent; falling back to WASI toolchain via {host.wasi_runtime} (`llvm-apple-wasi` + `apple-cross-core.wasm`)."
+        )
+    elif "clang" not in tools or not has_linker:
         if host.is_windows:
             recommendations.append(
                 "Install native Win64 LLVM/Swift via `winget install Swift.Toolchain` or `winget install LLVM.LLVM`."
@@ -2114,6 +3052,10 @@ def collect_doctor_report(
         elif host.is_termux:
             recommendations.append(
                 "Install native Termux Bionic toolchain via `pkg install clang lld llvm swift python`."
+            )
+        elif host.is_harmonyos:
+            recommendations.append(
+                "Install Harmonybrew LLVM 19+ (`brew install llvm lld`) or install `wasmtime`/`iwasm` for WASI fallback."
             )
         else:
             recommendations.append(
@@ -2126,11 +3068,25 @@ def collect_doctor_report(
 
     return {
         "host_kind": host.host_kind,
+        "host_os": host.host_os,
+        "host_tag": host.host_tag,
         "arch": host.arch,
         "python_version": platform_python_version(),
         "is_windows": host.is_windows,
         "is_wsl": host.is_wsl,
         "is_termux": host.is_termux,
+        "is_harmonyos": host.is_harmonyos,
+        "is_ashell": host.is_ashell,
+        "is_ios_native": host.is_ios_native,
+        "ios_track": host.ios_track,
+        "is_idroid": host.is_idroid,
+        "procursus_prefix": str(host.procursus_prefix) if host.procursus_prefix else "",
+        "uses_musl": host.uses_musl,
+        "uses_wasi": host.uses_wasi,
+        "wasi_runtime": host.wasi_runtime,
+        "max_concurrency": host.max_concurrency,
+        "allow_fork": host.allow_fork,
+        "git_fallback": host.git_fallback,
         "symlinks_supported": symlinks_ok,
         "sdk_layout_mode": "symlink" if symlinks_ok else "flattened-copy (zero-admin)",
         "tls_ca_bundle": str(host.tls_ca_bundle) if host.tls_ca_bundle else "",

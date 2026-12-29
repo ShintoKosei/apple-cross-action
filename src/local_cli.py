@@ -346,6 +346,14 @@ def cmd_setup(args: argparse.Namespace) -> int:
 
         if sdk_mode != "minimal-stubs":
             install_apt_packages(tool_cache_dir=tools_dir)
+        from src.host_adapter import detect_host_environment
+
+        host = detect_host_environment()
+        if host.is_ashell or host.uses_wasi:
+            log_info(
+                f"WASI host mode active ({host.host_tag}, runtime={host.wasi_runtime or 'wasi'}): "
+                "native compiler wrappers will delegate to llvm-apple-wasi / apple-cross-core.wasm."
+            )
         staged = stage_sdk(
             sdk_dir,
             local_sdk_path=args.local_sdk_path,
@@ -1879,6 +1887,49 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_tf = sub.add_parser("upload-testflight", help="Upload signed iOS .ipa to TestFlight / App Store Connect (via src.asc_upload).")
     p_tf.set_defaults(handler=_lazy_run("src.asc_upload"))
+
+    p_wasi = sub.add_parser("ashell-wasi", help="Run Sixth Host iOS a-Shell / WASI toolchain driver (via src.ashell_wasi_driver).")
+    p_wasi.add_argument("wasi_args", nargs=argparse.REMAINDER)
+
+    def _cmd_ashell_wasi(ns: argparse.Namespace) -> int:
+        mod = importlib.import_module("src.ashell_wasi_driver")
+        if hasattr(mod, "main"):
+            return int(mod.main(list(getattr(ns, "wasi_args", []) or [])))
+        mod.run()
+        return 0
+
+    p_wasi.set_defaults(handler=_cmd_ashell_wasi)
+
+    p_rinit = sub.add_parser(
+        "ashell-relay-init",
+        help="Generate ~/Documents/.relay.json (0o600) with all 5 required a-Shell HTTPS relay fields.",
+    )
+    p_rinit.add_argument("--output", default="", help="Explicit .relay.json path (default: ~/Documents/.relay.json).")
+    p_rinit.add_argument("--home-dir", default="", help="Override home directory for ~/Documents/.relay.json.")
+    p_rinit.add_argument("--bind", default="", help="Relay bind host (default: 127.0.0.1).")
+    p_rinit.add_argument("--port", type=int, default=None, help="Relay HTTPS port (default: 8765; e.g. 8766 for mini).")
+    p_rinit.add_argument("--mutual-tls", action="store_true", help="Enable mutualTLS (default: false).")
+    p_rinit.add_argument("--token", default="", help="Explicit whitespace-free ASCII token (default: random 48 chars).")
+    p_rinit.add_argument("--token-length", type=int, default=48, help="Generated random token length (default: 48).")
+    p_rinit.add_argument("--force", action="store_true", help="Overwrite existing .relay.json.")
+
+    def _cmd_ashell_relay_init(ns: argparse.Namespace) -> int:
+        from src.ashell_wasi_driver import init_ashell_relay_config
+
+        res = init_ashell_relay_config(
+            output_path=ns.output or None,
+            home_dir=ns.home_dir or None,
+            bind=ns.bind,
+            port=ns.port,
+            mutual_tls=ns.mutual_tls,
+            token=ns.token,
+            token_length=ns.token_length,
+            force=ns.force,
+        )
+        print(json.dumps(res, indent=2))
+        return 0
+
+    p_rinit.set_defaults(handler=_cmd_ashell_relay_init)
 
     return parser
 

@@ -1,9 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 //! `apple-cross-core` CLI & `< 0.3ms` `argv[0]` native multicall entrypoint.
 
+use apple_cross_core::asc_jwt::{
+    run_asc_jwt, AscJwtConfig, DEFAULT_ASC_AUDIENCE, DEFAULT_ASC_TTL_SECS,
+};
 use apple_cross_core::cache_gc::{run_cache_gc, CacheGcConfig};
 use apple_cross_core::certs::{run_certs_inspect, CertsInspectConfig};
-use apple_cross_core::constants::{ENGINE_VERSION, SYNTHESIS_SCHEMA_VERSION};
+use apple_cross_core::codesign::{
+    run_codesign_adhoc, CodesignAdhocConfig, PKCS12_FALLBACK_PREFIX,
+};
+use apple_cross_core::constants::{
+    init_rayon_global_pool, ENGINE_VERSION, SYNTHESIS_SCHEMA_VERSION,
+};
 use apple_cross_core::doctor::{run_doctor, DoctorConfig};
 use apple_cross_core::driver::run_driver_invocation;
 use apple_cross_core::entitlements::{run_entitlements_sanitize, EntitlementsSanitizeConfig};
@@ -30,11 +38,12 @@ fn normalize_stem(p: &Path) -> String {
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("apple-cross-core");
-    if cfg!(windows) {
-        let lower = fname.to_ascii_lowercase();
-        if lower.ends_with(".exe") {
-            return fname[..fname.len() - 4].to_string();
-        }
+    let lower = fname.to_ascii_lowercase();
+    if cfg!(windows) && lower.ends_with(".exe") {
+        return fname[..fname.len() - 4].to_string();
+    }
+    if lower.ends_with(".wasm") {
+        return fname[..fname.len() - 5].to_string();
     }
     fname.to_string()
 }
@@ -90,12 +99,7 @@ fn emit_json_error(msg: &str) {
 }
 
 fn configure_threads(threads: Option<usize>) {
-    if let Some(n) = threads {
-        if n > 0 {
-            let _ = rayon::ThreadPoolBuilder::new().num_threads(n).build_global();
-        
-        }
-    }
+    init_rayon_global_pool(threads);
 }
 
 fn parse_platform_list(csv: &str) -> Result<Option<Vec<u32>>, String> {
@@ -1108,6 +1112,183 @@ fn cmd_zip_pack(args: &[String]) -> i32 {
     }
 }
 
+fn cmd_codesign_adhoc(args: &[String]) -> i32 {
+    let mut target_path: Option<PathBuf> = None;
+    let mut identifier: Option<String> = None;
+    let mut entitlements_xml_file: Option<PathBuf> = None;
+    let mut hardened_runtime = false;
+    let mut deep = false;
+    let mut p12_file: Option<PathBuf> = None;
+    let mut p12_password_file: Option<PathBuf> = None;
+    let mut p12_password: Option<String> = None;
+    let mut cert_sha1: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--identifier" if i + 1 < args.len() => {
+                identifier = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--entitlements-xml-file" | "--entitlements" if i + 1 < args.len() => {
+                entitlements_xml_file = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--hardened-runtime" => {
+                hardened_runtime = true;
+                i += 1;
+            }
+            "--deep" => {
+                deep = true;
+                i += 1;
+            }
+            "--p12-file" if i + 1 < args.len() => {
+                p12_file = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--p12-password-file" if i + 1 < args.len() => {
+                p12_password_file = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--p12-password" if i + 1 < args.len() => {
+                p12_password = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--cert-sha1" if i + 1 < args.len() => {
+                cert_sha1 = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--target" if i + 1 < args.len() => {
+                target_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            s if !s.starts_with('-') && target_path.is_none() => {
+                target_path = Some(PathBuf::from(s));
+                i += 1;
+            }
+            other => {
+                emit_json_error(&format!("Unknown codesign option: {other}"));
+                return 2;
+            }
+        }
+    }
+
+    let Some(target_path) = target_path else {
+        emit_json_error(
+            "codesign requires <target_path> [--identifier <id>] [--entitlements-xml-file <path>] [--hardened-runtime] [--deep] [--p12-file <path>]",
+        );
+        return 2;
+    };
+
+    configure_threads(None);
+    match run_codesign_adhoc(&CodesignAdhocConfig {
+        target_path,
+        identifier,
+        entitlements_xml_file,
+        hardened_runtime,
+        deep,
+        p12_file,
+        p12_password_file,
+        p12_password,
+        cert_sha1,
+    }) {
+        Ok(rep) => {
+            println!("{}", serde_json::to_string(&rep).unwrap());
+            0
+        }
+        Err(e) => {
+            if let Some(msg) = e.strip_prefix(PKCS12_FALLBACK_PREFIX) {
+                let clean = msg.trim();
+                let payload = json!({
+                    "ok": false,
+                    "fallback": "rcodesign",
+                    "error": clean,
+                });
+                println!("{payload}");
+                eprintln!("[apple-cross-core] {clean}");
+                1
+            } else {
+                emit_json_error(&e);
+                1
+            }
+        }
+    }
+}
+
+fn cmd_asc_jwt(args: &[String]) -> i32 {
+    let mut key_id = String::new();
+    let mut issuer_id = String::new();
+    let mut private_key_file: Option<PathBuf> = None;
+    let mut private_key_base64: Option<String> = None;
+    let mut audience = DEFAULT_ASC_AUDIENCE.to_string();
+    let mut ttl_secs = DEFAULT_ASC_TTL_SECS;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--key-id" if i + 1 < args.len() => {
+                key_id = args[i + 1].clone();
+                i += 2;
+            }
+            "--issuer-id" if i + 1 < args.len() => {
+                issuer_id = args[i + 1].clone();
+                i += 2;
+            }
+            "--private-key-file" if i + 1 < args.len() => {
+                private_key_file = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--private-key-base64" if i + 1 < args.len() => {
+                private_key_base64 = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--audience" if i + 1 < args.len() => {
+                audience = args[i + 1].clone();
+                i += 2;
+            }
+            "--ttl" if i + 1 < args.len() => match args[i + 1].parse::<u64>() {
+                Ok(n) if n > 0 => {
+                    ttl_secs = n;
+                    i += 2;
+                }
+                _ => {
+                    emit_json_error("Invalid --ttl value (expected positive integer seconds)");
+                    return 2;
+                }
+            },
+            other => {
+                emit_json_error(&format!("Unknown asc-jwt option: {other}"));
+                return 2;
+            }
+        }
+    }
+
+    if key_id.trim().is_empty() || issuer_id.trim().is_empty() {
+        emit_json_error(
+            "asc-jwt requires --key-id <KID> --issuer-id <ISS> (--private-key-file <p8> | --private-key-base64 <b64>)",
+        );
+        return 2;
+    }
+
+    match run_asc_jwt(&AscJwtConfig {
+        key_id,
+        issuer_id,
+        private_key_file,
+        private_key_base64,
+        audience,
+        ttl_secs,
+    }) {
+        Ok(rep) => {
+            println!("{}", serde_json::to_string(&rep).unwrap());
+            0
+        }
+        Err(e) => {
+            emit_json_error(&e);
+            1
+        }
+    }
+}
+
 #[cfg(any(not(windows), test))]
 fn normalize_posix_exit_byte(code: i32) -> u8 {
     if code == 0 {
@@ -1136,6 +1317,25 @@ fn exit_with_code(code: i32) -> ExitCode {
     }
 }
 
+fn is_core_cli_stem(stem: &str) -> bool {
+    let lower = stem.to_ascii_lowercase();
+    if lower == "apple-cross-core" || lower == "apple_cross_core" {
+        return true;
+    }
+    if let Some(suffix) = lower
+        .strip_prefix("apple-cross-core-")
+        .or_else(|| lower.strip_prefix("apple_cross_core_"))
+    {
+        let is_driver_alias = suffix.ends_with("clang")
+            || suffix.ends_with("clang++")
+            || suffix.ends_with("swiftc")
+            || suffix.ends_with("ld64")
+            || suffix.ends_with("ld64.lld");
+        return !suffix.is_empty() && !is_driver_alias;
+    }
+    false
+}
+
 fn main() -> ExitCode {
     let raw_args: Vec<String> = env::args().collect();
     let argv0 = raw_args
@@ -1145,8 +1345,8 @@ fn main() -> ExitCode {
     let (invoked_stem, exe_dir) = resolve_invoked_stem_and_dir(argv0);
 
     // Native argv[0] multicall dispatch (< 0.3ms overhead)
-    let stem_lower = invoked_stem.to_ascii_lowercase();
-    if stem_lower != "apple-cross-core" && stem_lower != "apple_cross_core" {
+    if !is_core_cli_stem(&invoked_stem) {
+        configure_threads(None);
         let user_args = if raw_args.len() > 1 {
             &raw_args[1..]
         } else {
@@ -1164,7 +1364,7 @@ fn main() -> ExitCode {
 
     if raw_args.len() < 2 {
         emit_json_error(
-            "Missing subcommand (expected version, synth-sdks, driver, macho-align, macho-verify, udzo-compress, cache-gc, entitlements-sanitize, certs-inspect, fetch-clt-range, doctor, framework-symlinks, or zip-pack)",
+            "Missing subcommand (expected version, synth-sdks, driver, macho-align, macho-verify, udzo-compress, cache-gc, entitlements-sanitize, certs-inspect, fetch-clt-range, doctor, framework-symlinks, zip-pack, codesign, codesign-adhoc, or asc-jwt)",
         );
         return ExitCode::from(2);
     }
@@ -1190,7 +1390,10 @@ fn main() -> ExitCode {
                     "fetch-clt-range",
                     "doctor",
                     "framework-symlinks",
-                    "zip-pack"
+                    "zip-pack",
+                    "codesign",
+                    "codesign-adhoc",
+                    "asc-jwt"
                 ]
             });
             println!("{info}");
@@ -1199,22 +1402,39 @@ fn main() -> ExitCode {
         "--help" | "-h" | "help" => {
             println!(
                 "apple-cross-core {ENGINE_VERSION} (schema={SYNTHESIS_SCHEMA_VERSION})\n\
-                 Subcommands: version, synth-sdks, driver, macho-align, macho-verify, udzo-compress, cache-gc, entitlements-sanitize, certs-inspect, fetch-clt-range, doctor, framework-symlinks, zip-pack"
+                 Subcommands: version, synth-sdks, driver, macho-align, macho-verify, udzo-compress, cache-gc, entitlements-sanitize, certs-inspect, fetch-clt-range, doctor, framework-symlinks, zip-pack, codesign, codesign-adhoc, asc-jwt"
             );
             0
         }
         "synth-sdks" => cmd_synth_sdks(rest),
-        "driver" => cmd_driver(rest, &exe_dir),
-        "macho-align" => cmd_macho_align(rest),
-        "macho-verify" => cmd_macho_verify(rest),
+        "driver" => {
+            configure_threads(None);
+            cmd_driver(rest, &exe_dir)
+        }
+        "macho-align" => {
+            configure_threads(None);
+            cmd_macho_align(rest)
+        }
+        "macho-verify" => {
+            configure_threads(None);
+            cmd_macho_verify(rest)
+        }
         "udzo-compress" => cmd_udzo_compress(rest),
-        "cache-gc" => cmd_cache_gc(rest),
+        "cache-gc" => {
+            configure_threads(None);
+            cmd_cache_gc(rest)
+        }
         "entitlements-sanitize" => cmd_entitlements_sanitize(rest),
         "certs-inspect" => cmd_certs_inspect(rest),
         "fetch-clt-range" => cmd_fetch_clt_range(rest),
         "doctor" => cmd_doctor(rest),
         "framework-symlinks" => cmd_framework_symlinks(rest),
-        "zip-pack" => cmd_zip_pack(rest),
+        "zip-pack" => {
+            configure_threads(None);
+            cmd_zip_pack(rest)
+        }
+        "codesign" | "codesign-adhoc" => cmd_codesign_adhoc(rest),
+        "asc-jwt" => cmd_asc_jwt(rest),
         other => {
             emit_json_error(&format!("Unknown subcommand: {other}"));
             2
@@ -1226,7 +1446,7 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_posix_exit_byte;
+    use super::{is_core_cli_stem, normalize_posix_exit_byte};
 
     #[test]
     fn exit_code_never_masks_nonzero_to_zero() {
@@ -1236,5 +1456,23 @@ mod tests {
         assert_eq!(normalize_posix_exit_byte(256), 1);
         assert_eq!(normalize_posix_exit_byte(-256), 1);
         assert_eq!(normalize_posix_exit_byte(0x0100_0000), 1);
+    }
+
+    #[test]
+    fn core_cli_stem_accepts_platform_suffixes_and_rejects_driver_aliases() {
+        assert!(is_core_cli_stem("apple-cross-core"));
+        assert!(is_core_cli_stem("apple_cross_core"));
+        assert!(is_core_cli_stem("apple-cross-core-ios-arm64"));
+        assert!(is_core_cli_stem("apple-cross-core-linux-x86_64"));
+        assert!(is_core_cli_stem("apple-cross-core-ohos-aarch64"));
+        assert!(is_core_cli_stem("apple-cross-core-wasi"));
+        assert!(!is_core_cli_stem("apple-cross-core-"));
+        assert!(!is_core_cli_stem("apple-cross-core-clang"));
+        assert!(!is_core_cli_stem("apple-cross-core-clang++"));
+        assert!(!is_core_cli_stem("apple-cross-core-swiftc"));
+        assert!(!is_core_cli_stem("apple-cross-core-ld64"));
+        assert!(!is_core_cli_stem("apple-cross-core-ld64.lld"));
+        assert!(!is_core_cli_stem("ios-arm64-clang"));
+        assert!(!is_core_cli_stem("ld64.lld"));
     }
 }

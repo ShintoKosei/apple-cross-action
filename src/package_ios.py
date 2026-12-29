@@ -13,6 +13,7 @@ Zero macOS runners required. Supports:
 from __future__ import annotations
 
 import base64
+import io
 import os
 import plistlib
 import re
@@ -21,6 +22,7 @@ import stat
 import struct
 import tempfile
 import zipfile
+import zlib
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -57,6 +59,15 @@ from src.verify_artifacts import is_macho_file, prune_unsignable_bundle_build_ob
 
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 _MIN_IOS_ICON_SIZE = 120
+
+# F43: Standard iOS SpringBoard icon size table (iPhone @2x/@3x + iPad @2x + iPad Pro @2x).
+IOS_APP_ICON_VARIANTS: tuple[tuple[str, int], ...] = (
+    ("AppIcon60x60@2x.png", 120),
+    ("AppIcon60x60@3x.png", 180),
+    ("AppIcon76x76@2x~ipad.png", 152),
+    ("AppIcon83.5x83.5@2x~ipad.png", 167),
+)
+_SUPPORTED_ICON_EXTS: tuple[str, ...] = (".png", ".icns", ".webp", ".jpg", ".jpeg")
 
 _ENT_VAR_RE = re.compile(r"\$\(([^)]*)\)|\$\{([^}]*)\}")
 
@@ -345,13 +356,267 @@ def _read_png_dimensions(png_bytes: bytes) -> tuple[int, int]:
     return int(width), int(height)
 
 
-def extract_icon_png(icon_path: str | Path, dst_png: Path) -> tuple[int, int]:
-    """Extract a >=120x120 AppIcon.png from a `.png` or `.icns` file."""
-    src = Path(icon_path)
-    if not src.is_file():
-        raise FileNotFoundError(f"icon-path not found: {src}")
+def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
+    crc = zlib.crc32(chunk_type + data) & 0xFFFFFFFF
+    return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
 
-    if src.suffix.lower() == ".icns":
+
+def _encode_opaque_rgb_png(width: int, height: int, rgb_rows: list[bytes]) -> bytes:
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    raw = bytearray()
+    for row in rgb_rows:
+        raw.append(0)  # filter type 0 (None)
+        raw.extend(row)
+    idat = zlib.compress(bytes(raw), level=6)
+    return _PNG_MAGIC + _png_chunk(b"IHDR", ihdr) + _png_chunk(b"IDAT", idat) + _png_chunk(b"IEND", b"")
+
+
+def _paeth_predictor(a: int, b: int, c: int) -> int:
+    p = a + b - c
+    pa = abs(p - a)
+    pb = abs(p - b)
+    pc = abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    if pb <= pc:
+        return b
+    return c
+
+
+def _decode_png_to_opaque_rgb(
+    png_bytes: bytes,
+    *,
+    background_rgb: tuple[int, int, int] = (255, 255, 255),
+) -> tuple[int, int, list[bytearray]]:
+    """Pure-Python PNG decoder (color types 0, 2, 3, 4, 6; 8-bit) compositing alpha over opaque RGB."""
+    if len(png_bytes) < 33 or png_bytes[:8] != _PNG_MAGIC:
+        raise ValueError("Invalid PNG header")
+    pos = 8
+    width = height = bit_depth = color_type = interlace = 0
+    idat_parts: list[bytes] = []
+    palette: bytes = b""
+    trns: bytes = b""
+    while pos + 12 <= len(png_bytes):
+        length = struct.unpack_from(">I", png_bytes, pos)[0]
+        ctype = png_bytes[pos + 4 : pos + 8]
+        cdata = png_bytes[pos + 8 : pos + 8 + length]
+        pos += 12 + length
+        if ctype == b"IHDR":
+            width, height, bit_depth, color_type, _comp, _filt, interlace = struct.unpack(">IIBBBBB", cdata)
+        elif ctype == b"PLTE":
+            palette = cdata
+        elif ctype == b"tRNS":
+            trns = cdata
+        elif ctype == b"IDAT":
+            idat_parts.append(cdata)
+        elif ctype == b"IEND":
+            break
+
+    if width <= 0 or height <= 0 or bit_depth != 8 or interlace != 0:
+        raise ValueError(
+            f"Pure-Python PNG decoder requires 8-bit non-interlaced PNG (got {width}x{height}, depth={bit_depth}, interlace={interlace})"
+        )
+    channels_map = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
+    if color_type not in channels_map:
+        raise ValueError(f"Unsupported PNG color type: {color_type}")
+    bpp = channels_map[color_type]
+    stride = width * bpp
+    raw = zlib.decompress(b"".join(idat_parts))
+    if len(raw) < height * (stride + 1):
+        raise ValueError("Truncated PNG IDAT payload")
+
+    bg_r, bg_g, bg_b = background_rgb
+    prev = bytearray(stride)
+    rows_rgb: list[bytearray] = []
+    offset = 0
+    for _y in range(height):
+        filt = raw[offset]
+        offset += 1
+        line = bytearray(raw[offset : offset + stride])
+        offset += stride
+        if filt == 1:
+            for i in range(bpp, stride):
+                line[i] = (line[i] + line[i - bpp]) & 0xFF
+        elif filt == 2:
+            for i in range(stride):
+                line[i] = (line[i] + prev[i]) & 0xFF
+        elif filt == 3:
+            for i in range(stride):
+                left = line[i - bpp] if i >= bpp else 0
+                line[i] = (line[i] + ((left + prev[i]) >> 1)) & 0xFF
+        elif filt == 4:
+            for i in range(stride):
+                left = line[i - bpp] if i >= bpp else 0
+                up = prev[i]
+                up_left = prev[i - bpp] if i >= bpp else 0
+                line[i] = (line[i] + _paeth_predictor(left, up, up_left)) & 0xFF
+        elif filt != 0:
+            raise ValueError(f"Unknown PNG filter type: {filt}")
+        prev = line
+
+        out_row = bytearray(width * 3)
+        if color_type == 2:
+            out_row[:] = line
+        elif color_type == 6:
+            for x in range(width):
+                si = x * 4
+                di = x * 3
+                a = line[si + 3]
+                if a == 255:
+                    out_row[di] = line[si]
+                    out_row[di + 1] = line[si + 1]
+                    out_row[di + 2] = line[si + 2]
+                elif a == 0:
+                    out_row[di] = bg_r
+                    out_row[di + 1] = bg_g
+                    out_row[di + 2] = bg_b
+                else:
+                    inv = 255 - a
+                    out_row[di] = (line[si] * a + bg_r * inv + 127) // 255
+                    out_row[di + 1] = (line[si + 1] * a + bg_g * inv + 127) // 255
+                    out_row[di + 2] = (line[si + 2] * a + bg_b * inv + 127) // 255
+        elif color_type == 0:
+            for x in range(width):
+                v = line[x]
+                di = x * 3
+                out_row[di] = out_row[di + 1] = out_row[di + 2] = v
+        elif color_type == 4:
+            for x in range(width):
+                v = line[x * 2]
+                a = line[x * 2 + 1]
+                inv = 255 - a
+                di = x * 3
+                out_row[di] = (v * a + bg_r * inv + 127) // 255
+                out_row[di + 1] = (v * a + bg_g * inv + 127) // 255
+                out_row[di + 2] = (v * a + bg_b * inv + 127) // 255
+        elif color_type == 3:
+            for x in range(width):
+                idx = line[x]
+                pi = idx * 3
+                r = palette[pi] if pi + 2 < len(palette) else bg_r
+                g = palette[pi + 1] if pi + 2 < len(palette) else bg_g
+                b = palette[pi + 2] if pi + 2 < len(palette) else bg_b
+                a = trns[idx] if idx < len(trns) else 255
+                inv = 255 - a
+                di = x * 3
+                out_row[di] = (r * a + bg_r * inv + 127) // 255
+                out_row[di + 1] = (g * a + bg_g * inv + 127) // 255
+                out_row[di + 2] = (b * a + bg_b * inv + 127) // 255
+        rows_rgb.append(out_row)
+
+    return width, height, rows_rgb
+
+
+def _pure_py_resize_rgb_rows(
+    src_w: int,
+    src_h: int,
+    src_rows: list[bytearray],
+    dst_w: int,
+    dst_h: int,
+) -> list[bytes]:
+    """High-quality pure-Python area-box downscaler / bilinear upscaler for opaque RGB rows."""
+    if src_w == dst_w and src_h == dst_h:
+        return [bytes(r) for r in src_rows]
+
+    out_rows: list[bytes] = []
+    scale_x = src_w / float(dst_w)
+    scale_y = src_h / float(dst_h)
+    use_box = scale_x >= 1.0 and scale_y >= 1.0
+
+    for dy in range(dst_h):
+        row = bytearray(dst_w * 3)
+        if use_box:
+            y0 = int(dy * scale_y)
+            y1 = max(y0 + 1, min(src_h, int((dy + 1) * scale_y)))
+            for dx in range(dst_w):
+                x0 = int(dx * scale_x)
+                x1 = max(x0 + 1, min(src_w, int((dx + 1) * scale_x)))
+                sr = sg = sb = cnt = 0
+                for sy in range(y0, y1):
+                    srow = src_rows[sy]
+                    for sx in range(x0, x1):
+                        si = sx * 3
+                        sr += srow[si]
+                        sg += srow[si + 1]
+                        sb += srow[si + 2]
+                        cnt += 1
+                di = dx * 3
+                row[di] = sr // cnt
+                row[di + 1] = sg // cnt
+                row[di + 2] = sb // cnt
+        else:
+            fy = (dy + 0.5) * scale_y - 0.5
+            sy0 = max(0, min(src_h - 1, int(fy)))
+            sy1 = min(src_h - 1, sy0 + 1)
+            wy = max(0.0, min(1.0, fy - sy0))
+            r0 = src_rows[sy0]
+            r1 = src_rows[sy1]
+            for dx in range(dst_w):
+                fx = (dx + 0.5) * scale_x - 0.5
+                sx0 = max(0, min(src_w - 1, int(fx)))
+                sx1 = min(src_w - 1, sx0 + 1)
+                wx = max(0.0, min(1.0, fx - sx0))
+                i00, i01 = sx0 * 3, sx1 * 3
+                di = dx * 3
+                for c in range(3):
+                    top = r0[i00 + c] * (1.0 - wx) + r0[i01 + c] * wx
+                    bot = r1[i00 + c] * (1.0 - wx) + r1[i01 + c] * wx
+                    row[di + c] = max(0, min(255, int(top * (1.0 - wy) + bot * wy + 0.5)))
+        out_rows.append(bytes(row))
+    return out_rows
+
+
+def _pure_py_resize_png_to_opaque_rgb(
+    png_bytes: bytes,
+    target_px: int,
+    *,
+    background_rgb: tuple[int, int, int] = (255, 255, 255),
+) -> bytes:
+    src_w, src_h, rows = _decode_png_to_opaque_rgb(png_bytes, background_rgb=background_rgb)
+    resized = _pure_py_resize_rgb_rows(src_w, src_h, rows, target_px, target_px)
+    return _encode_opaque_rgb_png(target_px, target_px, resized)
+
+
+def _resolve_icon_source_file(icon_path: str | Path) -> Path:
+    """Resolve an icon file or `.appiconset` directory to its largest image file."""
+    src = Path(icon_path)
+    if not src.exists():
+        raise FileNotFoundError(f"icon-path not found: {src}")
+    if src.is_file():
+        return src
+
+    # Directory (e.g. AppIcon.appiconset): pick largest raster image by pixel area (fallback file size)
+    best_path: Path | None = None
+    best_score = (-1, -1)
+    for cand in sorted(src.iterdir()):
+        if not cand.is_file() or cand.suffix.lower() not in _SUPPORTED_ICON_EXTS:
+            continue
+        area = 0
+        try:
+            head = cand.read_bytes()
+            if head.startswith(_PNG_MAGIC):
+                w, h = _read_png_dimensions(head)
+                area = w * h
+            else:
+                from PIL import Image
+
+                with Image.open(cand) as img:
+                    area = int(img.size[0]) * int(img.size[1])
+        except Exception:
+            area = 0
+        score = (area, cand.stat().st_size)
+        if score > best_score:
+            best_score = score
+            best_path = cand
+    if best_path is None:
+        raise ValueError(f"No supported icon image found in directory: {src}")
+    return best_path
+
+
+def _load_icon_png_bytes(src: Path, *, force_pure_python: bool = False) -> bytes:
+    """Load `.png`, `.icns`, `.webp`, or `.jpg`/`.jpeg` into raw PNG bytes."""
+    suf = src.suffix.lower()
+    if suf == ".icns":
         chunks = parse_icns_chunks(src)
         best_bytes: bytes | None = None
         best_area = 0
@@ -367,21 +632,29 @@ def extract_icon_png(icon_path: str | Path, dst_png: Path) -> tuple[int, int]:
                 best_bytes = payload
         if best_bytes is None:
             raise ValueError(f"No embedded PNG slice found inside ICNS file: {src}")
-        png_bytes = best_bytes
-    else:
-        png_bytes = src.read_bytes()
-        if not png_bytes.startswith(_PNG_MAGIC):
-            try:
-                import io
-                from PIL import Image
+        return best_bytes
 
-                with Image.open(io.BytesIO(png_bytes)) as img:
-                    buf = io.BytesIO()
-                    img.convert("RGBA").save(buf, format="PNG")
-                    png_bytes = buf.getvalue()
-            except Exception:
-                pass
+    raw = src.read_bytes()
+    if raw.startswith(_PNG_MAGIC):
+        return raw
 
+    if not force_pure_python:
+        try:
+            from PIL import Image
+
+            with Image.open(io.BytesIO(raw)) as img:
+                buf = io.BytesIO()
+                img.convert("RGBA").save(buf, format="PNG")
+                return buf.getvalue()
+        except Exception as exc:
+            raise ValueError(f"Failed to decode non-PNG icon {src}: {exc}") from exc
+    raise ValueError(f"Unsupported non-PNG icon format without Pillow: {src}")
+
+
+def extract_icon_png(icon_path: str | Path, dst_png: Path) -> tuple[int, int]:
+    """Extract a >=120x120 AppIcon.png from a `.png`, `.icns`, `.webp`, `.jpg`, or `.appiconset`."""
+    src = _resolve_icon_source_file(icon_path)
+    png_bytes = _load_icon_png_bytes(src)
     width, height = _read_png_dimensions(png_bytes)
     if width < _MIN_IOS_ICON_SIZE or height < _MIN_IOS_ICON_SIZE:
         raise ValueError(
@@ -392,6 +665,126 @@ def extract_icon_png(icon_path: str | Path, dst_png: Path) -> tuple[int, int]:
     dst_png.parent.mkdir(parents=True, exist_ok=True)
     dst_png.write_bytes(png_bytes)
     return width, height
+
+
+def stage_ios_app_icons(
+    icon_path: str | Path,
+    app_bundle: Path,
+    *,
+    background_rgb: tuple[int, int, int] = (255, 255, 255),
+    force_pure_python: bool = False,
+) -> dict[str, Any]:
+    """Stage full opaque RGB iOS SpringBoard icon set (`@2x`/`@3x`/iPad + `AppIcon.png`) into `app_bundle` (F43)."""
+    src = _resolve_icon_source_file(icon_path)
+    png_bytes = _load_icon_png_bytes(src, force_pure_python=force_pure_python)
+    src_w, src_h = _read_png_dimensions(png_bytes)
+    if src_w < _MIN_IOS_ICON_SIZE or src_h < _MIN_IOS_ICON_SIZE:
+        raise ValueError(
+            f"iOS AppIcon dimensions {src_w}x{src_h} are smaller than required "
+            f"{_MIN_IOS_ICON_SIZE}x{_MIN_IOS_ICON_SIZE}: {src}"
+        )
+
+    app_bundle.mkdir(parents=True, exist_ok=True)
+    written: list[str] = []
+    used_pillow = False
+
+    if not force_pure_python:
+        try:
+            from PIL import Image
+
+            resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS")
+            with Image.open(io.BytesIO(png_bytes)) as img:
+                rgba = img.convert("RGBA")
+                bg = Image.new("RGB", rgba.size, background_rgb)
+                bg.paste(rgba, mask=rgba.split()[3])
+                for fname, px in IOS_APP_ICON_VARIANTS:
+                    resized = bg if bg.size == (px, px) else bg.resize((px, px), resample=resample)
+                    resized.save(app_bundle / fname, format="PNG")
+                    written.append(fname)
+                compat_px = min(max(src_w, src_h), 1024)
+                compat_img = bg if bg.size == (compat_px, compat_px) else bg.resize((compat_px, compat_px), resample=resample)
+                compat_img.save(app_bundle / "AppIcon.png", format="PNG")
+                written.append("AppIcon.png")
+                used_pillow = True
+        except ImportError:
+            used_pillow = False
+
+    if not used_pillow:
+        dec_w, dec_h, dec_rows = _decode_png_to_opaque_rgb(png_bytes, background_rgb=background_rgb)
+        for fname, px in IOS_APP_ICON_VARIANTS:
+            out_rows = _pure_py_resize_rgb_rows(dec_w, dec_h, dec_rows, px, px)
+            (app_bundle / fname).write_bytes(_encode_opaque_rgb_png(px, px, out_rows))
+            written.append(fname)
+        compat_rows = _pure_py_resize_rgb_rows(dec_w, dec_h, dec_rows, 180, 180)
+        (app_bundle / "AppIcon.png").write_bytes(_encode_opaque_rgb_png(180, 180, compat_rows))
+        written.append("AppIcon.png")
+
+    return {
+        "source": str(src),
+        "source_size": (src_w, src_h),
+        "backend": "pillow" if used_pillow else "pure-python",
+        "files": written,
+    }
+
+
+def _assets_car_has_compiled_appicon(car_path: Path) -> bool:
+    """Return True only if `Assets.car` is a real Apple BOM catalog with compiled `AppIcon` renditions."""
+    if not car_path.is_file():
+        return False
+    try:
+        raw = car_path.read_bytes()
+    except OSError:
+        return False
+    return raw.startswith(b"BOMStore") and b"AppIcon" in raw
+
+
+def _inject_ios_bundle_icons_plist(plist_dict: dict[str, Any], app_bundle: Path) -> bool:
+    """Inject standard iOS 16-27+ `CFBundleIcons` / `CFBundleIcons~ipad` and clean dangling `CFBundleIconName`."""
+    has_sized = (app_bundle / "AppIcon60x60@2x.png").is_file() or (app_bundle / "AppIcon60x60@3x.png").is_file()
+    has_legacy = (app_bundle / "AppIcon.png").is_file()
+    if not has_sized and not has_legacy:
+        return False
+
+    modified = False
+    iphone_files = ["AppIcon60x60"] if has_sized else ["AppIcon.png"]
+    ipad_files = ["AppIcon60x60", "AppIcon76x76"] if has_sized else ["AppIcon.png"]
+    compat_files = ["AppIcon60x60", "AppIcon.png"] if (has_sized and has_legacy) else (iphone_files if has_sized else ["AppIcon.png"])
+
+    primary_iphone: dict[str, Any] = {
+        "CFBundleIconFiles": iphone_files,
+        "UIPrerenderedIcon": True,
+    }
+    primary_ipad: dict[str, Any] = {
+        "CFBundleIconFiles": ipad_files,
+        "UIPrerenderedIcon": True,
+    }
+
+    has_real_car_icon = _assets_car_has_compiled_appicon(app_bundle / "Assets.car")
+    if has_real_car_icon and isinstance(plist_dict.get("CFBundleIconName"), str) and plist_dict["CFBundleIconName"].strip():
+        icon_name = str(plist_dict["CFBundleIconName"]).strip()
+        primary_iphone["CFBundleIconName"] = icon_name
+        primary_ipad["CFBundleIconName"] = icon_name
+    else:
+        # Remove dangling CFBundleIconName so iOS 27 IconServices uses CFBundleIconFiles instead of white grid fallback
+        if "CFBundleIconName" in plist_dict:
+            plist_dict.pop("CFBundleIconName", None)
+            modified = True
+
+    new_icons = {"CFBundlePrimaryIcon": primary_iphone}
+    new_icons_ipad = {"CFBundlePrimaryIcon": primary_ipad}
+    if plist_dict.get("CFBundleIcons") != new_icons:
+        plist_dict["CFBundleIcons"] = new_icons
+        modified = True
+    if plist_dict.get("CFBundleIcons~ipad") != new_icons_ipad:
+        plist_dict["CFBundleIcons~ipad"] = new_icons_ipad
+        modified = True
+    if plist_dict.get("CFBundleIconFiles") != compat_files:
+        plist_dict["CFBundleIconFiles"] = compat_files
+        modified = True
+    if plist_dict.get("CFBundleIconFile") != "AppIcon.png":
+        plist_dict["CFBundleIconFile"] = "AppIcon.png"
+        modified = True
+    return modified
 
 
 def build_ios_info_plist(
@@ -450,11 +843,17 @@ def build_ios_info_plist(
         }
     if has_icon:
         payload["CFBundleIconFile"] = "AppIcon.png"
-        payload["CFBundleIconFiles"] = ["AppIcon.png"]
+        payload["CFBundleIconFiles"] = ["AppIcon60x60", "AppIcon.png"]
         payload["CFBundleIcons"] = {
             "CFBundlePrimaryIcon": {
-                "CFBundleIconFiles": ["AppIcon.png"],
-                "UIPrerenderedIcon": False,
+                "CFBundleIconFiles": ["AppIcon60x60"],
+                "UIPrerenderedIcon": True,
+            }
+        }
+        payload["CFBundleIcons~ipad"] = {
+            "CFBundlePrimaryIcon": {
+                "CFBundleIconFiles": ["AppIcon60x60", "AppIcon76x76"],
+                "UIPrerenderedIcon": True,
             }
         }
     if extra_keys:
@@ -740,18 +1139,32 @@ def assemble_ios_app_bundle(
         shutil.copy2(src_bin, dst_bin)
         ensure_executable([dst_bin])
 
-    has_icon = False
-    if icon_path.strip():
-        extract_icon_png(icon_path, app_bundle / "AppIcon.png")
-        has_icon = True
-    elif (app_bundle / "AppIcon.png").is_file():
-        has_icon = True
-
     if resources_dir.strip():
         src_res = Path(resources_dir)
         if not src_res.is_dir():
             raise FileNotFoundError(f"resources-dir not found: {src_res}")
         _copy_tree_contents(src_res, app_bundle)
+
+    # F43: Stage/complete iOS AppIcon sizes AFTER resources_dir copy so bundled icons are detected & upgraded.
+    has_icon = False
+    if icon_path.strip():
+        stage_ios_app_icons(icon_path, app_bundle)
+        has_icon = True
+    else:
+        existing_icons = [
+            app_bundle / fn
+            for fn in ("AppIcon.png", "AppIcon60x60@3x.png", "AppIcon60x60@2x.png", "AppIcon76x76@2x~ipad.png")
+            if (app_bundle / fn).is_file()
+        ]
+        if existing_icons:
+            has_icon = True
+            missing_variants = [fn for fn, _px in IOS_APP_ICON_VARIANTS if not (app_bundle / fn).is_file()]
+            if missing_variants:
+                best_existing = max(existing_icons, key=lambda p: p.stat().st_size)
+                try:
+                    stage_ios_app_icons(best_existing, app_bundle)
+                except ValueError:
+                    pass
 
     if frameworks_dir.strip():
         _copy_frameworks_into_app(
@@ -794,18 +1207,23 @@ def assemble_ios_app_bundle(
     parsed_extra = parse_info_plist_extra(info_plist_extra)
     if parsed_extra:
         merged_extra.update(parsed_extra)
-    if merged_extra or allow_local_networking:
-        plist_file = app_bundle / "Info.plist"
-        if plist_file.is_file():
-            plist_dict = plistlib.loads(plist_file.read_bytes())
-            if isinstance(plist_dict, dict):
-                if merged_extra:
-                    plist_dict.update(merged_extra)
-                if allow_local_networking:
-                    ats = plist_dict.get("NSAppTransportSecurity")
-                    ats_dict = dict(ats) if isinstance(ats, dict) else {}
-                    ats_dict["NSAllowsLocalNetworking"] = True
-                    plist_dict["NSAppTransportSecurity"] = ats_dict
+    plist_file = app_bundle / "Info.plist"
+    if plist_file.is_file() and (merged_extra or allow_local_networking or has_icon):
+        plist_dict = plistlib.loads(plist_file.read_bytes())
+        if isinstance(plist_dict, dict):
+            dirty = False
+            if merged_extra:
+                plist_dict.update(merged_extra)
+                dirty = True
+            if allow_local_networking:
+                ats = plist_dict.get("NSAppTransportSecurity")
+                ats_dict = dict(ats) if isinstance(ats, dict) else {}
+                ats_dict["NSAllowsLocalNetworking"] = True
+                plist_dict["NSAppTransportSecurity"] = ats_dict
+                dirty = True
+            if has_icon and _inject_ios_bundle_icons_plist(plist_dict, app_bundle):
+                dirty = True
+            if dirty:
                 plist_file.write_bytes(plistlib.dumps(plist_dict, fmt=plistlib.FMT_XML, sort_keys=True))
 
     if privacy_manifest_path.strip():
@@ -998,8 +1416,11 @@ def sign_ios_app_bundle(
     bundle_id: str = "",
     work_dir: Path,
 ) -> list[Path]:
-    """Sign an iOS .app bundle strictly bottom-up via rcodesign (never exposes --p12-password)."""
+    """Sign an iOS .app bundle strictly bottom-up via built-in codesign-adhoc or rcodesign."""
+    import src.common as _common
+    from src.host_adapter import detect_host_environment
     from src.package_macos import resolve_appstore_env_credentials, select_p12_identity
+    from src.rust_core import run_rust_codesign_adhoc
 
     _asc_env = resolve_appstore_env_credentials()
     p12_base64 = p12_base64 or _asc_env["p12_base64"]
@@ -1008,7 +1429,6 @@ def sign_ios_app_bundle(
     mask_secret(p12_base64)
     mask_secret(p12_password)
 
-    rcodesign = _find_tool(("rcodesign",), env_var="RCODESIGN_PATH")
     targets = collect_ios_sign_targets(app_bundle)
     for aligned_p in align_bundle_machos(app_bundle):
         log_info(f"Aligned iOS Mach-O LC_SYMTAB.stroff to 8-byte boundary: {aligned_p.name}")
@@ -1026,6 +1446,27 @@ def sign_ios_app_bundle(
         and not p12_base64.strip()
         and not has_win_thumb
     )
+    allow_rust_adhoc = is_adhoc and (run_cmd is _common.run_cmd)
+    rcodesign: str | None = None
+
+    def _get_rcodesign() -> str:
+        nonlocal rcodesign
+        if rcodesign is not None:
+            return rcodesign
+        try:
+            rcodesign = _find_tool(("rcodesign",), env_var="RCODESIGN_PATH")
+            return rcodesign
+        except FileNotFoundError as exc:
+            if detect_host_environment().is_harmonyos:
+                raise FileNotFoundError(
+                    f"{exc} On HarmonyOS, ad-hoc signing uses built-in apple-cross-core codesign-adhoc; "
+                    "for .p12 signing, build rcodesign natively (`cargo install --locked apple-codesign`) "
+                    "or set RCODESIGN_PATH."
+                ) from exc
+            raise
+
+    if not allow_rust_adhoc:
+        rcodesign = _get_rcodesign()
     p12_path: Path | None = None
     pw_path: Path | None = None
 
@@ -1108,7 +1549,26 @@ def sign_ios_app_bundle(
                     ext_ent_map[ext_key] = dst_ext_ent
 
         for target in targets:
-            cmd = [rcodesign, "sign"]
+            target_ent: Path | None = None
+            if ent_file is not None and target.resolve() == app_bundle.resolve():
+                target_ent = ent_file
+            elif target.suffix.lower() == ".appex":
+                matched_ext_ent = ext_ent_map.get(target.name) or ext_ent_map.get(target.stem)
+                if matched_ext_ent is not None and matched_ext_ent.is_file():
+                    target_ent = matched_ext_ent
+
+            if allow_rust_adhoc:
+                rust_res = run_rust_codesign_adhoc(
+                    target,
+                    entitlements_xml_file=str(target_ent) if target_ent is not None else "",
+                    hardened_runtime=False,
+                    deep=False,
+                )
+                if rust_res is not None:
+                    log_info(f"Signing iOS target (adhoc, rust-core): {target.name}")
+                    continue
+
+            cmd = [_get_rcodesign(), "sign"]
             if p12_path is not None:
                 cmd.extend(["--p12-file", str(p12_path)])
                 if pw_path is not None:
@@ -1124,12 +1584,8 @@ def sign_ios_app_bundle(
                 )
             from src.common import format_rcodesign_entitlements_arg, strip_rcodesign_figment_env
 
-            if ent_file is not None and target.resolve() == app_bundle.resolve():
-                cmd.extend(["--entitlements-xml-file", format_rcodesign_entitlements_arg(ent_file)])
-            elif target.suffix.lower() == ".appex":
-                matched_ext_ent = ext_ent_map.get(target.name) or ext_ent_map.get(target.stem)
-                if matched_ext_ent is not None and matched_ext_ent.is_file():
-                    cmd.extend(["--entitlements-xml-file", format_rcodesign_entitlements_arg(matched_ext_ent)])
+            if target_ent is not None:
+                cmd.extend(["--entitlements-xml-file", format_rcodesign_entitlements_arg(target_ent)])
             cmd.append(str(target))
             log_info(f"Signing iOS target ({'adhoc' if is_adhoc else 'certificate'}): {target.name}")
 

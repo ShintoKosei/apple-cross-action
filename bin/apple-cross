@@ -16,6 +16,75 @@ else
   export PYTHONPATH="${REPO_ROOT}"
 fi
 
+# Sixth Host Track B (Jailbroken iOS/iPadOS Procursus / OpenSSH & iDroid Root):
+# Wire Procursus bin paths and native aarch64-apple-ios Mach-O `apple-cross-core` directly,
+# skipping the unjailbroken a-Shell Wasm sandbox unless explicitly forced to Track A.
+if [ -z "${APP_SANDBOX_CONTAINER_ID:-}${ASHELL_ENV:-}${IOS_SYSTEM:-}" ] && [ "${APPLE_CROSS_ASHELL:-0}" != "1" ] && [ "${APPLE_CROSS_IOS_NATIVE:-}" != "0" ]; then
+  _ac_ios_native=0
+  _ac_procursus="${PROCURSUS_PREFIX:-/var/jb}"
+  if [ "${APPLE_CROSS_IOS_NATIVE:-0}" = "1" ]; then
+    _ac_ios_native=1
+  elif [ -d "${_ac_procursus}" ]; then
+    _ac_ios_native=1
+  elif [ -e /etc/idroid-release ] || [ -d /var/idroid ] || [ -n "${IDROID_ROOT:-}${IKERNEL:-}" ]; then
+    _ac_ios_native=1
+  else
+    _ac_uname_a="$(uname -a 2>/dev/null || true)"
+    case "$_ac_uname_a" in
+      *[iI][kK]ernel*|*[iI][dD]roid*) _ac_ios_native=1 ;;
+    esac
+    if [ "$_ac_ios_native" = "0" ] && [ "$(uname -s 2>/dev/null || true)" = "Darwin" ]; then
+      _ac_hw="$(uname -m 2>/dev/null || true)"
+      case "$_ac_hw" in
+        iPhone*|iPad*|iPod*) _ac_ios_native=1 ;;
+      esac
+      if [ "$_ac_ios_native" = "0" ] && command -v sysctl >/dev/null 2>&1; then
+        _ac_sysctl_hw="$(sysctl -n hw.machine 2>/dev/null || true)"
+        case "$_ac_sysctl_hw" in
+          iPhone*|iPad*|iPod*) _ac_ios_native=1 ;;
+        esac
+      fi
+      if [ "$_ac_ios_native" = "0" ]; then
+        _ac_sv_plist="/System/Library/CoreServices/SystemVersion.plist"
+        if [ ! -f "$_ac_sv_plist" ] || ! grep -aEq 'macOS|Mac OS X' "$_ac_sv_plist" 2>/dev/null; then
+          _ac_ios_native=1
+        fi
+      fi
+    fi
+  fi
+
+  if [ "$_ac_ios_native" = "1" ]; then
+    export APPLE_CROSS_IOS_NATIVE=1
+    for _jb_dir in "${_ac_procursus}/usr/bin" "${_ac_procursus}/usr/local/bin"; do
+      if [ -d "$_jb_dir" ]; then
+        case ":${PATH:-}:" in
+          *":${_jb_dir}:"*) ;;
+          *) export PATH="${_jb_dir}:${PATH:-}" ;;
+        esac
+      fi
+    done
+    if [ -z "${APPLE_CROSS_RUST_CORE_BIN:-}" ]; then
+      for _core_cand in \
+        "${_ac_procursus}/usr/local/bin/apple-cross-core-ios-arm64" \
+        "${_ac_procursus}/usr/local/bin/apple-cross-core" \
+        "${_ac_procursus}/usr/bin/apple-cross-core-ios-arm64" \
+        "${_ac_procursus}/usr/bin/apple-cross-core" \
+        "/usr/local/bin/apple-cross-core-ios-arm64" \
+        "/usr/local/bin/apple-cross-core" \
+        "/usr/bin/apple-cross-core-ios-arm64" \
+        "/usr/bin/apple-cross-core" \
+        "${HOME:-}/.local/bin/apple-cross-core-ios-arm64" \
+        "${HOME:-}/Library/bin/apple-cross-core-ios-arm64" \
+        "${HOME:-}/Library/bin/apple-cross-core"; do
+        if [ -x "$_core_cand" ]; then
+          export APPLE_CROSS_RUST_CORE_BIN="$_core_cand"
+          break
+        fi
+      done
+    fi
+  fi
+fi
+
 # Strip Windows /mnt/<drive> entries from PATH on WSL before locating python3
 if [ -n "${WSL_DISTRO_NAME:-}${WSL_INTEROP:-}" ] || [ -e /proc/sys/fs/binfmt_misc/WSLInterop ]; then
   _mc_path=""

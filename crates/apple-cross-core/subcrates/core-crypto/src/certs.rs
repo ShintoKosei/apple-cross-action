@@ -44,8 +44,8 @@ pub struct CertsInspectConfig {
     pub password: String,
 }
 
-/// Pure-Rust RFC 3174 SHA-1 returning 40-char uppercase hex thumbprint.
-pub fn sha1_hex_upper(data: &[u8]) -> String {
+/// Pure-Rust RFC 3174 SHA-1 returning raw 20-byte digest.
+pub fn sha1_digest(data: &[u8]) -> [u8; 20] {
     let mut h0: u32 = 0x6745_2301;
     let mut h1: u32 = 0xEFCD_AB89;
     let mut h2: u32 = 0x98BA_DCFE;
@@ -108,7 +108,24 @@ pub fn sha1_hex_upper(data: &[u8]) -> String {
         h4 = h4.wrapping_add(e);
     }
 
-    format!("{h0:08X}{h1:08X}{h2:08X}{h3:08X}{h4:08X}")
+    let mut out = [0u8; 20];
+    out[0..4].copy_from_slice(&h0.to_be_bytes());
+    out[4..8].copy_from_slice(&h1.to_be_bytes());
+    out[8..12].copy_from_slice(&h2.to_be_bytes());
+    out[12..16].copy_from_slice(&h3.to_be_bytes());
+    out[16..20].copy_from_slice(&h4.to_be_bytes());
+    out
+}
+
+/// Pure-Rust RFC 3174 SHA-1 returning 40-char uppercase hex thumbprint.
+pub fn sha1_hex_upper(data: &[u8]) -> String {
+    let digest = sha1_digest(data);
+    let mut s = String::with_capacity(40);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut s, "{b:02X}");
+    }
+    s
 }
 
 fn read_der_tlv<'a>(buf: &'a [u8], pos: &mut usize) -> Result<(u8, &'a [u8]), String> {
@@ -733,7 +750,7 @@ mod tests {
         };
         let tmp = std::env::temp_dir().join(format!(
             "apple-cross-certs-test-{}-{}",
-            std::process::id(),
+            core_macho::constants::safe_process_id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()

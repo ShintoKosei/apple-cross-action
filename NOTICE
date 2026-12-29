@@ -1,40 +1,62 @@
-macos-cross-action
-Copyright 2026 macos-cross-action Contributors
+apple-cross-action
+Copyright 2026 apple-cross-action Contributors
 
 This project is licensed under the Apache License, Version 2.0.
 See the LICENSE file for the full license text.
 
 ========================================================================
-Third-Party Software Notices (Fetched/Built at Runtime, Not Redistributed)
+Native Apache-2.0 Pure-Rust Implementation (crates/apple-cross-core)
+========================================================================
+
+Core Mach-O alignment/verification, 5-OS SDK synthesis, `UDZO` `.dmg`
+compression (`zlib-rs` SIMD), Ad-Hoc / CMS `codesign` (pure-Rust ASN.1
+DER entitlements), PKZIP/ZIP64 virtual framework-symlink packing, and
+App Store Connect ES256 JWT generation (`asc-jwt` via `p256`) are
+implemented natively inside this repository's Apache-2.0 pure-Rust
+workspace (`crates/apple-cross-core/`, zero C build dependencies).
+
+========================================================================
+Third-Party Software Notices (Optional Runtime Tools, Not Redistributed)
 ========================================================================
 
 This repository does NOT bundle or redistribute third-party binaries.
-At CI runtime, workflows may download or build the following external
-open-source tools under their respective licenses:
+At runtime, workflows may optionally invoke or download the following
+external open-source tools under their respective licenses as optional
+fallbacks or compiler backends:
 
-1. indygreg/apple-platform-rs (apple-codesign / rcodesign)
-   - Upstream: https://github.com/indygreg/apple-platform-rs
-   - License: Mozilla Public License 2.0 (MPL-2.0)
-   - Used as a standalone CLI binary downloaded from official upstream
-     releases with pinned SHA-256 verification.
-
-2. fanquake/libdmg-hfsplus (branch: only_what_core_needs)
-   - Upstream: https://github.com/fanquake/libdmg-hfsplus
-   - License: GNU General Public License v3.0 (GPL-3.0)
-   - Built from upstream source at a pinned commit on the CI runner as
-     a standalone CLI binary (`dmg`) to compress HFS+ disk images into
-     UDIF UDZO `.dmg` containers.
-
-3. LLVM / Clang / LLD (clang-18, lld-18, llvm-18)
+1. LLVM / Clang / LLD (LLVM 18–23)
    - Upstream: https://llvm.org/
    - License: Apache License 2.0 with LLVM Exception
-   - Installed via Ubuntu APT repositories at runtime.
+   - Installed via host package managers (APT, Win64 LLVM, Termux,
+     Harmonybrew) at runtime.
 
-4. genisoimage (cdrkit)
+2. ShintoKosei/llvm-apple-wasi (optional WASI Preview 1 toolchain)
+   - Upstream: https://github.com/ShintoKosei/llvm-apple-wasi
+   - License: Apache License 2.0 with LLVM Exception
+   - Streamlined `wasm32-wasip1` LLVM/Clang/LLD binaries fetched with
+     pinned SHA-256 verification for iOS/iPadOS a-Shell and HarmonyOS
+     WASI fallback.
+
+3. indygreg/apple-platform-rs (apple-codesign / rcodesign, optional)
+   - Upstream: https://github.com/indygreg/apple-platform-rs
+   - License: Mozilla Public License 2.0 (MPL-2.0)
+   - Optional standalone CLI fallback for certificate/notarization
+     workflows; downloaded from official upstream releases with pinned
+     SHA-256 verification. Ad-hoc signing is handled natively by
+     `apple-cross-core codesign`.
+
+4. fanquake/libdmg-hfsplus (optional legacy fallback)
+   - Upstream: https://github.com/fanquake/libdmg-hfsplus
+   - License: GNU General Public License v3.0 (GPL-3.0)
+   - Optional fallback only; default `UDZO` `.dmg` compression is
+     implemented natively in Apache-2.0 pure-Rust `apple-cross-core`.
+
+5. genisoimage (cdrkit, optional)
    - License: GNU General Public License v2.0 (GPL-2.0)
-   - Installed via Ubuntu APT repositories at runtime.
+   - Optional host ISO helper; default `.dmg` generation uses the
+     built-in pure-Python/Rust UDIF pipeline.
 
-5. Swift Open-Source Toolchains (optional, when `install-swift: "true"`)
+6. Swift Open-Source Toolchains (optional, when `install-swift: "true"`)
    - Upstream: https://www.swift.org/
    - License: Apache License 2.0 with Runtime Library Exception
    - Downloaded from official swift.org releases at runtime.
@@ -56,4 +78,5 @@ explicit opt-in via `accept-apple-sdk-license: "true"` (or supplying
 a privately staged SDK via `local-sdk-path`). All temporary SDK files,
 work directories, certificates, keys, and credential files created
 during a job are unconditionally scrubbed by the `post` lifecycle hook
-(`dist/post.mjs`) when the job completes, fails, or is cancelled.
+(`dist/post.mjs`) and `actions/cleanup-guard` when the job completes,
+fails, or is cancelled.

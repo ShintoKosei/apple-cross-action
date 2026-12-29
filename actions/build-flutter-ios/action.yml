@@ -52,9 +52,9 @@ inputs:
     required: false
     default: ""
   gen-snapshot-repo:
-    description: "Companion BSD-3-Clause GitHub repository hosting engine-pinned iOS gen_snapshot builds."
+    description: "Optional user-hosted GitHub repository publishing engine-pinned iOS ARM64 gen_snapshot builds with SHA256SUMS.txt (leave empty to pass ios-gen-snapshot, gen-snapshot-url, ARM64 ikernel, or build-mode: 'debug' JIT)."
     required: false
-    default: "ShintoKosei/dart-ios-gen-snapshot"
+    default: ""
   flutter-storage-base-url:
     description: "Optional HTTPS Flutter artifact storage mirror base URL (defaults to official Google GCS)."
     required: false

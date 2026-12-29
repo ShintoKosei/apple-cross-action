@@ -47,9 +47,24 @@ function isSafeToScrub(resolvedPath, env) {
     env.RUNNER_TEMP,
     env.GITHUB_WORKSPACE,
     env.RUNNER_TOOL_CACHE,
+    env.HARMONYBREW_PREFIX,
+    env.APPLE_CROSS_HARMONYBREW_ROOT,
   ]
     .filter((entry) => entry && String(entry).trim())
     .map((entry) => path.resolve(String(entry).trim()));
+
+  if (process.platform !== "win32") {
+    for (const harmonyDir of [
+      "/storage",
+      "/storage/Users",
+      "/storage/Users/currentUser",
+      "/storage/Users/currentUser/.harmonybrew",
+      "/system",
+      "/data",
+    ]) {
+      protectedDirs.push(path.resolve(harmonyDir));
+    }
+  }
 
   return !protectedDirs.includes(normalized);
 }

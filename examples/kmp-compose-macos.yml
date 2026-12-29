@@ -26,12 +26,12 @@ jobs:
           gradle-version: "9.9.4"
 
       - name: Setup macOS cross-compilation toolchain
-        uses: ShintoKosei/macos-cross-action/actions/setup@v1
+        uses: ShintoKosei/apple-cross-action/actions/setup@v2
         with:
           accept-apple-sdk-license: "true"
 
       - name: Unlock Kotlin/Native macos_arm64 compilation on Linux x86_64
-        uses: ShintoKosei/macos-cross-action/actions/setup-kotlin-native@v1
+        uses: ShintoKosei/apple-cross-action/actions/setup-kotlin-native@v2
         with:
           kotlin-version: "2.5.0"
           compose-version: "1.13.0"
@@ -45,7 +45,7 @@ jobs:
 
       - name: Strip, sign, and package macOS .app and UDIF .dmg
         id: pkg
-        uses: ShintoKosei/macos-cross-action/actions/package@v1
+        uses: ShintoKosei/apple-cross-action/actions/package@v2
         with:
           app-name: "MyComposeApp"
           bundle-id: "com.example.composeapp"

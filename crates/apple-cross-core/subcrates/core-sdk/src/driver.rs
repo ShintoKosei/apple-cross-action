@@ -12,8 +12,15 @@
 //! - `memmap2`-accelerated multi-Rust `staticlib` (`>= 2` `.a` with `_rust_eh_personality`)
 //!   duplicate symbol `N_WEAK_DEF` (`0x0080`) weakening.
 
-use crate::constants::{is_macos_only_framework, strip_verbatim_prefix_str};
-use crate::xcfw::{classify_apple_binary, extract_thin_archive_slice, is_fat_apple_binary, resolve_xcframework_slice};
+use core_macho::constants::{
+    discover_harmonybrew_paths_with, find_harmonybrew_tool, is_harmonyos_environment_with,
+    is_macos_only_framework, is_ohos_sdk_legacy_llvm_path, prepend_ld_library_path,
+    safe_process_id, strip_verbatim_prefix_str,
+};
+use core_macho::xcfw::{
+    classify_apple_binary, extract_thin_archive_slice, is_fat_apple_binary,
+    resolve_xcframework_slice,
+};
 use aho_corasick::AhoCorasick;
 use memchr::{memchr, memmem};
 use memmap2::Mmap;
@@ -26,7 +33,7 @@ use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 const NON_RESPONSE_PREV_FLAGS: &[&str] = &[
     "-rpath",
@@ -35,7 +42,305 @@ const NON_RESPONSE_PREV_FLAGS: &[&str] = &[
     "-alias",
     "-reexported_symbols_list",
 ];
-const DROPPED_FLAGS: &[&str] = &["-ld_classic", "-ld_new"];
+const DROPPED_FLAGS: &[&str] = &[
+    "-ld_classic",
+    "-ld_new",
+    "--as-needed",
+    "--no-as-needed",
+    "--start-group",
+    "--end-group",
+    "-(",
+    "-)",
+    "--gc-sections",
+    "--no-gc-sections",
+    "--allow-shlib-undefined",
+    "--no-allow-shlib-undefined",
+    "--export-dynamic",
+    "-rdynamic",
+    "--eh-frame-hdr",
+    "--enable-new-dtags",
+    "--disable-new-dtags",
+    "--no-undefined",
+    "--allow-multiple-definition",
+    "-Bsymbolic",
+    "-Bsymbolic-functions",
+    "-Bstatic",
+    "-Bdynamic",
+    "--build-id",
+];
+
+const DROPPED_TWO_TOKEN_NON_MACHO_FLAGS: &[&str] = &[
+    "-z",
+    "--hash-style",
+    "--version-script",
+    "-version-script",
+    "--soname",
+    "-soname",
+];
+
+fn is_dropped_single_non_macho_flag(arg: &str) -> bool {
+    DROPPED_FLAGS.contains(&arg)
+        || arg.starts_with("--build-id=")
+        || arg.starts_with("--hash-style=")
+        || arg.starts_with("--version-script=")
+        || arg.starts_with("-version-script=")
+        || arg.starts_with("--soname=")
+        || arg.starts_with("-soname=")
+        || (arg.starts_with("-z") && arg.len() > 2)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LldParallelCaps {
+    pub supports_threads: bool,
+    pub supports_thinlto_jobs: bool,
+}
+
+/// Default `ld64.lld` thread budget: `min(available_parallelism, 16)`.
+pub fn default_lld_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 16)
+}
+
+type LldProbeCache = Mutex<HashMap<(String, Vec<String>), LldParallelCaps>>;
+
+/// Millisecond-level probe of `ld64.lld --help` (cached per `(program, prefix_args)`)
+/// to detect `--threads` and `--thinlto-jobs` support across LLVM 18-23.
+/// Silently returns `false/false` if the linker cannot be probed or lacks support.
+pub fn probe_ld64_lld_parallel_flags(program: &str, prefix_args: &[String]) -> LldParallelCaps {
+    static CACHE: OnceLock<LldProbeCache> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (program.to_string(), prefix_args.to_vec());
+    if let Ok(guard) = cache.lock() {
+        if let Some(&caps) = guard.get(&key) {
+            return caps;
+        }
+    }
+
+    let caps = Command::new(program)
+        .args(prefix_args)
+        .arg("--help")
+        .output()
+        .map(|out| {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            LldParallelCaps {
+                supports_threads: stdout.contains("--threads") || stderr.contains("--threads"),
+                supports_thinlto_jobs: stdout.contains("--thinlto-jobs")
+                    || stderr.contains("--thinlto-jobs"),
+            }
+        })
+        .unwrap_or_default();
+
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(key, caps);
+    }
+    caps
+}
+
+/// Resolve effective `ld64.lld` parallel capability flags from `DriverConfig`,
+/// probing `ld64.lld --help` at most once only for fields left `None`.
+pub fn resolve_lld_parallel_caps(
+    cfg: &DriverConfig,
+    program: &str,
+    prefix_args: &[String],
+) -> LldParallelCaps {
+    match (cfg.lld_supports_threads, cfg.lld_supports_thinlto_jobs) {
+        (Some(t), Some(j)) => LldParallelCaps {
+            supports_threads: t,
+            supports_thinlto_jobs: j,
+        },
+        (opt_t, opt_j) => {
+            let probed = probe_ld64_lld_parallel_flags(program, prefix_args);
+            LldParallelCaps {
+                supports_threads: opt_t.unwrap_or(probed.supports_threads),
+                supports_thinlto_jobs: opt_j.unwrap_or(probed.supports_thinlto_jobs),
+            }
+        }
+    }
+}
+
+/// Inject `--threads=N` and `--thinlto-jobs=N` when supported by `ld64.lld`,
+/// without ever overriding explicit user `--threads=` or `--thinlto-jobs=` flags
+/// (including flags passed inside `@responsefile`s).
+pub fn inject_ld64_parallel_flags(
+    args: &mut Vec<String>,
+    caps: LldParallelCaps,
+    threads: usize,
+) {
+    if threads == 0 || (!caps.supports_threads && !caps.supports_thinlto_jobs) {
+        return;
+    }
+    let inspected = collect_all_tokens_for_inspection(args);
+    if inspected.is_empty()
+        || inspected
+            .iter()
+            .any(|t| PROBE_FLAGS.contains(&t.as_str()) || t == "-r" || t == "-static")
+    {
+        return;
+    }
+    let has_user_threads = inspected.iter().any(|t| {
+        t == "--threads"
+            || t == "-threads"
+            || t.starts_with("--threads=")
+            || t.starts_with("-threads=")
+    });
+    let has_user_thinlto = inspected.iter().any(|t| {
+        t == "--thinlto-jobs"
+            || t == "-thinlto-jobs"
+            || t.starts_with("--thinlto-jobs=")
+            || t.starts_with("-thinlto-jobs=")
+    });
+    if caps.supports_threads && !has_user_threads {
+        args.push(format!("--threads={threads}"));
+    }
+    if caps.supports_thinlto_jobs && !has_user_thinlto {
+        args.push(format!("--thinlto-jobs={threads}"));
+    }
+}
+
+fn normalize_search_dir_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = if trimmed.len() > 1 {
+        trimmed.trim_end_matches(['/', '\\'])
+    } else {
+        trimmed
+    };
+    if stripped.is_empty() {
+        trimmed.to_string()
+    } else {
+        stripped.to_string()
+    }
+}
+
+/// Deduplicate repeated `-framework <X>` / `-L <dir>` / `-F <dir>` linker flags
+/// (preserving first-seen search order) and strip non-Mach-O GNU/ELF flags in a
+/// single O(N) pass for high-frequency Kotlin/Native and CMake link invocations.
+pub fn dedup_and_sanitize_linker_args(tokens: Vec<String>) -> Vec<String> {
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut seen_lib_dirs: HashSet<String> = HashSet::new();
+    let mut seen_fw_dirs: HashSet<String> = HashSet::new();
+    let mut seen_frameworks: HashSet<(String, String)> = HashSet::new();
+    let mut seen_needed_frameworks: HashSet<String> = HashSet::new();
+
+    // First record any explicit `-needed_framework <X>` so a redundant `-framework <X>`
+    // elsewhere in the arg list does not duplicate or weaken it.
+    let mut scan = 0usize;
+    while scan + 1 < tokens.len() {
+        if tokens[scan] == "-needed_framework" {
+            seen_needed_frameworks.insert(tokens[scan + 1].trim().to_string());
+            scan += 2;
+            continue;
+        }
+        scan += 1;
+    }
+
+    let fw_flags = [
+        "-framework",
+        "-weak_framework",
+        "-reexport_framework",
+        "-upward_framework",
+        "-needed_framework",
+    ];
+    let opaque_pair_flags = [
+        "-o",
+        "-arch",
+        "-syslibroot",
+        "-install_name",
+        "-id",
+        "-rpath",
+        "-filelist",
+        "-u",
+        "-alias",
+        "-exported_symbol",
+        "-unexported_symbol",
+        "-exported_symbols_list",
+        "-unexported_symbols_list",
+        "-reexported_symbols_list",
+        "-force_load",
+        "-sectcreate",
+        "-segprot",
+    ];
+
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let tok = &tokens[i];
+        if is_dropped_single_non_macho_flag(tok) {
+            i += 1;
+            continue;
+        }
+        if DROPPED_TWO_TOKEN_NON_MACHO_FLAGS.contains(&tok.as_str()) {
+            i += if i + 1 < tokens.len() { 2 } else { 1 };
+            continue;
+        }
+        if tok == "-platform_version" && i + 3 < tokens.len() {
+            out.extend_from_slice(&tokens[i..i + 4]);
+            i += 4;
+            continue;
+        }
+        if opaque_pair_flags.contains(&tok.as_str()) && i + 1 < tokens.len() {
+            out.push(tokens[i].clone());
+            out.push(tokens[i + 1].clone());
+            i += 2;
+            continue;
+        }
+        if tok == "-L" && i + 1 < tokens.len() {
+            let key = normalize_search_dir_key(&tokens[i + 1]);
+            if seen_lib_dirs.insert(key) {
+                out.push("-L".to_string());
+                out.push(tokens[i + 1].clone());
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(dir) = tok.strip_prefix("-L") {
+            if !dir.is_empty() {
+                let key = normalize_search_dir_key(dir);
+                if seen_lib_dirs.insert(key) {
+                    out.push(tok.clone());
+                }
+                i += 1;
+                continue;
+            }
+        }
+        if tok == "-F" && i + 1 < tokens.len() {
+            let key = normalize_search_dir_key(&tokens[i + 1]);
+            if seen_fw_dirs.insert(key) {
+                out.push("-F".to_string());
+                out.push(tokens[i + 1].clone());
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(dir) = tok.strip_prefix("-F") {
+            if !dir.is_empty() {
+                let key = normalize_search_dir_key(dir);
+                if seen_fw_dirs.insert(key) {
+                    out.push(tok.clone());
+                }
+                i += 1;
+                continue;
+            }
+        }
+        if fw_flags.contains(&tok.as_str()) && i + 1 < tokens.len() {
+            let name = tokens[i + 1].trim().to_string();
+            if tok == "-framework" && seen_needed_frameworks.contains(&name) {
+                i += 2;
+                continue;
+            }
+            if seen_frameworks.insert((tok.clone(), name)) {
+                out.push(tokens[i].clone());
+                out.push(tokens[i + 1].clone());
+            }
+            i += 2;
+            continue;
+        }
+        out.push(tok.clone());
+        i += 1;
+    }
+    out
+}
 const PROBE_FLAGS: &[&str] = &["--version", "-v", "-V", "--help", "-h"];
 const LLVM_PREFERRED_VERSIONS: &[&str] = &["21", "20", "19", "18"];
 const DEFAULT_RSP_THRESHOLD_CHARS: usize = 24_000;
@@ -44,7 +349,7 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 fn make_temp_path(prefix: &str, suffix: &str) -> PathBuf {
     let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
+    let pid = safe_process_id();
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -144,6 +449,13 @@ pub struct DriverConfig {
     pub prefix_args: Vec<String>,
     #[serde(default)]
     pub env: HashMap<String, String>,
+    // Optional pre-probed ld64.lld parallel linking flags (LLVM 18-23)
+    #[serde(default)]
+    pub lld_supports_threads: Option<bool>,
+    #[serde(default)]
+    pub lld_supports_thinlto_jobs: Option<bool>,
+    #[serde(default)]
+    pub lld_threads: Option<usize>,
 }
 
 impl DriverConfig {
@@ -402,9 +714,32 @@ fn which_tool(name: &str, env_map: &HashMap<String, String>, wsl: bool) -> Optio
 }
 
 fn find_llvm_tool(stem: &str, env_map: &HashMap<String, String>, wsl: bool) -> Option<String> {
+    let is_ohos = is_harmonyos_environment_with(env_map);
+    // On HarmonyOS (or when Harmonybrew is staged), prefer split Harmonybrew LLVM 19+
+    // (`opt/llvm/bin`, `opt/lld/bin`, `bin`) ahead of older `ohos-sdk` LLVM 15 on PATH.
+    let mut hb_cands: Vec<String> = LLVM_PREFERRED_VERSIONS
+        .iter()
+        .map(|ver| format!("{stem}-{ver}"))
+        .collect();
+    hb_cands.push(stem.to_string());
+    let hb_refs: Vec<&str> = hb_cands.iter().map(|s| s.as_str()).collect();
+    if is_ohos || !discover_harmonybrew_paths_with(env_map).bin_dirs.is_empty() {
+        if let Some(hit) = find_harmonybrew_tool(&hb_refs, env_map) {
+            return Some(hit.to_string_lossy().into_owned());
+        }
+    }
+
+    let mut legacy_ohos_fallback: Option<String> = None;
+
     for ver in LLVM_PREFERRED_VERSIONS {
         if let Some(hit) = which_tool(&format!("{stem}-{ver}"), env_map, wsl) {
-            return Some(hit.to_string_lossy().into_owned());
+            if is_ohos_sdk_legacy_llvm_path(&hit) {
+                if legacy_ohos_fallback.is_none() {
+                    legacy_ohos_fallback = Some(hit.to_string_lossy().into_owned());
+                }
+            } else {
+                return Some(hit.to_string_lossy().into_owned());
+            }
         }
         if cfg!(unix) {
             let sys_p = PathBuf::from(format!("/usr/lib/llvm-{ver}/bin/{stem}"));
@@ -414,7 +749,13 @@ fn find_llvm_tool(stem: &str, env_map: &HashMap<String, String>, wsl: bool) -> O
         }
     }
     if let Some(hit) = which_tool(stem, env_map, wsl) {
-        return Some(hit.to_string_lossy().into_owned());
+        if is_ohos_sdk_legacy_llvm_path(&hit) {
+            if legacy_ohos_fallback.is_none() {
+                legacy_ohos_fallback = Some(hit.to_string_lossy().into_owned());
+            }
+        } else {
+            return Some(hit.to_string_lossy().into_owned());
+        }
     }
     #[cfg(windows)]
     {
@@ -433,7 +774,7 @@ fn find_llvm_tool(stem: &str, env_map: &HashMap<String, String>, wsl: bool) -> O
             }
         }
     }
-    None
+    legacy_ohos_fallback
 }
 
 fn find_ld64_lld_command(
@@ -456,6 +797,7 @@ fn find_ld64_lld_command(
         .and_then(|p| fs::canonicalize(&p).ok().or(Some(p)))
         .and_then(|p| p.parent().map(PathBuf::from));
     let mut fallback_swift_lld: Option<String> = None;
+    let mut fallback_ohos_lld: Option<String> = None;
 
     let is_wrapper = |p: &Path| -> bool {
         if let Some(parent) = p.parent() {
@@ -478,9 +820,46 @@ fn find_ld64_lld_command(
         false
     };
 
+    // On HarmonyOS / Harmonybrew split `llvm` + `lld` installs, prefer opt/lld/bin & opt/llvm/bin
+    if is_harmonyos_environment_with(env_map)
+        || !discover_harmonybrew_paths_with(env_map).bin_dirs.is_empty()
+    {
+        if let Some(hit) = find_harmonybrew_tool(
+            &[
+                "ld64.lld-21",
+                "ld64.lld-20",
+                "ld64.lld-19",
+                "ld64.lld-18",
+                "ld64.lld",
+            ],
+            env_map,
+        ) {
+            if !is_wrapper(&hit) {
+                return Ok((hit.to_string_lossy().into_owned(), Vec::new()));
+            }
+        }
+        if let Some(hit) = find_harmonybrew_tool(
+            &["lld-21", "lld-20", "lld-19", "lld-18", "lld"],
+            env_map,
+        ) {
+            if !is_wrapper(&hit) {
+                return Ok((
+                    hit.to_string_lossy().into_owned(),
+                    vec!["-flavor".to_string(), "darwin".to_string()],
+                ));
+            }
+        }
+    }
+
     let mut probe = |cand: &str| -> Option<String> {
         let hit = which_tool(cand, env_map, wsl)?;
         if is_wrapper(&hit) {
+            return None;
+        }
+        if is_ohos_sdk_legacy_llvm_path(&hit) {
+            if fallback_ohos_lld.is_none() {
+                fallback_ohos_lld = Some(hit.to_string_lossy().into_owned());
+            }
             return None;
         }
         if let Some(ref sdir) = swift_dir {
@@ -516,6 +895,9 @@ fn find_ld64_lld_command(
         return Ok((hit, Vec::new()));
     }
     if let Some(hit) = fallback_swift_lld {
+        return Ok((hit, Vec::new()));
+    }
+    if let Some(hit) = fallback_ohos_lld {
         return Ok((hit, Vec::new()));
     }
 
@@ -1074,9 +1456,14 @@ fn rewrite_args_recursive(
 
     while idx < argv.len() {
         let arg = &argv[idx];
-        if DROPPED_FLAGS.contains(&arg.as_str()) {
+        if is_dropped_single_non_macho_flag(arg) {
             prev = Some(arg.clone());
             idx += 1;
+            continue;
+        }
+        if DROPPED_TWO_TOKEN_NON_MACHO_FLAGS.contains(&arg.as_str()) {
+            prev = Some(arg.clone());
+            idx += if idx + 1 < argv.len() { 2 } else { 1 };
             continue;
         }
         if arg == "-filelist" && idx + 1 < argv.len() {
@@ -1195,6 +1582,69 @@ fn filter_f25_frameworks_recursive(
                     i += 1;
                     continue;
                 }
+            }
+        }
+
+        out.push(tok.clone());
+        i += 1;
+    }
+
+    (out, changed)
+}
+
+/// Frameworks resolved dynamically via `objc_getClass` (e.g. `objc2-web-kit`
+/// `WKWebViewConfiguration`) with zero direct C/ObjC symbol refs that `ld64.lld`
+/// would otherwise strip under `-dead_strip_dylibs` (F35).
+const F35_NEEDED_UNDER_DEAD_STRIP_FRAMEWORKS: &[&str] = &["WebKit"];
+
+/// F35: Promote `-framework WebKit` to `-needed_framework WebKit` recursively
+/// across inline argv and `@responsefile`s whenever `-dead_strip_dylibs` is active.
+fn promote_f35_needed_frameworks_recursive(
+    tokens: &[String],
+    temps: &mut TempGuard,
+    depth: usize,
+) -> (Vec<String>, bool) {
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut changed = false;
+    let mut i = 0;
+
+    while i < tokens.len() {
+        let tok = &tokens[i];
+        if tok.starts_with('@') && tok.len() > 1 && depth < 8 {
+            let rsp_p = Path::new(&tok[1..]);
+            if rsp_p.is_file() {
+                if let Ok(raw) = fs::read_to_string(rsp_p) {
+                    let inner = split_response_tokens(&raw);
+                    let (new_inner, inner_ch) =
+                        promote_f35_needed_frameworks_recursive(&inner, temps, depth + 1);
+                    if inner_ch {
+                        let tmp = make_temp_path("ld64-f35-rsp-", ".rsp");
+                        let body = new_inner
+                            .iter()
+                            .map(|t| format_response_token(t))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                            + "\n";
+                        if fs::write(&tmp, body).is_ok() {
+                            temps.push(tmp.clone());
+                            out.push(format!("@{}", tmp.display()));
+                            changed = true;
+                            i += 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
+        if tok == "-framework" && i + 1 < tokens.len() {
+            let fw_name = tokens[i + 1].trim();
+            if F35_NEEDED_UNDER_DEAD_STRIP_FRAMEWORKS.contains(&fw_name) {
+                out.push("-needed_framework".to_string());
+                out.push(tokens[i + 1].clone());
+                changed = true;
+                i += 2;
+                continue;
             }
         }
 
@@ -1924,15 +2374,23 @@ pub fn build_ld64_wrapper_args(
         }
 
     // F25: Default `-dead_strip_dylibs` for mobile/embedded executables & dynamic libs
+    let has_dead_strip = inspected.iter().any(|t| t == "-dead_strip_dylibs");
+    let mut dead_strip_active = has_dead_strip;
     if ctx.platform != "macos" {
         let is_static = inspected.iter().any(|t| t == "-static" || t == "-r");
         let has_no_dead_strip = inspected
             .iter()
             .any(|t| t == "-no_dead_strip_inits_and_terms");
-        let has_dead_strip = inspected.iter().any(|t| t == "-dead_strip_dylibs");
         if !is_static && !has_no_dead_strip && !has_dead_strip {
             rewritten.push("-dead_strip_dylibs".to_string());
+            dead_strip_active = true;
         }
+    }
+
+    // F35: Keep dynamically-queried frameworks (WebKit / objc2-web-kit) loaded under -dead_strip_dylibs
+    if dead_strip_active {
+        let (promoted, _) = promote_f35_needed_frameworks_recursive(&rewritten, temps, 0);
+        rewritten = promoted;
     }
 
     // F23: iOS UIKit scene bridge injection
@@ -2016,6 +2474,8 @@ pub fn build_ld64_wrapper_args(
     } else if inspected.iter().any(|t| t == "-platform_version") {
         rewritten = strip_legacy_version_min(rewritten);
     }
+
+    rewritten = dedup_and_sanitize_linker_args(rewritten);
 
     Ok((rewritten, ctx))
 }
@@ -2583,16 +3043,49 @@ pub fn run_driver_invocation(
                 ));
             }
             payload.extend(user_args.iter().cloned());
+            if collect_all_tokens_for_inspection(&payload)
+                .iter()
+                .any(|t| t == "-dead_strip_dylibs")
+            {
+                let (promoted, _) =
+                    promote_f35_needed_frameworks_recursive(&payload, &mut temps, 0);
+                payload = promoted;
+            }
             if !clang_rt.is_empty() && Path::new(&clang_rt).is_file() {
                 payload.push(clang_rt);
+            }
+            payload = dedup_and_sanitize_linker_args(payload);
+            if env_map
+                .get("APPLE_CROSS_DISABLE_LLD_THREADS")
+                .map(|s| s.trim())
+                != Some("1")
+            {
+                let caps = resolve_lld_parallel_caps(&cfg, &prog, &prefix);
+                let threads = cfg
+                    .lld_threads
+                    .filter(|&n| n > 0)
+                    .unwrap_or_else(default_lld_threads);
+                inject_ld64_parallel_flags(&mut payload, caps, threads);
             }
             let args = maybe_spill_rsp(&prog, &prefix, payload, &env_map, &mut temps)?;
             (prog, args, Vec::new())
         }
         "ld64-wrapper" => {
-            let (rewritten, _ctx) =
+            let (mut rewritten, _ctx) =
                 build_ld64_wrapper_args(user_args, &cfg, &env_map, &mut temps)?;
             let (prog, prefix) = find_ld64_lld_command(&cfg, &env_map, wsl)?;
+            if env_map
+                .get("APPLE_CROSS_DISABLE_LLD_THREADS")
+                .map(|s| s.trim())
+                != Some("1")
+            {
+                let caps = resolve_lld_parallel_caps(&cfg, &prog, &prefix);
+                let threads = cfg
+                    .lld_threads
+                    .filter(|&n| n > 0)
+                    .unwrap_or_else(default_lld_threads);
+                inject_ld64_parallel_flags(&mut rewritten, caps, threads);
+            }
             let args = maybe_spill_rsp(&prog, &prefix, rewritten, &env_map, &mut temps)?;
             (prog, args, Vec::new())
         }
@@ -2686,7 +3179,23 @@ pub fn run_driver_invocation(
     {
         cmd.env_remove("LD_PRELOAD");
     }
+    // On HarmonyOS / Harmonybrew hosts, prepend opt/llvm/lib & musl-compat to LD_LIBRARY_PATH
+    let hb_paths = discover_harmonybrew_paths_with(&env_map);
+    if is_harmonyos_environment_with(&env_map) || !hb_paths.lib_dirs.is_empty() {
+        let base_ld = extra_env
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "LD_LIBRARY_PATH")
+            .map(|(_, v)| v.as_str())
+            .or_else(|| env_map.get("LD_LIBRARY_PATH").map(|s| s.as_str()));
+        if let Some(merged_ld) = prepend_ld_library_path(base_ld, &hb_paths.lib_dirs) {
+            cmd.env("LD_LIBRARY_PATH", merged_ld);
+        }
+    }
     for (k, v) in extra_env {
+        if k == "LD_LIBRARY_PATH" && (is_harmonyos_environment_with(&env_map) || !hb_paths.lib_dirs.is_empty()) {
+            continue;
+        }
         cmd.env(k, v);
     }
 
@@ -2953,9 +3462,279 @@ mod tests {
             r"A:\sdk\iPhoneOS.sdk"
         );
 
+        // 8. HarmonyOS split Harmonybrew LLVM 19+ wins over ohos-sdk LLVM 15 placed first in PATH
+        let ohos_legacy = tmp.join("ohos-sdk/native/llvm/bin");
+        let hb_root = tmp.join("harmonybrew");
+        let hb_llvm = hb_root.join("opt/llvm/bin");
+        let hb_lld = hb_root.join("opt/lld/bin");
+        fs::create_dir_all(&ohos_legacy).unwrap();
+        fs::create_dir_all(&hb_llvm).unwrap();
+        fs::create_dir_all(&hb_lld).unwrap();
+        let exe_ext = if cfg!(windows) { ".exe" } else { "" };
+        fs::write(ohos_legacy.join(format!("clang{exe_ext}")), b"old15").unwrap();
+        fs::write(ohos_legacy.join(format!("ld64.lld{exe_ext}")), b"old15").unwrap();
+        fs::write(hb_llvm.join(format!("clang{exe_ext}")), b"new19").unwrap();
+        fs::write(hb_lld.join(format!("ld64.lld{exe_ext}")), b"new19").unwrap();
+        let mut env_ohos = HashMap::new();
+        env_ohos.insert("APPLE_CROSS_HARMONYOS".to_string(), "1".to_string());
+        env_ohos.insert(
+            "HARMONYBREW_PREFIX".to_string(),
+            hb_root.to_string_lossy().into_owned(),
+        );
+        env_ohos.insert(
+            "PATH".to_string(),
+            ohos_legacy.to_string_lossy().into_owned(),
+        );
+        let found_clang = find_llvm_tool("clang", &env_ohos, false).unwrap();
+        assert!(
+            found_clang.contains("harmonybrew"),
+            "expected Harmonybrew clang over ohos-sdk, got: {found_clang}"
+        );
+        let (found_lld, lld_extra) =
+            find_ld64_lld_command(&DriverConfig::default(), &env_ohos, false).unwrap();
+        assert!(
+            found_lld.contains("harmonybrew"),
+            "expected Harmonybrew ld64.lld over ohos-sdk, got: {found_lld}"
+        );
+        assert!(lld_extra.is_empty());
+
         drop(temps3);
         drop(temps2);
         drop(temps);
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn f35_promotes_webkit_to_needed_framework_under_dead_strip_dylibs() {
+        let tmp = std::env::temp_dir().join(format!(
+            "apple-cross-f35-driver-test-{}-{}",
+            safe_process_id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let sdk = tmp.join("iPhoneOS.sdk");
+        fs::create_dir_all(sdk.join("usr/lib")).unwrap();
+        fs::create_dir_all(sdk.join("System/Library/Frameworks")).unwrap();
+        let cfg = DriverConfig {
+            mode: "ld64-wrapper".to_string(),
+            iphoneos_sdk: sdk.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let mut env_map = HashMap::new();
+        env_map.insert("APPLE_CROSS_SKIP_SCENE_BRIDGE".to_string(), "1".to_string());
+
+        // 1. iOS (auto-injected -dead_strip_dylibs) with inline + @rsp -framework WebKit
+        let rsp_f35 = tmp.join("webkit.rsp");
+        fs::write(&rsp_f35, "-framework\nWebKit\n-framework\nFoundation\n").unwrap();
+        let mut temps1 = TempGuard::new();
+        let (rw_ios, ctx_ios) = build_ld64_wrapper_args(
+            &[
+                "-arch".to_string(),
+                "arm64".to_string(),
+                "-platform_version".to_string(),
+                "ios".to_string(),
+                "16.0".to_string(),
+                "18.0".to_string(),
+                "-framework".to_string(),
+                "WebKit".to_string(),
+                "-framework".to_string(),
+                "UIKit".to_string(),
+                format!("@{}", rsp_f35.display()),
+                "main.o".to_string(),
+            ],
+            &cfg,
+            &env_map,
+            &mut temps1,
+        )
+        .unwrap();
+        assert_eq!(ctx_ios.platform, "ios");
+        let flat_ios = collect_all_tokens_for_inspection(&rw_ios);
+        assert!(flat_ios.contains(&"-dead_strip_dylibs".to_string()));
+        let pairs_ios: Vec<(&str, &str)> = flat_ios
+            .windows(2)
+            .map(|w| (w[0].as_str(), w[1].as_str()))
+            .collect();
+        assert!(pairs_ios.contains(&("-needed_framework", "WebKit")));
+        assert!(!pairs_ios.contains(&("-framework", "WebKit")));
+        assert!(pairs_ios.contains(&("-framework", "UIKit")));
+        assert!(pairs_ios.contains(&("-framework", "Foundation")));
+
+        // 2. macOS WITHOUT -dead_strip_dylibs keeps -framework WebKit untouched
+        let mut temps2 = TempGuard::new();
+        let (rw_mac_no, _) = build_ld64_wrapper_args(
+            &[
+                "-arch".to_string(),
+                "arm64".to_string(),
+                "-platform_version".to_string(),
+                "macos".to_string(),
+                "14.0".to_string(),
+                "15.0".to_string(),
+                "-framework".to_string(),
+                "WebKit".to_string(),
+                "main.o".to_string(),
+            ],
+            &cfg,
+            &env_map,
+            &mut temps2,
+        )
+        .unwrap();
+        let pairs_mac_no: Vec<(&str, &str)> = rw_mac_no
+            .windows(2)
+            .map(|w| (w[0].as_str(), w[1].as_str()))
+            .collect();
+        assert!(pairs_mac_no.contains(&("-framework", "WebKit")));
+        assert!(!pairs_mac_no.contains(&("-needed_framework", "WebKit")));
+
+        // 3. macOS WITH explicit -dead_strip_dylibs promotes -framework WebKit -> -needed_framework WebKit
+        let mut temps3 = TempGuard::new();
+        let (rw_mac_yes, _) = build_ld64_wrapper_args(
+            &[
+                "-arch".to_string(),
+                "arm64".to_string(),
+                "-platform_version".to_string(),
+                "macos".to_string(),
+                "14.0".to_string(),
+                "15.0".to_string(),
+                "-dead_strip_dylibs".to_string(),
+                "-framework".to_string(),
+                "WebKit".to_string(),
+                "-framework".to_string(),
+                "AppKit".to_string(),
+                "main.o".to_string(),
+            ],
+            &cfg,
+            &env_map,
+            &mut temps3,
+        )
+        .unwrap();
+        let pairs_mac_yes: Vec<(&str, &str)> = rw_mac_yes
+            .windows(2)
+            .map(|w| (w[0].as_str(), w[1].as_str()))
+            .collect();
+        assert!(pairs_mac_yes.contains(&("-needed_framework", "WebKit")));
+        assert!(!pairs_mac_yes.contains(&("-framework", "WebKit")));
+        assert!(pairs_mac_yes.contains(&("-framework", "AppKit")));
+
+        drop(temps3);
+        drop(temps2);
+        drop(temps1);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn ld64_parallel_flags_and_arg_dedup_sanitize_non_macho_flags() {
+        // 1. Deduplicate repeated -framework / -L / -F preserving first-seen order and strip non-Mach-O flags
+        let raw = vec![
+            "-L/sdk/usr/lib/".to_string(),
+            "-L".to_string(),
+            "/sdk/usr/lib".to_string(),
+            "-L/extra/lib".to_string(),
+            "-F".to_string(),
+            "/sdk/Frameworks".to_string(),
+            "-F/sdk/Frameworks/".to_string(),
+            "-framework".to_string(),
+            "Foundation".to_string(),
+            "--as-needed".to_string(),
+            "--start-group".to_string(),
+            "-z".to_string(),
+            "relro".to_string(),
+            "--gc-sections".to_string(),
+            "--version-script=foo.map".to_string(),
+            "-soname".to_string(),
+            "libdemo.so".to_string(),
+            "-framework".to_string(),
+            "Foundation".to_string(),
+            "-framework".to_string(),
+            "UIKit".to_string(),
+            "-needed_framework".to_string(),
+            "WebKit".to_string(),
+            "-framework".to_string(),
+            "WebKit".to_string(),
+            "--end-group".to_string(),
+            "main.o".to_string(),
+        ];
+        let cleaned = dedup_and_sanitize_linker_args(raw);
+        assert_eq!(
+            cleaned,
+            vec![
+                "-L/sdk/usr/lib/",
+                "-L/extra/lib",
+                "-F",
+                "/sdk/Frameworks",
+                "-framework",
+                "Foundation",
+                "-framework",
+                "UIKit",
+                "-needed_framework",
+                "WebKit",
+                "main.o",
+            ]
+        );
+
+        // 2. Inject --threads / --thinlto-jobs when supported, never overriding user-specified values
+        let mut args_auto = vec!["-arch".to_string(), "arm64".to_string(), "main.o".to_string()];
+        let caps_both = LldParallelCaps {
+            supports_threads: true,
+            supports_thinlto_jobs: true,
+        };
+        inject_ld64_parallel_flags(&mut args_auto, caps_both, 8);
+        assert!(args_auto.contains(&"--threads=8".to_string()));
+        assert!(args_auto.contains(&"--thinlto-jobs=8".to_string()));
+
+        // User already passed --threads=2 and --thinlto-jobs=4 -> must NOT be overridden or duplicated
+        let mut args_user = vec![
+            "-arch".to_string(),
+            "arm64".to_string(),
+            "--threads=2".to_string(),
+            "--thinlto-jobs=4".to_string(),
+            "main.o".to_string(),
+        ];
+        inject_ld64_parallel_flags(&mut args_user, caps_both, 16);
+        assert_eq!(
+            args_user.iter().filter(|t| t.starts_with("--threads")).count(),
+            1
+        );
+        assert_eq!(
+            args_user
+                .iter()
+                .filter(|t| t.starts_with("--thinlto-jobs"))
+                .count(),
+            1
+        );
+        assert!(args_user.contains(&"--threads=2".to_string()));
+        assert!(args_user.contains(&"--thinlto-jobs=4".to_string()));
+
+        // Unsupported linker -> silent no-op
+        let mut args_none = vec!["-arch".to_string(), "arm64".to_string(), "main.o".to_string()];
+        inject_ld64_parallel_flags(&mut args_none, LldParallelCaps::default(), 8);
+        assert!(!args_none.iter().any(|t| t.starts_with("--threads")));
+        assert!(!args_none.iter().any(|t| t.starts_with("--thinlto-jobs")));
+
+        // Default thread cap is in [1, 16]
+        let def_t = default_lld_threads();
+        assert!((1..=16).contains(&def_t));
+
+        // Non-existent linker probes silently to false/false without panicking or erroring
+        let missing = probe_ld64_lld_parallel_flags("/nonexistent/ld64.lld", &[]);
+        assert_eq!(missing, LldParallelCaps::default());
+
+        // DriverConfig JSON deserialization with optional parallel fields
+        let cfg: DriverConfig = serde_json::from_str(
+            r#"{"mode":"ld64-wrapper","lld_supports_threads":true,"lld_supports_thinlto_jobs":false,"lld_threads":6}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_lld_parallel_caps(&cfg, "/nonexistent/ld64.lld", &[]),
+            LldParallelCaps {
+                supports_threads: true,
+                supports_thinlto_jobs: false,
+            }
+        );
+        assert_eq!(cfg.lld_threads, Some(6));
     }
 }
