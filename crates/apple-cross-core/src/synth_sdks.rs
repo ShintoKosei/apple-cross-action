@@ -2062,6 +2062,45 @@ fn ensure_usr_lib_swift_tbds_rewritten(sdk_dir: &Path) -> u64 {
     count
 }
 
+/// Remove any dangling symlinks left behind after F25 `.tbd`/`Modules`
+/// pruning or lazy directory creation (for example `Versions/Current -> A`
+/// when `Versions/A/` only contained skipped macOS-only `.tbd` files).
+/// Runs up to 4 passes until fixed point so chained symlinks also converge.
+fn prune_broken_symlinks(sdk_dir: &Path) -> u64 {
+    #[cfg(unix)]
+    {
+        let mut total_removed = 0u64;
+        for _ in 0..4 {
+            let broken: Vec<PathBuf> = WalkDir::new(sdk_dir)
+                .follow_links(false)
+                .into_iter()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.path_is_symlink() && !e.path().exists())
+                .map(|e| e.into_path())
+                .collect();
+            if broken.is_empty() {
+                break;
+            }
+            let mut pass_removed = 0u64;
+            for p in broken {
+                if fs::remove_file(&p).is_ok() {
+                    pass_removed += 1;
+                }
+            }
+            total_removed += pass_removed;
+            if pass_removed == 0 {
+                break;
+            }
+        }
+        total_removed
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = sdk_dir;
+        0
+    }
+}
+
 fn write_sdk_settings_json(
     sdk_dir: &Path,
     spec: &PlatformSpec,
@@ -2268,6 +2307,9 @@ fn synthesize_one_sdk(
                 let _ = patch_uikit_uidevice_geometry_import(sdk_dir);
                 let _ = fix_visionos_header_availability_and_tbds(sdk_dir, spec.llvm_sys, flat_mode);
                 let _ = enforce_f25_macos_only_framework_cleanup(sdk_dir, spec.llvm_sys);
+                if !flat_mode {
+                    let _ = prune_broken_symlinks(sdk_dir);
+                }
                 let canon = canonicalize_clean(sdk_dir);
                 return Ok(SingleSdkSummary {
                     path: canon.to_string_lossy().into_owned(),
@@ -2377,6 +2419,9 @@ fn synthesize_one_sdk(
     let _ = reexport_coreaudio_in_audio_swiftinterfaces(sdk_dir);
     let extra_tbds = ensure_usr_lib_swift_tbds_rewritten(sdk_dir);
     tbd_written.fetch_add(extra_tbds, Ordering::Relaxed);
+    if !flat_mode {
+        let _ = prune_broken_symlinks(sdk_dir);
+    }
 
     write_sdk_settings_json(sdk_dir, spec, &os_ver, deploy)
         .map_err(|e| format!("Failed writing SDKSettings.json: {e}"))?;
@@ -2770,6 +2815,106 @@ mod tests {
                 !s.path.starts_with(r"\\?\"),
                 "F32: warm synth-sdks leaked verbatim prefix for {plat}: {}",
                 s.path
+            );
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn f25_tbd_only_subframework_leaves_zero_broken_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "apple-cross-synth-broken-sym-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let mac_sdk = tmp.join("MacOSX.sdk");
+        let fw = mac_sdk.join("System/Library/Frameworks");
+        fs::create_dir_all(&fw).unwrap();
+        fs::write(
+            mac_sdk.join("SDKSettings.json"),
+            r#"{"Version":"15.2","CanonicalName":"macosx15.2"}"#,
+        )
+        .unwrap();
+
+        // Reproduce macOS-only umbrella subframeworks whose Versions/A contains only a
+        // .tbd file (skipped by F25) alongside Versions/Current -> A and top-level symlinks.
+        for (umbrella, sub) in [
+            ("Carbon", "Ink"),
+            ("ApplicationServices", "ColorSyncLegacy"),
+        ] {
+            let umb_a = fw.join(format!("{umbrella}.framework/Versions/A"));
+            let sub_fw = umb_a.join(format!("Frameworks/{sub}.framework"));
+            let sub_a = sub_fw.join("Versions/A");
+            fs::create_dir_all(&sub_a).unwrap();
+            fs::create_dir_all(umb_a.join("Headers")).unwrap();
+            fs::write(
+                umb_a.join(format!("Headers/{umbrella}.h")),
+                "typedef int _dummy;\n",
+            )
+            .unwrap();
+            fs::write(
+                sub_a.join(format!("{sub}.tbd")),
+                format!(
+                    "--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-macos ]\ninstall-name: '/System/Library/Frameworks/{umbrella}.framework/Versions/A/Frameworks/{sub}.framework/Versions/A/{sub}'\n...\n"
+                ),
+            )
+            .unwrap();
+            symlink("A", sub_fw.join("Versions/Current")).unwrap();
+            symlink(
+                format!("Versions/Current/{sub}.tbd"),
+                sub_fw.join(format!("{sub}.tbd")),
+            )
+            .unwrap();
+            symlink("A", fw.join(format!("{umbrella}.framework/Versions/Current"))).unwrap();
+            symlink(
+                "Versions/Current/Headers",
+                fw.join(format!("{umbrella}.framework/Headers")),
+            )
+            .unwrap();
+        }
+
+        let out_root = tmp.join("out");
+        let cfg = SynthSdksConfig {
+            macos_sdk: mac_sdk,
+            output_dir: Some(out_root.clone()),
+            sdk_output: None,
+            platforms: vec!["iphoneos".to_string(), "iphonesimulator".to_string()],
+            ios_deploy: "16.0".to_string(),
+            watchos_deploy: "10.0".to_string(),
+            tvos_deploy: "17.0".to_string(),
+            visionos_deploy: "2.0".to_string(),
+            deploy_override: None,
+            runtime_swift_root: None,
+            flat_override: Some(false),
+            force: true,
+        };
+
+        let rep = run_synth_sdks(&cfg).unwrap();
+        assert!(rep.ok);
+        assert!(!rep.flat_mode);
+
+        for sdk_name in ["iPhoneOS.sdk", "iPhoneSimulator.sdk"] {
+            let sdk_dir = out_root.join(sdk_name);
+            let broken: Vec<PathBuf> = WalkDir::new(&sdk_dir)
+                .follow_links(false)
+                .into_iter()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.path_is_symlink() && !e.path().exists())
+                .map(|e| e.into_path())
+                .collect();
+            assert!(
+                broken.is_empty(),
+                "{sdk_name} must have zero broken symlinks, found: {broken:?}"
+            );
+            // Valid header symlinks on the umbrella framework must remain intact
+            assert!(
+                sdk_dir
+                    .join("System/Library/Frameworks/Carbon.framework/Headers/Carbon.h")
+                    .is_file()
             );
         }
 
