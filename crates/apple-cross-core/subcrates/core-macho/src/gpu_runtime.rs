@@ -1908,6 +1908,27 @@ fn vk_device_type_rank_and_name(dev_type: u32) -> (u32, &'static str, bool) {
 
 impl VulkanBackend {
     fn probe_and_init() -> Option<Self> {
+        if matches!(
+            env::var("APPLE_CROSS_DISABLE_VULKAN")
+                .ok()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("1" | "true" | "yes" | "on")
+        ) {
+            return None;
+        }
+        // Guard headless HarmonyOS / Droidmony containers where `/system/lib64/ndk/libvulkan.so`
+        // blocks inside `vkCreateInstance` when `render_service` and `samgr` IPC sockets are absent.
+        let is_ohos_host = env::var_os("OHOS_ARCH").is_some()
+            || Path::new("/system/etc/param/ohos_const").exists()
+            || Path::new("/system/lib64/ndk/libvulkan.so").exists();
+        if is_ohos_host
+            && !Path::new("/dev/unix/socket/render_service").exists()
+            && !Path::new("/dev/unix/socket/samgr").exists()
+        {
+            return None;
+        }
+
         let candidates = build_vulkan_loader_candidates();
 
         for cand_str in &candidates {
