@@ -244,7 +244,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: /tmp/macos-cross-sdk-cache
-          key: macos-sdk-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/fetch_apple_clt.py', 'src/setup_tools.py') }}
+          key: macos-sdk-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/fetch_apple_clt.py', 'src/setup_tools.py', 'src/rust_core.py') }}
 
       - name: Setup macOS cross-compilation toolchain into shared cache
         uses: ./actions/setup
@@ -269,7 +269,7 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: /tmp/macos-cross-sdk-cache
-          key: macos-sdk-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/fetch_apple_clt.py', 'src/setup_tools.py') }}
+          key: macos-sdk-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/fetch_apple_clt.py', 'src/setup_tools.py', 'src/rust_core.py') }}
           fail-on-cache-miss: true
 
       - name: Setup macOS cross-compilation toolchain
@@ -362,7 +362,7 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: /tmp/macos-cross-sdk-cache
-          key: macos-sdk-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/fetch_apple_clt.py', 'src/setup_tools.py') }}
+          key: macos-sdk-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/fetch_apple_clt.py', 'src/setup_tools.py', 'src/rust_core.py') }}
           fail-on-cache-miss: true
 
       - name: Setup macOS cross-compilation toolchain
@@ -427,7 +427,7 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: /tmp/macos-cross-sdk-cache
-          key: macos-sdk-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/fetch_apple_clt.py', 'src/setup_tools.py') }}
+          key: macos-sdk-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/fetch_apple_clt.py', 'src/setup_tools.py', 'src/rust_core.py') }}
           fail-on-cache-miss: true
 
       - name: Setup macOS cross-compilation toolchain
@@ -505,7 +505,7 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: /tmp/macos-cross-sdk-cache
-          key: macos-sdk-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/fetch_apple_clt.py', 'src/setup_tools.py') }}
+          key: macos-sdk-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/fetch_apple_clt.py', 'src/setup_tools.py', 'src/rust_core.py') }}
           fail-on-cache-miss: true
 
       - name: Setup macOS cross-compilation toolchain
@@ -580,7 +580,7 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: /tmp/macos-cross-sdk-cache
-          key: macos-sdk-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/fetch_apple_clt.py', 'src/setup_tools.py') }}
+          key: macos-sdk-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/fetch_apple_clt.py', 'src/setup_tools.py', 'src/rust_core.py') }}
           fail-on-cache-miss: true
 
       - name: Setup macOS cross-compilation toolchain
@@ -673,7 +673,7 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: /tmp/macos-cross-sdk-cache
-          key: macos-sdk-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/fetch_apple_clt.py', 'src/setup_tools.py') }}
+          key: macos-sdk-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/fetch_apple_clt.py', 'src/setup_tools.py', 'src/rust_core.py') }}
           fail-on-cache-miss: true
 
       - name: Setup macOS cross-compilation toolchain
@@ -910,7 +910,7 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: /tmp/macos-cross-sdk-cache
-          key: macos-sdk-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/fetch_apple_clt.py', 'src/setup_tools.py') }}
+          key: macos-sdk-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/fetch_apple_clt.py', 'src/setup_tools.py', 'src/rust_core.py') }}
           fail-on-cache-miss: true
 
       - name: Setup macOS + synthesized iOS SDK and toolchains (zero Xcode)
@@ -1033,7 +1033,7 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: /tmp/macos-cross-sdk-cache
-          key: macos-sdk-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/fetch_apple_clt.py', 'src/setup_tools.py') }}
+          key: macos-sdk-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/fetch_apple_clt.py', 'src/setup_tools.py', 'src/rust_core.py') }}
           fail-on-cache-miss: true
 
       - name: Setup macOS + synthesized iOS SDK (schema=3 Cryptex fix)
@@ -1249,7 +1249,7 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: /tmp/macos-cross-sdk-cache
-          key: macos-sdk-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/fetch_apple_clt.py', 'src/setup_tools.py') }}
+          key: macos-sdk-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/fetch_apple_clt.py', 'src/setup_tools.py', 'src/rust_core.py') }}
           fail-on-cache-miss: true
 
       - name: Restore cached Swift Linux toolchain

@@ -549,7 +549,17 @@ def ensure_rust_core_binary(
                 Path(tempfile.gettempdir()) / "apple-cross-exec",
             ),
         )
-    cached_bin = cache_root / _BINARY_STEM / _host_cache_tag() / src_hash[:16] / _BINARY_NAME
+    is_ci = (
+        env.get("GITHUB_ACTIONS", "").strip().lower() in ("1", "true", "yes")
+        or env.get("CI", "").strip().lower() in ("1", "true", "yes")
+    )
+    portable_core = is_ci or env.get("APPLE_CROSS_PORTABLE_CORE", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+    cache_key_dir = f"{src_hash[:16]}-portable" if portable_core else src_hash[:16]
+    cached_bin = cache_root / _BINARY_STEM / _host_cache_tag() / cache_key_dir / _BINARY_NAME
     if not force_rebuild and cached_bin.is_file():
         if _is_sigill_binary(cached_bin):
             log_warn("Cached Rust core triggered SIGILL across heterogeneous CPU ISA; rebuilding for active host CPU...")
@@ -595,7 +605,7 @@ def ensure_rust_core_binary(
     if is_ohos:
         configure_harmonyos_cargo_env(build_env)
     elif (
-        build_env.get("APPLE_CROSS_PORTABLE_CORE", "").strip().lower() not in ("1", "true", "yes")
+        not portable_core
         and "target-cpu" not in build_env.get("RUSTFLAGS", "")
         and "CARGO_ENCODED_RUSTFLAGS" not in build_env
     ):
