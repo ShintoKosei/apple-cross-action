@@ -624,7 +624,7 @@ targets:         [ x86_64-macos, arm64-macos ]
 install-name:    '/usr/lib/libSystem.B.dylib'
 exports:
   - targets:         [ x86_64-macos, arm64-macos ]
-    symbols:         [ __Block_object_assign, __Block_object_dispose, __NSConcreteGlobalBlock,
+    symbols:         [ dyld_stub_binder, __Block_object_assign, __Block_object_dispose, __NSConcreteGlobalBlock,
                        __NSConcreteStackBlock, __NSGetArgc, __NSGetArgv, __NSGetEnviron,
                        __NSGetExecutablePath, __NSGetProgname, __Unwind_Backtrace,
                        __Unwind_DeleteException, __Unwind_FindEnclosingFunction, __Unwind_GetCFA,
@@ -815,7 +815,15 @@ fn check_gate5_canaries(cfg: &ReleaseGateConfig) -> GateCheckResult {
     let _ = fs::create_dir_all(&tmp_base);
 
     let sdk_path = match &cfg.sdk_root {
-        Some(p) if p.join("usr/lib/libSystem.tbd").is_file() => p.clone(),
+        Some(p)
+            if fs::read_to_string(p.join("usr/lib/libSystem.tbd")).is_ok_and(|s| {
+                (s.contains("__Unwind_RaiseException") && s.contains("dyld_stub_binder"))
+                    || s.contains("reexported-libraries")
+                    || s.contains("re-exports")
+            }) =>
+        {
+            p.clone()
+        }
         _ => match synthesize_minimal_canary_macos_sdk(&tmp_base) {
             Ok(s) => s,
             Err(e) => {

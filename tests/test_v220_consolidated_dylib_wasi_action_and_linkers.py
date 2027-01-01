@@ -90,7 +90,7 @@ def _macos_sdk_or_synth(tmp_path: Path) -> Path:
         "install-name:    '/usr/lib/libSystem.B.dylib'\n"
         "exports:\n"
         "  - targets:     [ x86_64-macos, arm64-macos ]\n"
-        "    symbols:     [ _puts, _malloc, _calloc, _realloc, _free, _memcpy, _memset, _abort, ___stack_chk_fail, ___stack_chk_guard ]\n"
+        "    symbols:     [ dyld_stub_binder, _puts, _malloc, _calloc, _realloc, _free, _memcpy, _memset, _abort, ___stack_chk_fail, ___stack_chk_guard ]\n"
         "...\n",
         encoding="utf-8",
     )

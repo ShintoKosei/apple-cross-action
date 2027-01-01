@@ -2141,7 +2141,7 @@ def synthesize_minimal_stub_sdk(
                 "/usr/lib/libSystem.B.dylib",
                 targets=targets,
                 symbols=(
-                    "_printf", "_fprintf", "_snprintf", "_puts", "_malloc", "_calloc",
+                    "dyld_stub_binder", "_printf", "_fprintf", "_snprintf", "_puts", "_malloc", "_calloc",
                     "_realloc", "_free", "_exit", "_abort", "_getenv", "_strlen",
                     "_memcpy", "_memset", "_strcmp", "_write", "_close", "_dlopen",
                     "_dlsym", "_dlerror", "_dlclose", "__NSGetExecutablePath",
@@ -2155,7 +2155,7 @@ def synthesize_minimal_stub_sdk(
             _render_clean_room_tbd(
                 "/usr/lib/libSystem.B.dylib",
                 targets=targets,
-                symbols=("_printf", "_malloc", "_free", "_exit", "_abort"),
+                symbols=("dyld_stub_binder", "_printf", "_malloc", "_free", "_exit", "_abort"),
             ),
         )
         _write_lf_file(
