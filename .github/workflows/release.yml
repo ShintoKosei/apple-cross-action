@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to publish (e.g. v3.0.0)"
+        description: "Release tag to publish (e.g. v3.0.1)"
         required: true
         type: string
       promote-floating-tag:
@@ -61,7 +61,7 @@ jobs:
     needs: meta
     runs-on: ${{ matrix.os }}
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
           - os: ubuntu-24.04
@@ -235,7 +235,7 @@ jobs:
     needs: [meta, publish-release]
     runs-on: ${{ matrix.os }}
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
           - canary_name: "A+C: Linux x86_64 Rust Darwin (arm64+x86_64, shim true/false) & Universal2 DMG 8-Gate"
@@ -388,7 +388,7 @@ jobs:
         with:
           app-name: MacMetalCanary
           bundle-id: com.applecross.macmetalcanary
-          version: "3.0.0"
+          version: "3.0.1"
           arm64-binary: build/MacMetalCanary_arm64
           x64-binary: build/MacMetalCanary_x64
           universal: "true"

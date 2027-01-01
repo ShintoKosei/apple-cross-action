@@ -2,6 +2,28 @@
 
 All notable changes to `apple-cross-action` (formerly `macos-cross-action`) are documented in this file.
 
+## [v3.0.1] - 2027-01-02
+
+### English
+
+Resolves [Issue #3](https://github.com/ShintoKosei/apple-cross-action/issues/3) for cross-compiling `vcpkg` packages (`arm64-osx`, `x64-osx`, `arm64-ios`, and custom Apple triplets) across Linux, Windows, Android Termux, and HarmonyOS 7 hosts, and unifies `v3.0.1` (`@v3`) documentation, collapsible mainstream/extended language matrices, and the physical OnePlus 15 (`SM8850` / `Adreno 840` / `Hexagon V73`) + RTX 4090 hardware benchmark ledgers.
+
+#### Added & Fixed
+- **Out-of-the-Box `vcpkg` Apple Mach-O Post-Build Tool Aliases (`src/export_env.py`, `src/host_adapter.py`, `src/xcodebuild_shim.py`, `src/brew_deps.py`)**: Stages bare `install_name_tool` (`-> llvm-install-name-tool` / `llvm-objcopy` multicall) and `otool` (`-> llvm-otool` / `llvm-objdump` multicall, plus unversioned `llvm-otool` and Windows `lipo.exe` with NTFS `ReparsePoint == 0`) directly into `bin_dir` (`GITHUB_PATH`) on non-macOS hosts, enabling `vcpkg` `postbuildlint` / `fixup_macho_rpath` (`otool -l`/`-L` + `install_name_tool -id`/`-change`/`-add_rpath`) without shadowing GNU `ar`/`strip`/`ranlib`/`nm` during host-triplet builds or `/usr/bin/otool` on `macos-14`/`15`.
+- **Unified `--print-prog-name=otool` & `nm` Resolution (`src/export_env.py`, `src/host_adapter.py`, `crates/apple-cross-core/subcrates/core-sdk/src/driver.rs`)**: Extends Clang wrapper and pure-Rust multicall `driver` `--print-prog-name` tables with `otool -> llvm-otool` and `nm -> llvm-nm` (resolving staged `bin_dir` aliases first on `llvm-objdump`-only hosts).
+- **Documentation Version Unification & Collapsible Language Matrix (`README.md`, `README.zh-CN.md`, `docs/ENGINEERING-NOTES.md`, `docs/REFERENCE.md`)**: Organizes the front-page matrix into 14 mainstream ecosystems + a collapsible 16-language/`Wasm2C` extended table, aligns all 16 Action examples to `@v3` (preserving `@v2`/`@v1` compatibility notes), fixes CommonMark `</details>` heading separation, and archives the OnePlus 15 (`SM8850`) tri-host benchmark ledger (`F64`, Section 9).
+- **macOS Python 3.10+ Runtime Discovery & 5-Platform CI Hardening (`dist/runner.mjs`, `.github/workflows/rust-core.yml`, `.github/workflows/release.yml`)**: Prefers `Python >= 3.10` (probing Homebrew `/opt/homebrew/bin/python3`, `/usr/local/bin/python3`, and `PATH` before Apple Xcode `/usr/bin/python3` 3.9 on `macos-15`), adds `windows-11-arm` and `macos-15` to `Rust Core` CI, and sets `fail-fast: false` across release matrices.
+
+### 简体中文
+
+闭环解决 [Issue #3](https://github.com/ShintoKosei/apple-cross-action/issues/3) 中在 Linux、Windows、Android Termux 与 HarmonyOS 7 宿主交叉构建 `vcpkg` 包（`arm64-osx`、`x64-osx`、`arm64-ios` 等 Apple triplet）缺少裸名 Mach-O 工具的问题，并统一全仓 `v3.0.1`（`@v3`）文档版本号、主流/扩展语言折叠矩阵与一加 15（`SM8850` / `Adreno 840` / `Hexagon V73`）+ RTX 4090 真机实测台账。
+
+#### 新增与修复
+- **开箱即用的 `vcpkg` Apple Mach-O 后置工具链别名（`src/export_env.py`、`src/host_adapter.py`、`src/xcodebuild_shim.py`、`src/brew_deps.py`）**：在非原生 macOS 宿主向 `bin_dir`（`GITHUB_PATH`）注入 `install_name_tool` 与 `otool`（含无版本号 `llvm-otool` 与 Windows `lipo.exe`，支持 `llvm-objcopy` / `llvm-objdump` `argv[0]` 多合一兜底；POSIX 采用软链，Windows NTFS 采用 `shutil.copy2` 保持 `ReparsePoint == 0`），打通 `vcpkg` 构建后置 `@rpath` 检查与改写流程，且不覆盖宿主 GNU `ar`/`strip`/`ranlib`/`nm` 或原生 macOS `/usr/bin/otool`。
+- **统一补齐 `--print-prog-name=otool` 与 `nm` 映射（`src/export_env.py`、`src/host_adapter.py`、`crates/apple-cross-core/subcrates/core-sdk/src/driver.rs`）**：在 Shell 包装器、Windows 驱动与纯 Rust 多合一 `driver` 中同步补齐 `otool -> llvm-otool` 与 `nm -> llvm-nm` 查询支持。
+- **全仓文档版本对齐与主流/扩展语言折叠排版（`README.md`、`README.zh-CN.md`、`docs/ENGINEERING-NOTES.md`、`docs/REFERENCE.md`）**：首屏突出 14 类主流语言与跨端框架并将 16 门扩展语言与 `Wasm2C` 收纳进折叠面板，统一 16 个 Action 示例至 `@v3`（保留 `@v2`/`@v1` 兼容说明），修复 `</details>` 后紧邻 Markdown 标题的渲染问题，并完整归档一加 15（`SM8850`）三宿主真机实测台账（`F64` 与第 9 节）。
+- **macOS Python 3.10+ 自动选型与 5 平台 CI 加固（`dist/runner.mjs`、`.github/workflows/rust-core.yml`、`.github/workflows/release.yml`）**：在 `darwin` 宿主优先探测 Homebrew `/opt/homebrew/bin/python3`、`/usr/local/bin/python3` 与 `PATH` 中 `Python >= 3.10` 解释器，避免误用 Xcode 自带 Python 3.9 引发 `write_text(..., newline="\n")` 异常；在 `Rust Core` 矩阵补齐 `windows-11-arm` 与 `macos-15`，并在发布矩阵全面开启 `fail-fast: false`。
+
 ## [v3.0.0] — 2027-01-01 — Route A Single-Parse Dual-IR `x86_64` + `arm64` Native Mach-O Backend, Zero-Clang `Universal2` Cold Builds (Native + WASI), 4 GPU/Batch Seals, 30-Language + `Wasm2C` Matrix & `autonitor` Zero-Mac Flutter Release AOT
 
 > **Major Release Trajectory (`v2.1.1 -> v3.0.0`, `@v3` + 100% Backwards-Compatible `@v2` Contract)**: Steps directly from `v2.1.1` (Issue #2 hotfix over `v2.1.0`) to `v3.0.0` (permanently superseding unshipped `2.2.0`/`2.4.0`/`2.6.0` drafts). Frozen 14-action `@v2` schema (`431` inputs, `115` outputs) and `setup@v2` `ld64.lld` default remain 100% intact across all 6 `release-gate` checks.

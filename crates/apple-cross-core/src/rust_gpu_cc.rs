@@ -1706,7 +1706,7 @@ pub fn run_rust_gpu_cc_from_mir_str(
   <key>CFBundleName</key><string>{app}</string>\n\
   <key>CFBundleIconFile</key><string>AppIcon</string>\n\
   <key>CFBundlePackageType</key><string>APPL</string>\n\
-  <key>CFBundleShortVersionString</key><string>3.0.0</string>\n\
+  <key>CFBundleShortVersionString</key><string>3.0.1</string>\n\
   <key>CFBundleVersion</key><string>300</string>\n\
   <key>LSMinimumSystemVersion</key><string>15.0</string>\n\
 </dict></plist>\n",

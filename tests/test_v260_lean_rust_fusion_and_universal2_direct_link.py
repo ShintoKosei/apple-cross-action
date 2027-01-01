@@ -71,7 +71,7 @@ def _run_core(*args: str) -> dict:
 def test_v260_version_and_45_pure_rust_subcommands() -> None:
     info = _run_core("version")
     assert info["ok"] is True
-    assert info["version"] == "3.0.0"
+    assert info["version"] == "3.0.1"
     assert info["schema_version"] == 40
     subs = info["subcommands"]
     assert len(subs) == 55

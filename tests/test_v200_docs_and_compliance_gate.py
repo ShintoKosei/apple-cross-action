@@ -111,3 +111,42 @@ def test_bilingual_readme_exact_line_count_symmetry() -> None:
     assert len(en_lines) == len(zh_lines), (
         f"README line count mismatch: README.md={len(en_lines)} vs README.zh-CN.md={len(zh_lines)}"
     )
+
+
+def test_v301_doc_version_consistency_details_spacing_and_tone_hygiene() -> None:
+    import src
+
+    ver = src.__version__
+    for readme_name in ("README.md", "README.zh-CN.md"):
+        txt = (REPO_ROOT / readme_name).read_text(encoding="utf-8")
+        lines = txt.splitlines()
+        top_25 = "\n".join(lines[:25])
+        assert f"v{ver}" in top_25, f"{readme_name} top overview must match current version v{ver}"
+        assert "`55`" in top_25, f"{readme_name} top overview must state 55 subcommands"
+        assert "v2.1.0" not in top_25 and "`29`" not in top_25, f"{readme_name} top overview contains stale v2.1.0/29 text"
+        assert "群蜂" not in txt, f"{readme_name} must not leak internal swarm jargon"
+        assert "ShintoKosei/Opuix" not in txt and "DEEIX-AI/Winc" in txt, f"{readme_name} must cite live production adopter DEEIX-AI/Winc"
+        for idx, ln in enumerate(lines):
+            if ln.strip() == "</details>" and idx + 1 < len(lines):
+                assert lines[idx + 1] == "", (
+                    f"{readme_name}:{idx + 1} must have a blank line immediately after </details> so GFM headings render"
+                )
+
+    assert "门禁" not in (REPO_ROOT / "README.zh-CN.md").read_text(encoding="utf-8"), (
+        "README.zh-CN.md should avoid overusing '门禁' jargon"
+    )
+
+    cl_lines = [ln for ln in (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8").splitlines() if ln.startswith("## [v")]
+    assert cl_lines[:4] == [
+        f"## [v{ver}] - 2027-01-02",
+        *( [ln for ln in cl_lines[1:4]] ),
+    ]
+    assert cl_lines[0].startswith(f"## [v{ver}]")
+    assert cl_lines[1].startswith("## [v3.0.0]")
+    assert cl_lines[2].startswith("## [v2.1.1]")
+    assert cl_lines[3].startswith("## [v2.1.0]")
+
+    eng_first = (REPO_ROOT / "docs/ENGINEERING-NOTES.md").read_text(encoding="utf-8").splitlines()[0]
+    assert f"(`v{ver}`)" in eng_first and "v2.0.0" not in eng_first, (
+        f"ENGINEERING-NOTES.md title must match v{ver}: {eng_first}"
+    )

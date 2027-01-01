@@ -2596,21 +2596,25 @@ fn resolve_clang_driver_cmd(
             "ranlib" => Some("llvm-ranlib"),
             "lipo" => Some("llvm-lipo"),
             "install_name_tool" => Some("llvm-install-name-tool"),
+            "otool" => Some("llvm-otool"),
+            "nm" => Some("llvm-nm"),
             _ => None,
         };
         if let Some(mstem) = mapped {
             if !cfg.bin_dir.is_empty() {
-                let local_cand = Path::new(&cfg.bin_dir).join(if cfg!(windows) {
-                    format!("{mstem}.exe")
-                } else {
-                    mstem.to_string()
-                });
-                if local_cand.is_file() {
-                    return Ok((
-                        compiler,
-                        Vec::new(),
-                        Some(local_cand.to_string_lossy().into_owned()),
-                    ));
+                for cand_stem in [mstem, prog_name.as_str()] {
+                    let local_cand = Path::new(&cfg.bin_dir).join(if cfg!(windows) {
+                        format!("{cand_stem}.exe")
+                    } else {
+                        cand_stem.to_string()
+                    });
+                    if local_cand.is_file() {
+                        return Ok((
+                            compiler,
+                            Vec::new(),
+                            Some(local_cand.to_string_lossy().into_owned()),
+                        ));
+                    }
                 }
             }
             if let Some(hit) = find_llvm_tool(mstem, env_map, wsl) {

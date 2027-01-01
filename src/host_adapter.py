@@ -1227,8 +1227,10 @@ def discover_windows_tools(environ: Mapping[str, str] | None = None) -> dict[str
         "llvm-ranlib",
         "llvm-lipo",
         "llvm-objcopy",
+        "llvm-objdump",
         "llvm-strip",
         "llvm-install-name-tool",
+        "llvm-otool",
         "dsymutil",
         "swift",
         "swiftc",
@@ -1279,8 +1281,10 @@ def discover_termux_tools(environ: Mapping[str, str] | None = None) -> dict[str,
         "llvm-ranlib",
         "llvm-lipo",
         "llvm-objcopy",
+        "llvm-objdump",
         "llvm-strip",
         "llvm-install-name-tool",
+        "llvm-otool",
         "dsymutil",
         "swift",
         "swiftc",
@@ -1464,8 +1468,10 @@ def discover_harmonyos_tools(
         "llvm-ranlib",
         "llvm-lipo",
         "llvm-objcopy",
+        "llvm-objdump",
         "llvm-strip",
         "llvm-install-name-tool",
+        "llvm-otool",
         "dsymutil",
     }
     all_stems = (
@@ -1477,8 +1483,10 @@ def discover_harmonyos_tools(
         "llvm-ranlib",
         "llvm-lipo",
         "llvm-objcopy",
+        "llvm-objdump",
         "llvm-strip",
         "llvm-install-name-tool",
+        "llvm-otool",
         "dsymutil",
         "cmake",
         "ninja",
@@ -2382,17 +2390,21 @@ def execute_cross_driver(config: Mapping[str, Any], user_args: Sequence[str]) ->
                     "ranlib": "llvm-ranlib",
                     "lipo": "llvm-lipo",
                     "install_name_tool": "llvm-install-name-tool",
+                    "otool": "llvm-otool",
+                    "nm": "llvm-nm",
                 }
                 mapped_stem = prog_map.get(prog_name)
                 if mapped_stem:
                     cfg_bin_dir = str(config.get("bin_dir") or "")
-                    local_cand = (
-                        Path(cfg_bin_dir) / (f"{mapped_stem}.exe" if os.name == "nt" else mapped_stem)
-                        if cfg_bin_dir
-                        else None
-                    )
+                    local_cand: Path | None = None
+                    if cfg_bin_dir:
+                        for _cand_stem in (mapped_stem, prog_name):
+                            _cp = Path(cfg_bin_dir) / (f"{_cand_stem}.exe" if os.name == "nt" else _cand_stem)
+                            if _cp.is_file():
+                                local_cand = _cp
+                                break
                     resolved_tool = (
-                        (str(local_cand) if (local_cand and local_cand.is_file()) else None)
+                        (str(local_cand) if local_cand is not None else None)
                         or find_llvm_tool(mapped_stem)
                         or (discover_windows_tools(child_env).get(mapped_stem) if os.name == "nt" else None)
                     )

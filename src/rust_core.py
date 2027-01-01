@@ -410,7 +410,7 @@ def _try_fetch_prebuilt_release_core(cached_bin: Path, env: Mapping[str, str]) -
         base_url = f"https://github.com/{repo_slug}/releases/download/v{_ver}"
         sums_req = urllib.request.Request(
             f"{base_url}/SHA256SUMS.txt",
-            headers={"User-Agent": "apple-cross-action-prebuilt-fetch/3.0.0"},
+            headers={"User-Agent": "apple-cross-action-prebuilt-fetch/3.0.1"},
         )
         with urllib.request.urlopen(sums_req, timeout=4) as resp:
             if resp.status != 200:
@@ -427,7 +427,7 @@ def _try_fetch_prebuilt_release_core(cached_bin: Path, env: Mapping[str, str]) -
 
         bin_req = urllib.request.Request(
             f"{base_url}/{asset_name}",
-            headers={"User-Agent": "apple-cross-action-prebuilt-fetch/3.0.0"},
+            headers={"User-Agent": "apple-cross-action-prebuilt-fetch/3.0.1"},
         )
         with urllib.request.urlopen(bin_req, timeout=8) as bresp:
             if bresp.status != 200:

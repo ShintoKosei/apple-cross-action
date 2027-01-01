@@ -406,7 +406,7 @@ def test_v300_q1_q2_rust_gpu_cc_zero_o_and_release_gate_rocket_core(tmp_path: Pa
 
     rg_rep = json.loads(
         subprocess.check_output(
-            [str(core), "release-gate", "--repo-root", str(REPO_ROOT), "--target-tag", "v3.0.0"],
+            [str(core), "release-gate", "--repo-root", str(REPO_ROOT), "--target-tag", "v3.0.1"],
             text=True,
         )
     )

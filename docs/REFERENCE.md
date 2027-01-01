@@ -2,38 +2,38 @@
 
 [Back to README](../README.md) · [简体中文 README](../README.zh-CN.md) · [Engineering Notes & Artifact Ledger](ENGINEERING-NOTES.md) · [Changelog](../CHANGELOG.md)
 
-This single reference covers every GitHub Action entrypoint (root `action.yml` + 15 sub-actions under `actions/`, floating tag `@v2` with `@v1` retained for compatibility), local CLI (`apple-cross` / `macos-cross`) and pure-Rust `apple-cross-core` subcommands, all **5 non-Mac host platforms (6 execution environments including Windows Native & WSL2)**: `Linux`, `Windows (Native NTFS & WSL2)`, `Android Termux`, `HarmonyOS 7 PC & Phone`, and dual-track `📱 iOS/iPadOS a-Shell`, multi-ecosystem zero-Mac build flows, and optional Tier 1/Tier 2 production signing, provisioning, notarization, TestFlight upload, and unconditional secret shredding.
+This single reference covers every GitHub Action entrypoint (root `action.yml` + 15 sub-actions under `actions/`, current floating tag `@v3` with `@v2` frozen on `v2.1.x` 14-action LTS and `@v1` on `v1.8.x`), local CLI (`apple-cross` / `macos-cross`) and pure-Rust `apple-cross-core` subcommands, all **5 non-Mac host platforms (6 execution environments including Windows Native & WSL2)**: `Linux`, `Windows (Native NTFS & WSL2)`, `Android Termux`, `HarmonyOS 7 PC & Phone`, and dual-track `📱 iOS/iPadOS a-Shell`, multi-ecosystem zero-Mac build flows, and optional Tier 1/Tier 2 production signing, provisioning, notarization, TestFlight upload, and unconditional secret shredding.
 
 ---
 
-## 1. GitHub Actions Overview (16 Actions Total, `@v2`)
+## 1. GitHub Actions Overview (16 Actions Total, `@v3`)
 
-All actions run on **`runs.using: "node24"`** with **zero npm dependencies** and unconditional teardown scrubbing (`dist/post.mjs` or `dist/cleanup-post.mjs`). Floating tag **`@v2`** targets `v2.0.0+` (`@v1` remains available for `v1.8.x` compatibility).
+All actions run on **`runs.using: "node24"`** with **zero npm dependencies** and unconditional teardown scrubbing (`dist/post.mjs` or `dist/cleanup-post.mjs`). Floating tag **`@v3`** targets `v3.0.0+` (all 16 Actions; **`@v2`** remains frozen at `v2.1.1` for 14-action LTS compatibility, and **`@v1`** for `v1.8.x`).
 
 | Action Entrypoint | Role |
 | --- | --- |
-| `ShintoKosei/apple-cross-action@v2` | All-in-one root action: `setup` -> optional `build-command` -> optional `package` (`action.yml`) |
-| `ShintoKosei/apple-cross-action/actions/setup@v2` | Stage 5-OS Apple SDK (`schema=40` / `skip-sdk` / `minimal-stubs`), Rust `apple-cross-core`, LLVM/Swift/Go/Zig wrappers, `rcodesign`, `nsh`, `brew-deps` |
-| `ShintoKosei/apple-cross-action/actions/setup-kotlin-native@v2` | Linux `x86_64` Kotlin/Native bytecode overlay (`LINUX_X64`, Kotlin `2.5.0` / CMP `1.13.0`) |
-| `ShintoKosei/apple-cross-action/actions/build-xcodeproj@v2` | Zero-secret pure SwiftUI `.xcodeproj` / `.xcworkspace` / `Package.swift` direct compiler -> `.ipa`/`.tipa`/`.dmg` |
-| `ShintoKosei/apple-cross-action/actions/build-flutter-ios@v2` | Zero-Mac Flutter iOS compiler (out-of-the-box Release/Profile AOT `gen_snapshot` or Debug JIT, Dart Native Assets `hook/build.dart` `code_assets`, iOS 26+ multi-file SwiftUI hybrid host, SwiftPM, podspec, Cargokit Rust FFI) -> `.ipa` |
-| `ShintoKosei/apple-cross-action/actions/build-rn-ios@v2` | Zero-Mac React Native / Expo iOS compiler (Metro/Expo + Hermes `.hbc` + `React-Core-prebuilt` XCFrameworks + `RCTAppDelegate` + icon font aliases) -> `.ipa` |
-| `ShintoKosei/apple-cross-action/actions/build-unity-apple@v2` | Zero-Mac Unity `StandaloneOSX` (`.app` -> Hardened Runtime `.dmg`) & `Unity-iPhone` IL2CPP export -> `.ipa` |
-| `ShintoKosei/apple-cross-action/actions/build-lean-rust@v2` | Decoupled `Lean 4 + #![no_std] SIMD Rust` zero-copy fusion builder (`arch: arm64\|x86_64\|universal`, `runtime-profile: auto\|turbo\|nano\|none`, `stack: lean-rust\|lean-only\|rust-only`) -> `.xcframework` / `.dylib` / `.framework` / `.dmg` / `.ipa` + SwiftUI sample |
-| `ShintoKosei/apple-cross-action/actions/build-polyglot@v2` | Ordered 30-language (+ Wasm2C) polyglot Apple builder (`lang: moonbit\|nim\|odin\|lua\|mruby\|scala\|elixir\|haskell\|ocaml\|fortran`) -> signed `Universal2 .dmg` / Flat `.pkg` / iOS `.ipa` / `.dylib` / `.framework` |
-| `ShintoKosei/apple-cross-action/actions/package@v2` | Package, strip, sign, notarize, and verify macOS `.app`, plugins (`.vst3`/`.clap`/`.component`), `.framework`, standalone CLI `binary`, `UDZO` `.dmg`, Flat `.pkg`, `.xcframework.zip`, `.dSYM.zip`, Homebrew Cask/Formula, and `.app.tar.gz` updaters |
-| `ShintoKosei/apple-cross-action/actions/package-ipa@v2` | Assemble, strip, align, stage opaque RGB SpringBoard icons (`CFBundleIcons`), bottom-up sign, and verify iOS `.ipa` / `.tipa` + AltStore/SideStore JSON |
-| `ShintoKosei/apple-cross-action/actions/package-miniapp@v2` | Package H5/WebView, FinClip (`FinApplet.xcframework`, bring-your-own commercial SDK), or DCloud `uni-app` offline SDK -> `.ipa`/`.tipa` & optional `.dmg` |
-| `ShintoKosei/apple-cross-action/actions/provision@v2` | Zero-Keychain App Store Connect API v1 provisioning profile fetch/create & entitlement whitelist alignment |
-| `ShintoKosei/apple-cross-action/actions/upload-testflight@v2` | Pure-HTTPS concurrent chunked App Store Connect `v1/buildUploads` + `v1/buildUploadFiles` uploader for iOS `.ipa` & macOS `.pkg` |
-| `ShintoKosei/apple-cross-action/actions/verify@v2` | Zero-SDK structural, Mach-O, `stroff % 8 == 0`, `@rpath`, Entitlements, Anti-Stub Authentic UI, `.dmg`, `.pkg`, and `.xcframework` verifier |
-| `ShintoKosei/apple-cross-action/actions/cleanup-guard@v2` | Zero-dep `node24` unconditional secret overwrite-shredder (`.p12`/`.p8`/`.mobileprovision`/`.key`/`.pem`/`.pass`) & transient dir cleaner (`post-if: "always()"`) |
+| `ShintoKosei/apple-cross-action@v3` | All-in-one root action: `setup` -> optional `build-command` -> optional `package` (`action.yml`) |
+| `ShintoKosei/apple-cross-action/actions/setup@v3` | Stage 5-OS Apple SDK (`schema=40` / `skip-sdk` / `minimal-stubs`), Rust `apple-cross-core`, LLVM/Swift/Go/Zig wrappers, `rcodesign`, `nsh`, `brew-deps` |
+| `ShintoKosei/apple-cross-action/actions/setup-kotlin-native@v3` | Linux `x86_64` Kotlin/Native bytecode overlay (`LINUX_X64`, Kotlin `2.5.0` / CMP `1.13.0`) |
+| `ShintoKosei/apple-cross-action/actions/build-xcodeproj@v3` | Zero-secret pure SwiftUI `.xcodeproj` / `.xcworkspace` / `Package.swift` direct compiler -> `.ipa`/`.tipa`/`.dmg` |
+| `ShintoKosei/apple-cross-action/actions/build-flutter-ios@v3` | Zero-Mac Flutter iOS compiler (out-of-the-box Release/Profile AOT `gen_snapshot` or Debug JIT, Dart Native Assets `hook/build.dart` `code_assets`, iOS 26+ multi-file SwiftUI hybrid host, SwiftPM, podspec, Cargokit Rust FFI) -> `.ipa` |
+| `ShintoKosei/apple-cross-action/actions/build-rn-ios@v3` | Zero-Mac React Native / Expo iOS compiler (Metro/Expo + Hermes `.hbc` + `React-Core-prebuilt` XCFrameworks + `RCTAppDelegate` + icon font aliases) -> `.ipa` |
+| `ShintoKosei/apple-cross-action/actions/build-unity-apple@v3` | Zero-Mac Unity `StandaloneOSX` (`.app` -> Hardened Runtime `.dmg`) & `Unity-iPhone` IL2CPP export -> `.ipa` |
+| `ShintoKosei/apple-cross-action/actions/build-lean-rust@v3` | Decoupled `Lean 4 + #![no_std] SIMD Rust` zero-copy fusion builder (`arch: arm64\|x86_64\|universal`, `runtime-profile: auto\|turbo\|nano\|none`, `stack: lean-rust\|lean-only\|rust-only`) -> `.xcframework` / `.dylib` / `.framework` / `.dmg` / `.ipa` + SwiftUI sample |
+| `ShintoKosei/apple-cross-action/actions/build-polyglot@v3` | Ordered 30-language (+ Wasm2C) polyglot Apple builder (`lang: moonbit\|nim\|odin\|lua\|mruby\|scala\|elixir\|haskell\|ocaml\|fortran`) -> signed `Universal2 .dmg` / Flat `.pkg` / iOS `.ipa` / `.dylib` / `.framework` |
+| `ShintoKosei/apple-cross-action/actions/package@v3` | Package, strip, sign, notarize, and verify macOS `.app`, plugins (`.vst3`/`.clap`/`.component`), `.framework`, standalone CLI `binary`, `UDZO` `.dmg`, Flat `.pkg`, `.xcframework.zip`, `.dSYM.zip`, Homebrew Cask/Formula, and `.app.tar.gz` updaters |
+| `ShintoKosei/apple-cross-action/actions/package-ipa@v3` | Assemble, strip, align, stage opaque RGB SpringBoard icons (`CFBundleIcons`), bottom-up sign, and verify iOS `.ipa` / `.tipa` + AltStore/SideStore JSON |
+| `ShintoKosei/apple-cross-action/actions/package-miniapp@v3` | Package H5/WebView, FinClip (`FinApplet.xcframework`, bring-your-own commercial SDK), or DCloud `uni-app` offline SDK -> `.ipa`/`.tipa` & optional `.dmg` |
+| `ShintoKosei/apple-cross-action/actions/provision@v3` | Zero-Keychain App Store Connect API v1 provisioning profile fetch/create & entitlement whitelist alignment |
+| `ShintoKosei/apple-cross-action/actions/upload-testflight@v3` | Pure-HTTPS concurrent chunked App Store Connect `v1/buildUploads` + `v1/buildUploadFiles` uploader for iOS `.ipa` & macOS `.pkg` |
+| `ShintoKosei/apple-cross-action/actions/verify@v3` | Zero-SDK structural, Mach-O, `stroff % 8 == 0`, `@rpath`, Entitlements, Anti-Stub Authentic UI, `.dmg`, `.pkg`, and `.xcframework` verifier |
+| `ShintoKosei/apple-cross-action/actions/cleanup-guard@v3` | Zero-dep `node24` unconditional secret overwrite-shredder (`.p12`/`.p8`/`.mobileprovision`/`.key`/`.pem`/`.pass`) & transient dir cleaner (`post-if: "always()"`) |
 
 ---
 
 ## 2. Inputs, Outputs & Environment Controls
 
-### 2.1 Root Action (`action.yml`) & `actions/setup@v2`
+### 2.1 Root Action (`action.yml`) & `actions/setup@v3`
 
 | Input | Default | Description |
 | --- | --- | --- |
@@ -51,13 +51,14 @@ All actions run on **`runs.using: "node24"`** with **zero npm dependencies** and
 
 - **Setup Outputs**: `sdk-path`, `clang-rt-path`, `cmake-toolchain-{arm64,x64,ios-arm64}`, `meson-cross-{arm64,x64,ios-arm64}`, `rcodesign-path`, `dmg-path`, `nsh-path`, `codesign-shim-path`, `ios-sdk-path`, `ios-simulator-sdk-path`, `clang-rt-ios-path`, `watchos-sdk-path`, `tvos-sdk-path`, `visionos-sdk-path`.
 - **Key Environment Exports & Controls**:
+  - `install_name_tool` & `otool` (`GITHUB_PATH` / `bin_dir`, `v3.0.1+` Issue #3): Automatically staged on Linux, Windows (`install_name_tool.exe`, `otool.exe`, `lipo.exe` with `ReparsePoint == 0`), Termux, and HarmonyOS 7 (with `llvm-objcopy` / `llvm-objdump` `argv[0]` multicall fallback and zero bare GNU `ar`/`strip`/`ranlib`/`nm` shadowing) for out-of-the-box `vcpkg` (`arm64-osx`, `x64-osx`, `arm64-ios`) post-build `@rpath` fixups.
   - `ZIG_MACOS_SDK_ARGS` / `ZIG_IOS_SDK_ARGS` (legacy glued form) and `ZIG_CC_MACOS_SDK_ARGS` / `ZIG_CC_IOS_SDK_ARGS` (space-separated `-iframework <dir> -F <dir> -L <dir>` for Zig `0.14` `zig cc`).
   - `APPLE_CROSS_AUTO_PCH=0`: Disable Wave-0 Automatic Multi-PCH header closure clustering (enabled by default).
   - `APPLE_CROSS_FLAT_SDK=1`: Force zero-symlink flattened SDK materialization (default on Windows NTFS).
   - `APPLE_CROSS_SYNTH_WORKERS=<N>`: Override multi-SDK synthesis worker count.
   - `APPLE_CROSS_HARMONYOS=1` / `APPLE_CROSS_ASHELL=1` / `ASHELL_WASI_ENGINE=wasmkit` / `APPLE_CROSS_HOST_OVERRIDE=<host>`: Explicit host/runtime controls for HarmonyOS 7 and iOS/iPadOS `a-Shell`.
 
-### 2.2 `actions/package@v2` (macOS `.app`, Plugins, CLI `binary`, `.dmg`, `.pkg`, `.xcframework`)
+### 2.2 `actions/package@v3` (macOS `.app`, Plugins, CLI `binary`, `.dmg`, `.pkg`, `.xcframework`)
 
 | Input | Default | Description |
 | --- | --- | --- |
@@ -75,7 +76,7 @@ All actions run on **`runs.using: "node24"`** with **zero npm dependencies** and
 
 - **Outputs**: `app-path`, `app-paths`, `dmg-paths`, `dmg-arm64-path`, `dmg-x64-path`, `dmg-universal-path`, `dsym-paths`, `pkg-paths`, `xcframework-path`, `xcframework-checksum`, `homebrew-path`, `updater-archive-paths`.
 
-### 2.3 `actions/package-ipa@v2` (iOS `.ipa` / `.tipa`)
+### 2.3 `actions/package-ipa@v3` (iOS `.ipa` / `.tipa`)
 
 | Input | Default | Description |
 | --- | --- | --- |
@@ -88,7 +89,7 @@ All actions run on **`runs.using: "node24"`** with **zero npm dependencies** and
 
 - **Outputs**: `app-path`, `ipa-path`, `tipa-path`, `dsym-paths`, `altstore-source-path`.
 
-### 2.4 `actions/verify@v2` (Zero-SDK Structural & Anti-Stub Gate)
+### 2.4 `actions/verify@v3` (Zero-SDK Structural & Anti-Stub Gate)
 
 | Input | Default | Description |
 | --- | --- | --- |
@@ -98,15 +99,15 @@ All actions run on **`runs.using: "node24"`** with **zero npm dependencies** and
 
 ### 2.5 Dedicated Builder, Provisioning, TestFlight & Cleanup Sub-Actions
 
-- **`actions/build-flutter-ios@v2`**: `project-dir`, `flutter-sdk`, `build-mode` (`"release"` | `"profile"` | `"debug"`), `target` (`"lib/main.dart"`), `app-name`, `bundle-id`, `version`, `short-version`, `min-ios-version` (`"16.0"`), `ios-gen-snapshot` (or CLI `--gen-snapshot-bin`), `gen-snapshot-url`, `gen-snapshot-sha256`, `gen-snapshot-repo` (`""` — defaults at runtime to `ShintoKosei/flutter-ios-gen-snapshot` with fallback to `ShintoKosei/apple-cross-action` + ARM64 `ikernel` auto-thinning), `enable-native-assets` (`"true"`), `auto-build-gen-snapshot` (`"auto"`), `flutter-storage-base-url`, `tool-cache-dir`, `dart-defines`, `tree-shake-icons`, `strip-symbols`, signing inputs, `output-dir`, `ipa-out`, `check-linkage`. Outputs: `ipa-path`, `app-path`, `engine-version`, `build-mode`, `flutter-xcframework-path`, `app-framework-path`, `plugins-count`, `native-assets-count`.
-- **`actions/build-rn-ios@v2`**: `project-dir`, `entry-file`, `app-name`, `bundle-id`, `version`, `short-version`, `min-ios-version`, `build-mode` (`"release"` | `"debug"`), `react-native-version`, `hermes-version`, `hermesc-path`, `allow-hermesc-source-build` (`"true"` — builds MIT `facebook/hermes` on ARM64 Linux/Termux), `prebuilt-xcframeworks-dir`, `prebuilt-manifest-json`, `tool-cache-dir`, `skip-js-bundle`, `js-bundle-path`, `strip-symbols`, signing inputs, `output-dir`, `ipa-out`, `check-linkage`. Outputs: `ipa-path`, `app-path`, `js-bundle-path`, `hermesc-path`, `react-xcframework-dir`.
-- **`actions/build-unity-apple@v2`**: `platform` (`"ios"` | `"macos"`), `project-dir`, `app-name`, `bundle-id`, `version`, `short-version`, `min-macos-version`, `min-ios-version`, `jobs`, `use-pch`, `strip-symbols`, signing inputs, `entitlements-path`, `preserve-raw-entitlements`, `output-dir`, `dmg-out`, `ipa-out`, `check-linkage`. Outputs: `app-path`, `dmg-path`, `ipa-path`, `entitlements-path`, `compiled-units`.
-- **`actions/build-xcodeproj@v2`**: `project-path`, `workspace-path`, `package-path`, `scheme`, `target`, `configuration`, `platform` (`ios`/`macos`/`watchos`/`tvos`/`visionos`), `arch`, `bundle-id`, `version`, `short-version`, `deployment-target`, `scene-delegate-class`, `allow-skip-proprietary-assets`, signing inputs, `output-dir`, `ipa-out`, `create-tipa`, `dmg-out`, `altstore-source-out`, `check-linkage`. Outputs: `binary-path`, `app-path`, `ipa-path`, `tipa-path`, `dmg-path`, `altstore-source-path`.
-- **`actions/setup-kotlin-native@v2`**: `kotlin-version` (`"2.5.0"`), `compose-version`, `targets` (`"macos_arm64"`), `konan-data-dir`, `sdk-path`, `ios-sdk-path`, `ios-simulator-sdk-path`, `mirror-profile`. Outputs: `init-script`, `gradle-args`, `konan-dir`, `overlay-repo`.
-- **`actions/package-miniapp@v2`**: `engine` (`"webview"` | `"finclip"` *(bring-your-own commercial SDK)* | `"uniapp"`), `app-name`, `bundle-id`, `www-dir`, `respect-safe-area`, `build-macos-dmg`, FinClip/uni-app inputs, signing & AltStore inputs. Outputs: `app-path`, `ipa-path`, `tipa-path`, `dmg-arm64-path`, `altstore-source-path`.
-- **`actions/provision@v2`**: `bundle-id`, ASC credentials (`APPSTORE_*` aliases supported), `profile-type` (`IOS_APP_STORE`, `IOS_APP_DEVELOPMENT`, `IOS_APP_ADHOC`, `MAC_APP_STORE`, `MAC_APP_DIRECT`), `profile-name`, `certificate-type`, `device-udid`, `device-name`, `p12-password`, `reuse-existing-profile`, `create-certificate`, `entitlements-in`, `entitlements-out`, `preserve-raw-entitlements`, `output-dir`. Outputs: `mobileprovision-path`, `entitlements-path`, `team-id`, `profile-uuid`, `profile-name`, `p12-path`, `certificate-id`.
-- **`actions/upload-testflight@v2`**: `artifact-path` (`.ipa` or `.pkg`), `platform` (`auto`/`IOS`/`MAC_OS`), `app-id`, `bundle-id`, `short-version`, `build-number`, `auto-build-number`, `upload-id` (resumable), ASC credentials, `concurrency` (`"4"`), `max-retries` (`"5"`), `wait-for-processing`, `poll-timeout-seconds`, `poll-interval-seconds`, `testflight-groups`, `whats-new`, `locale`. Outputs: `upload-id`, `upload-file-id`, `build-id`, `build-number`, `processing-state`, `platform`, `sha256`, `testflight-groups-attached`.
-- **`actions/cleanup-guard@v2`**: `secret-paths`, `transient-dirs`, `scrub-manifest-path`, `shred-passes` (`"1"` cryptographic random pass + final zero pass + `fsyncSync` + `ftruncateSync` + `unlinkSync`). Outputs: `manifest-path`, `registered-secret-count`, `registered-transient-count`.
+- **`actions/build-flutter-ios@v3`**: `project-dir`, `flutter-sdk`, `build-mode` (`"release"` | `"profile"` | `"debug"`), `target` (`"lib/main.dart"`), `app-name`, `bundle-id`, `version`, `short-version`, `min-ios-version` (`"16.0"`), `ios-gen-snapshot` (or CLI `--gen-snapshot-bin`), `gen-snapshot-url`, `gen-snapshot-sha256`, `gen-snapshot-repo` (`""` — defaults at runtime to `ShintoKosei/flutter-ios-gen-snapshot` with fallback to `ShintoKosei/apple-cross-action` + ARM64 `ikernel` auto-thinning), `enable-native-assets` (`"true"`), `auto-build-gen-snapshot` (`"auto"`), `flutter-storage-base-url`, `tool-cache-dir`, `dart-defines`, `tree-shake-icons`, `strip-symbols`, signing inputs, `output-dir`, `ipa-out`, `check-linkage`. Outputs: `ipa-path`, `app-path`, `engine-version`, `build-mode`, `flutter-xcframework-path`, `app-framework-path`, `plugins-count`, `native-assets-count`.
+- **`actions/build-rn-ios@v3`**: `project-dir`, `entry-file`, `app-name`, `bundle-id`, `version`, `short-version`, `min-ios-version`, `build-mode` (`"release"` | `"debug"`), `react-native-version`, `hermes-version`, `hermesc-path`, `allow-hermesc-source-build` (`"true"` — builds MIT `facebook/hermes` on ARM64 Linux/Termux), `prebuilt-xcframeworks-dir`, `prebuilt-manifest-json`, `tool-cache-dir`, `skip-js-bundle`, `js-bundle-path`, `strip-symbols`, signing inputs, `output-dir`, `ipa-out`, `check-linkage`. Outputs: `ipa-path`, `app-path`, `js-bundle-path`, `hermesc-path`, `react-xcframework-dir`.
+- **`actions/build-unity-apple@v3`**: `platform` (`"ios"` | `"macos"`), `project-dir`, `app-name`, `bundle-id`, `version`, `short-version`, `min-macos-version`, `min-ios-version`, `jobs`, `use-pch`, `strip-symbols`, signing inputs, `entitlements-path`, `preserve-raw-entitlements`, `output-dir`, `dmg-out`, `ipa-out`, `check-linkage`. Outputs: `app-path`, `dmg-path`, `ipa-path`, `entitlements-path`, `compiled-units`.
+- **`actions/build-xcodeproj@v3`**: `project-path`, `workspace-path`, `package-path`, `scheme`, `target`, `configuration`, `platform` (`ios`/`macos`/`watchos`/`tvos`/`visionos`), `arch`, `bundle-id`, `version`, `short-version`, `deployment-target`, `scene-delegate-class`, `allow-skip-proprietary-assets`, signing inputs, `output-dir`, `ipa-out`, `create-tipa`, `dmg-out`, `altstore-source-out`, `check-linkage`. Outputs: `binary-path`, `app-path`, `ipa-path`, `tipa-path`, `dmg-path`, `altstore-source-path`.
+- **`actions/setup-kotlin-native@v3`**: `kotlin-version` (`"2.5.0"`), `compose-version`, `targets` (`"macos_arm64"`), `konan-data-dir`, `sdk-path`, `ios-sdk-path`, `ios-simulator-sdk-path`, `mirror-profile`. Outputs: `init-script`, `gradle-args`, `konan-dir`, `overlay-repo`.
+- **`actions/package-miniapp@v3`**: `engine` (`"webview"` | `"finclip"` *(bring-your-own commercial SDK)* | `"uniapp"`), `app-name`, `bundle-id`, `www-dir`, `respect-safe-area`, `build-macos-dmg`, FinClip/uni-app inputs, signing & AltStore inputs. Outputs: `app-path`, `ipa-path`, `tipa-path`, `dmg-arm64-path`, `altstore-source-path`.
+- **`actions/provision@v3`**: `bundle-id`, ASC credentials (`APPSTORE_*` aliases supported), `profile-type` (`IOS_APP_STORE`, `IOS_APP_DEVELOPMENT`, `IOS_APP_ADHOC`, `MAC_APP_STORE`, `MAC_APP_DIRECT`), `profile-name`, `certificate-type`, `device-udid`, `device-name`, `p12-password`, `reuse-existing-profile`, `create-certificate`, `entitlements-in`, `entitlements-out`, `preserve-raw-entitlements`, `output-dir`. Outputs: `mobileprovision-path`, `entitlements-path`, `team-id`, `profile-uuid`, `profile-name`, `p12-path`, `certificate-id`.
+- **`actions/upload-testflight@v3`**: `artifact-path` (`.ipa` or `.pkg`), `platform` (`auto`/`IOS`/`MAC_OS`), `app-id`, `bundle-id`, `short-version`, `build-number`, `auto-build-number`, `upload-id` (resumable), ASC credentials, `concurrency` (`"4"`), `max-retries` (`"5"`), `wait-for-processing`, `poll-timeout-seconds`, `poll-interval-seconds`, `testflight-groups`, `whats-new`, `locale`. Outputs: `upload-id`, `upload-file-id`, `build-id`, `build-number`, `processing-state`, `platform`, `sha256`, `testflight-groups-attached`.
+- **`actions/cleanup-guard@v3`**: `secret-paths`, `transient-dirs`, `scrub-manifest-path`, `shred-passes` (`"1"` cryptographic random pass + final zero pass + `fsyncSync` + `ftruncateSync` + `unlinkSync`). Outputs: `manifest-path`, `registered-secret-count`, `registered-transient-count`.
 
 ---
 
@@ -222,35 +223,35 @@ Designed specifically for iOS `ios_system` constraints (zero `os.fork`, zero `Pr
 
 ## 5. Multi-Ecosystem Zero-Mac Build Guides
 
-### 5.1 Flutter iOS (`actions/build-flutter-ios@v2`)
+### 5.1 Flutter iOS (`actions/build-flutter-ios@v3`)
 
 1. Reads `bin/internal/engine.version`, caches Google GCS `Flutter.xcframework` (`ios-release`, `ios-profile`, or `ios` Debug) with zero-symlink extraction and `0o755` permissions.
 2. Discovers Pub Workspace `.dart_tool/package_config.json`, generates federated iOS Dart plugin registration (`dart_plugin_registrant.dart` + pre-startup entrypoint wrapper), runs `frontend_server.dart.snapshot` -> `app.dill`, and auto-bundles `MaterialIcons-Regular.otf`, dependency `flutter.fonts` / `flutter.assets` under `packages/<pkg>/...`, `FontManifest.json`, `AssetManifest.json`, and Flutter 3.24+ binary `AssetManifest.bin`.
 3. **Out-of-the-Box Release / Profile AOT (`F52`)**: Automatically resolves engine-pinned Linux `x86_64`/`aarch64` or Windows `gen_snapshot` from `ShintoKosei/flutter-ios-gen-snapshot` (falling back to `ShintoKosei/apple-cross-action`, Dual-SHA256 `SHA256SUMS.txt` verified, synced by `src/build_ios_gen_snapshot.py` & `.github/workflows/sync-flutter-gen-snapshot.yml`), or runs Google's official Darwin `gen_snapshot_arm64` directly via auto-staged `ikernel` on `ubuntu-24.04-arm` (auto-thinning Universal2 `0xcafebabe` slices), `darwin-native` on macOS, or `auto-build-gen-snapshot` (`build-mode: "debug"` remains available for instant `kernel_blob.bin` JIT).
 4. **Dart Native Assets (`F53`) & iOS 26+ Multi-File SwiftUI Hybrid Host (`F54`)**: Auto-discovers `hook/build.dart` (`package:hooks` + `package:code_assets`) across dependencies and the root app package, injects `aarch64-apple-ios` Cargo/Clang/LLD/`xcrun` env, wraps emitted `CodeAsset`s into `Frameworks/<name>.framework/<name>` (`@rpath/<name>.framework/<name>` + 8B `stroff` alignment), passes `--native-assets` to `frontend_server`, and writes `NativeAssetsManifest.json`; also compiles 25+ recursive `ios/Runner/**/*.swift` files, Pigeon bridges, SwiftPM/`.podspec`/Cargokit plugins, `Localizable.xcstrings`, SVG `Assets.xcassets` (`GeneratedAssetSymbols_*.swift`), and iOS 26 `BGContinuedProcessingTask` (`BackgroundTasks.tbd`), verifying via `ui_stack="flutter"`.
 
-### 5.2 React Native & Expo iOS (`actions/build-rn-ios@v2`)
+### 5.2 React Native & Expo iOS (`actions/build-rn-ios@v3`)
 
 - Bundles JS/TS via Metro/Expo, compiles `main.jsbundle` -> Hermes `.hbc` (verifying 64-bit big-endian magic `>Q` `0xc61fbc03c103191f`), and auto-builds MIT `facebook/hermes` via CMake (`-DCMAKE_POLICY_VERSION_MINIMUM=3.5`) + Ninja on ARM64 Linux/Termux when npm `hermesc` arch mismatches.
 - Stages `React.xcframework`, `ReactNativeDependencies.xcframework`, `ReactNativeHeaders.xcframework`, and `hermes.xcframework`, auto-links `EXPO_VECTOR_ICON_FONT_ALIAS_OBJC` (`UIFont`/`UIFontDescriptor` OpenType `name`-table alias bridge for all 19 `@expo/vector-icons` TTFs), compiles `RCTAppDelegate`, and passes `verify_rn_ipa_authenticity()` (`>= 6 MiB`).
 
 ### 5.3 Kotlin Multiplatform (`SwiftExport` & Compose Skiko Metal)
 
-- **`actions/setup-kotlin-native@v2`** unlocks `macos_arm64`, `ios_arm64`, and `ios_simulator_arm64` on Linux `x86_64` / WSL2 (`Kotlin 2.5.0`, `Compose Multiplatform 1.13.0`, `Skiko 0.150.2`, `Gradle 9.9.4`).
+- **`actions/setup-kotlin-native@v3`** unlocks `macos_arm64`, `ios_arm64`, and `ios_simulator_arm64` on Linux `x86_64` / WSL2 (`Kotlin 2.5.0`, `Compose Multiplatform 1.13.0`, `Skiko 0.150.2`, `Gradle 9.9.4`).
 - **SwiftExport + Upstream SwiftUI (`PeopleInSpace`)**: Builds `:ios-export:linkSwiftExportBinaryReleaseStaticIosArm64` and compiles upstream SwiftUI with `-package-name Shared -target arm64-apple-ios18.0`.
-- **Compose Multiplatform Skiko Metal (`ShintoKosei/Opuix`)**: Produces zero-JVM macOS `.dmg` and iOS `.ipa`.
+- **Compose Multiplatform Skiko Metal**: Produces zero-JVM native macOS `.dmg` and iOS `.ipa` (`Kotlin 2.5.0` + `Skiko 0.150.2`).
 
 ### 5.4 Swift, ObjC, C/C++ Metal, Zig, Go CGO, Unity, Godot 4, Tauri v2, Bevy, Electron, Java 21, `.NET` & Python
 
 - **Swift (`SwiftPM`) & Objective-C (`AppKit/Cocoa`)**: Cross-compile pure Swift (`macos-{arm64,x64}-swiftc`, targeting `x86_64-apple-macosx14.0` to avoid arm64-only CLT 26 `libswiftCompatibilityPacks.a`) and pure ObjC (`macos-{arm64,x64}-clang -fobjc-arc -fmodules`) into Universal2 `.dmg`s.
 - **Zig `0.14` (`ZIG_CC_MACOS_SDK_ARGS`)**: Cross-compile Universal2 macOS binaries on Windows Native (`ReparsePoint == 0`) or Linux; `package_macos.py` automatically reclaims 16B headerpad from empty `LC_FUNCTION_STARTS` for pure-Rust `codesign`.
-- **Unity (`actions/build-unity-apple@v2`)**: `platform: "macos"` restores NTFS-lost `0o755` bits + Hardened Runtime JIT entitlements -> `UDZO` `.dmg`; `platform: "ios"` precompiles Objective-C++ PCH (`-c`), compiles IL2CPP C++/ObjC++ in parallel, links `UnityFramework.framework` + `Unity-iPhone`, aligns `stroff % 8 == 0`, and signs `.ipa`.
+- **Unity (`actions/build-unity-apple@v3`)**: `platform: "macos"` restores NTFS-lost `0o755` bits + Hardened Runtime JIT entitlements -> `UDZO` `.dmg`; `platform: "ios"` precompiles Objective-C++ PCH (`-c`), compiles IL2CPP C++/ObjC++ in parallel, links `UnityFramework.framework` + `Unity-iPhone`, aligns `stroff % 8 == 0`, and signs `.ipa`.
 - **Godot 4 (`apple-cross build-godot-apple`)**: Caches official `godot` CLI + `export_templates.tpz` (zero NTFS symlinks); exports Universal `arm64+x86_64` `.dmg` and portrait native Metal iOS `.ipa` with `libgodot.a` + `MoltenVK.xcframework`, weak `godot_ios_plugins_*` hooks, `-weak_framework MetalFX`, and full-bleed `GDTView`/`GodotView` touch alignment.
 - **Tauri v2 (`apple-cross build-tauri-ios`)**: Invokes `cargo rustc --target aarch64-apple-ios --lib --crate-type staticlib` directly (bypassing macOS-only `xcode-script`), links `-Wl,-needed_framework,WebKit`, attaches full-bleed `WKWebView` Scene bridge + `UILaunchScreen: {}`, and signs `.ipa` / macOS `.dmg`.
 - **Bevy (Rust Metal)**: Cross-compile macOS Universal2 (`universal: "true"`) and iOS staticlib (`RUSTFLAGS="-A dangerous_implicit_autorefs"` for Bevy `v0.15.3` on Rust `1.94+`).
 - **Electron (`v45.8.2`+, Windows NTFS & Linux/WSL2)**: Bottom-up signs `Electron Framework.framework` + all 4 Helper `.app`s with V8 JIT Hardened Runtime entitlements and injects real POSIX `0o120777` virtual framework symlinks inside `.dmg` (Rock Ridge `SL`+`PX`) and `.zip` while keeping NTFS disk `ReparsePoint == 0`.
 - **`.NET 9/10/11` NativeAOT (`ilc`) & CocoaPods `:http`**: `src/dotnet_ios_aot_builder.py` runs MSBuild managed IL + pure-LF `@ilc.rsp` + `ld64.lld` (bypassing `NETSDK1147`) and stages vendor `:http` XCFrameworks (e.g. `MobileVLCKit.xcframework`).
-- **Audio Plugins (`.clap` / `.vst3` / `.component`)**: Universal2 `MH_BUNDLE` via `actions/package@v2` (`bundle-type: "plugin"`, `build-pkg: "true"`, `pkg-install-location: "/Library/Audio/Plug-Ins/CLAP"`).
+- **Audio Plugins (`.clap` / `.vst3` / `.component`)**: Universal2 `MH_BUNDLE` via `actions/package@v3` (`bundle-type: "plugin"`, `build-pkg: "true"`, `pkg-install-location: "/Library/Audio/Plug-Ins/CLAP"`).
 
 ---
 
@@ -260,11 +261,11 @@ Designed specifically for iOS `ios_system` constraints (zero `os.fork`, zero `Pr
 | --- | --- | --- |
 | **Default (Zero-Secret)** | None (`adhoc` — powered by built-in pure-Rust `apple-cross-core codesign`) | Compile all 5 Apple OS families, align Mach-O, ad-hoc sign, pack `.dmg`/`.pkg`/`.ipa`/`.tipa`/`.xcframework`, verify & container-test |
 | **Tier 1 (Certificates)** | `.p12` (+ password or Windows `CurrentUser\My` `windows-cert-thumbprint`) + optional `.mobileprovision` | Formal Developer ID / Apple Distribution / Ad-Hoc / Development signing, multi-identity `cert-sha1` selection (`certs-inspect`), physical iPhone install, Gatekeeper-ready bundles |
-| **Tier 2 (ASC API `.p8`)** | App Store Connect Key ID, Issuer UUID, `.p8` Private Key (`APPSTORE_*` aliases supported) | Pure-Rust ES256 JWT (`apple-cross-core asc-jwt`, zero `openssl`/`cryptography` C ext), zero-Keychain provisioning (`actions/provision@v2`), outer `.dmg` signing + resumable Apple Notarization (`notary-submission-id`), dual-channel `channels: "app-store,developer-id"`, concurrent chunked TestFlight/App Store uploads (`actions/upload-testflight@v2`, `v1/buildUploads` + `auto-build-number`), and unconditional `node24` overwrite-shredding (`actions/cleanup-guard@v2`) |
+| **Tier 2 (ASC API `.p8`)** | App Store Connect Key ID, Issuer UUID, `.p8` Private Key (`APPSTORE_*` aliases supported) | Pure-Rust ES256 JWT (`apple-cross-core asc-jwt`, zero `openssl`/`cryptography` C ext), zero-Keychain provisioning (`actions/provision@v3`), outer `.dmg` signing + resumable Apple Notarization (`notary-submission-id`), dual-channel `channels: "app-store,developer-id"`, concurrent chunked TestFlight/App Store uploads (`actions/upload-testflight@v3`, `v1/buildUploads` + `auto-build-number`), and unconditional `node24` overwrite-shredding (`actions/cleanup-guard@v3`) |
 
-> Every `APPSTORE_*` secret is masked via `::add-mask::`, passed via `0o700` dir + `0o600` `--p12-password-file` (never plaintext CLI args), and overwrite-shredded (cryptographic random pass + zero pass + `fsyncSync` + `ftruncateSync(0)` + `unlinkSync`) by `actions/cleanup-guard@v2` (`post-if: "always()"`), refusing to touch filesystem roots, `$HOME`, `$GITHUB_WORKSPACE`, ancestor directories, or `$RUNNER_TEMP`.
+> Every `APPSTORE_*` secret is masked via `::add-mask::`, passed via `0o700` dir + `0o600` `--p12-password-file` (never plaintext CLI args), and overwrite-shredded (cryptographic random pass + zero pass + `fsyncSync` + `ftruncateSync(0)` + `unlinkSync`) by `actions/cleanup-guard@v3` (`post-if: "always()"`), refusing to touch filesystem roots, `$HOME`, `$GITHUB_WORKSPACE`, ancestor directories, or `$RUNNER_TEMP`.
 
-### Three-Stage Rocket, Mobile UMA GPU Compiler (`CUDA` / `Vulkan` / `Apple Metal`), Zero-`lld` Direct Linker & Clean-Room Tooling (`v3.0.0`, `49` Subcommands, Lean 4 & Zero-Drain Power Gating)
+### Three-Stage Rocket, Mobile UMA GPU Compiler (`CUDA` / `Vulkan` / `Apple Metal`), Zero-`lld` Direct Linker & Clean-Room Tooling (`v3.0.1`, `55` Subcommands, Lean 4 & Zero-Drain Power Gating)
 
 - `crates/apple-cross-core/subcrates/core-macho/src/gpu_kernels.rs` & `crates/apple-cross-core/subcrates/core-macho/src/gpu_runtime.rs`: **7 zero-`nvcc` hardware compute kernels** across **3 native GPU runtimes** (`PTX64 sm_75` CUDA, `Vulkan 1.0 SPIR-V` including Android Termux `termux-vulkan` & HarmonyOS 7 `harmonyos-vulkan` `0x07` Unified-Memory Zero-Copy + `$APPLE_CROSS_VULKAN_LIB` / Turnip ICD auto-discovery, and zero-crate Apple `Metal 3.1 MSL` `ios-metal` / `macos-metal` `MTLResourceStorageModeShared` Zero-Copy UMA) plus ARMv8 `FEAT_SHA256` crypto intrinsics & 16-byte SIMD DFA (`NEON` / `WASI simd128` / `SSE2`) — covering L1 DFA lexer, Swift import DAG scanner, 68-opcode Apple Silicon `arm64` encoder, 4KB-page parallel SHA-256 `codesign` hasher, `gpu_macho_reloc_remap`, **Kernel #6 `gpu_brace_prefix_scan`**, and **Kernel #7 `gpu_udzo_adler32_chunks`** (`gpu-probe` reports `unified_memory` and `zero_copy_uma`).
 - `crates/apple-cross-core/subcrates/core-sdk/src/sdk_symtab.rs` (`sdk-symtab`) & `crates/apple-cross-core/subcrates/core-sdk/src/gpu_cc.rs` (`gpu-mega-compile`, `gpu-compile`, `gpu-hybrid-compile`, `gpu-bench`): Single-pass balanced Apple `API_AVAILABLE(...)` / `NS_SWIFT_NAME(...)` / `__attribute__((...))` stripper (`3,607` C99 prototypes + `6,087` macro constants + `628` typedefs indexed from `MacOSX27.3.sdk` in `28.3 ms`), Stage 1C `-O1` IR peephole & register-promotion optimizer (`-12.1%` instructions on `gumbo-parser`), intra-TU parallel Rayon function-body IR lowering, and real-world C99 unlocks (`100%` pure-GPU on `zlib`, `cJSON`, and `gumbo-parser`; `141/247` TUs / `484,483` IR ops on `SDL 3.2.8`).
@@ -272,7 +273,7 @@ Designed specifically for iOS `ios_system` constraints (zero `os.fork`, zero `Pr
 - `crates/apple-cross-core/src/gpu_daemon.rs` (`gpu-daemon`, `TCP_NODELAY` `0.56 ms` ping RTT, `0.92 ms` internal / `4.30 ms` wall 1-line incremental C99 edit) & `crates/apple-cross-core/subcrates/core-sdk/src/auto_pch.rs` (Stage 1D warm `-fmodules-cache-path` `.pcm` auto-bypass eliminating redundant `.pch` rebuilds).
 - `crates/apple-cross-core/src/lsp_bsp.rs` (`lsp-bsp`), `crates/apple-cross-core/subcrates/core-crypto/src/entitlements.rs`, `crates/apple-cross-core/subcrates/core-archive/src/dmg_pack.rs`, & `crates/apple-cross-core/src/doctor.rs`: Zero-Mac `.bsp/apple-cross.json` + `.sourcekit-lsp/config.json` + `compile_commands.json` generator for VS Code/Neovim, pure-Rust in-memory Finder `.DS_Store` (`Bud1`/`DSDB` B-tree `Iloc` placing `<App>.app` at `(160, 200)` and `Applications` at `(480, 200)`), wildcard & profile-owned entitlements hierarchy (`aps-environment`, `get-task-allow`, `beta-reports-active`, `*` domain/group preservation), `_LIBCPP_VERSION` vs Clang major skew check, and `crates/apple-cross-core/subcrates/core-sdk/src/shader_pipeline.rs` (`shader-compile`, `shader-matrix`).
 
-## 10. `v3.0.0` Pure-Rust Ecosystem, Zero-`lld` `Universal2` (`MH_EXECUTE` / `MH_DYLIB` / `.framework` / `dyld3+4`), WASI `batch` & `Lean 4 + Rust` Subcommands (`50` Total in `apple-cross-core`)
+## 7. `v3.0.1` Pure-Rust Ecosystem, Zero-`lld` `Universal2`, WASI `batch`, `Lean 4 + Rust`, `xpu-cc` & `rust-gpu-cc` Subcommands (`55` Total in `apple-cross-core`)
 
 - `apple-cross-core build-lean --project-dir <dir> --output-dir <out> [--module-name <Name>] [--runtime-profile auto|nano|full] [--universal] [--sdk-root <sdks>] [--output-format staticlib|executable|dmg|ipa|xcframework]` (`crates/apple-cross-core/src/lean_apple.rs`)
 - `apple-cross-core lipo-create --input <arm64_slice> --input <x86_64_slice> --output <universal_out>` (`crates/apple-cross-core/subcrates/core-macho/src/xcfw.rs`)
@@ -286,5 +287,10 @@ Designed specifically for iOS `ios_system` constraints (zero `os.fork`, zero `Pr
 - `apple-cross-core linker-probe [--root <dir>]` (`crates/apple-cross-core/src/linker_matrix.rs` — discovers all 6 Mach-O linkers: `direct`, `lld`, `lld-wasm`, `zig`, `sold`, `cctools-ld64` + target `dyld4`/`dyld2/dyld3` load-command matrix)
 - `apple-cross-core batch --spec <commands.json> [--keep-going]` (`crates/apple-cross-core/src/main.rs` & `dist/wasi-runner.mjs --reuse-module` — executes N subcommands inside 1 process / 1 WASI linear-memory instance)
 - `apple-cross-core runner-probe [--skip-gpu]` (`crates/apple-cross-core/src/runner_probe.rs` — detects cgroup v1/v2 vCPU quota, `/dev/shm` RAM-disk, CPU SIMD/crypto ISA, and hardware vs software-emulated GPU)
-- `apple-cross-core release-gate [--target-tag v3.0.0] [--run-canaries] [--verify-remote-release] [--promote-floating v2]` (`crates/apple-cross-core/src/release_gate.rs` — pure-Rust 6-gate `@v2` anti-rollover contract verifier + Canaries A/B/C + atomic `@v2` tag switcher)
+- `apple-cross-core release-gate [--target-tag v3.0.1] [--floating-tag v3] [--run-canaries] [--verify-remote-release] [--promote-floating]` (`crates/apple-cross-core/src/release_gate.rs` — pure-Rust 6-gate frozen-schema contract verifier + Canaries A/B/C + atomic floating tag switcher)
 - `apple-cross-core mobile-bridge [--list-recipes] --recipe <kmp|swift-bc|rust-webview|go-carchive|zig-bc|java-jlink|dotnet-aot|python-toga|flutter|godot-unity|miniapp-h5|lean-c99> --output <out.dmg|out.pkg|out.ipa>` (`crates/apple-cross-core/src/mobile_bridge.rs` — 15-ecosystem mobile & WASI zero-subprocess / LLVM bitcode & archive relink engine)
+- `apple-cross-core polyglot-build --lang <lang> --project-dir <dir> --app-name <App> --bundle-id <id> [--universal] [--obfuscate none|hardened] --output-dir <out>` (`crates/apple-cross-core/src/polyglot_builders.rs` — 30-language + `Wasm2C` Zero-Clang/SDK Apple packager)
+- `apple-cross-core formal-verify [--lean-spec formal/VerifiedBackend.lean]` (`crates/apple-cross-core/subcrates/core-macho/src/verified_isa.rs` — `725,525` exhaustive bitvector & `9x9` DFA matrix homomorphism checks)
+- `apple-cross-core worker-node [--self-test | --serve 127.0.0.1:0]` (`crates/apple-cross-core/src/worker_mesh.rs` — low-carbon 4-ISA distributed compile mesh with Joule / `mgCO2e` telemetry)
+- `apple-cross-core xpu-cc [--probe | --emit-onnx <out.onnx> | --emit-hvx <out.c> | --emit-ascendc <out.cpp> | --emit-pallas <out.py>]` (`crates/apple-cross-core/subcrates/core-macho/src/xpu_cc.rs` — tensorized NPU/TPU lexer frontend)
+- `apple-cross-core rust-gpu-cc [--self-test | --mir-input <app.mir> --output <App.dmg>]` (`crates/apple-cross-core/src/rust_gpu_cc.rs` — Zero-`.o` / Zero-`.rlib` Rust MIR -> HISA Polonius -> `Universal2 .dmg` & `LoongArch64`/`RISC-V 64` `ELF64` compiler)

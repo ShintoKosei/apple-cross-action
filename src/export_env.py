@@ -567,7 +567,13 @@ def _render_clang_wrapper(
         '    ranlib) _MAPPED="$(_mc_find_llvm llvm-ranlib)" ;;',
         '    lipo) _MAPPED="$(_mc_find_llvm llvm-lipo)" ;;',
         '    install_name_tool) _MAPPED="$(_mc_find_llvm llvm-install-name-tool)" ;;',
+        '    otool) _MAPPED="$(_mc_find_llvm llvm-otool)" ;;',
+        '    nm) _MAPPED="$(_mc_find_llvm llvm-nm)" ;;',
         "  esac",
+        '  if [ -z "$_MAPPED" ] || ! command -v "$_MAPPED" >/dev/null 2>&1; then',
+        '    _SELF_DIR="$(cd "$(dirname "$0")" && pwd)"',
+        '    if [ -x "$_SELF_DIR/$_PROG_NAME" ]; then _MAPPED="$_SELF_DIR/$_PROG_NAME"; fi',
+        "  fi",
         '  if [ -n "$_MAPPED" ] && command -v "$_MAPPED" >/dev/null 2>&1; then',
         '    printf \'%s\\n\' "$_MAPPED"',
         "    exit 0",
@@ -1179,10 +1185,39 @@ def _render_codesign_shim_wrapper() -> str:
     return "\n".join(lines)
 
 
-def _create_llvm_tool_symlinks(bin_dir: Path) -> None:
-    """Ensure unversioned LLVM tool names (ld64.lld, llvm-lipo, etc.) exist in bin_dir."""
+def _create_llvm_tool_symlinks(
+    bin_dir: Path,
+    *,
+    os_name: str | None = None,
+    sys_platform: str | None = None,
+    is_ios_or_ashell: bool | None = None,
+) -> None:
+    """Ensure unversioned LLVM tools and Darwin cctools aliases (`install_name_tool`, `otool`) exist in `bin_dir`.
+
+    Supports `vcpkg` (`arm64-osx`, `x64-osx`, `arm64-ios`) post-build Mach-O `LC_RPATH` / `LC_ID_DYLIB`
+    inspection (`otool -l` / `otool -L`) and rewriting (`install_name_tool`) directly via `PATH`:
+    - Uses `llvm-objcopy` (`Is("install_name_tool")`) and `llvm-objdump` (`Is("otool")`) `argv[0]`
+      multicall dispatch fallbacks when standalone `llvm-install-name-tool` / `llvm-otool` wrappers are absent.
+    - Never shadows `/usr/bin/install_name_tool` or `/usr/bin/otool` on native macOS runners.
+    - Never exposes bare `ar`/`ranlib`/`strip`/`nm` in `bin_dir`, keeping `vcpkg` host-triplet
+      (`x64-linux` / `x64-windows`) builds completely unpolluted.
+    - Preserves `ReparsePoint == 0` on Windows NTFS via `shutil.copy2`.
+    """
     import shutil
-    from src.host_adapter import discover_windows_tools, safe_symlink_or_copy
+    from src.common import is_ashell_environment
+    from src.host_adapter import (
+        discover_windows_tools,
+        is_ios_native_environment,
+        safe_symlink_or_copy,
+    )
+
+    eff_os = os.name if os_name is None else os_name
+    eff_plat = sys.platform if sys_platform is None else sys_platform
+    if is_ios_or_ashell is None:
+        eff_ios_or_ashell = bool(is_ios_native_environment() or is_ashell_environment())
+    else:
+        eff_ios_or_ashell = is_ios_or_ashell
+    expose_darwin_aliases = (eff_plat != "darwin") or eff_ios_or_ashell
 
     stems = (
         "ld64.lld",
@@ -1191,19 +1226,26 @@ def _create_llvm_tool_symlinks(bin_dir: Path) -> None:
         "llvm-strip",
         "llvm-lipo",
         "llvm-install-name-tool",
+        "llvm-otool",
         "dsymutil",
     )
-    if os.name == "nt":
+    common_multicall_fallbacks: dict[str, tuple[str, ...]] = {
+        "llvm-strip": ("llvm-objcopy",),
+        "llvm-install-name-tool": ("llvm-objcopy",),
+        "llvm-otool": ("llvm-objdump",),
+        "llvm-ranlib": ("llvm-ar",),
+    }
+
+    if eff_os == "nt":
         win_tools = discover_windows_tools()
-        multicall_fallbacks = {
+        win_multicall_fallbacks: dict[str, tuple[str, ...]] = {
             "ld64.lld": ("ld.lld", "lld"),
-            "llvm-strip": ("llvm-objcopy",),
-            "llvm-install-name-tool": ("llvm-objcopy",),
-            "llvm-ranlib": ("llvm-ar",),
+            **common_multicall_fallbacks,
         }
+        resolved_win: dict[str, str] = {}
         for stem in stems:
             cands: list[str] = []
-            for probe_stem in (stem, *multicall_fallbacks.get(stem, ())):
+            for probe_stem in (stem, *win_multicall_fallbacks.get(stem, ())):
                 for hit in (find_llvm_tool(probe_stem), win_tools.get(probe_stem)):
                     if not hit:
                         continue
@@ -1217,22 +1259,56 @@ def _create_llvm_tool_symlinks(bin_dir: Path) -> None:
             target = cands[0] if cands else None
             if not target:
                 continue
+            resolved_win[stem] = target
             dst_exe = bin_dir / f"{stem}.exe"
             if not dst_exe.exists():
                 try:
                     shutil.copy2(target, dst_exe)
                 except OSError:
                     pass
+        if expose_darwin_aliases:
+            for alias_name, llvm_stem in (
+                ("install_name_tool", "llvm-install-name-tool"),
+                ("otool", "llvm-otool"),
+                ("lipo", "llvm-lipo"),
+            ):
+                src_target = resolved_win.get(llvm_stem)
+                if not src_target:
+                    continue
+                alias_exe = bin_dir / f"{alias_name}.exe"
+                if not alias_exe.exists():
+                    try:
+                        shutil.copy2(src_target, alias_exe)
+                    except OSError:
+                        pass
         return
 
+    resolved_posix: dict[str, str] = {}
     for stem in stems:
-        target = find_llvm_tool(stem)
-        if not target:
+        target_posix: str | None = None
+        for probe_stem in (stem, *common_multicall_fallbacks.get(stem, ())):
+            hit = find_llvm_tool(probe_stem)
+            if hit and Path(hit).is_file():
+                target_posix = hit
+                break
+        if not target_posix:
             continue
+        resolved_posix[stem] = target_posix
         link_path = bin_dir / stem
         if not link_path.exists() and not link_path.is_symlink():
-            safe_symlink_or_copy(Path(target), link_path, target_is_directory=False)
+            safe_symlink_or_copy(Path(target_posix), link_path, target_is_directory=False)
 
+    if expose_darwin_aliases:
+        for alias_name, llvm_stem in (
+            ("install_name_tool", "llvm-install-name-tool"),
+            ("otool", "llvm-otool"),
+        ):
+            src_target = resolved_posix.get(llvm_stem)
+            if not src_target:
+                continue
+            alias_path = bin_dir / alias_name
+            if not alias_path.exists() and not alias_path.is_symlink():
+                safe_symlink_or_copy(Path(src_target), alias_path, target_is_directory=False)
 
 def _create_ios_ld_bin_dir(work_dir: Path) -> Path:
     """Create a shim dir exposing `ld64.lld` -> `src/ld64_wrapper.py` for zero-warning iOS links."""
@@ -2417,6 +2493,10 @@ def export_toolchain_env(
         ensure_executable(shimmed_bins)
         wrappers["xcodebuild"] = xb_p
         wrappers["xcrun"] = xc_p
+    for _alias in ("install_name_tool", "otool", "lipo"):
+        _cand = bin_dir / (f"{_alias}.exe" if host.is_windows else _alias)
+        if _alias not in wrappers and (_cand.is_file() or _cand.is_symlink()):
+            wrappers[_alias] = _cand
 
     # Polyglot 24-language cross-toolchain helpers (100% routed via standard ld64.lld wrappers)
     _mac_arm_cc = str(wrappers["macos-arm64-clang"])

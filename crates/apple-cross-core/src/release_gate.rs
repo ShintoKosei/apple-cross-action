@@ -503,6 +503,12 @@ fn check_gate4_version_and_release_http200(cfg: &ReleaseGateConfig) -> GateCheck
             headers.get(1)
         ));
     }
+    if expected_ver == "3.0.1" && headers.get(1).copied().is_none_or(|h| !h.starts_with("## [v3.0.0]")) {
+        violations.push(format!(
+            "CHANGELOG.md must step directly from v3.0.0 -> v3.0.1 with zero skipped releases, found second header {:?}",
+            headers.get(1)
+        ));
+    }
 
     // Check README.md == README.zh-CN.md line count symmetry
     let en_lines = fs::read_to_string(cfg.repo_root.join("README.md"))
@@ -570,7 +576,7 @@ fn check_gate4_version_and_release_http200(cfg: &ReleaseGateConfig) -> GateCheck
         passed,
         skipped: false,
         summary: format!(
-            "Version `{expected_ver}` unified, CHANGELOG steps directly from v2.1.1, README symmetry {en_lines}=={zh_lines} lines{remote_note}"
+            "Version `{expected_ver}` unified, CHANGELOG steps cleanly with zero skipped versions, README symmetry {en_lines}=={zh_lines} lines{remote_note}"
         ),
         violations,
         elapsed_ms: (t0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0,
@@ -1092,7 +1098,7 @@ fn check_gate5_canaries(cfg: &ReleaseGateConfig) -> GateCheckResult {
   <key>CFBundleName</key><string>FermataCanary</string>\n\
   <key>CFBundleIconFile</key><string>AppIcon</string>\n\
   <key>CFBundlePackageType</key><string>APPL</string>\n\
-  <key>CFBundleShortVersionString</key><string>3.0.0</string>\n\
+  <key>CFBundleShortVersionString</key><string>3.0.1</string>\n\
   <key>CFBundleVersion</key><string>220</string>\n\
   <key>LSMinimumSystemVersion</key><string>13.0</string>\n\
 </dict></plist>\n",

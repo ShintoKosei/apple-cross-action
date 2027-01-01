@@ -58,6 +58,8 @@ def _core_bin() -> Path:
 
 
 def _wasm_bin() -> Path:
+    if os.environ.get("APPLE_CROSS_DISABLE_RUST_CORE", "").strip().lower() in ("1", "true", "yes", "on"):
+        pytest.skip("apple-cross-core.wasm disabled")
     w = get_rust_core_wasm()
     if w is not None and w.is_file():
         return w
@@ -98,11 +100,11 @@ def _macos_sdk_or_synth(tmp_path: Path) -> Path:
 
 
 def test_v220_consolidated_version_50_subcommands_and_15_actions() -> None:
-    assert src.__version__ == "3.0.0"
+    assert src.__version__ == "3.0.1"
     core = _core_bin()
     info = json.loads(subprocess.check_output([str(core), "version"], text=True))
     assert info["ok"] is True
-    assert info["version"] == "3.0.0"
+    assert info["version"] == "3.0.1"
     assert info["schema_version"] == 40
     subs = info["subcommands"]
     assert len(subs) == 55
@@ -188,7 +190,7 @@ def test_v220_pure_rust_6_gate_release_verifier_and_live_canaries(tmp_path: Path
             if chk.returncode != 0 or not (sr / "lib/rustlib/aarch64-apple-darwin").is_dir() or not (sr / "lib/rustlib/x86_64-apple-darwin").is_dir():
                 can_run_darwin_cargo = False
 
-    cmd = [str(core), "release-gate", "--repo-root", str(REPO_ROOT), "--target-tag", "v3.0.0"]
+    cmd = [str(core), "release-gate", "--repo-root", str(REPO_ROOT), "--target-tag", "v3.0.1"]
     run_live_canaries = bool(clang and lld and can_run_darwin_cargo)
     if run_live_canaries:
         cmd.append("--run-canaries")
@@ -466,7 +468,7 @@ def test_v220_wasi_single_instance_batch_and_node_fallback(tmp_path: Path) -> No
         preopen_dirs=[tmp_path],
         environ=isolated_env,
     )
-    assert ver_wasi is not None and ver_wasi["ok"] is True and ver_wasi["version"] == "3.0.0"
+    assert ver_wasi is not None and ver_wasi["ok"] is True and ver_wasi["version"] == "3.0.1"
 
     c_file = tmp_path / "wasi_app.c"
     c_file.write_text(
