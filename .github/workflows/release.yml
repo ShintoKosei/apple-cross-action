@@ -411,7 +411,7 @@ jobs:
         if: matrix.mode == 'macos_metal_zero_license'
         uses: ./actions/verify
         with:
-          path: ${{ steps.mac_pkg.outputs.dmg-path }}
+          path: ${{ steps.mac_pkg.outputs.dmg-universal-path }}
           arches: "arm64,x86_64"
           require-signed: "true"
 
@@ -420,7 +420,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          hdiutil imageinfo "${{ steps.mac_pkg.outputs.dmg-path }}" | grep -E "Format: UDZO|Checksum Type"
+          hdiutil imageinfo "${{ steps.mac_pkg.outputs.dmg-universal-path }}" | grep -E "Format: UDZO|Checksum Type"
 
   promote-floating-tag:
     name: Atomically Switch Floating @${{ needs.meta.outputs.floating }} Tag (Gate 6)
