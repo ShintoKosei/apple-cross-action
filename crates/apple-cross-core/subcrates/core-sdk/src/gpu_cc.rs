@@ -7389,25 +7389,26 @@ impl<'a> ModuleEmitter<'a> {
                     let sp_snap = fctx.next_sp_off;
                     let mut inner = *pos + 1;
                     let lval_try = self.compile_lvalue(&mut inner, rp, fctx);
-                    if let Ok(loc) = lval_try
-                        && inner == rp
-                    {
-                        cur_loc = loc;
-                        *pos = rp + 1;
-                    } else {
-                        // Roll back partial lvalue attempt and evaluate `(expr)` as a general rvalue
-                        // (e.g. `((union GCUnion *)o)->gc`, `(&x)->field`, `(arr + i)->next`)!
-                        self.ir.truncate(ir_snap);
-                        self.text_relocs.truncate(rel_snap);
-                        fctx.next_sp_off = sp_snap;
-                        let mut ep = *pos + 1;
-                        let pty = self.compile_expr(&mut ep, rp, fctx)?;
-                        *pos = rp + 1;
-                        let slot = fctx.alloc_temp_slot()?;
-                        self.ir
-                            .push([OP_STR_SP_UOFF, pack_regs(0, 0, 0, 0), slot, 0]);
-                        self.emit_sp_addr(0, slot);
-                        cur_loc = LValLoc::MemoryAddr(pty);
+                    match lval_try {
+                        Ok(loc) if inner == rp => {
+                            cur_loc = loc;
+                            *pos = rp + 1;
+                        }
+                        _ => {
+                            // Roll back partial lvalue attempt and evaluate `(expr)` as a general rvalue
+                            // (e.g. `((union GCUnion *)o)->gc`, `(&x)->field`, `(arr + i)->next`)!
+                            self.ir.truncate(ir_snap);
+                            self.text_relocs.truncate(rel_snap);
+                            fctx.next_sp_off = sp_snap;
+                            let mut ep = *pos + 1;
+                            let pty = self.compile_expr(&mut ep, rp, fctx)?;
+                            *pos = rp + 1;
+                            let slot = fctx.alloc_temp_slot()?;
+                            self.ir
+                                .push([OP_STR_SP_UOFF, pack_regs(0, 0, 0, 0), slot, 0]);
+                            self.emit_sp_addr(0, slot);
+                            cur_loc = LValLoc::MemoryAddr(pty);
+                        }
                     }
                 }
             }

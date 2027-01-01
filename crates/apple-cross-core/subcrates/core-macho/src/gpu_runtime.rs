@@ -4492,7 +4492,7 @@ fn aarch64_has_sha2() -> bool {
     ))]
     {
         static HAS_SHA2: OnceLock<bool> = OnceLock::new();
-        return *HAS_SHA2.get_or_init(|| std::arch::is_aarch64_feature_detected!("sha2"));
+        *HAS_SHA2.get_or_init(|| std::arch::is_aarch64_feature_detected!("sha2"))
     }
     #[cfg(not(any(
         target_os = "linux",
