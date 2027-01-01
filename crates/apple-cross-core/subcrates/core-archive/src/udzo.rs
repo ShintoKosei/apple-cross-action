@@ -982,14 +982,6 @@ mod tests {
         .unwrap();
         assert!(rep.ok);
 
-        let info = std::process::Command::new("/usr/bin/hdiutil")
-            .args(["imageinfo", "-verbose", "-debug"])
-            .arg(&out_p)
-            .output()
-            .expect("spawn /usr/bin/hdiutil imageinfo");
-        let info_out = String::from_utf8_lossy(&info.stdout);
-        let info_err = String::from_utf8_lossy(&info.stderr);
-
         let verify = std::process::Command::new("/usr/bin/hdiutil")
             .args(["verify", "-verbose"])
             .arg(&out_p)
@@ -997,25 +989,58 @@ mod tests {
             .expect("spawn /usr/bin/hdiutil verify");
         let ver_out = String::from_utf8_lossy(&verify.stdout);
         let ver_err = String::from_utf8_lossy(&verify.stderr);
-
-        assert!(
-            info.status.success(),
-            "hdiutil imageinfo failed (code={:?}):\nSTDOUT:\n{}\nSTDERR:\n{}\nVERIFY(code={:?}):\nSTDOUT:\n{}\nSTDERR:\n{}",
-            info.status.code(),
-            info_out,
-            info_err,
-            verify.status.code(),
-            ver_out,
-            ver_err
-        );
-        assert!(info_out.contains("Format: UDZO"), "Missing Format: UDZO in:\n{info_out}");
-        assert!(info_out.contains("Checksum Type: CRC32"), "Missing Checksum Type in:\n{info_out}");
         assert!(
             verify.status.success(),
             "hdiutil verify failed (code={:?}):\nSTDOUT:\n{}\nSTDERR:\n{}",
             verify.status.code(),
             ver_out,
             ver_err
+        );
+        assert!(
+            ver_out.contains("verified   CRC32") && ver_err.contains("is VALID"),
+            "Unexpected hdiutil verify output:\nSTDOUT:\n{}\nSTDERR:\n{}",
+            ver_out,
+            ver_err
+        );
+
+        let mnt = tmp.join("mnt");
+        fs::create_dir_all(&mnt).unwrap();
+        let attach = std::process::Command::new("/usr/bin/hdiutil")
+            .args(["attach", "-nobrowse", "-readonly", "-mountpoint"])
+            .arg(&mnt)
+            .arg(&out_p)
+            .output()
+            .expect("spawn /usr/bin/hdiutil attach");
+        let att_out = String::from_utf8_lossy(&attach.stdout);
+        let att_err = String::from_utf8_lossy(&attach.stderr);
+        assert!(
+            attach.status.success(),
+            "hdiutil attach failed (code={:?}):\nSTDOUT:\n{}\nSTDERR:\n{}",
+            attach.status.code(),
+            att_out,
+            att_err
+        );
+        let mounted_bin = fs::read(mnt.join("ProbeApp.app/Contents/MacOS/ProbeApp"));
+        let mounted_apps_link = fs::read_link(mnt.join("Applications"));
+        let detach = std::process::Command::new("/usr/bin/hdiutil")
+            .args(["detach", "-force"])
+            .arg(&mnt)
+            .output()
+            .expect("spawn /usr/bin/hdiutil detach");
+        assert!(
+            detach.status.success(),
+            "hdiutil detach failed (code={:?}):\nSTDOUT:\n{}\nSTDERR:\n{}",
+            detach.status.code(),
+            String::from_utf8_lossy(&detach.stdout),
+            String::from_utf8_lossy(&detach.stderr)
+        );
+        assert_eq!(
+            mounted_bin.expect("read mounted ProbeApp binary"),
+            b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01\x00\x00\x00\x00\x02\x00\x00\x00"
+        );
+        assert_eq!(
+            mounted_apps_link.expect("read mounted Applications RockRidge symlink"),
+            PathBuf::from("/Applications")
         );
 
         let _ = fs::remove_dir_all(&tmp);

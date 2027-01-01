@@ -415,12 +415,20 @@ jobs:
           arches: "arm64,x86_64"
           require-signed: "true"
 
-      - name: Canary D.6 — Verify pure-Rust UDZO .dmg with Apple native hdiutil imageinfo
+      - name: Canary D.6 — Verify, Kernel-Mount & Execute pure-Rust UDZO .dmg with Apple native hdiutil
         if: matrix.mode == 'macos_metal_zero_license'
         shell: bash
         run: |
           set -euo pipefail
-          hdiutil imageinfo "${{ steps.mac_pkg.outputs.dmg-universal-path }}" | grep -E "Format: UDZO|Checksum Type"
+          DMG_PATH="${{ steps.mac_pkg.outputs.dmg-universal-path }}"
+          hdiutil verify -verbose "$DMG_PATH"
+          MNT_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/macmetal-mnt.XXXXXX")"
+          trap 'hdiutil detach -force "$MNT_DIR" >/dev/null 2>&1 || true; rm -rf "$MNT_DIR"' EXIT
+          hdiutil attach -nobrowse -readonly -mountpoint "$MNT_DIR" "$DMG_PATH"
+          test "$(readlink "$MNT_DIR/Applications")" = "/Applications"
+          /usr/bin/codesign --verify --deep --strict --verbose=2 "$MNT_DIR/MacMetalCanary.app"
+          test "$("$MNT_DIR/MacMetalCanary.app/Contents/MacOS/MacMetalCanary")" = "METAL_3_1_UMA_CANARY_OK"
+          hdiutil detach "$MNT_DIR"
 
   promote-floating-tag:
     name: Atomically Switch Floating @${{ needs.meta.outputs.floating }} Tag (Gate 6)
