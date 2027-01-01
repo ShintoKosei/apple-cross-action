@@ -4481,9 +4481,6 @@ const SHA256_K_CPU: [u32; 64] = [
 #[cfg(target_arch = "aarch64")]
 #[inline]
 fn aarch64_has_sha2() -> bool {
-    if cfg!(target_feature = "sha2") {
-        return true;
-    }
     #[cfg(any(
         target_os = "linux",
         target_os = "android",
@@ -4491,6 +4488,9 @@ fn aarch64_has_sha2() -> bool {
         target_os = "ios"
     ))]
     {
+        if cfg!(target_feature = "sha2") {
+            return true;
+        }
         static HAS_SHA2: OnceLock<bool> = OnceLock::new();
         *HAS_SHA2.get_or_init(|| std::arch::is_aarch64_feature_detected!("sha2"))
     }
@@ -4501,7 +4501,7 @@ fn aarch64_has_sha2() -> bool {
         target_os = "ios"
     )))]
     {
-        false
+        cfg!(target_feature = "sha2")
     }
 }
 

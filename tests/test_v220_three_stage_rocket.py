@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""v3.0.0 Three-Stage Rocket GPU compiler, Zero-lld direct Mach-O linker, and Clean-Room reference tests."""
+"""v3.0.0 Multi-pass GPU compiler, Zero-lld direct Mach-O linker, and Clean-Room reference tests."""
 
 from __future__ import annotations
 
@@ -268,7 +268,7 @@ def test_v220_stage3_zero_lld_direct_linker_and_ds_store_dmg(tmp_path: Path) -> 
     sdk_stub.mkdir()
     out_dir = tmp_path / "direct_build"
     spec = {
-        "project_name": "Rocket3DirectApp",
+        "project_name": "DirectLinkApp",
         "platform": "macos",
         "deployment_target": "15.0",
         "sdk_root": str(sdk_stub),
@@ -296,8 +296,8 @@ def test_v220_stage3_zero_lld_direct_linker_and_ds_store_dmg(tmp_path: Path) -> 
     assert rep["gpu_c99_tus_succeeded"] == 3
 
     work_dir = out_dir / "gpu_on"
-    exe_path = work_dir / "Rocket3DirectApp.app" / "Contents" / "MacOS" / "Rocket3DirectApp"
-    dmg_path = work_dir / "Rocket3DirectApp.dmg"
+    exe_path = work_dir / "DirectLinkApp.app" / "Contents" / "MacOS" / "DirectLinkApp"
+    dmg_path = work_dir / "DirectLinkApp.dmg"
     assert exe_path.is_file()
     assert dmg_path.is_file()
 

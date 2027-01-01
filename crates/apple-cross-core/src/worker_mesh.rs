@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! **Rocket Stage 1 — Low-Carbon Idle-Device Distributed Compilation Mesh (`apple-cross-core worker-node`)**.
+//! **Low-Carbon Idle-Device Distributed Compilation Mesh (`apple-cross-core worker-node`)**.
 //!
 //! Repurposes retired smartphones (Android Termux), old laptops (Windows/Linux x86_64/ARM64),
 //! domestic LoongArch64 workstations, and 3W RISC-V SBCs into a zero-root, thermal-aware LAN

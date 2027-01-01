@@ -1714,7 +1714,7 @@ pub fn gpu_prelink_macho_objects_in_memory(
     Ok((out, report))
 }
 
-/// Zero-disk in-memory GPU `MH_OBJECT` / `.a` pre-linker entrypoint used by Rocket Stage 3
+/// Zero-disk in-memory GPU `MH_OBJECT` / `.a` pre-linker entrypoint used by in-memory direct link
 /// (`gpu_direct_linker::link_macho_executable_in_memory` and `gpu-build-project --direct-link`).
 pub fn run_gpu_prelink_in_memory(
     named_objects: &[(&str, &[u8])],

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! **Rocket Stage 1 — Zero-Runtime Freestanding Exports from Lean 4 Formal Kernel (`formal/VerifiedBackend.lean`)**.
+//! **Zero-Runtime Freestanding Exports from Lean 4 Formal Kernel (`formal/VerifiedBackend.lean`)**.
 //!
 //! Direct zero-allocation Rust translations of the `bv_decide`-verified bitvector functions in
 //! `AppleCross.Formal`, paired with an exhaustive runtime proof audit (`apple-cross-core formal-verify`)
@@ -194,7 +194,7 @@ pub struct FormalVerifyReport {
     pub theorems: Vec<FormalTheoremStatus>,
 }
 
-/// Execute the complete Rocket Stage 1 formal invariant & Lean 4 zero-`sorry` audit.
+/// Execute the complete formal bitvector invariant & Lean 4 zero-`sorry` audit.
 pub fn run_formal_verification_suite(lean_spec_path: Option<&Path>) -> FormalVerifyReport {
     let t0 = Instant::now();
     let mut theorems = Vec::new();

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Rocket Stage 1A: Pre-Baked Apple SDK C99 Symbol Snapshot & Balanced Attribute Sanitizer
+//! Pre-Baked Apple SDK C99 Symbol Snapshot & Balanced Attribute Sanitizer
 //! (`apple-cross-core sdk-symtab`).
 //!
 //! Eliminates the "Apple System-Header Wall" (`Availability.h`, `AvailabilityMacros.h`,

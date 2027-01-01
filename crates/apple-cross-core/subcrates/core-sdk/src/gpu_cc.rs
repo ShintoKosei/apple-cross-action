@@ -10761,7 +10761,7 @@ fn decode_signed_imm19(word: u32) -> isize {
     (((word << 13) as i32) >> 13) as isize
 }
 
-/// Rocket Stage 1C: `-O1` Peephole, Store-to-Load Forwarding & Branch-Safe Dead-Instruction Optimizer.
+/// IR Optimizer: `-O1` Peephole, Store-to-Load Forwarding & Branch-Safe Dead-Instruction Optimizer.
 ///
 /// Runs 2 deterministic linear passes over `ir`:
 /// 1. Eliminates redundant `STR Xr, [SP, #off]` -> `LDR Xr, [SP, #off]` round-trips (keeping the store,
@@ -11093,7 +11093,7 @@ fn optimize_ir_peephole_o1(
     }
 }
 
-/// Sync-safe snapshot of module-level type & symbol environments so Rocket Stage 2A can lower
+/// Sync-safe snapshot of module-level type & symbol environments for parallel intra-TU lowering of
 /// and `-O1`-optimize all functions inside a giant single `.c` file (`parser.c`, `inflate.c`,
 /// `cJSON.c`, `lvm.c`) concurrently across all `rayon` threads!
 struct SyncModuleBase {
@@ -11259,7 +11259,7 @@ fn lower_single_masked_slice_to_ir_for_isa(
     lower_parsed_module_for_isa(&indexed, pmod, isa)
 }
 
-/// Route A Core: Single-Parse Dual-IR Lowering!
+/// Single-Parse Dual-IR Lowering.
 /// Tokenizes & parses a TU's AST ONCE, then lowers to both `TargetIsa::Arm64` and `TargetIsa::X86_64` IR streams!
 fn lower_single_masked_slice_to_dual_ir(
     orig: &[u8],
@@ -11338,7 +11338,7 @@ fn lower_parsed_module_for_isa(
         });
     }
 
-    // Rocket Stage 2A: Parallel Intra-TU Function-Body IR Lowering + Per-Function `-O1` Optimization!
+    // Parallel Intra-TU Function-Body IR Lowering + Per-Function `-O1` Optimization.
     let base_g_len = pmod.globals.len();
     let sync_base = SyncModuleBase::from_pmod(&pmod);
     #[cfg(not(target_arch = "wasm32"))]
@@ -11983,7 +11983,7 @@ pub struct Universal2MegaBatchInMemoryOutput {
     pub elapsed_ms: f64,
 }
 
-/// Route A Whole-Project Single-Parse Dual-IR `Universal2` (`arm64 + x86_64`) Mega-Batch Compiler!
+/// Whole-Project Single-Parse Dual-IR `Universal2` (`arm64 + x86_64`) Mega-Batch Compiler.
 /// Runs `preprocess_fast` ONCE, 1 GPU DFA Lex dispatch ONCE, and `tokenize_and_index` + `parse_module` ONCE per TU,
 /// emitting BOTH `arm64` (`0x0100_000C`) and `x86_64` (`0x0100_0007`) Mach-O `.o` buffers in memory with ZERO Clang processes!
 pub fn compile_c_objc_universal2_mega_batch_in_memory(

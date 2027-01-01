@@ -2775,7 +2775,7 @@ pub fn run_polyglot_build(cfg: &PolyglotBuildConfig) -> Result<PolyglotBuildRepo
     }
 
     if zero_lld_used {
-        // Route A (`v3.0.0`): Single-Parse Dual-IR Zero-Clang Compilation for `Universal2` (`arm64 + x86_64`),
+        // Dual-IR (`v3.0.0`): Single-Parse Dual-IR Zero-Clang Compilation for `Universal2` (`arm64 + x86_64`),
         // `arm64`, and `x86_64` across ALL hosts (including `wasm32-wasip1` WASI `a-Shell` with 0 subprocesses!),
         // with persistent Content-Addressed Store (`CAS`) + automatic per-TU Clang/Auto-PCH fail-open fallback!
         let need_arm64_c = (arch == "arm64" || arch == "universal") && !c_units.is_empty();

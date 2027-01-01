@@ -510,6 +510,40 @@ fn check_gate4_version_and_release_http200(cfg: &ReleaseGateConfig) -> GateCheck
         ));
     }
 
+    // Enforce bilingual (`### English` + `### 简体中文`) release notes and ban internal codenames in CHANGELOG.md & docs
+    for required_tag in [cfg.target_tag.as_str(), "v3.0.0"] {
+        let marker = format!("## [{required_tag}]");
+        if let Some(start_idx) = changelog.find(&marker) {
+            let after_hdr = &changelog[start_idx + marker.len()..];
+            let section_body = match after_hdr.find("\n## [v") {
+                Some(end_rel) => &after_hdr[..end_rel],
+                None => after_hdr,
+            };
+            if !section_body.contains("### English") || !section_body.contains("### 简体中文") {
+                violations.push(format!(
+                    "CHANGELOG.md section `{marker}` must contain both `### English` and `### 简体中文` bilingual headings"
+                ));
+            }
+        }
+    }
+    let banned_terms: [String; 7] = [
+        "\u{4e09}\u{7ea7}\u{706b}\u{7bad}".to_string(),
+        format!("Three-Stage {}{}", "Roc", "ket"),
+        format!("{}{} Stage", "Roc", "ket"),
+        format!("{}{}Core", "Roc", "ket"),
+        format!("Seals {}{}", "Un", "locked"),
+        "\u{7fa4}\u{8702}".to_string(),
+        "\u{7834}\u{58c1}\u{738b}\u{724c}".to_string(),
+    ];
+    for doc_rel in ["CHANGELOG.md", "README.md", "README.zh-CN.md", "docs/ENGINEERING-NOTES.md", "docs/REFERENCE.md"] {
+        let doc_txt = fs::read_to_string(cfg.repo_root.join(doc_rel)).unwrap_or_default();
+        for bt in &banned_terms {
+            if doc_txt.contains(bt.as_str()) {
+                violations.push(format!("{doc_rel} contains banned internal/colloquial term `{bt}`"));
+            }
+        }
+    }
+
     // Check README.md == README.zh-CN.md line count symmetry
     let en_lines = fs::read_to_string(cfg.repo_root.join("README.md"))
         .map(|s| s.lines().count())
@@ -727,9 +761,9 @@ exports:
 
 /// Gate 5: Execute Canary A (standard `panic=unwind` Rust `aarch64`+`x86_64` Darwin w/ shim true/false),
 /// Canary B (CGO-ABI Darwin `arm64` w/ unwind tables), and Canary C (`Universal2 .dmg` + 8-gate `verify-artifact`).
-/// Core In-Process Verification of Rocket Stages 1-3 (`formal-verify` + `xpu-cc` Semiring GEMM)
+/// Core In-Process Verification of Formal ISA, `xpu-cc` Semiring GEMM,
 /// and `rust-gpu-cc` (Zero-`.o` MIR -> HISA Polonius -> Signed `0xCAFEBABE` `Universal2 .dmg` 8/8 Gates).
-fn verify_rocket_xpu_and_rust_gpu_core(repo_root: &Path) -> Result<String, Vec<String>> {
+fn verify_formal_xpu_and_rust_gpu_core(repo_root: &Path) -> Result<String, Vec<String>> {
     let mut errs = Vec::new();
     let lean_spec = repo_root.join("formal/VerifiedBackend.lean");
     let fv = core_macho::verified_isa::run_formal_verification_suite(
@@ -761,7 +795,7 @@ fn verify_rocket_xpu_and_rust_gpu_core(repo_root: &Path) -> Result<String, Vec<S
 
     if errs.is_empty() {
         Ok(format!(
-            "RocketCore(formal={}cases+xpu_gemm_exact+rust_gpu_cc_zero_o_u2_dmg_8/8)=PASS",
+            "CoreVerify(formal={}cases+xpu_gemm_exact+rust_gpu_cc_zero_o_u2_dmg_8/8)=PASS",
             fv.total_exhaustive_cases_checked
         ))
     } else {
@@ -771,7 +805,7 @@ fn verify_rocket_xpu_and_rust_gpu_core(repo_root: &Path) -> Result<String, Vec<S
 
 fn check_gate5_canaries(cfg: &ReleaseGateConfig) -> GateCheckResult {
     let t0 = Instant::now();
-    let core_note = match verify_rocket_xpu_and_rust_gpu_core(&cfg.repo_root) {
+    let core_note = match verify_formal_xpu_and_rust_gpu_core(&cfg.repo_root) {
         Ok(note) => note,
         Err(errs) => {
             return GateCheckResult {
@@ -779,7 +813,7 @@ fn check_gate5_canaries(cfg: &ReleaseGateConfig) -> GateCheckResult {
                 name: "external_downstream_canaries_abc".to_string(),
                 passed: false,
                 skipped: false,
-                summary: "Core Rocket Stage 1-3 / xpu-cc / rust-gpu-cc verification failed".to_string(),
+                summary: "Core formal-verify / xpu-cc / rust-gpu-cc verification failed".to_string(),
                 violations: errs,
                 elapsed_ms: (t0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0,
             };

@@ -124,7 +124,7 @@ def test_v301_doc_version_consistency_details_spacing_and_tone_hygiene() -> None
         assert f"v{ver}" in top_25, f"{readme_name} top overview must match current version v{ver}"
         assert "`55`" in top_25, f"{readme_name} top overview must state 55 subcommands"
         assert "v2.1.0" not in top_25 and "`29`" not in top_25, f"{readme_name} top overview contains stale v2.1.0/29 text"
-        assert "群蜂" not in txt, f"{readme_name} must not leak internal swarm jargon"
+        assert "\u7fa4\u8702" not in txt, f"{readme_name} must not leak internal swarm jargon"
         assert "ShintoKosei/Opuix" not in txt and "DEEIX-AI/Winc" in txt, f"{readme_name} must cite live production adopter DEEIX-AI/Winc"
         for idx, ln in enumerate(lines):
             if ln.strip() == "</details>" and idx + 1 < len(lines):
@@ -150,3 +150,37 @@ def test_v301_doc_version_consistency_details_spacing_and_tone_hygiene() -> None
     assert f"(`v{ver}`)" in eng_first and "v2.0.0" not in eng_first, (
         f"ENGINEERING-NOTES.md title must match v{ver}: {eng_first}"
     )
+
+
+def test_changelog_all_releases_strictly_bilingual_and_zero_hype_terms() -> None:
+    cl_text = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    sections = re.split(r"(?m)^(?=## \[v)", cl_text)[1:]
+    assert len(sections) >= 19, f"Expected >= 19 release sections in CHANGELOG.md, found {len(sections)}"
+    for sec in sections:
+        hdr = sec.splitlines()[0]
+        assert "### English" in sec and "### 简体中文" in sec, (
+            f"CHANGELOG section `{hdr}` is missing bilingual `### English` / `### 简体中文` headings"
+        )
+        en_i = sec.index("### English")
+        zh_i = sec.index("### 简体中文")
+        assert en_i < zh_i, f"CHANGELOG section `{hdr}` must place `### English` before `### 简体中文`"
+        en_body = sec[en_i + len("### English") : zh_i].strip()
+        zh_body = sec[zh_i + len("### 简体中文") :].strip()
+        assert len(en_body) >= 40 and len(zh_body) >= 30, f"CHANGELOG section `{hdr}` has empty EN/ZH body"
+
+    banned = (
+        "\u4e09\u7ea7\u706b\u7bad",
+        "Three-Stage Roc" + "ket",
+        "Roc" + "ket Stage",
+        "Roc" + "ketCore",
+        "Seals Un" + "locked",
+        "\u7fa4\u8702",
+        "\u7834\u58c1",
+        "\u738b\u724c",
+        "\u9632\u7ffb\u8f66",
+        "\u8def\u7ebf A",
+    )
+    for rel_doc in ("CHANGELOG.md", "README.md", "README.zh-CN.md", "docs/ENGINEERING-NOTES.md", "docs/REFERENCE.md"):
+        content = (REPO_ROOT / rel_doc).read_text(encoding="utf-8")
+        for term in banned:
+            assert term not in content, f"{rel_doc} must not contain colloquial/internal term {term!r}"

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""End-to-end regression suite for `apple-cross-action` `v3.0.0` Three-Stage Rocket:
+"""End-to-end regression suite for `apple-cross-action` `v3.0.0` formal ISA, multi-arch ELF64, and XPU lexer:
 - Stage 1: Lean 4 `bv_decide` formal verification (`formal/VerifiedBackend.lean`, `formal-verify`),
   `Windows ARM64` + `Android x86_64` + `LoongArch64` + `RISC-V 64` host binary routing, and
   low-carbon idle-device distributed compilation mesh (`worker-node`).
@@ -413,4 +413,4 @@ def test_v300_q1_q2_rust_gpu_cc_zero_o_and_release_gate_rocket_core(tmp_path: Pa
     assert rg_rep["ok"] is True and rg_rep["gates_passed"] == 6
     g5 = {g["gate_id"]: g for g in rg_rep["gates"]}[5]
     assert g5["passed"] is True
-    assert "RocketCore(formal=" in g5["summary"] and "rust_gpu_cc_zero_o_u2_dmg_8/8)=PASS" in g5["summary"]
+    assert "CoreVerify(formal=" in g5["summary"] and "rust_gpu_cc_zero_o_u2_dmg_8/8)=PASS" in g5["summary"]

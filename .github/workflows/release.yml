@@ -11,7 +11,7 @@ on:
         required: true
         type: string
       promote-floating-tag:
-        description: "Atomically update floating major tag (@v2) after HTTP 200 & 4 Canaries (incl. macos-15 Metal 3.1 GPU) pass"
+        description: "Atomically update floating major tag (@v2 / @v3) after HTTP 200 & 4 Canaries (incl. macos-15 Metal 3.1 GPU) pass"
         required: false
         type: boolean
         default: true
@@ -195,7 +195,17 @@ jobs:
           m = re.search(rf"^## \[{re.escape(tag)}\][^\n]*\n(.*?)(?=^## \[|\Z)", text, re.M | re.S)
           if not m or not m.group(1).strip():
               sys.exit(f"ERROR: Missing section '## [{tag}]' in CHANGELOG.md")
-          (Path(os.environ["RUNNER_TEMP"]) / "release-notes.md").write_text(m.group(1).strip() + "\n", encoding="utf-8")
+          notes = m.group(1).strip()
+          if "### English" not in notes or "### 简体中文" not in notes:
+              sys.exit(f"ERROR: Section '## [{tag}]' in CHANGELOG.md must include both '### English' and '### 简体中文'")
+          en_idx = notes.index("### English")
+          zh_idx = notes.index("### 简体中文")
+          if en_idx >= zh_idx or not notes[en_idx + len("### English"):zh_idx].strip() or not notes[zh_idx + len("### 简体中文"):].strip():
+              sys.exit(f"ERROR: Section '## [{tag}]' must have non-empty '### English' followed by non-empty '### 简体中文'")
+          for banned in ("\u4e09\u7ea7\u706b\u7bad", "Three-Stage Roc" + "ket", "Roc" + "ket Stage", "Roc" + "ketCore", "Seals Un" + "locked", "\u7fa4\u8702", "\u7834\u58c1", "\u738b\u724c", "\u9632\u7ffb\u8f66"):
+              if banned in notes:
+                  sys.exit(f"ERROR: Forbidden colloquial/internal term {banned!r} detected in '## [{tag}]' release notes")
+          (Path(os.environ["RUNNER_TEMP"]) / "release-notes.md").write_text(notes + "\n", encoding="utf-8")
           PY
 
       - name: Stage Draft Release -> Upload Assets -> Undraft -> Verify Anonymous HTTP 200

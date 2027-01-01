@@ -2199,7 +2199,7 @@ fn run_whole_project_once(
             }
         }
         if want_direct_link && clang_indices.is_empty() && !mega_specs.is_empty() {
-            // Rocket Stage 3 Fast Path: ZERO `.o` disk writes! Keep all `MH_OBJECT` buffers purely in RAM!
+            // In-Memory Fast Path: ZERO `.o` disk writes! Keep all `MH_OBJECT` buffers purely in RAM!
             let raw_srcs: Vec<Result<String, String>> = mega_specs
                 .iter()
                 .map(|ms| {
@@ -2289,7 +2289,7 @@ fn run_whole_project_once(
     let mut pch_clusters = 0usize;
     let mut pch_path_per_idx: std::collections::HashMap<usize, PathBuf> =
         std::collections::HashMap::new();
-    // Rocket Stage 1D: Auto-bypass redundant `.pch` generation when `-fmodules` already has warm `.pcm` cache!
+    // Warm-Module Fast Path: Auto-bypass redundant `.pch` generation when `-fmodules` already has warm `.pcm` cache!
     if gpu_on
         && clang_indices.len() >= 3
         && !has_warm_fmodules_pcm_cache(&spec.units, &clang_indices)
@@ -2425,7 +2425,7 @@ fn run_whole_project_once(
     let mut direct_link_used = false;
     let mut zero_lld_subprocess = false;
 
-    // Rocket Stage 3: Zero-`.o` Disk + Zero-`ld64.lld` In-Memory Direct `MH_EXECUTE` Link + In-Memory GPU `sign_macho_bytes`!
+    // In-Memory Direct Link: Zero-`.o` Disk + Zero-`ld64.lld` In-Memory Direct `MH_EXECUTE` Link + In-Memory GPU `sign_macho_bytes`!
     if want_direct_link {
         let link_libs = extract_link_libs_from_flags(&spec.link_flags);
         let direct_attempt = if zero_obj_disk_writes && !in_mem_c99_objs.is_empty() {

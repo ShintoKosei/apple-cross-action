@@ -507,7 +507,7 @@ def test_v260_unlocked_4_gpu_seals_cas_incremental_and_stage_telemetry(tmp_path:
 
 
 def test_v300_route_a_zero_clang_universal2_and_wasi_fat_dmg(tmp_path: Path) -> None:
-    """Verify v3.0.0 Route A Single-Parse Dual-IR x86_64 + arm64 native Mach-O backend:
+    """Verify v3.0.0 Single-Parse Dual-IR x86_64 + arm64 native Mach-O backend:
     1) Zero-Clang (`PATH=""`) multi-TU `Universal2` (`0xCAFEBABE`: `0x01000007` + `0x0100000C`) `.dmg` & Mach-O build.
     2) Pure WebAssembly WASI (`dist-wasm/apple-cross-core.wasm` via `dist/wasi-runner.mjs`) Zero-Subprocess `Universal2` `.dmg` (8/8 gates).
     """

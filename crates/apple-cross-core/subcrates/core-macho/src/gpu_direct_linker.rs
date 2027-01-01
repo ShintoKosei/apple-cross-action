@@ -6,7 +6,7 @@
 )]
 // SPDX-License-Identifier: Apache-2.0
 //! Zero-`.o`-Disk, Zero-`ld64.lld` GPU Direct Darwin `arm64` Final `MH_EXECUTE` Linker
-//! (`apple-cross-core gpu-direct-link` / Rocket Stage 3).
+//! (`apple-cross-core gpu-direct-link`).
 //!
 //! Directly links in-memory `MH_OBJECT` slices (or on-disk `.o` / `.a` archives) into a
 //! 16 KB page-aligned Apple Silicon `MH_EXECUTE` (`MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE`)

@@ -1,6 +1,6 @@
 /-
   SPDX-License-Identifier: Apache-2.0
-  ShintoKosei/apple-cross-action v3.0.0 — Rocket Stage 1 Formal Verification Kernel (Lean 4)
+  ShintoKosei/apple-cross-action v3.0.0 — Formal ISA & Matrix Homomorphism Verification Kernel (Lean 4)
 
   Zero-`sorry`, zero-`axiom` formal specification and `bv_decide` bitvector proofs for:
     1. 9-State C99/ObjC Lexer DFA Transition Monoid (`M_plain = 0x0000000775533200#64` idempotence).

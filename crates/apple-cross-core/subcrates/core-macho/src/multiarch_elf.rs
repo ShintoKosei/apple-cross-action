@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! **Rocket Stage 2 — Native `LoongArch64` (`EM_LOONGARCH=258`) & `RISC-V 64` (`EM_RISCV=243`)
+//! **Native `LoongArch64` (`EM_LOONGARCH=258`) & `RISC-V 64` (`EM_RISCV=243`)
 //! 68-Opcode Machine-Code Backends + Pure-Rust `ELF64` Relocatable `.o` Serializer**.
 //!
 //! Lowers `gpu_cc`'s unified 4-word SSA/register IR (`&[[u32; 4]]`) directly into fixed-width

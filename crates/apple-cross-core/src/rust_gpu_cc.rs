@@ -1570,7 +1570,7 @@ pub fn run_rust_gpu_cc_from_mir_str(
         });
     }
 
-    // Route A Single-Parse Dual-IR `arm64 + x86_64` In-Memory Compilation across all CGUs!
+    // Single-Parse Dual-IR `arm64 + x86_64` In-Memory Compilation across all CGUs!
     let empty_inc: Vec<PathBuf> = Vec::new();
     let empty_def: Vec<String> = Vec::new();
     let mega_tus: Vec<InMemoryMegaTu<'_>> = cgu_sources

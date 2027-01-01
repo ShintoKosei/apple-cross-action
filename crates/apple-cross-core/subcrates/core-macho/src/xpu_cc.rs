@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! **Rocket Stage 3 — `xpu-cc` (`NPU-cc` + `TPU-cc`): Tensorized Compiler Frontend Engine**.
+//! **`xpu-cc` (`NPU-cc` + `TPU-cc`): Tensorized Compiler Frontend Engine**.
 //!
 //! Turns neural-network accelerators (Mobile/AI-PC NPUs and Cloud TPUs) into bit-exact,
 //! ultra-high-efficiency compiler frontends by exploiting the Lean-4-verified algebraic
