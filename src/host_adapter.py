@@ -102,6 +102,10 @@ class HostInfo:
     procursus_prefix: Path | None = None
     is_idroid: bool = False
 
+    @property
+    def is_linux(self) -> bool:
+        return self.host_kind in ("linux", "wsl2")
+
     def __post_init__(self) -> None:
         if not self.host_os:
             object.__setattr__(self, "host_os", "ios" if (self.is_ashell or self.is_ios_native) else self.host_kind)
