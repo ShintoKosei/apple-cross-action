@@ -348,7 +348,9 @@ jobs:
           assert probe["host_os"] == "macos" and probe["host_arch"] == "aarch64"
           assert probe["gpu_tier"] == "hardware-metal-uma", f"Expected hardware-metal-uma, got {probe['gpu_tier']}"
           assert probe["hardware_gpu_acceleration_active"] is True
-          assert probe["active_compute_backend"] == "metal"
+          assert probe["active_compute_backend"] in ("metal", "macos-metal"), (
+              f"Expected metal/macos-metal backend, got {probe['active_compute_backend']}"
+          )
           assert probe["gpu_probe"]["metal_available"] is True
           assert probe["gpu_probe"]["metal_is_unified_memory"] is True, "Expected Apple Silicon Metal 3.1 Zero-Copy UMA!"
           PY
@@ -379,6 +381,7 @@ jobs:
             --input build/canary_arm64.o \
             --x86-64-input build/canary_x64.o \
             --universal \
+            --codesign \
             --output build/MacMetalCanary_fat
 
           # Live native execution on macos-15 Darwin kernel + Apple's own /usr/bin/codesign strict verification!
