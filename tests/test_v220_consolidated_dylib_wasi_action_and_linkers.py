@@ -587,7 +587,8 @@ def test_v220_release_yml_stage3_macos15_metal_zero_license_canary_and_darwin_gu
         "metal_is_unified_memory",
         "--gpu-backend metal",
         "/usr/bin/codesign --verify --deep --strict",
-        "hdiutil imageinfo",
+        "hdiutil verify",
+        "hdiutil attach",
         "apple-cross-core-macos-arm64",
     ):
         assert tok in rel_raw, f"Missing expected Canary D assertion token in release.yml: {tok}"
