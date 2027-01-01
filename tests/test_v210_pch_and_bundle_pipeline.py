@@ -47,7 +47,7 @@ def _build_ios_arm64_macho(filetype: int = 2) -> bytes:
 
 
 def test_v210_version_and_subcommands_contract() -> None:
-    assert src.__version__ == "2.1.0"
+    assert src.__version__ == "2.1.1"
     core_bin = rust_core.get_rust_core_binary()
     if core_bin is None:
         pytest.skip("Rust core disabled/unavailable")

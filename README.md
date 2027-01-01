@@ -12,7 +12,7 @@
 
 Compile, sign, and package **14 languages** into installable **macOS (`.dmg`/`.pkg`)**, **iOS/iPadOS (`.ipa`/`.tipa`)**, and **watchOS / tvOS / visionOS** artifacts directly on **Linux, Windows, Android, HarmonyOS, iPhone/iPad systems or devices, and GitHub Actions** — works out of the box with no Apple account or certificates, with optional `.p12`/`.p8` support for formal signing, notarization, and TestFlight release.
 
-> **5 Non-Mac Host Platforms** (6 execution environments: `Linux` · `Windows (Native & WSL2)` · `Android Termux` · `HarmonyOS 7` · `📱 iOS/iPadOS a-Shell`) × **5 Apple Targets** (`macOS` · `iOS/iPadOS` · `watchOS` · `tvOS` · `visionOS`) × **14 Languages** — powered by pure-Rust **`apple-cross-core`** (`v2.1.0` / `@v2`, **`29` subcommands**, **NVIDIA CUDA & Vulkan GPU Acceleration**).
+> **5 Non-Mac Host Platforms** (6 execution environments: `Linux` · `Windows (Native & WSL2)` · `Android Termux` · `HarmonyOS 7` · `📱 iOS/iPadOS a-Shell`) × **5 Apple Targets** (`macOS` · `iOS/iPadOS` · `watchOS` · `tvOS` · `visionOS`) × **14 Languages** — powered by pure-Rust **`apple-cross-core`** (`v2.1.1` / `@v2`, **`29` subcommands**, **NVIDIA CUDA & Vulkan GPU Acceleration**).
 
 ## 1. Core Pipeline & Five-Host × Five-OS Matrix
 
@@ -200,7 +200,7 @@ cargo test --workspace --release --locked --manifest-path crates/apple-cross-cor
 ./crates/apple-cross-core/target/release/apple-cross-core shader-matrix --run-self-test
 ```
 
-- **Release Gate Snapshot (`v2.1.0`)**: 5-member workspace exposing **`29` subcommands** (adding `gpu-mega-compile`, `gpu-prelink`, `gpu-build-project`, `gpu-daemon`, `shader-compile`, `shader-matrix` + `compile_commands.json` ingestion; **Rust `56 passed, 0 failed, 0 clippy warnings`**, `wasm32-wasip1` `+simd128` **`3.13 MiB` (`3,278,358 B`)**, dual-host `pytest` **`359 passed, 0 failed`**, Windows NTFS `ReparsePoint == 0`).
+- **Release Gate Snapshot (`v2.1.1`)**: 5-member workspace exposing **`29` subcommands** (adding `gpu-mega-compile`, `gpu-prelink`, `gpu-build-project`, `gpu-daemon`, `shader-compile`, `shader-matrix` + `compile_commands.json` ingestion; **Rust `56 passed, 0 failed, 0 clippy warnings`**, `wasm32-wasip1` `+simd128` **`3.15 MiB` (`3,302,806 B`)**, dual-host `pytest` **`361 passed, 0 failed`**, Windows NTFS `ReparsePoint == 0`).
 
 ### ⚡ Whole-Project GPU OFF vs GPU ON Speed Comparison (Dual-Host Physical NVIDIA RTX 4090)
 
@@ -237,7 +237,7 @@ cargo test --workspace --release --locked --manifest-path crates/apple-cross-cor
 
 - **[Complete Reference](docs/REFERENCE.md)** — Full inputs/outputs for all 14 Actions (`@v2`, `@v1` compatible), local `apple-cross` & pure-Rust `apple-cross-core` CLIs, 5 non-Mac host platforms (6 execution environments incl. `🏵️ HarmonyOS 7 PC & Phone` & dual-track `📱 iOS/iPadOS a-Shell`), multi-ecosystem builders, and TestFlight / Notarization / `cleanup-guard`.
 - **[Engineering Notes & Artifact Ledger](docs/ENGINEERING-NOTES.md)** — Complete engineering findings archive, container runtime verification notes, HarmonyOS 7 & `📱 iOS/iPadOS a-Shell` dual-track audits, and full 25-entry (28 unique SHA-256) `.dmg` + iOS/watchOS/Audio SHA-256 artifact ledger.
-- **[Changelog](CHANGELOG.md)** — Full bilingual release history (`v2.1.0` down to `v1.0.0`).
+- **[Changelog](CHANGELOG.md)** — Full bilingual release history (`v2.1.1` down to `v1.0.0`).
 
 | Need | Recommended Repository | License |
 | :--- | :--- | :---: |
@@ -245,4 +245,4 @@ cargo test --workspace --release --locked --manifest-path crates/apple-cross-cor
 | Streamlined LLVM/Clang/LLD `wasm32-wasip1` toolchains for `📱 iOS/iPadOS a-Shell` & WASI | [**`ShintoKosei/llvm-apple-wasi`**](https://github.com/ShintoKosei/llvm-apple-wasi) | `Apache-2.0 WITH LLVM-exception` |
 | Headless real iOS / macOS VM boot, live UI-tree/screenshot/audio E2E, or CocoaPods `xcodebuild` | [**`ShintoKosei/xcode-linux-arm-action`**](https://github.com/ShintoKosei/xcode-linux-arm-action) | `GPL-3.0-only` |
 
-> **Compatibility & License**: Listed on GitHub Marketplace as **Apple Cross-Compile & DMG/IPA Packager (Linux)** (formerly `ShintoKosei/macos-cross-action`; `301` redirect, `macos-cross` CLI alias, and floating `@v1` legacy tag preserved alongside `@v2`). Zero npm dependencies (`runs.using: "node24"`), zero redistributed Apple proprietary binaries, powered by a unified pure-Rust + WASI core engine (`crates/apple-cross-core` `v2.1.0`). Licensed under [`Apache-2.0`](LICENSE) ([`NOTICE`](NOTICE) · [`SECURITY.md`](SECURITY.md)). Setting `accept-apple-sdk-license: "true"` confirms acceptance of the [Apple Xcode and Apple SDKs Agreement](https://www.apple.com/legal/sla/docs/xcode.pdf); `dist/post.mjs` and `actions/cleanup-guard` unconditionally wipe staged SDKs and signing secrets at teardown.
+> **Compatibility & License**: Listed on GitHub Marketplace as **Apple Cross-Compile & DMG/IPA Packager (Linux)** (formerly `ShintoKosei/macos-cross-action`; `301` redirect, `macos-cross` CLI alias, and floating `@v1` legacy tag preserved alongside `@v2`). Zero npm dependencies (`runs.using: "node24"`), zero redistributed Apple proprietary binaries, powered by a unified pure-Rust + WASI core engine (`crates/apple-cross-core` `v2.1.1`). Licensed under [`Apache-2.0`](LICENSE) ([`NOTICE`](NOTICE) · [`SECURITY.md`](SECURITY.md)). Setting `accept-apple-sdk-license: "true"` confirms acceptance of the [Apple Xcode and Apple SDKs Agreement](https://www.apple.com/legal/sla/docs/xcode.pdf); `dist/post.mjs` and `actions/cleanup-guard` unconditionally wipe staged SDKs and signing secrets at teardown.

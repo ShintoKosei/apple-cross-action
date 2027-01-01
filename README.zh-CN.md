@@ -12,7 +12,7 @@
 
 直接在 **Linux、Windows、Android、HarmonyOS、iPhone/iPad 系统或设备，以及 GitHub Actions** 上，将 **14 门语言** 代码编译、签名并打包为可安装的 **macOS（`.dmg`/`.pkg`）**、**iOS/iPadOS（`.ipa`/`.tipa`）** 及 **watchOS / tvOS / visionOS** 产物；默认无需苹果账号与证书即可开箱出包，按需填入 `.p12`/`.p8` 即可接入正式签名、公证与 TestFlight 上架。
 
-> **5 大非 Mac 宿主平台**（共 6 种运行环境：`Linux` · `Windows（原生与 WSL2）` · `Android Termux` · `HarmonyOS 7` · `📱 iOS/iPadOS a-Shell`）× **五大 Apple 目标系统**（`macOS` · `iOS/iPadOS` · `watchOS` · `tvOS` · `visionOS`）× **14 门编程语言** —— 由纯 Rust 内核 **`apple-cross-core`** 驱动（`v2.1.0` / `@v2`，**`29` 项子命令**，**NVIDIA CUDA 与 Vulkan GPU 硬件加速**）。
+> **5 大非 Mac 宿主平台**（共 6 种运行环境：`Linux` · `Windows（原生与 WSL2）` · `Android Termux` · `HarmonyOS 7` · `📱 iOS/iPadOS a-Shell`）× **五大 Apple 目标系统**（`macOS` · `iOS/iPadOS` · `watchOS` · `tvOS` · `visionOS`）× **14 门编程语言** —— 由纯 Rust 内核 **`apple-cross-core`** 驱动（`v2.1.1` / `@v2`，**`29` 项子命令**，**NVIDIA CUDA 与 Vulkan GPU 硬件加速**）。
 
 ## 一、核心管线与五宿主 × 五端矩阵
 
@@ -200,7 +200,7 @@ cargo test --workspace --release --locked --manifest-path crates/apple-cross-cor
 ./crates/apple-cross-core/target/release/apple-cross-core shader-matrix --run-self-test
 ```
 
-- **发版门禁快照（`v2.1.0`）**：5 成员工作区共 **`29` 项子命令**（新增 `gpu-mega-compile`、`gpu-prelink`、`gpu-build-project`、`gpu-daemon`、`shader-compile`、`shader-matrix` 及 `compile_commands.json` 直读；**Rust `56 passed, 0 failed, 0 clippy warnings`**，`wasm32-wasip1` `+simd128` **`3.13 MiB`（`3,278,358 B`）**，双端 `pytest` **`359 passed, 0 failed`**，NTFS `ReparsePoint == 0`）。
+- **发版门禁快照（`v2.1.1`）**：5 成员工作区共 **`29` 项子命令**（新增 `gpu-mega-compile`、`gpu-prelink`、`gpu-build-project`、`gpu-daemon`、`shader-compile`、`shader-matrix` 及 `compile_commands.json` 直读；**Rust `56 passed, 0 failed, 0 clippy warnings`**，`wasm32-wasip1` `+simd128` **`3.15 MiB`（`3,302,806 B`）**，双端 `pytest` **`361 passed, 0 failed`**，NTFS `ReparsePoint == 0`）。
 
 ### ⚡ 整项目 GPU 关闭 vs GPU 开启构建速度对比（物理 NVIDIA RTX 4090 双端实测）
 
@@ -237,7 +237,7 @@ cargo test --workspace --release --locked --manifest-path crates/apple-cross-cor
 
 - **[全量参考手册](docs/REFERENCE.md)** — 全部 14 个 Action（`@v2`，兼容 `@v1`）输入输出、`apple-cross` 与纯 Rust `apple-cross-core` CLI、5 大非 Mac 宿主平台（含 Windows 原生与 WSL2 双轨共 6 种运行环境，覆盖 `🏵️ HarmonyOS 7 PC 与手机` 与双轨 `📱 iOS/iPadOS a-Shell`）、多生态构建与 TestFlight / 公证 / `cleanup-guard`。
 - **[工程发现与实测台账](docs/ENGINEERING-NOTES.md)** — 全量工程发现归档、容器运行环境边界说明、HarmonyOS 7 与 `📱 iOS/iPadOS a-Shell` 双轨实机审计及完整 25 项（28 件独立 SHA-256）`.dmg` 与 iOS/watchOS/音频产物 SHA-256 台账。
-- **[版本更新日志](CHANGELOG.md)** — 完整中英双语发布历史（`v2.1.0` 至 `v1.0.0`）。
+- **[版本更新日志](CHANGELOG.md)** — 完整中英双语发布历史（`v2.1.1` 至 `v1.0.0`）。
 
 | 场景需求 | 推荐仓库 | 许可证 |
 | :--- | :--- | :---: |
@@ -245,4 +245,4 @@ cargo test --workspace --release --locked --manifest-path crates/apple-cross-cor
 | 面向 `📱 iOS/iPadOS a-Shell` 与 WASI 的精简 LLVM/Clang/LLD `wasm32-wasip1` 工具链 | [**`ShintoKosei/llvm-apple-wasi`**](https://github.com/ShintoKosei/llvm-apple-wasi) | `Apache-2.0 WITH LLVM-exception` |
 | 无头真 iOS / macOS 虚拟机启动、实时 UI 树/截屏/音频 E2E 或 CocoaPods `xcodebuild` | [**`ShintoKosei/xcode-linux-arm-action`**](https://github.com/ShintoKosei/xcode-linux-arm-action) | `GPL-3.0-only` |
 
-> **兼容性与开源许可**：GitHub Marketplace 注册名称为 **Apple Cross-Compile & DMG/IPA Packager (Linux)**（原名 `ShintoKosei/macos-cross-action`，永久 `301` 重定向、`macos-cross` CLI 与 `@v1` 浮动标签与 `@v2` 同步保留可用）。零 npm 依赖（`runs.using: "node24"`）、零苹果专有二进制再分发，统一由纯 Rust + WASI 核心引擎（`crates/apple-cross-core` `v2.1.0`）驱动。本项目基于 [`Apache-2.0`](LICENSE) 协议开源（[`NOTICE`](NOTICE) · [`SECURITY.md`](SECURITY.md)）。设置 `accept-apple-sdk-license: "true"` 即表示确认接受 [Apple Xcode and Apple SDKs Agreement](https://www.apple.com/legal/sla/docs/xcode.pdf)；任务结束时 `dist/post.mjs` 与 `actions/cleanup-guard` 会无条件擦除临时 SDK 与全部签名密钥。
+> **兼容性与开源许可**：GitHub Marketplace 注册名称为 **Apple Cross-Compile & DMG/IPA Packager (Linux)**（原名 `ShintoKosei/macos-cross-action`，永久 `301` 重定向、`macos-cross` CLI 与 `@v1` 浮动标签与 `@v2` 同步保留可用）。零 npm 依赖（`runs.using: "node24"`）、零苹果专有二进制再分发，统一由纯 Rust + WASI 核心引擎（`crates/apple-cross-core` `v2.1.1`）驱动。本项目基于 [`Apache-2.0`](LICENSE) 协议开源（[`NOTICE`](NOTICE) · [`SECURITY.md`](SECURITY.md)）。设置 `accept-apple-sdk-license: "true"` 即表示确认接受 [Apple Xcode and Apple SDKs Agreement](https://www.apple.com/legal/sla/docs/xcode.pdf)；任务结束时 `dist/post.mjs` 与 `actions/cleanup-guard` 会无条件擦除临时 SDK 与全部签名密钥。

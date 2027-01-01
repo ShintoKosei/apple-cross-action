@@ -301,6 +301,7 @@ pub fn align_thin_macho64_linkedit_stroff(data: &[u8]) -> Result<Option<Vec<u8>>
     let mut codesig_pos: Option<usize> = None;
     let mut cs_off = 0u64;
     let mut cs_size = 0u64;
+    let mut build_platform: Option<u32> = None;
 
     let mut table_refs: Vec<TableRef> = Vec::new();
 
@@ -435,6 +436,19 @@ pub fn align_thin_macho64_linkedit_stroff(data: &[u8]) -> Result<Option<Vec<u8>>
                 size: n_sz,
                 kind: "note".to_string(),
             });
+        } else if cmd == LC_BUILD_VERSION && cmdsize >= 24 {
+            build_platform = Some(read_u32(data, pos + 8, be));
+        } else if build_platform.is_none()
+            && matches!(cmd, 0x24 | 0x25 | 0x2F | 0x30)
+            && cmdsize >= 16
+        {
+            build_platform = Some(match cmd {
+                0x24 => PLATFORM_MACOS,
+                0x25 => PLATFORM_IOS,
+                0x2F => PLATFORM_TVOS,
+                0x30 => PLATFORM_WATCHOS,
+                _ => 0,
+            });
         }
 
         pos += cmdsize;
@@ -443,7 +457,14 @@ pub fn align_thin_macho64_linkedit_stroff(data: &[u8]) -> Result<Option<Vec<u8>>
     let Some(symtab_p) = symtab_pos else {
         return Ok(None);
     };
-    if strsize == 0 || stroff == 0 || (stroff % 8) == 0 {
+    // Apple macOS dyld & codesign accept 4-byte-aligned LC_SYMTAB.stroff (e.g. Go CGO_ENABLED=0),
+    // whereas iOS/tvOS/watchOS/visionOS dyld4 enforces 8-byte alignment.
+    let required_stroff_align: u64 = if build_platform == Some(PLATFORM_MACOS) {
+        4
+    } else {
+        8
+    };
+    if strsize == 0 || stroff == 0 || (stroff % required_stroff_align) == 0 {
         return Ok(None);
     }
 
@@ -1293,9 +1314,14 @@ fn parse_thin_macho64(
         pos += cmdsize;
     }
 
+    let required_stroff_align: u32 = if build_platform == Some(PLATFORM_MACOS) {
+        4
+    } else {
+        8
+    };
     let stroff_aligned = !(matches!(filetype, MH_EXECUTE | MH_DYLIB | MH_BUNDLE)
         && symtab_strsize > 0
-        && symtab_stroff.is_some_and(|o| o != 0 && (o % 8) != 0));
+        && symtab_stroff.is_some_and(|o| o != 0 && (o % required_stroff_align) != 0));
     if !stroff_aligned {
         return Err(format!(
             "{label}: mis-aligned LINKEDIT string pool, fileOffset=0x{:08X}",

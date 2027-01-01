@@ -2,6 +2,26 @@
 
 All notable changes to `apple-cross-action` (formerly `macos-cross-action`) are documented in this file.
 
+## [v2.1.1] - 2027-01-01
+
+### English
+
+Hotfix release on the `@v2` line resolving [Issue #2](https://github.com/ShintoKosei/apple-cross-action/issues/2) for pre-built macOS `.app` bundles (verified against the `dacsang97/gorca` Go `CGO_ENABLED=0` + nested daemon/helper layout): preserves valid 4-byte-aligned `PLATFORM_MACOS` `LC_SYMTAB.stroff` without shifting `__LINKEDIT` offsets, retains pre-signed Hardened Runtime (`-o runtime` / `CS_RUNTIME`) flags and per-binary embedded entitlements across nested helpers and the main app, and emits canonical Apple `BundleDiskRep` `"Resources/"` rules + nested `<cdhash>` sealing in `Contents/_CodeSignature/CodeResources` so `/usr/bin/codesign --verify --deep --strict` passes on macOS without `errSecCSWeakResourceRules` (`resource envelope is obsolete (custom omit rules)`).
+
+#### Fixed
+- **Platform-Aware `LC_SYMTAB.stroff` Alignment & Verification (`crates/apple-cross-core/subcrates/core-macho/src/macho.rs`, `src/macho_align.py`, `src/verify_artifacts.py`)**: Honors 4-byte `LC_SYMTAB.stroff` alignment on `PLATFORM_MACOS` (`1`) slices (such as Go `cmd/link` `CGO_ENABLED=0` binaries) instead of forcing iOS `dyld4` 8-byte padding (+4 bytes), keeping pre-signature Mach-O segments, `__LINKEDIT` tables, and signature-invariant binary digests bit-for-bit intact while retaining 8-byte `stroff` repair and enforcement on iOS/tvOS/watchOS/visionOS.
+- **Pre-Signed Hardened Runtime (`CS_RUNTIME`) & Nested Helper Entitlements Preservation (`crates/apple-cross-core/subcrates/core-crypto/src/codesign.rs`, `src/package_macos.py`)**: Inspects any existing `LC_CODE_SIGNATURE` SuperBlob before stripping/re-signing so pre-signed `-o runtime` (`0x10000`), `CodeDirectory` identifiers, and per-binary embedded XML/DER entitlements (e.g. `Contents/Resources/<daemon>/*` `helper.plist` vs top-level `app-adhoc.plist`) are automatically preserved across both pure-Rust `codesign` and `rcodesign` paths.
+- **Canonical macOS `"Resources/"` `CodeResources` Envelope & Nested `<cdhash>` Sealing (`crates/apple-cross-core/subcrates/core-crypto/src/codesign.rs`)**: Distinguishes non-shallow macOS `Contents/` and versioned `Versions/<ver>` bundles from flat iOS bundles per Apple `BundleDiskRep::setup()` (`StaticCode.cpp::allowedResourceOmissions()`), emitting `^Resources/.*\.lproj/locversion.plist$` (eliminating `errSecCSWeakResourceRules` `-67013`), scoping V1 `<files>` to `^Resources/` + `^version.plist$`, and sealing POSIX nested bundles/helpers under `Frameworks/`/`Helpers/`/`PlugIns/`/`XPCServices/`/`MacOS/` via `<cdhash>` + `<requirement>` while preserving virtual `<symlink>` support for NTFS-flattened frameworks.
+
+### 简体中文
+
+面向 `@v2` 主线的热修复版本，彻底解决 [Issue #2](https://github.com/ShintoKosei/apple-cross-action/issues/2) 中预构建 macOS `.app` 应用包（按 `dacsang97/gorca` Go `CGO_ENABLED=0` 主程序 + `Contents/Resources/` 嵌套守护进程布局完整复现校验）的三大问题：在 `PLATFORM_MACOS` 上原样保留合法 4 字节对齐的 `LC_SYMTAB.stroff`（零字节偏移变动）、重签时自动继承已有的 Hardened Runtime（`-o runtime` / `CS_RUNTIME`）标志位与嵌套 Helper 独立内嵌 `entitlements`，并在 `Contents/_CodeSignature/CodeResources` 中生成符合 Apple `BundleDiskRep` `"Resources/"` 规范的省略规则与嵌套 `<cdhash>` 封存条目，消除 macOS 原生 `/usr/bin/codesign --verify --deep --strict` 报出的 `resource envelope is obsolete (custom omit rules)`（`errSecCSWeakResourceRules` `-67013`）。
+
+#### 修复
+- **按平台区分的 `LC_SYMTAB.stroff` 对齐与校验（`crates/apple-cross-core/subcrates/core-macho/src/macho.rs`、`src/macho_align.py`、`src/verify_artifacts.py`）**：识别 `LC_BUILD_VERSION` / `LC_VERSION_MIN_MACOSX` 为 `PLATFORM_MACOS (1)` 时接受 macOS `dyld` 原生合法的 4 字节 `stroff` 对齐，不再强行插入 4 字节 NUL 垫片改动签名前 `__LINKEDIT` 与二进制签名不变哈希（同时在 iOS/tvOS/watchOS/visionOS 上继续保持 `dyld4` 8 字节对齐修复与门禁）。
+- **重签自动保留已签名二进制的 Hardened Runtime（`CS_RUNTIME`）与嵌套 Helper 独立权限（`crates/apple-cross-core/subcrates/core-crypto/src/codesign.rs`、`src/package_macos.py`）**：剥离旧 `LC_CODE_SIGNATURE` 前自动解析已有 `SuperBlob`，无损保留 `-o runtime`（`0x10000`）、签名 Identifier 以及主程序和 `Contents/Resources/` 嵌套守护进程各自的 XML（`0xFADE7171`）与 DER（`0xFADE7172`）内嵌权限。
+- **标准 macOS `"Resources/"` `CodeResources` 规则集与嵌套代码 `<cdhash>` 封存（`crates/apple-cross-core/subcrates/core-crypto/src/codesign.rs`）**：严格对齐 Apple 开源 `Security`（`bundlediskrep.cpp` 与 `StaticCode.cpp::allowedResourceOmissions()`），为 macOS `Contents/` 与版本化 `Versions/<ver>` 包输出 `^Resources/.*\.lproj/locversion.plist$` 规则、将 V1 `<files>` 收敛至 `^Resources/` 与 `^version.plist$`，并对 POSIX 嵌套 `.framework`/Helper 采用 `<cdhash>` + `<requirement>` 封存（同时完整兼容 Windows NTFS 扁平化框架虚拟 `<symlink>`）。
+
 ## [v2.1.0] - 2026-12-31
 
 ### English

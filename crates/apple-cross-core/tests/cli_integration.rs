@@ -66,7 +66,7 @@ fn cli_version_reports_schema_40_and_all_subcommands() {
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["ok"], true);
     assert_eq!(v["name"], "apple-cross-core");
-    assert_eq!(v["version"], "2.1.0");
+    assert_eq!(v["version"], "2.1.1");
     assert_eq!(v["schema_version"], 40);
     let subs: Vec<&str> = v["subcommands"]
         .as_array()
@@ -226,7 +226,7 @@ fn cli_platform_suffixed_core_stem_runs_cli_not_driver() {
     );
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["ok"], true);
-    assert_eq!(v["version"], "2.1.0");
+    assert_eq!(v["version"], "2.1.1");
 
     let _ = fs::remove_dir_all(&tmp);
 }
