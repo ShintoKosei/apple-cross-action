@@ -38,12 +38,13 @@ const KOLY_MAGIC: &[u8; 4] = b"koly";
 const KOLY_VERSION: u32 = 4;
 const KOLY_SIZE: u32 = 512;
 const UDIF_FLAGS_FLATTENED: u32 = 0x0000_0001;
-const UDIF_IMAGE_TYPE_DEVICE: u32 = 1;
+const UDIF_IMAGE_TYPE_PARTITION: u32 = 2;
 const UDIF_CHECKSUM_TYPE_CRC32: u32 = 2;
 const UDIF_CHECKSUM_BIT_SIZE: u32 = 32;
 
 const MISH_MAGIC: &[u8; 4] = b"mish";
 const MISH_VERSION: u32 = 1;
+const MISH_ENTIRE_DEVICE_DESCRIPTOR: u32 = 0xFFFF_FFFE;
 
 const BLKX_ZERO_FILL: u32 = 0x0000_0000;
 const BLKX_ZLIB: u32 = 0x8000_0005;
@@ -176,9 +177,9 @@ fn pack_mish_table(
     out.extend_from_slice(&total_udif_sectors.to_be_bytes());
     out.extend_from_slice(&0u64.to_be_bytes());
     out.extend_from_slice(&(DEFAULT_CHUNK_UDIF_SECTORS + 8).to_be_bytes());
-    // Apple UDIF BLKXTable (`mish`) offset +36 is `blocksDescriptor` (partition ID),
-    // which must match XML `<key>ID</key><string>-1</string>` (`0xFFFF_FFFF`).
-    out.extend_from_slice(&0xFFFF_FFFFu32.to_be_bytes());
+    // Apple UDIF BLKXTable (`mish`) offset +36 is `blocksDescriptor`:
+    // `0xFFFF_FFFE` (`ENTIRE_DEVICE_DESCRIPTOR = -2`) for an unpartitioned whole-disk image.
+    out.extend_from_slice(&MISH_ENTIRE_DEVICE_DESCRIPTOR.to_be_bytes());
     for _ in 0..6 {
         out.extend_from_slice(&0u32.to_be_bytes());
     }
@@ -219,7 +220,7 @@ fn pack_koly_trailer(
     out[216..224].copy_from_slice(&xml_offset.to_be_bytes());
     out[224..232].copy_from_slice(&xml_length.to_be_bytes());
     out[352..488].copy_from_slice(&pack_udif_checksum(master_crc32));
-    out[488..492].copy_from_slice(&UDIF_IMAGE_TYPE_DEVICE.to_be_bytes());
+    out[488..492].copy_from_slice(&UDIF_IMAGE_TYPE_PARTITION.to_be_bytes());
     out[492..500].copy_from_slice(&total_udif_sectors.to_be_bytes());
     out
 }
@@ -262,10 +263,18 @@ fn xml_escape(s: &str) -> String {
         .replace('\'', "&apos;")
 }
 
+fn canonical_plst_bytes() -> [u8; 1032] {
+    let mut plst = [0u8; 1032];
+    plst[517] = 0x01;
+    plst[519] = 0x01;
+    plst
+}
+
 fn render_udif_xml_plist(vol_title: &str, mish_blob: &[u8]) -> Vec<u8> {
     let title_esc = xml_escape(&format!("{vol_title} (ISO9660 : 0)"));
     let mish_b64 = base64_encode_wrapped(mish_blob, "\t\t\t\t");
-    let plst_b64 = base64_encode_wrapped(&[0u8; 512], "\t\t\t\t");
+    let plst_raw = canonical_plst_bytes();
+    let plst_b64 = base64_encode_wrapped(&plst_raw, "\t\t\t\t");
     let xml = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
@@ -285,7 +294,7 @@ fn render_udif_xml_plist(vol_title: &str, mish_blob: &[u8]) -> Vec<u8> {
          {mish_b64}\
          \t\t\t\t</data>\n\
          \t\t\t\t<key>ID</key>\n\
-         \t\t\t\t<string>-1</string>\n\
+         \t\t\t\t<string>0</string>\n\
          \t\t\t\t<key>Name</key>\n\
          \t\t\t\t<string>{title_esc}</string>\n\
          \t\t\t</dict>\n\
@@ -946,39 +955,40 @@ mod tests {
             safe_process_id()
         ));
         let _ = fs::remove_dir_all(&tmp);
-        fs::create_dir_all(&tmp).unwrap();
-        let in_p = tmp.join("probe.img");
-        let out_p = tmp.join("probe.dmg");
-        let mut raw = vec![0u8; 64 * ISO_SECTOR_SIZE];
-        raw[16 * ISO_SECTOR_SIZE..16 * ISO_SECTOR_SIZE + 6].copy_from_slice(b"\x01CD001");
-        fs::write(&in_p, &raw).unwrap();
+        let app = tmp.join("ProbeApp.app");
+        fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+        fs::write(
+            app.join("Contents/Info.plist"),
+            b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>CFBundleName</key><string>ProbeApp</string></dict></plist>\n",
+        )
+        .unwrap();
+        fs::write(
+            app.join("Contents/MacOS/ProbeApp"),
+            b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01\x00\x00\x00\x00\x02\x00\x00\x00",
+        )
+        .unwrap();
+        let out_p = tmp.join("ProbeApp.dmg");
 
-        let rep = run_udzo_compress(&UdzoCompressConfig {
-            input: in_p,
+        let rep = crate::dmg_pack::run_dmg_pack(&crate::dmg_pack::DmgPackConfig {
+            app_bundle: app,
             output: out_p.clone(),
-            volume_name: "ProbeVol".to_string(),
+            volume_name: "ProbeApp".to_string(),
             compression_level: 6,
+            include_applications_symlink: true,
+            restore_framework_symlinks: true,
+            extra_symlinks: Vec::new(),
             deterministic: true,
         })
         .unwrap();
         assert!(rep.ok);
 
         let info = std::process::Command::new("/usr/bin/hdiutil")
-            .args(["imageinfo", "-verbose"])
+            .args(["imageinfo", "-verbose", "-debug"])
             .arg(&out_p)
             .output()
             .expect("spawn /usr/bin/hdiutil imageinfo");
         let info_out = String::from_utf8_lossy(&info.stdout);
         let info_err = String::from_utf8_lossy(&info.stderr);
-        assert!(
-            info.status.success(),
-            "hdiutil imageinfo failed (code={:?}):\nSTDOUT:\n{}\nSTDERR:\n{}",
-            info.status.code(),
-            info_out,
-            info_err
-        );
-        assert!(info_out.contains("Format: UDZO"), "Missing Format: UDZO in:\n{info_out}");
-        assert!(info_out.contains("Checksum Type: CRC32"), "Missing Checksum Type in:\n{info_out}");
 
         let verify = std::process::Command::new("/usr/bin/hdiutil")
             .args(["verify", "-verbose"])
@@ -987,6 +997,19 @@ mod tests {
             .expect("spawn /usr/bin/hdiutil verify");
         let ver_out = String::from_utf8_lossy(&verify.stdout);
         let ver_err = String::from_utf8_lossy(&verify.stderr);
+
+        assert!(
+            info.status.success(),
+            "hdiutil imageinfo failed (code={:?}):\nSTDOUT:\n{}\nSTDERR:\n{}\nVERIFY(code={:?}):\nSTDOUT:\n{}\nSTDERR:\n{}",
+            info.status.code(),
+            info_out,
+            info_err,
+            verify.status.code(),
+            ver_out,
+            ver_err
+        );
+        assert!(info_out.contains("Format: UDZO"), "Missing Format: UDZO in:\n{info_out}");
+        assert!(info_out.contains("Checksum Type: CRC32"), "Missing Checksum Type in:\n{info_out}");
         assert!(
             verify.status.success(),
             "hdiutil verify failed (code={:?}):\nSTDOUT:\n{}\nSTDERR:\n{}",

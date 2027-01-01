@@ -58,6 +58,8 @@ KOLY_VERSION = 4
 KOLY_SIZE = 512
 UDIF_FLAGS_FLATTENED = 0x00000001
 UDIF_IMAGE_TYPE_DEVICE = 1
+UDIF_IMAGE_TYPE_PARTITION = 2
+UDIF_CANONICAL_PLST = (b"\x00" * 516) + b"\x00\x01\x00\x01" + (b"\x00" * 512)
 UDIF_CHECKSUM_TYPE_CRC32 = 2
 UDIF_CHECKSUM_BIT_SIZE = 32
 
@@ -1076,7 +1078,7 @@ def _pack_mish_table(
             total_udif_sectors,
             0,
             DEFAULT_CHUNK_SECTORS + 8,
-            0xFFFFFFFF,
+            0xFFFFFFFE,
             0,
             0,
             0,
@@ -1140,7 +1142,7 @@ def _pack_koly_trailer(
         + struct.pack(">QQ", xml_offset, xml_length)
         + (b"\x00" * 120)
         + master_cksum
-        + struct.pack(">IQ12s", UDIF_IMAGE_TYPE_DEVICE, total_udif_sectors, b"\x00" * 12)
+        + struct.pack(">IQ12s", UDIF_IMAGE_TYPE_PARTITION, total_udif_sectors, b"\x00" * 12)
     )
     if len(trailer) != KOLY_SIZE:
         raise AssertionError(f"koly trailer must be 512 bytes, got {len(trailer)}")
@@ -1337,14 +1339,14 @@ def create_udzo_dmg(
                         "Attributes": "0x0050",
                         "CFName": f"{vol_title} (ISO9660 : 0)",
                         "Data": mish_blob,
-                        "ID": "-1",
+                        "ID": "0",
                         "Name": f"{vol_title} (ISO9660 : 0)",
                     }
                 ],
                 "plst": [
                     {
                         "Attributes": "0x0050",
-                        "Data": b"\x00" * 512,
+                        "Data": UDIF_CANONICAL_PLST,
                         "ID": "0",
                         "Name": "",
                     }
@@ -1959,14 +1961,14 @@ def compress_raw_image_to_udzo(
                         "Attributes": "0x0050",
                         "CFName": f"{vol_title} (ISO9660 : 0)",
                         "Data": mish_blob,
-                        "ID": "-1",
+                        "ID": "0",
                         "Name": f"{vol_title} (ISO9660 : 0)",
                     }
                 ],
                 "plst": [
                     {
                         "Attributes": "0x0050",
-                        "Data": b"\x00" * 512,
+                        "Data": UDIF_CANONICAL_PLST,
                         "ID": "0",
                         "Name": "",
                     }
