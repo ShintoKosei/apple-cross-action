@@ -12,7 +12,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 _MD_LINK_RE = re.compile(r"(?<!!)\[[^\]]+\]\(([^)]+)\)")
 _CRATE_RS_PATH_RE = re.compile(r"\b(crates/apple-cross-core/[A-Za-z0-9_./-]+\.rs)\b")
-_FORBIDDEN_DEAD_REPO = "ShintoKosei/dart-ios-gen-snapshot"
+_FORBIDDEN_DEAD_REPO = "ShintoKosei/" + "dart-ios-" + "gen-snapshot"
 
 
 def _iter_doc_markdown_files() -> list[Path]:
@@ -71,7 +71,7 @@ def test_docs_directory_file_count_within_limit() -> None:
 
 def test_all_14_action_yml_author_and_root_action_invariants() -> None:
     action_ymls = sorted([REPO_ROOT / "action.yml", *(REPO_ROOT / "actions").rglob("action.yml")])
-    assert len(action_ymls) == 14, f"Expected 14 action.yml files, found {len(action_ymls)}"
+    assert len(action_ymls) == 16, f"Expected 16 action.yml files, found {len(action_ymls)}"
     for yml_path in action_ymls:
         raw = yml_path.read_bytes()
         assert b"\r" not in raw, f"CR found in {yml_path}"

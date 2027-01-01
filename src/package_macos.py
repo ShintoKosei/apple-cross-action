@@ -822,8 +822,17 @@ def strip_app_bundle_machos(app_bundle: Path) -> int:
 
 def lipo_universal_binary(arm64_bin: Path, x64_bin: Path, output_bin: Path) -> Path:
     """Combine thin arm64 and x86_64 Mach-O binaries into a fat Universal binary via llvm-lipo (descending 21 -> 18)."""
-    lipo_bin = _find_llvm_tool("llvm-lipo", extra_fallbacks=("lipo",))
     output_bin.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        from src.rust_core import run_rust_lipo_create
+
+        rep = run_rust_lipo_create([arm64_bin, x64_bin], output_bin)
+        if rep is not None and output_bin.is_file():
+            ensure_executable([output_bin])
+            return output_bin
+    except Exception:
+        pass
+    lipo_bin = _find_llvm_tool("llvm-lipo", extra_fallbacks=("lipo",))
     log_info(f"Creating Universal Mach-O binary via {Path(lipo_bin).name}: {output_bin.name}")
     run_cmd([lipo_bin, "-create", str(arm64_bin), str(x64_bin), "-output", str(output_bin)])
     ensure_executable([output_bin])

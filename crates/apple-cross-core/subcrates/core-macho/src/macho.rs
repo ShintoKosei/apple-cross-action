@@ -1365,6 +1365,102 @@ fn parse_thin_macho64(
 
 type ParsedMachoSlice = (MachoSliceReport, Option<Vec<u8>>);
 
+pub fn parse_macho_bytes_raw(
+    display_label: &str,
+    data: &[u8],
+    strict_cs: bool,
+) -> Result<(bool, Vec<ParsedMachoSlice>), String> {
+    if data.len() < 8 {
+        return Err(format!(
+            "{display_label}: buffer too small to be Mach-O ({} bytes)",
+            data.len()
+        ));
+    }
+    let be_magic = u32::from_be_bytes(data[0..4].try_into().unwrap());
+    let le_magic = u32::from_le_bytes(data[0..4].try_into().unwrap());
+
+    if matches!(be_magic, FAT_MAGIC | FAT_MAGIC_64) || matches!(le_magic, FAT_MAGIC | FAT_MAGIC_64)
+    {
+        let (fat_be, is_fat64) = if matches!(be_magic, FAT_MAGIC | FAT_MAGIC_64) {
+            (true, be_magic == FAT_MAGIC_64)
+        } else {
+            (false, le_magic == FAT_MAGIC_64)
+        };
+        let nfat = read_u32(data, 4, fat_be) as usize;
+        if nfat == 0 || nfat > 64 {
+            return Err(format!(
+                "{display_label}: invalid fat binary slice count ({nfat})"
+            ));
+        }
+        let entry_sz = if is_fat64 { 32 } else { 20 };
+        if 8 + nfat * entry_sz > data.len() {
+            return Err(format!(
+                "{display_label}: truncated fat arch table ({nfat} slices)"
+            ));
+        }
+        let mut parsed = Vec::with_capacity(nfat);
+        for idx in 0..nfat {
+            let eoff = 8 + idx * entry_sz;
+            let fat_cpu = read_u32(data, eoff, fat_be);
+            let (sl_off, sl_sz) = if is_fat64 {
+                (
+                    read_u64(data, eoff + 8, fat_be) as usize,
+                    read_u64(data, eoff + 16, fat_be) as usize,
+                )
+            } else {
+                (
+                    read_u32(data, eoff + 8, fat_be) as usize,
+                    read_u32(data, eoff + 12, fat_be) as usize,
+                )
+            };
+            let label = format!("{display_label}[slice {idx}]");
+            let (slice_info, ent) = parse_thin_macho64(data, sl_off, sl_sz, &label, strict_cs)?;
+            if slice_info.cputype != fat_cpu {
+                return Err(format!(
+                    "{label}: fat header cputype 0x{fat_cpu:08x} does not match Mach-O header cputype 0x{:08x}",
+                    slice_info.cputype
+                ));
+            }
+            parsed.push((slice_info, ent));
+        }
+        Ok((true, parsed))
+    } else if le_magic == MH_MAGIC_64 || be_magic == MH_MAGIC_64 {
+        let one = parse_thin_macho64(data, 0, data.len(), display_label, strict_cs)?;
+        Ok((false, vec![one]))
+    } else {
+        Err(format!(
+            "{display_label}: unrecognized Mach-O magic 0x{le_magic:08x} (BE 0x{be_magic:08x})"
+        ))
+    }
+}
+
+/// Zero-temp-file, 100% in-RAM thin64 / Fat32 / Fat64 Mach-O verifier (thread-safe & WASI-safe).
+pub fn verify_macho_bytes_in_memory(
+    label: &str,
+    data: &[u8],
+    require_codesign: bool,
+    strict_codesign: bool,
+) -> Result<MachoFileReport, String> {
+    let (is_universal, parsed) = parse_macho_bytes_raw(label, data, strict_codesign)?;
+    let opts = MachoVerifyOptions {
+        paths: Vec::new(),
+        expected_archs: None,
+        expected_platforms: None,
+        allowed_filetypes: None,
+        require_codesign,
+        strict_codesign,
+        check_linkage: false,
+        check_nested: false,
+        bundle_root: None,
+        executable_dir: None,
+        entitlements_path: None,
+        require_authentic_ui: false,
+        ui_stack: String::new(),
+        min_bytes: None,
+    };
+    verify_one_macho_constraints(Path::new(label), is_universal, &parsed, &opts, None, None)
+}
+
 fn parse_macho_file(
     file_path: &Path,
     strict_cs: bool,
@@ -1407,66 +1503,8 @@ fn parse_macho_file(
     #[cfg(target_arch = "wasm32")]
     let data: &[u8] = &raw_vec;
 
-    let be_magic = u32::from_be_bytes(data[0..4].try_into().unwrap());
-    let le_magic = u32::from_le_bytes(data[0..4].try_into().unwrap());
-
-    if matches!(be_magic, FAT_MAGIC | FAT_MAGIC_64) || matches!(le_magic, FAT_MAGIC | FAT_MAGIC_64)
-    {
-        let (fat_be, is_fat64) = if matches!(be_magic, FAT_MAGIC | FAT_MAGIC_64) {
-            (true, be_magic == FAT_MAGIC_64)
-        } else {
-            (false, le_magic == FAT_MAGIC_64)
-        };
-        let nfat = read_u32(data, 4, fat_be) as usize;
-        if nfat == 0 || nfat > 64 {
-            return Err(format!(
-                "{}: invalid fat binary slice count ({nfat})",
-                file_path.display()
-            ));
-        }
-        let entry_sz = if is_fat64 { 32 } else { 20 };
-        if 8 + nfat * entry_sz > data.len() {
-            return Err(format!(
-                "{}: truncated fat arch table ({nfat} slices)",
-                file_path.display()
-            ));
-        }
-        let mut parsed = Vec::with_capacity(nfat);
-        for idx in 0..nfat {
-            let eoff = 8 + idx * entry_sz;
-            let fat_cpu = read_u32(data, eoff, fat_be);
-            let (sl_off, sl_sz) = if is_fat64 {
-                (
-                    read_u64(data, eoff + 8, fat_be) as usize,
-                    read_u64(data, eoff + 16, fat_be) as usize,
-                )
-            } else {
-                (
-                    read_u32(data, eoff + 8, fat_be) as usize,
-                    read_u32(data, eoff + 12, fat_be) as usize,
-                )
-            };
-            let label = format!("{}[slice {idx}]", file_path.display());
-            let (slice_info, ent) = parse_thin_macho64(data, sl_off, sl_sz, &label, strict_cs)?;
-            if slice_info.cputype != fat_cpu {
-                return Err(format!(
-                    "{label}: fat header cputype 0x{fat_cpu:08x} does not match Mach-O header cputype 0x{:08x}",
-                    slice_info.cputype
-                ));
-            }
-            parsed.push((slice_info, ent));
-        }
-        Ok((true, parsed))
-    } else if le_magic == MH_MAGIC_64 || be_magic == MH_MAGIC_64 {
-        let label = file_path.to_string_lossy().into_owned();
-        let one = parse_thin_macho64(data, 0, data.len(), &label, strict_cs)?;
-        Ok((false, vec![one]))
-    } else {
-        Err(format!(
-            "{}: unrecognized Mach-O magic 0x{le_magic:08x} (BE 0x{be_magic:08x})",
-            file_path.display()
-        ))
-    }
+    let label = file_path.to_string_lossy();
+    parse_macho_bytes_raw(&label, data, strict_cs)
 }
 
 fn lex_normalize(p: &Path) -> PathBuf {

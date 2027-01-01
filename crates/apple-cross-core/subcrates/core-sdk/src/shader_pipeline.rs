@@ -2330,8 +2330,10 @@ pub fn transpile_spirv_to_msl(
                     consts.insert(ops[1], lit);
                 }
             }
-            59 if ops.len() >= 3 && ops[2] != 7 => {
-                global_vars.push((ops[1], ops[0], ops[2]));
+            59 => {
+                if ops.len() >= 3 && ops[2] != 7 {
+                    global_vars.push((ops[1], ops[0], ops[2]));
+                }
             }
             _ => {}
         }
@@ -2590,8 +2592,10 @@ pub fn transpile_spirv_to_msl(
                     merge_stack.push(merge_lbl);
                 }
             }
-            253 if in_entry && !merge_stack.is_empty() => {
-                msl.push_str(&format!("{indent}return;\n"));
+            253 if in_entry => {
+                if !merge_stack.is_empty() {
+                    msl.push_str(&format!("{indent}return;\n"));
+                }
             }
             _ => {}
         }

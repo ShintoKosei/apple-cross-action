@@ -528,18 +528,23 @@ impl PreparedSignatureBlobs {
         let code_hashes: Vec<[u8; 32]> = if matches!(
             gpu_pref,
             core_macho::gpu_runtime::GpuBackendPref::Cuda
+                | core_macho::gpu_runtime::GpuBackendPref::Metal
                 | core_macho::gpu_runtime::GpuBackendPref::Vulkan
         ) || (gpu_pref == core_macho::gpu_runtime::GpuBackendPref::Auto
             && (n_code_slots >= 65_536
-                || (n_code_slots >= 512 && core_macho::gpu_runtime::GpuEngine::is_global_warm()))
+                || (n_code_slots >= 512
+                    && (core_macho::gpu_runtime::GpuEngine::is_global_warm()
+                        || core_macho::gpu_runtime::GpuEngine::global().has_uma_zero_copy_gpu())))
             && {
                 let probe = core_macho::gpu_runtime::GpuEngine::global().probe_report(gpu_pref);
-                probe.cuda_available || probe.vulkan_is_hardware_gpu
+                probe.cuda_available || probe.metal_available || probe.vulkan_is_hardware_gpu
             })
         {
             core_macho::gpu_runtime::GpuEngine::global()
                 .sha256_4k_pages(signed_prefix, gpu_pref)
                 .0
+        } else if signed_prefix.len().div_ceil(4096) == n_code_slots {
+            core_macho::gpu_runtime::cpu_sha256_4k_pages(signed_prefix)
         } else if n_code_slots >= 256 {
             let compute = || {
                 (0..n_code_slots)
@@ -1173,6 +1178,16 @@ fn sign_macho64_slice(
 
     let mut layout = parse_macho64_layout(&buf)?;
 
+    // 2b. F45 Pure-Rust Auto-Reclaim: if an external Mach-O (Go/Zig/Rust/KMP) lacks 16B headerpad
+    // before the first section for inserting `LC_CODE_SIGNATURE`, reclaim non-essential metadata
+    // load commands (`LC_LINKER_OPTIMIZATION_HINT`, `LC_ATOM_INFO`, `LC_NOTE`, `LC_SOURCE_VERSION`,
+    // `LC_DATA_IN_CODE`, `LC_SEGMENT_SPLIT_INFO`, `LC_FUNCTION_STARTS`) in-place!
+    if layout.codesig_pos.is_none() && (32u64 + layout.sizeofcmds as u64 + 16) > layout.min_section_off {
+        if reclaim_thin_macho64_headerpad(&mut buf, layout.min_section_off) {
+            layout = parse_macho64_layout(&buf)?;
+        }
+    }
+
     // 3. Ensure LC_CODE_SIGNATURE load command exists (append if absent)
     let cs_cmd_pos = if let Some(existing_pos) = layout.codesig_pos {
         existing_pos
@@ -1254,6 +1269,92 @@ fn sign_macho64_slice(
     Ok(buf)
 }
 
+/// F45 Pure-Rust headerpad reclaimer for thin 64-bit Mach-O slices lacking 16 bytes for `LC_CODE_SIGNATURE`.
+pub fn reclaim_thin_macho64_headerpad(buf: &mut [u8], min_section_off: u64) -> bool {
+    if buf.len() < 32 {
+        return false;
+    }
+    let le_m = u32::from_le_bytes(buf[0..4].try_into().unwrap());
+    let be_m = u32::from_be_bytes(buf[0..4].try_into().unwrap());
+    let be = if le_m == 0xFEED_FACF {
+        false
+    } else if be_m == 0xFEED_FACF {
+        true
+    } else {
+        return false;
+    };
+    let ncmds = read_u32(buf, 16, be) as usize;
+    let sizeofcmds = read_u32(buf, 20, be) as usize;
+    let cmds_end = 32usize.saturating_add(sizeofcmds);
+    if cmds_end > buf.len() || (min_section_off as usize) < cmds_end {
+        return false;
+    }
+    let free_pad = (min_section_off as usize).saturating_sub(cmds_end);
+    if free_pad >= 16 {
+        return false;
+    }
+    let needed = 16 - free_pad;
+    let mut pos = 32usize;
+    // (pos, size, cmd, priority) — lower priority number = drop first
+    let mut spans: Vec<(usize, usize, u32, Option<u8>)> = Vec::with_capacity(ncmds);
+    for _ in 0..ncmds {
+        if pos + 8 > cmds_end {
+            return false;
+        }
+        let cmd = read_u32(buf, pos, be);
+        let csz = read_u32(buf, pos + 4, be) as usize;
+        if csz < 8 || pos + csz > cmds_end {
+            return false;
+        }
+        let prio = match cmd {
+            0x2E => Some(1), // LC_LINKER_OPTIMIZATION_HINT
+            0x36 => Some(2), // LC_ATOM_INFO
+            0x31 => Some(3), // LC_NOTE
+            0x2B => Some(4), // LC_DYLIB_CODE_SIGN_DRS
+            0x2A => Some(5), // LC_SOURCE_VERSION
+            0x29 => Some(6), // LC_DATA_IN_CODE
+            0x1E => Some(7), // LC_SEGMENT_SPLIT_INFO
+            0x26 => Some(8), // LC_FUNCTION_STARTS
+            _ => None,
+        };
+        spans.push((pos, csz, cmd, prio));
+        pos += csz;
+    }
+    let mut candidates: Vec<(u8, usize)> = spans
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &(_, _, _, p))| p.map(|pr| (pr, idx)))
+        .collect();
+    candidates.sort_by_key(|&(pr, idx)| (pr, idx));
+
+    let mut drop_mask = vec![false; spans.len()];
+    let mut reclaimed = 0usize;
+    let mut dropped = 0usize;
+    for (_, idx) in candidates {
+        if reclaimed >= needed {
+            break;
+        }
+        drop_mask[idx] = true;
+        reclaimed += spans[idx].1;
+        dropped += 1;
+    }
+    if reclaimed < needed || dropped == 0 {
+        return false;
+    }
+    let mut kept = Vec::with_capacity(sizeofcmds - reclaimed);
+    for (idx, &(cpos, csz, _, _)) in spans.iter().enumerate() {
+        if !drop_mask[idx] {
+            kept.extend_from_slice(&buf[cpos..cpos + csz]);
+        }
+    }
+    let new_sizeof = kept.len();
+    buf[32..32 + new_sizeof].copy_from_slice(&kept);
+    buf[32 + new_sizeof..cmds_end].fill(0);
+    write_u32(buf, 16, (ncmds - dropped) as u32, be);
+    write_u32(buf, 20, new_sizeof as u32, be);
+    true
+}
+
 /// Ad-hoc sign thin 64-bit or Universal2 Fat Mach-O bytes.
 /// Returns `(signed_bytes, slice_count, is_universal)`.
 pub fn sign_macho_bytes(
@@ -1318,6 +1419,45 @@ pub fn sign_macho_bytes(
         }
 
         let mut signed_slices: Vec<(u32, u32, Vec<u8>, u32, u32)> = Vec::with_capacity(nfat);
+        #[cfg(not(target_arch = "wasm32"))]
+        if slices_meta.len() >= 2 {
+            let par_res: Vec<Result<(u32, u32, Vec<u8>, u32, u32), String>> =
+                std::thread::scope(|s| {
+                    let mut hs = Vec::with_capacity(slices_meta.len());
+                    for &(cpu, sub, sl_off, sl_sz, align_bits, resv) in &slices_meta {
+                        let sl_bytes = &data[sl_off as usize..(sl_off + sl_sz) as usize];
+                        hs.push(s.spawn(move || {
+                            let signed = sign_macho64_slice(
+                                sl_bytes,
+                                identifier,
+                                info_plist,
+                                code_resources,
+                                entitlements_xml,
+                                hardened_runtime,
+                            )?;
+                            Ok((cpu, sub, signed, align_bits, resv))
+                        }));
+                    }
+                    hs.into_iter().map(|h| h.join().unwrap()).collect()
+                });
+            for item in par_res {
+                signed_slices.push(item?);
+            }
+        } else {
+            for (cpu, sub, sl_off, sl_sz, align_bits, resv) in slices_meta {
+                let sl_bytes = &data[sl_off as usize..(sl_off + sl_sz) as usize];
+                let signed = sign_macho64_slice(
+                    sl_bytes,
+                    identifier,
+                    info_plist,
+                    code_resources,
+                    entitlements_xml,
+                    hardened_runtime,
+                )?;
+                signed_slices.push((cpu, sub, signed, align_bits, resv));
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
         for (cpu, sub, sl_off, sl_sz, align_bits, resv) in slices_meta {
             let sl_bytes = &data[sl_off as usize..(sl_off + sl_sz) as usize];
             let signed = sign_macho64_slice(

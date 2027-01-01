@@ -916,6 +916,15 @@ fn find_ld64_lld_command(
         ));
     }
 
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(hit) = which_tool("ld", env_map, false) {
+            return Ok((hit.to_string_lossy().into_owned(), Vec::new()));
+        }
+        if Path::new("/usr/bin/ld").is_file() {
+            return Ok(("/usr/bin/ld".to_string(), Vec::new()));
+        }
+    }
     Err("Unable to locate ld64.lld or lld (-flavor darwin) in PATH".to_string())
 }
 
@@ -2809,7 +2818,17 @@ fn resolve_clang_driver_cmd(
     if is_compile_only {
         full_args.extend(expanded_args);
     } else {
-        full_args.push("-fuse-ld=lld".to_string());
+        let use_fuse_ld_lld = if cfg!(target_os = "macos") {
+            !compiler.starts_with("/usr/bin/")
+                && !compiler.contains("/Xcode")
+                && !compiler.contains("/CommandLineTools/")
+                && find_llvm_tool("ld64.lld", env_map, wsl).is_some()
+        } else {
+            true
+        };
+        if use_fuse_ld_lld {
+            full_args.push("-fuse-ld=lld".to_string());
+        }
         if !cfg.ld_bin_dir.is_empty() && Path::new(&cfg.ld_bin_dir).is_dir() {
             full_args.push(format!("-B{}", cfg.ld_bin_dir));
             let cands: &[&str] = if cfg!(windows) {

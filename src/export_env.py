@@ -385,7 +385,8 @@ def _prepare_clang_resource_dir(
     `Metal/MTLAccelerationStructureTypes.h` sees INFINITY/NAN on Linux Clang 18-20.
     """
     if (
-        (clang_rt_path is None or not clang_rt_path.is_file())
+        clang_exe_override is None
+        and (clang_rt_path is None or not clang_rt_path.is_file())
         and (clang_rt_ios_path is None or not clang_rt_ios_path.is_file())
         and (clang_rt_iossim_path is None or not clang_rt_iossim_path.is_file())
     ):
@@ -426,7 +427,11 @@ def _prepare_clang_resource_dir(
     for entry in sorted(sys_inc.iterdir()):
         if entry.name == "float.h":
             sys_float_link = inc_dir / "_clang_sys_float.h"
-            safe_symlink_or_copy(entry, sys_float_link, target_is_directory=False)
+            if sys_float_link.is_symlink():
+                sys_float_link.unlink()
+            raw_float = entry.read_text(encoding="utf-8", errors="replace")
+            patched_float = raw_float.replace("(defined(__APPLE__) ||", "(0 ||")
+            sys_float_link.write_text(patched_float, encoding="utf-8", newline="\n")
             continue
         link_dst = inc_dir / entry.name
         if link_dst.is_symlink() or link_dst.exists():
@@ -636,7 +641,11 @@ def _render_clang_wrapper(
         '  exec "$COMPILER" "${COMMON_ARGS[@]}" "$@"',
         "fi",
         "",
-        'LINK_ARGS=("-fuse-ld=lld")',
+        "LINK_ARGS=()",
+        'case "$COMPILER" in',
+        '  /usr/bin/*|*/Xcode*.app/*|*/CommandLineTools/*) ;;',
+        '  *) if [ "$(uname -s 2>/dev/null || true)" != "Darwin" ] || command -v ld64.lld >/dev/null 2>&1; then LINK_ARGS+=("-fuse-ld=lld"); fi ;;',
+        "esac",
         'if [ -n "$LLVM_BIN_DIR" ] && [ -d "$LLVM_BIN_DIR" ]; then',
         '  LINK_ARGS+=("-B$LLVM_BIN_DIR")',
         "fi",
@@ -1383,7 +1392,12 @@ def _render_ios_clang_wrapper(
         '  exec "$COMPILER" "${COMMON_ARGS[@]}" "${EXPANDED_ARGS[@]}"',
         "fi",
         "",
-        'LINK_ARGS=("-fuse-ld=lld" "-B$IOS_LD_BIN_DIR" "-F$SDK/System/Library/Frameworks" "-L$SDK/usr/lib")',
+        "LINK_ARGS=()",
+        'case "$COMPILER" in',
+        '  /usr/bin/*|*/Xcode*.app/*|*/CommandLineTools/*) ;;',
+        '  *) if [ "$(uname -s 2>/dev/null || true)" != "Darwin" ] || command -v ld64.lld >/dev/null 2>&1; then LINK_ARGS+=("-fuse-ld=lld" "-B$IOS_LD_BIN_DIR"); fi ;;',
+        "esac",
+        'LINK_ARGS+=("-F$SDK/System/Library/Frameworks" "-L$SDK/usr/lib")',
         "TAIL_ARGS=()",
         'if [ "$HAS_CLANG_RT" -eq 0 ] && [ -n "$CLANG_RT" ] && [ -f "$CLANG_RT" ]; then',
         '  TAIL_ARGS+=("-x" "none" "$CLANG_RT")',
@@ -1920,6 +1934,9 @@ def export_toolchain_env(
     }
     if not os.environ.get("CARGO_PROFILE_DEV_SPLIT_DEBUGINFO", "").strip():
         env_vars["CARGO_PROFILE_DEV_SPLIT_DEBUGINFO"] = "unpacked"
+    for _sat_key in ("CMAKE_BUILD_PARALLEL_LEVEL", "CARGO_BUILD_JOBS", "APPLE_CROSS_MAX_JOBS"):
+        if not os.environ.get(_sat_key, "").strip():
+            env_vars[_sat_key] = str(_lld_threads)
     if host.is_termux and host.termux_prefix and not os.environ.get("GOROOT", "").strip():
         termux_goroot = host.termux_prefix / "lib" / "go"
         if (termux_goroot / "src").is_dir():
@@ -2392,6 +2409,27 @@ def export_toolchain_env(
         ensure_executable(shimmed_bins)
         wrappers["xcodebuild"] = xb_p
         wrappers["xcrun"] = xc_p
+
+    # Polyglot 24-language cross-toolchain helpers (100% routed via standard ld64.lld wrappers)
+    _mac_arm_cc = str(wrappers["macos-arm64-clang"])
+    _mac_x64_cc = str(wrappers["macos-x64-clang"])
+    env_vars["MOONBIT_NATIVE_CC_MACOS_ARM64"] = _mac_arm_cc
+    env_vars["MOONBIT_NATIVE_CC_MACOS_X86_64"] = _mac_x64_cc
+    env_vars["NIM_APPLE_CROSS_ARGS_MACOS_ARM64"] = f"--os:macosx --cpu:arm64 --mm:orc --cc:clang --clang.exe:{_mac_arm_cc} --clang.linkerexe:{_mac_arm_cc}"
+    env_vars["NIM_APPLE_CROSS_ARGS_MACOS_X64"] = f"--os:macosx --cpu:amd64 --mm:orc --cc:clang --clang.exe:{_mac_x64_cc} --clang.linkerexe:{_mac_x64_cc}"
+    env_vars["ODIN_MACOS_ARM64_LINKER_FLAGS"] = f"-syslibroot {staged.sdk_path} -macosx_version_min {deployment_target}"
+    env_vars["ERL_NIF_MACOS_ARM64_LDFLAGS"] = "-dynamiclib -Wl,-undefined,dynamic_lookup"
+    env_vars["GHC_APPLE_MACOS_ARM64_OPTS"] = f"-pgmc {_mac_arm_cc} -pgml {_mac_arm_cc} -optl-liconv -optl-lffi"
+    env_vars["OCAML_APPLE_MACOS_ARM64_CC"] = _mac_arm_cc
+    env_vars["VLANG_APPLE_MACOS_ARM64_CC"] = _mac_arm_cc
+    env_vars["LDC2_APPLE_MACOS_ARM64_FLAGS"] = f"-mtriple=arm64-apple-macosx{deployment_target} -gcc={_mac_arm_cc}"
+    env_vars["CRYSTAL_APPLE_MACOS_ARM64_TARGET"] = f"aarch64-apple-darwin{deployment_target}"
+    env_vars["FPC_APPLE_MACOS_ARM64_FLAGS"] = f"-Tdarwin -Paarch64 -XR{staged.sdk_path}"
+    env_vars["GAMBIT_APPLE_MACOS_ARM64_CC"] = _mac_arm_cc
+    if "ios-arm64-clang" in wrappers:
+        _ios_arm_cc = str(wrappers["ios-arm64-clang"])
+        env_vars["MOONBIT_NATIVE_CC_IOS_ARM64"] = _ios_arm_cc
+        env_vars["NIM_APPLE_CROSS_ARGS_IOS_ARM64"] = f"--os:ios --cpu:arm64 --mm:orc --cc:clang --clang.exe:{_ios_arm_cc} --clang.linkerexe:{_ios_arm_cc}"
 
     if brew_sysroot_arm64 is not None:
         pc_arm64 = ":".join(

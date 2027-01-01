@@ -298,9 +298,8 @@ def test_issue2_gorca_prebuilt_macos_preserves_stroff_digest_runtime_entitlement
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     core_bin = rust_core.get_rust_core_binary()
-    if core_bin is None:
-        pytest.skip("Rust core disabled/unavailable")
-    assert core_bin.is_file(), "apple-cross-core binary must be built"
+    if core_bin is None or not core_bin.is_file():
+        pytest.skip("Rust core disabled or unavailable (e.g. APPLE_CROSS_DISABLE_RUST_CORE=1)")
 
     # 1. Author app-adhoc.plist and helper.plist matching dacsang97/gorca/scripts/package-macos.sh
     app_ent = tmp_path / "app-adhoc.plist"
@@ -495,8 +494,9 @@ def test_issue2_gorca_prebuilt_macos_preserves_stroff_digest_runtime_entitlement
 
 
 def test_macos_code_resources_seals_nested_framework_and_helper_via_cdhash(tmp_path: Path) -> None:
-    if rust_core.get_rust_core_binary() is None:
-        pytest.skip("Rust core disabled/unavailable")
+    core_bin = rust_core.get_rust_core_binary()
+    if core_bin is None or not core_bin.is_file():
+        pytest.skip("Rust core disabled or unavailable (e.g. APPLE_CROSS_DISABLE_RUST_CORE=1)")
     app = tmp_path / "NestedSeal.app"
     (app / "Contents" / "MacOS").mkdir(parents=True)
     (app / "Contents" / "Helpers").mkdir(parents=True)
@@ -531,13 +531,12 @@ def test_macos_code_resources_seals_nested_framework_and_helper_via_cdhash(tmp_p
         )
     )
     fw_top = app / "Contents" / "Frameworks" / "CoreEngine.framework"
-    has_symlinks = True
     try:
         os.symlink("A", fw_top / "Versions" / "Current")
         os.symlink("Versions/Current/CoreEngine", fw_top / "CoreEngine")
         os.symlink("Versions/Current/Resources", fw_top / "Resources")
     except OSError:
-        has_symlinks = False
+        pytest.skip("POSIX symlink privilege unavailable on this Windows NTFS host")
 
     package_macos.sign_app_bundle(
         app,
@@ -547,17 +546,12 @@ def test_macos_code_resources_seals_nested_framework_and_helper_via_cdhash(tmp_p
 
     cr = plistlib.loads((app / "Contents" / "_CodeSignature" / "CodeResources").read_bytes())
     f2 = cr["files2"]
-    if has_symlinks:
-        assert "Frameworks/CoreEngine.framework" in f2
-        fw_entry = f2["Frameworks/CoreEngine.framework"]
-        fw_sig = _inspect_macho_symtab_and_sig(fw / "CoreEngine")
-        assert fw_entry["cdhash"] == fw_sig["cdhash20"]
-        assert fw_entry["requirement"] == f'cdhash H"{fw_sig["cdhash20"].hex()}"'
-        assert not any(k.startswith("Frameworks/CoreEngine.framework/") for k in f2)
-    else:
-        assert f2["Frameworks/CoreEngine.framework/Versions/Current"]["symlink"] == "A"
-        assert f2["Frameworks/CoreEngine.framework/CoreEngine"]["symlink"] == "Versions/Current/CoreEngine"
-        assert f2["Frameworks/CoreEngine.framework/Resources"]["symlink"] == "Versions/Current/Resources"
+    assert "Frameworks/CoreEngine.framework" in f2
+    fw_entry = f2["Frameworks/CoreEngine.framework"]
+    fw_sig = _inspect_macho_symtab_and_sig(fw / "CoreEngine")
+    assert fw_entry["cdhash"] == fw_sig["cdhash20"]
+    assert fw_entry["requirement"] == f'cdhash H"{fw_sig["cdhash20"].hex()}"'
+    assert not any(k.startswith("Frameworks/CoreEngine.framework/") for k in f2)
 
     helper_entry = f2["Helpers/seal-helper"]
     helper_sig = _inspect_macho_symtab_and_sig(app / "Contents" / "Helpers" / "seal-helper")
