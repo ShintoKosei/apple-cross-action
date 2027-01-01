@@ -296,3 +296,87 @@ def test_v301_live_vcpkg_macho_dylib_install_name_tool_and_otool_roundtrip(
     out_l = subprocess.check_output([str(staged_otool), "-l", str(dylib)], env=env, text=True)
     assert "LC_RPATH" in out_l
     assert "@loader_path/../Frameworks" in out_l
+
+
+def test_issue3_cmake_toolchain_package_both_and_external_vcpkg_prefix(tmp_path: Path) -> None:
+    """Issue #3 follow-up (@FangCunWuChang): generated macOS & iOS CMake toolchains must set
+    `CMAKE_FIND_ROOT_PATH_MODE_PACKAGE BOTH` and preserve/append external `CMAKE_FIND_ROOT_PATH`
+    & `CMAKE_PREFIX_PATH` / `VCPKG_INSTALLED_DIR` roots instead of clobbering `CMAKE_FIND_ROOT_PATH`.
+    """
+    import shutil
+    import subprocess
+    from src.export_env import _render_cmake_toolchain, _render_ios_cmake_toolchain
+
+    sdk = tmp_path / "MacOSX.sdk"
+    (sdk / "usr/include").mkdir(parents=True)
+    (sdk / "usr/lib").mkdir(parents=True)
+    cc = tmp_path / "bin/macos-arm64-clang"
+    cxx = tmp_path / "bin/macos-arm64-clang++"
+    cc.parent.mkdir(parents=True)
+    cc.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    cxx.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+
+    mac_tc_txt = _render_cmake_toolchain(
+        arch="arm64",
+        cc_wrapper=cc,
+        cxx_wrapper=cxx,
+        sdk_path=sdk,
+        deployment_target="13.0",
+    )
+    ios_tc_txt = _render_ios_cmake_toolchain(
+        cc_wrapper=cc,
+        cxx_wrapper=cxx,
+        sdk_path=sdk,
+        ios_deployment_target="16.0",
+        rules_override_path=tmp_path / "rules.cmake",
+    )
+    for tc_content in (mac_tc_txt, ios_tc_txt):
+        assert "set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE BOTH)" in tc_content
+        assert "set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)" not in tc_content
+        assert "list(PREPEND CMAKE_FIND_ROOT_PATH " in tc_content
+
+    cmake_bin = shutil.which("cmake")
+    if not cmake_bin:
+        return
+
+    (tmp_path / "rules.cmake").write_text("", encoding="utf-8")
+    tc_file = tmp_path / "macos-arm64.cmake"
+    tc_file.write_text(mac_tc_txt, encoding="utf-8")
+
+    vcpkg_prefix = tmp_path / "vcpkg_installed/arm64-osx"
+    (vcpkg_prefix / "share/extdemo").mkdir(parents=True)
+    (vcpkg_prefix / "include").mkdir(parents=True)
+    (vcpkg_prefix / "lib").mkdir(parents=True)
+    (vcpkg_prefix / "share/extdemo/ExtDemoConfig.cmake").write_text(
+        "set(ExtDemo_FOUND TRUE)\nset(EXTDEMO_OK 1)\n", encoding="utf-8"
+    )
+    (vcpkg_prefix / "include/extdemo.h").write_text("#define EXTDEMO 1\n", encoding="utf-8")
+    (vcpkg_prefix / "lib/libextdemo.a").write_bytes(b"!<arch>\n")
+
+    proj = tmp_path / "app"
+    proj.mkdir()
+    (proj / "CMakeLists.txt").write_text(
+        "cmake_minimum_required(VERSION 3.20)\n"
+        "project(Issue3VcpkgLink LANGUAGES NONE)\n"
+        "find_package(ExtDemo CONFIG REQUIRED)\n"
+        "find_path(EXT_H extdemo.h REQUIRED)\n"
+        "find_library(EXT_L extdemo REQUIRED)\n"
+        'message(STATUS "VERIFIED_EXT=${EXTDEMO_OK}|${EXT_H}|${EXT_L}")\n',
+        encoding="utf-8",
+    )
+    # Verify both `-DExtDemo_DIR=...` (pure PACKAGE BOTH outside FIND_ROOT_PATH) and `-DCMAKE_PREFIX_PATH=...`
+    res = subprocess.run(
+        [
+            cmake_bin,
+            "-S",
+            str(proj),
+            "-B",
+            str(tmp_path / "build"),
+            f"-DCMAKE_TOOLCHAIN_FILE={tc_file}",
+            f"-DCMAKE_PREFIX_PATH={vcpkg_prefix}",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "VERIFIED_EXT=1|" in res.stdout

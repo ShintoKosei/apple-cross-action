@@ -24,6 +24,7 @@ pub mod driver {
     }
 }
 pub mod gpu_cc;
+pub mod gpu_kernel_lower;
 pub mod sdk_symtab;
 pub mod shader_pipeline;
 pub mod swiftinterface;

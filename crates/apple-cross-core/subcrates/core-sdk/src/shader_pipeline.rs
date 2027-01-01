@@ -63,6 +63,8 @@ pub struct ShaderCompileConfig {
     pub deployment_target: String,
     pub sm_arch: String,
     pub builtin_only: bool,
+    #[serde(default)]
+    pub gpu_addressing: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3861,6 +3863,55 @@ pub fn run_shader_compile(cfg: &ShaderCompileConfig) -> Result<ShaderCompileRepo
             let s = String::from_utf8_lossy(&in_bytes);
             let (ptx, drv) = compile_cuda_to_ptx(&s, &cfg.sm_arch, cfg.builtin_only)?;
             (ptx.into_bytes(), drv, "cuda-kernel".to_string())
+        }
+        "rust-to-spirv" | "rs2spv" | "rust-to-msl" | "rs2msl" | "rust-to-air" | "rs2air"
+        | "rust-to-metallib" | "rs2metallib" | "ts-to-spirv" | "ts2spv" | "ts-to-msl"
+        | "ts2msl" | "ts-to-air" | "ts2air" | "ts-to-metallib" | "ts2metallib" => {
+            use crate::gpu_kernel_lower::{
+                compile_gpu_module_to_artifacts, emit_msl_source, emit_spirv_binary,
+                lower_and_verify_gpu_module, parse_rust_gpu_kernel_source,
+                parse_ts_gpu_kernel_source, GpuAddressingMode,
+            };
+            let s = String::from_utf8_lossy(&in_bytes);
+            let addr_mode = if cfg.gpu_addressing.trim().is_empty() {
+                GpuAddressingMode::LogicalStorageBuffer
+            } else {
+                GpuAddressingMode::parse_str(&cfg.gpu_addressing)?
+            };
+            let is_ts = chain.starts_with("ts");
+            let module = if is_ts {
+                parse_ts_gpu_kernel_source(&s)?
+            } else {
+                parse_rust_gpu_kernel_source(&s)?
+            };
+            let lang_drv = if is_ts { "ts-gpu-lower" } else { "rust-gpu-lower" };
+            if chain.ends_with("spirv") || chain.ends_with("spv") {
+                let lowered = lower_and_verify_gpu_module(&module, addr_mode)?;
+                let spv = emit_spirv_binary(&lowered)?;
+                (spv, format!("{lang_drv}->spirv({})", addr_mode.as_str()), "compute".to_string())
+            } else if chain.ends_with("msl") {
+                let lowered = lower_and_verify_gpu_module(&module, addr_mode)?;
+                let msl = emit_msl_source(&lowered);
+                (msl.into_bytes(), format!("{lang_drv}->msl3({})", addr_mode.as_str()), "kernel".to_string())
+            } else if chain.ends_with("air") {
+                let art = compile_gpu_module_to_artifacts(
+                    &module,
+                    addr_mode,
+                    &cfg.platform,
+                    &cfg.deployment_target,
+                    cfg.builtin_only,
+                )?;
+                (art.air, format!("{lang_drv}->air64({})", addr_mode.as_str()), "kernel".to_string())
+            } else {
+                let art = compile_gpu_module_to_artifacts(
+                    &module,
+                    addr_mode,
+                    &cfg.platform,
+                    &cfg.deployment_target,
+                    cfg.builtin_only,
+                )?;
+                (art.metallib, format!("{lang_drv}->metallib({})", addr_mode.as_str()), "metallib".to_string())
+            }
         }
         other => {
             return Err(format!(

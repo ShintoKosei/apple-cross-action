@@ -31,7 +31,7 @@ def test_v260_30_languages_16_polyglot_tiers_30_mobile_bridge_recipes_and_real_r
     core = _core_bin()
     ver = json.loads(subprocess.check_output([str(core), "version"], text=True))
     assert ver["ok"] is True
-    assert ver["version"] == "3.0.1"
+    assert ver["version"] == "3.1.0"
     assert len(ver["subcommands"]) == 55
     assert "polyglot-build" in ver["subcommands"]
 

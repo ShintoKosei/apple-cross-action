@@ -1076,7 +1076,7 @@ def _pack_mish_table(
             total_udif_sectors,
             0,
             DEFAULT_CHUNK_SECTORS + 8,
-            num_runs,
+            0xFFFFFFFF,
             0,
             0,
             0,

@@ -12,7 +12,8 @@ pub use core_macho::{
     multiarch_elf, verified_isa, xcfw, xpu_cc,
 };
 pub use core_sdk::{
-    auto_pch, driver, gpu_cc, sdk_symtab, shader_pipeline, swiftinterface, synth_sdks, tbd,
+    auto_pch, driver, gpu_cc, gpu_kernel_lower, sdk_symtab, shader_pipeline, swiftinterface,
+    synth_sdks, tbd,
 };
 
 pub mod artifact_verify;

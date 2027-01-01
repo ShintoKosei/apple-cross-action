@@ -3195,6 +3195,7 @@ fn cmd_shader_compile(args: &[String]) -> i32 {
     let mut deployment_target = "16.0".to_string();
     let mut sm_arch = "sm_75".to_string();
     let mut builtin_only = false;
+    let mut gpu_addressing = String::new();
 
     let mut i = 0;
     while i < args.len() {
@@ -3234,6 +3235,10 @@ fn cmd_shader_compile(args: &[String]) -> i32 {
             "--builtin-only" => {
                 builtin_only = true;
             }
+            "--gpu-addressing" => {
+                i += 1;
+                gpu_addressing = args.get(i).cloned().unwrap_or_default();
+            }
             other => {
                 emit_json_error(&format!("Unknown shader-compile option: {other}"));
                 return 2;
@@ -3260,6 +3265,7 @@ fn cmd_shader_compile(args: &[String]) -> i32 {
         deployment_target,
         sm_arch,
         builtin_only,
+        gpu_addressing,
     };
     match run_shader_compile(&cfg) {
         Ok(rep) => {

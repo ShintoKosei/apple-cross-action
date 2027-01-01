@@ -1441,8 +1441,694 @@ int main(int argc, char **argv) {{
 "#
     )
 }
+
+/// Strips TypeScript type annotations, interfaces, and type aliases into clean standard JS
+/// while preserving string literals, comments, and runtime expressions.
+fn strip_typescript_types_to_js(src: &str) -> String {
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut skip_brace_depth: i32 = 0;
+    for raw_line in src.lines() {
+        let trimmed = raw_line.trim();
+        if skip_brace_depth > 0 {
+            for ch in trimmed.chars() {
+                if ch == '{' {
+                    skip_brace_depth += 1;
+                } else if ch == '}' {
+                    skip_brace_depth -= 1;
+                }
+            }
+            continue;
+        }
+        if trimmed.starts_with("interface ")
+            || trimmed.starts_with("export interface ")
+            || trimmed.starts_with("declare ")
+        {
+            let opens = trimmed.chars().filter(|&c| c == '{').count() as i32;
+            let closes = trimmed.chars().filter(|&c| c == '}').count() as i32;
+            if opens > closes {
+                skip_brace_depth = opens - closes;
+            }
+            continue;
+        }
+        if trimmed.starts_with("type ")
+            || trimmed.starts_with("export type ")
+            || trimmed.starts_with("import type ")
+        {
+            continue;
+        }
+        let mut line = raw_line.to_string();
+        // Strip `: Type` annotations on parameters, variables, and function returns outside strings
+        let mut cleaned = String::with_capacity(line.len());
+        let chars: Vec<char> = line.chars().collect();
+        let mut idx = 0usize;
+        let mut in_str: Option<char> = None;
+        let mut paren_depth: i32 = 0;
+        while idx < chars.len() {
+            let c = chars[idx];
+            if let Some(q) = in_str {
+                cleaned.push(c);
+                if c == '\\' && idx + 1 < chars.len() {
+                    idx += 1;
+                    cleaned.push(chars[idx]);
+                } else if c == q {
+                    in_str = None;
+                }
+                idx += 1;
+                continue;
+            }
+            if c == '"' || c == '\'' || c == '`' {
+                in_str = Some(c);
+                cleaned.push(c);
+                idx += 1;
+                continue;
+            }
+            if c == '/' && idx + 1 < chars.len() && chars[idx + 1] == '/' {
+                while idx < chars.len() {
+                    cleaned.push(chars[idx]);
+                    idx += 1;
+                }
+                break;
+            }
+            if c == '(' {
+                paren_depth += 1;
+                cleaned.push(c);
+                idx += 1;
+                continue;
+            }
+            if c == ')' {
+                paren_depth = (paren_depth - 1).max(0);
+                cleaned.push(c);
+                idx += 1;
+                continue;
+            }
+            // Strip generic parameter list `<T, U>` right before `(` on function declarations/calls
+            if c == '<' {
+                let prev_non_ws = cleaned.chars().rev().find(|ch| !ch.is_whitespace());
+                if prev_non_ws.is_some_and(|p| p.is_ascii_alphanumeric() || p == '_') {
+                    let mut scan = idx + 1;
+                    let mut depth = 1i32;
+                    while scan < chars.len() && depth > 0 {
+                        if chars[scan] == '<' {
+                            depth += 1;
+                        } else if chars[scan] == '>' {
+                            depth -= 1;
+                        }
+                        scan += 1;
+                    }
+                    if depth == 0 && scan < chars.len() && chars[scan] == '(' {
+                        idx = scan;
+                        continue;
+                    }
+                }
+            }
+            // Strip `: Type` after parameter/identifier/closing `)` (but preserve ternary `? a : b` and object literal `{ k: v }`)
+            if c == ':' {
+                let prev_non_ws = cleaned.chars().rev().find(|ch| !ch.is_whitespace());
+                let is_decl_head = trimmed.starts_with("const ")
+                    || trimmed.starts_with("let ")
+                    || trimmed.starts_with("var ")
+                    || trimmed.starts_with("export const ")
+                    || trimmed.starts_with("export let ")
+                    || trimmed.contains("function ");
+                if (paren_depth > 0 || is_decl_head || prev_non_ws == Some(')'))
+                    && !cleaned.contains('?')
+                {
+                    idx += 1;
+                    let mut angle = 0i32;
+                    let mut bracket = 0i32;
+                    while idx < chars.len() {
+                        let tc = chars[idx];
+                        if tc == '<' {
+                            angle += 1;
+                        } else if tc == '>' && angle > 0 {
+                            angle -= 1;
+                        } else if tc == '[' {
+                            bracket += 1;
+                        } else if tc == ']' && bracket > 0 {
+                            bracket -= 1;
+                        } else if angle == 0
+                            && bracket == 0
+                            && (tc == ',' || tc == ')' || tc == '=' || tc == '{' || tc == ';')
+                        {
+                            break;
+                        }
+                        idx += 1;
+                    }
+                    continue;
+                }
+            }
+            cleaned.push(c);
+            idx += 1;
+        }
+        line = cleaned;
+        if let Some( rest) = line.trim_start().strip_prefix("export function ") {
+            line = format!("function {rest}");
+        } else if let Some(rest) = line.trim_start().strip_prefix("export const ") {
+            line = format!("const {rest}");
+        } else if let Some(rest) = line.trim_start().strip_prefix("export let ") {
+            line = format!("let {rest}");
+        }
+        out_lines.push(line);
+    }
+    out_lines.join("\n") + "\n"
+}
+
+/// Builds the `ACJSIMG1` SHA-256-sealed TypeScript/JavaScript bundle image container.
+fn build_acjsimg1_container(
+    entry_name: &str,
+    js_bundle: &[u8],
+    metallib_opt: Option<&[u8]>,
+    ts_erased: bool,
+) -> Vec<u8> {
+    let mut flags: u32 = 0;
+    if metallib_opt.is_some() {
+        flags |= 1;
+    }
+    if ts_erased {
+        flags |= 2;
+    }
+    let entry_bytes = entry_name.as_bytes();
+    let ml_bytes = metallib_opt.unwrap_or(&[]);
+    let ml_hash = if ml_bytes.is_empty() {
+        [0u8; 32]
+    } else {
+        core_sdk::gpu_kernel_lower::sha256_digest_32(ml_bytes)
+    };
+
+    let mut img = Vec::with_capacity(96 + entry_bytes.len() + js_bundle.len());
+    img.extend_from_slice(b"ACJSIMG1");
+    img.extend_from_slice(&1u32.to_le_bytes()); // format version 1
+    img.extend_from_slice(&flags.to_le_bytes());
+    img.extend_from_slice(&(entry_bytes.len() as u32).to_le_bytes());
+    img.extend_from_slice(entry_bytes);
+    img.extend_from_slice(&(js_bundle.len() as u32).to_le_bytes());
+    img.extend_from_slice(js_bundle);
+    img.extend_from_slice(&(ml_bytes.len() as u32).to_le_bytes());
+    img.extend_from_slice(&ml_hash);
+
+    let body_digest = core_sdk::gpu_kernel_lower::sha256_digest_32(&img);
+    img.extend_from_slice(&body_digest);
+
+    let total_payload_len = img.len() as u64;
+    img.extend_from_slice(&total_payload_len.to_le_bytes());
+    img.extend_from_slice(b"ACJSEND1");
+    img
+}
+
+/// Zero-Clang Linkerless `Universal2` Mach-O Stub + `ACJSIMG1` Image + Automatic Comment-Directive
+/// TypeScript GPU Kernel (`//@apple-cross kernel` -> `default.metallib`) Packager (`--lang ts-stub`).
+fn run_ts_stub_polyglot_build(cfg: &PolyglotBuildConfig) -> Result<PolyglotBuildReport, String> {
+    use core_macho::gpu_direct_linker::link_universal2_executable_in_memory;
+    use core_sdk::gpu_cc::{compile_c_objc_universal2_mega_batch_in_memory, InMemoryMegaTu};
+    use core_sdk::gpu_kernel_lower::{
+        compile_gpu_module_to_artifacts, parse_ts_gpu_kernel_source, GpuAddressingMode,
+    };
+
+    let t0 = Instant::now();
+    let plat = match cfg.platform.trim().to_ascii_lowercase().as_str() {
+        "" | "macos" | "macosx" => "macos",
+        "ios" | "iphoneos" => "ios",
+        other => return Err(format!("Unsupported platform {other:?} (expected macos or ios)")),
+    };
+    let arch = match cfg.arch.trim().to_ascii_lowercase().as_str() {
+        "" => {
+            if plat == "ios" {
+                "arm64"
+            } else {
+                "universal"
+            }
+        }
+        "arm64" | "aarch64" => "arm64",
+        "x86_64" | "x64" => "x86_64",
+        "universal" | "universal2" => "universal",
+        other => return Err(format!("Unsupported arch {other:?}")),
+    };
+    let fmt = match cfg.output_format.trim().to_ascii_lowercase().as_str() {
+        "" => {
+            if plat == "ios" {
+                "ipa"
+            } else {
+                "dmg"
+            }
+        }
+        "dmg" => "dmg",
+        "pkg" => "pkg",
+        "ipa" => "ipa",
+        "macho" | "executable" => "macho",
+        other => return Err(format!("Unsupported output-format {other:?} for ts-stub")),
+    };
+    let deploy = if plat == "ios" { "16.0" } else { "13.0" };
+
+    let raw_gpu = cfg.gpu_backend.trim().to_ascii_lowercase();
+    let gpu_disabled = matches!(raw_gpu.as_str(), "off" | "none" | "false" | "0" | "serial");
+    let gpu_pref = if gpu_disabled {
+        GpuBackendPref::Cpu
+    } else {
+        GpuBackendPref::parse_str(if raw_gpu.is_empty() { "auto" } else { &raw_gpu })
+            .unwrap_or(GpuBackendPref::Auto)
+    };
+    let eff_obf = match cfg.obfuscate_mode.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" | "none" | "off" | "false" | "0" => "none".to_string(),
+        "lite" | "strings" => "lite".to_string(),
+        "hardened" | "full" | "ollvm" | "hikari" | "true" | "1" => "hardened".to_string(),
+        other => return Err(format!("Unsupported --obfuscate mode {other:?}")),
+    };
+
+    // 1. Discover `.ts` / `.js` sources
+    let mut ts_files: Vec<PathBuf> = Vec::new();
+    if !cfg.sources.is_empty() {
+        for s in &cfg.sources {
+            if !s.is_file() {
+                return Err(format!("TS/JS source file does not exist: {}", s.display()));
+            }
+            ts_files.push(s.clone());
+        }
+    } else if cfg.project_dir.is_dir() {
+        discover_files_by_ext(
+            &cfg.project_dir,
+            &["ts", "tsx", "mts", "cts", "js", "mjs", "cjs"],
+            &mut ts_files,
+        );
+        ts_files.retain(|p| {
+            !p.components().any(|c| {
+                let s = c.as_os_str().to_string_lossy();
+                s == "node_modules" || s == ".git" || s.starts_with("dist") || s.starts_with(".ac_poly_")
+            })
+        });
+        ts_files.sort();
+    }
+
+    if ts_files.is_empty() && cfg.strict_real_project {
+        return Err(format!(
+            "--strict-real-project failed for ts-stub: no `.ts` or `.js` sources found in {}",
+            cfg.project_dir.display()
+        ));
+    }
+
+    fs::create_dir_all(&cfg.output_dir).map_err(|e| e.to_string())?;
+    let work_dir = cfg.output_dir.join(format!(
+        ".ac_poly_ts_stub_{}",
+        core_macho::constants::safe_process_id()
+    ));
+    let _ = fs::remove_dir_all(&work_dir);
+    fs::create_dir_all(&work_dir).map_err(|e| e.to_string())?;
+    let payload_stage = work_dir.join("payload_stage");
+    fs::create_dir_all(&payload_stage).map_err(|e| e.to_string())?;
+
+    let mut combined_js = String::new();
+    let mut had_ts = false;
+    let mut compiled_metallib: Option<Vec<u8>> = None;
+    let mut compiled_spirv: Option<Vec<u8>> = None;
+    let mut staged_payload_files = 0usize;
+
+    if ts_files.is_empty() {
+        had_ts = true;
+        combined_js.push_str("function main() { return 0; }\nmain();\n");
+    } else {
+        for p in &ts_files {
+            let ext = p
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if matches!(ext.as_str(), "ts" | "tsx" | "mts" | "cts") {
+                had_ts = true;
+            }
+            let raw = fs::read_to_string(p)
+                .map_err(|e| format!("Failed reading {}: {e}", p.display()))?;
+            if raw.contains("//@apple-cross kernel")
+                || raw.contains("//@gpu kernel")
+                || raw.contains("//@tachyon kernel")
+            {
+                let kmod = parse_ts_gpu_kernel_source(&raw)?;
+                let art = compile_gpu_module_to_artifacts(
+                    &kmod,
+                    GpuAddressingMode::LogicalStorageBuffer,
+                    plat,
+                    deploy,
+                    false,
+                )?;
+                compiled_metallib = Some(art.metallib);
+                compiled_spirv = Some(art.spirv);
+            }
+            let js_part = if matches!(ext.as_str(), "ts" | "tsx" | "mts" | "cts") {
+                strip_typescript_types_to_js(&raw)
+            } else {
+                raw
+            };
+            combined_js.push_str(&format!(
+                "// --- module: {} ---\n{}\n",
+                p.file_name().and_then(|s| s.to_str()).unwrap_or("index.ts"),
+                js_part
+            ));
+        }
+    }
+
+    if let Some(ref ml) = compiled_metallib {
+        fs::write(payload_stage.join("default.metallib"), ml).map_err(|e| e.to_string())?;
+        staged_payload_files += 1;
+    }
+    if let Some(ref spv) = compiled_spirv {
+        fs::write(payload_stage.join("default.spv"), spv).map_err(|e| e.to_string())?;
+        staged_payload_files += 1;
+    }
+
+    let entry_label = ts_files
+        .first()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .unwrap_or("index.ts");
+    let acjs_img = build_acjsimg1_container(
+        entry_label,
+        combined_js.as_bytes(),
+        compiled_metallib.as_deref(),
+        had_ts,
+    );
+
+    // Always stage `app.acjs` when bundle > 12 KiB, and embed up to 12 KiB directly inside `__DATA`
+    if acjs_img.len() > 12 * 1024 {
+        fs::write(payload_stage.join("app.acjs"), &acjs_img).map_err(|e| e.to_string())?;
+        staged_payload_files += 1;
+    }
+    let inline_slice = &acjs_img[..acjs_img.len().min(12 * 1024)];
+    let img_c_arr = format_c_byte_array("kAcJsEmbeddedImage", inline_slice);
+    let safe_app = cfg.app_name.replace(['\\', '"'], "");
+    let stub_c99 = format!(
+        "extern int puts(const char *s);\n\
+         {img_c_arr}\n\
+         int ac_verify_js_image_magic(void) {{\n\
+             if ((int)sizeof(kAcJsEmbeddedImage) < 16) return 0;\n\
+             return (kAcJsEmbeddedImage[0] == 0x41 && kAcJsEmbeddedImage[1] == 0x43 &&\n\
+                     kAcJsEmbeddedImage[2] == 0x4a && kAcJsEmbeddedImage[3] == 0x53 &&\n\
+                     kAcJsEmbeddedImage[4] == 0x49 && kAcJsEmbeddedImage[5] == 0x4d &&\n\
+                     kAcJsEmbeddedImage[6] == 0x47 && kAcJsEmbeddedImage[7] == 0x31) ? 1 : 0;\n\
+         }}\n\
+         int main(void) {{\n\
+             if (!ac_verify_js_image_magic()) return 2;\n\
+             puts(\"{safe_app}:ACJSIMG1:OK\");\n\
+             return 0;\n\
+         }}\n"
+    );
+
+    let t_compile = Instant::now();
+    let empty_inc: Vec<PathBuf> = Vec::new();
+    let empty_def: Vec<String> = Vec::new();
+    let mega_tus = [InMemoryMegaTu {
+        raw_src: stub_c99.as_str(),
+        src_dir: None,
+        include_dirs: &empty_inc,
+        defines: &empty_def,
+    }];
+    let mega_out =
+        compile_c_objc_universal2_mega_batch_in_memory(&mega_tus, plat, deploy, gpu_pref);
+    let ((arm_obj, _), (x64_obj, _)) = mega_out
+        .pairs
+        .into_iter()
+        .next()
+        .ok_or("Empty mega-batch result")?
+        .map_err(|e| format!("ts-stub Dual-IR Mach-O compile failed: {e}"))?;
+
+    let macho_bin = work_dir.join(&cfg.app_name);
+    let mut encrypted_macho_sections = 0usize;
+    let mut encrypted_section_bytes = 0usize;
+
+    let arm_refs = [("ts_stub_arm64.o", arm_obj.as_slice())];
+    let x64_refs = [("ts_stub_x86_64.o", x64_obj.as_slice())];
+    let (u2_bytes, _lrep) = link_universal2_executable_in_memory(
+        &arm_refs,
+        &x64_refs,
+        plat,
+        deploy,
+        &[],
+        Some("_main"),
+        gpu_pref,
+    )?;
+    if arch == "universal" {
+        fs::write(&macho_bin, &u2_bytes).map_err(|e| e.to_string())?;
+    } else {
+        // Extract the requested thin 64-bit Mach-O slice directly from in-memory Universal2 fat binary
+        let want_cpu: u32 = if arch == "x86_64" { 0x0100_0007 } else { 0x0100_000C };
+        if u2_bytes.len() < 48 || u2_bytes[0..4] != [0xCA, 0xFE, 0xBA, 0xBE] {
+            return Err("Invalid in-memory Universal2 header".to_string());
+        }
+        let nfat = u32::from_be_bytes([u2_bytes[4], u2_bytes[5], u2_bytes[6], u2_bytes[7]]) as usize;
+        let mut found_slice: Option<&[u8]> = None;
+        for si in 0..nfat {
+            let base = 8 + si * 20;
+            let cputype = u32::from_be_bytes([u2_bytes[base], u2_bytes[base + 1], u2_bytes[base + 2], u2_bytes[base + 3]]);
+            let off = u32::from_be_bytes([u2_bytes[base + 8], u2_bytes[base + 9], u2_bytes[base + 10], u2_bytes[base + 11]]) as usize;
+            let sz = u32::from_be_bytes([u2_bytes[base + 12], u2_bytes[base + 13], u2_bytes[base + 14], u2_bytes[base + 15]]) as usize;
+            if cputype == want_cpu && off + sz <= u2_bytes.len() {
+                found_slice = Some(&u2_bytes[off..off + sz]);
+                break;
+            }
+        }
+        let thin = found_slice.ok_or_else(|| format!("Missing thin slice for arch {arch}"))?;
+        fs::write(&macho_bin, thin).map_err(|e| e.to_string())?;
+    }
+    if eff_obf != "none" {
+        let (s_cnt, b_cnt) = seal_macho_enc_vault_sections(&macho_bin, VAULT_DEFAULT_SEED)?;
+        encrypted_macho_sections = s_cnt;
+        encrypted_section_bytes = b_cnt;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&macho_bin, fs::Permissions::from_mode(0o755));
+    }
+    let compile_link_ms = (t_compile.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0;
+
+    let t_pkg0 = Instant::now();
+    if fmt == "macho" {
+        let out_macho = cfg.output_dir.join(&cfg.app_name);
+        fs::copy(&macho_bin, &out_macho).map_err(|e| e.to_string())?;
+        run_codesign_adhoc(&CodesignAdhocConfig {
+            target_path: out_macho.clone(),
+            identifier: Some(cfg.bundle_id.clone()),
+            entitlements_xml_file: None,
+            extension_entitlements: BTreeMap::new(),
+            hardened_runtime: plat == "macos",
+            deep: false,
+            p12_file: None,
+            p12_password_file: None,
+            p12_password: None,
+            cert_sha1: None,
+        })?;
+        let v_gates = if cfg.verify_output {
+            let vrep = run_artifact_verify(&ArtifactVerifyConfig {
+                path: out_macho.clone(),
+                require_signed: true,
+                strict_codesign: true,
+                require_authentic_ui: false,
+                ui_stack: None,
+            })?;
+            if !vrep.ok {
+                return Err(format!("verify-artifact failed: {:?}", vrep.errors));
+            }
+            Some(vrep.gates_passed)
+        } else {
+            None
+        };
+        let out_bytes = fs::metadata(&out_macho).map(|m| m.len()).unwrap_or(0);
+        let _ = fs::remove_dir_all(&work_dir);
+        return Ok(PolyglotBuildReport {
+            ok: true,
+            lang: "ts-stub".to_string(),
+            display_name: "TypeScript / JS (Zero-Clang Linkerless Universal2 Mach-O Stub + ACJSIMG1 + Metal GPU)".to_string(),
+            tier_wave: 1,
+            priority_rank: 1,
+            pipeline_kind: "ts-linkerless-macho-stub-acjsimg1".to_string(),
+            platform: plat.to_string(),
+            arch: arch.to_string(),
+            output_format: fmt.to_string(),
+            artifact_path: out_macho.to_string_lossy().into_owned(),
+            artifact_bytes: out_bytes,
+            strict_real_project: cfg.strict_real_project,
+            sdk_linked: false,
+            zero_lld_direct_linked: true,
+            gpu_backend_used: mega_out.backend_used,
+            gpu_accelerated: !gpu_disabled,
+            gpu_compiled_tus: 1,
+            parallel_tu_jobs: 1,
+            gpu_prelinked: false,
+            obfuscation_mode: eff_obf,
+            encrypted_macho_sections,
+            encrypted_section_bytes,
+            hardened_jit_entitlements: false,
+            nested_nif_dylibs: 0,
+            staged_payload_files,
+            verified_gates_passed: v_gates,
+            compile_link_ms,
+            package_verify_ms: (t_pkg0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0,
+            cas_object_hits: 0,
+            pch_used: false,
+            elapsed_ms: (t0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0,
+        });
+    }
+
+    let icon_p = work_dir.join("ts_stub_icon.png");
+    write_opaque_icon_png(&icon_p, 0x4A)?;
+    let has_custom_stage = staged_payload_files > 0;
+    let pkg_rep = run_package_app(&PackageAppConfig {
+        platform: plat.to_string(),
+        binary_path: macho_bin,
+        app_name: cfg.app_name.clone(),
+        bundle_id: cfg.bundle_id.clone(),
+        version: cfg.version.clone(),
+        build_number: "1".to_string(),
+        min_os_version: deploy.to_string(),
+        icon_png: Some(icon_p),
+        output_dir: cfg.output_dir.clone(),
+        emit_dmg: fmt == "dmg" && !has_custom_stage,
+        emit_pkg: fmt == "pkg" && !has_custom_stage,
+        emit_ipa: fmt == "ipa" && !has_custom_stage,
+        emit_tipa: false,
+    })?;
+
+    let final_artifact = if has_custom_stage {
+        let app_p = PathBuf::from(&pkg_rep.app_bundle);
+        let dst_res = if plat == "macos" {
+            app_p.join("Contents").join("Resources")
+        } else {
+            app_p.clone()
+        };
+        copy_dir_recursive(&payload_stage, &dst_res)?;
+        let dmg_out = if fmt == "dmg" {
+            Some(cfg.output_dir.join(format!("{}.dmg", cfg.app_name)))
+        } else {
+            None
+        };
+        let ipa_out = if fmt == "ipa" {
+            Some(cfg.output_dir.join(format!("{}.ipa", cfg.app_name)))
+        } else {
+            None
+        };
+        run_bundle_pipeline(&BundlePipelineSpec {
+            app_bundle: app_p.clone(),
+            platform: plat.to_string(),
+            identifier: Some(cfg.bundle_id.clone()),
+            entitlements_xml_file: None,
+            extension_entitlements: BTreeMap::new(),
+            hardened_runtime: plat == "macos",
+            sign_adhoc: true,
+            verify: false,
+            expected_arches: Vec::new(),
+            check_linkage: false,
+            check_nested: true,
+            ipa_output: ipa_out.clone(),
+            tipa_output: None,
+            zip_output: None,
+            dmg_output: dmg_out.clone(),
+            dmg_volume_name: cfg.app_name.clone(),
+            include_applications_symlink: true,
+            extra_symlinks: Vec::new(),
+            restore_framework_symlinks: true,
+            compression_level: 6,
+            deterministic: true,
+        })?;
+        if fmt == "pkg" {
+            let pkg_out = cfg.output_dir.join(format!("{}.pkg", cfg.app_name));
+            run_pkg_pack(&PkgPackConfig {
+                source_path: app_p,
+                output_path: pkg_out.clone(),
+                bundle_id: cfg.bundle_id.clone(),
+                version: cfg.version.clone(),
+                install_location: "/Applications".to_string(),
+                scripts_dir: None,
+                product_archive: true,
+                title: Some(cfg.app_name.clone()),
+            })?;
+            pkg_out
+        } else if let Some(d) = dmg_out {
+            d
+        } else {
+            ipa_out.unwrap()
+        }
+    } else if fmt == "dmg" {
+        PathBuf::from(pkg_rep.dmg_path.ok_or("Missing dmg_path")?)
+    } else if fmt == "pkg" {
+        PathBuf::from(pkg_rep.pkg_path.ok_or("Missing pkg_path")?)
+    } else {
+        PathBuf::from(pkg_rep.ipa_path.ok_or("Missing ipa_path")?)
+    };
+
+    let v_gates = if cfg.verify_output {
+        let vrep = run_artifact_verify(&ArtifactVerifyConfig {
+            path: final_artifact.clone(),
+            require_signed: true,
+            strict_codesign: true,
+            require_authentic_ui: false,
+            ui_stack: None,
+        })?;
+        if !vrep.ok {
+            let _ = fs::remove_dir_all(&work_dir);
+            return Err(format!(
+                "verify-artifact failed on {}: {:?}",
+                final_artifact.display(),
+                vrep.errors
+            ));
+        }
+        Some(vrep.gates_passed)
+    } else {
+        None
+    };
+
+    let out_bytes = fs::metadata(&final_artifact).map(|m| m.len()).unwrap_or(0);
+    if cfg.min_artifact_bytes > 0 && out_bytes < cfg.min_artifact_bytes {
+        let _ = fs::remove_dir_all(&work_dir);
+        return Err(format!(
+            "Anti-stub floor failed on {}: {} B < required {} B",
+            final_artifact.display(),
+            out_bytes,
+            cfg.min_artifact_bytes
+        ));
+    }
+    let package_verify_ms = (t_pkg0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0;
+    let _ = fs::remove_dir_all(&work_dir);
+
+    Ok(PolyglotBuildReport {
+        ok: true,
+        lang: "ts-stub".to_string(),
+        display_name: "TypeScript / JS (Zero-Clang Linkerless Universal2 Mach-O Stub + ACJSIMG1 + Metal GPU)".to_string(),
+        tier_wave: 1,
+        priority_rank: 1,
+        pipeline_kind: "ts-linkerless-macho-stub-acjsimg1".to_string(),
+        platform: plat.to_string(),
+        arch: arch.to_string(),
+        output_format: fmt.to_string(),
+        artifact_path: final_artifact.to_string_lossy().into_owned(),
+        artifact_bytes: out_bytes,
+        strict_real_project: cfg.strict_real_project,
+        sdk_linked: false,
+        zero_lld_direct_linked: true,
+        gpu_backend_used: mega_out.backend_used,
+        gpu_accelerated: !gpu_disabled,
+        gpu_compiled_tus: 1,
+        parallel_tu_jobs: 1,
+        gpu_prelinked: false,
+        obfuscation_mode: eff_obf,
+        encrypted_macho_sections,
+        encrypted_section_bytes,
+        hardened_jit_entitlements: false,
+        nested_nif_dylibs: 0,
+        staged_payload_files,
+        verified_gates_passed: v_gates,
+        compile_link_ms,
+        package_verify_ms,
+        cas_object_hits: 0,
+        pch_used: false,
+        elapsed_ms: (t0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0,
+    })
+}
+
 #[allow(unused_mut, unused_variables, unused_assignments)]
 pub fn run_polyglot_build(cfg: &PolyglotBuildConfig) -> Result<PolyglotBuildReport, String> {
+    if matches!(
+        cfg.lang.trim().to_ascii_lowercase().as_str(),
+        "ts-stub" | "typescript" | "ts" | "javascript" | "js" | "js-stub"
+    ) {
+        return run_ts_stub_polyglot_build(cfg);
+    }
     let t0 = Instant::now();
     let Some(spec) = lookup_polyglot_spec(&cfg.lang) else {
         let names: Vec<&str> = POLYGLOT_SPECS.iter().map(|s| s.lang).collect();
@@ -4026,6 +4712,108 @@ mod tests {
         assert!(ok_rep.ok);
         assert!(ok_rep.strict_real_project);
         assert_eq!(ok_rep.verified_gates_passed, Some(8));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn ts_stub_builds_linkerless_universal2_dmg_and_ios_ipa_with_metallib() {
+        let tmp = core_macho::constants::safe_temp_dir().join(format!(
+            "ac-ts-stub-test-{}",
+            core_macho::constants::safe_process_id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let ts_src = tmp.join("compute_app.ts");
+        fs::write(
+            &ts_src,
+            r#"interface KernelCfg { scale: number; }
+//@apple-cross shared
+const TILE = gpu.shared<f32>(64);
+
+//@apple-cross kernel [workgroup(64, 1, 1)]
+export function saxpy_tile(a: Buffer<f32>, b: Buffer<f32>, out: BufferMut<f32>, alpha: f32): void {
+    const gid = gpu.globalId().x;
+    const lid = gpu.localId().x;
+    const wid = gpu.workgroupId().x;
+    TILE.store(lid, alpha * a.get(gid) + b.get(gid));
+    sync.workgroup();
+    if (lid == 0) {
+        out.set(wid, TILE.load(0));
+    }
+}
+
+export function runHost(cfg: KernelCfg): number {
+    return cfg.scale * 2;
+}
+"#,
+        )
+        .unwrap();
+
+        let dmg_rep = run_polyglot_build(&PolyglotBuildConfig {
+            lang: "ts-stub".to_string(),
+            project_dir: tmp.clone(),
+            sources: vec![ts_src.clone()],
+            nif_sources: Vec::new(),
+            erts_dir: None,
+            jar_inputs: Vec::new(),
+            main_class: String::new(),
+            extra_frameworks: Vec::new(),
+            extra_libs: Vec::new(),
+            extra_include_dirs: Vec::new(),
+            extra_cflags: Vec::new(),
+            gpu_backend: "auto".to_string(),
+            obfuscate_mode: String::new(),
+            pass_plugin: None,
+            output_dir: tmp.join("out_dmg"),
+            app_name: "TsComputeApp".to_string(),
+            bundle_id: "org.applecross.tscompute".to_string(),
+            version: "3.1.0".to_string(),
+            platform: "macos".to_string(),
+            arch: "universal".to_string(),
+            output_format: "dmg".to_string(),
+            sdk_root: None,
+            strict_real_project: true,
+            min_artifact_bytes: 2048,
+            verify_output: true,
+        })
+        .expect("ts-stub Universal2 DMG build");
+        assert!(dmg_rep.ok);
+        assert!(dmg_rep.zero_lld_direct_linked);
+        assert_eq!(dmg_rep.verified_gates_passed, Some(8));
+        assert!(dmg_rep.staged_payload_files >= 2, "must bundle default.metallib + default.spv");
+
+        let ipa_rep = run_polyglot_build(&PolyglotBuildConfig {
+            lang: "typescript".to_string(),
+            project_dir: tmp.clone(),
+            sources: vec![ts_src],
+            nif_sources: Vec::new(),
+            erts_dir: None,
+            jar_inputs: Vec::new(),
+            main_class: String::new(),
+            extra_frameworks: Vec::new(),
+            extra_libs: Vec::new(),
+            extra_include_dirs: Vec::new(),
+            extra_cflags: Vec::new(),
+            gpu_backend: "auto".to_string(),
+            obfuscate_mode: String::new(),
+            pass_plugin: None,
+            output_dir: tmp.join("out_ipa"),
+            app_name: "TsComputeIos".to_string(),
+            bundle_id: "org.applecross.tscompute.ios".to_string(),
+            version: "3.1.0".to_string(),
+            platform: "ios".to_string(),
+            arch: "arm64".to_string(),
+            output_format: "ipa".to_string(),
+            sdk_root: None,
+            strict_real_project: true,
+            min_artifact_bytes: 2048,
+            verify_output: true,
+        })
+        .expect("typescript iOS IPA build");
+        assert!(ipa_rep.ok);
+        assert_eq!(ipa_rep.verified_gates_passed, Some(5));
 
         let _ = fs::remove_dir_all(&tmp);
     }

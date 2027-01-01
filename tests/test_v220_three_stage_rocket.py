@@ -30,7 +30,7 @@ def test_v220_version_and_32_subcommands() -> None:
     res = subprocess.run([str(core), "version"], capture_output=True, text=True, check=True)
     info = json.loads(res.stdout)
     assert info["ok"] is True
-    assert info["version"] == "3.0.1"
+    assert info["version"] == "3.1.0"
     assert info["schema_version"] == 40
     subs = info["subcommands"]
     assert len(subs) >= 38, f"Expected >= 38 subcommands, got {len(subs)}: {subs}"
