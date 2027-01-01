@@ -3221,21 +3221,24 @@ mod tests {
         symlink("loop_a.tbd", &loop_b).unwrap();
         symlink("loop_self.tbd", &loop_self).unwrap();
 
+        let sdk_real = resolve_path_lexically(&sdk, None).unwrap();
+        let outside_real = resolve_path_lexically(&outside, None).unwrap();
+
         // 5. Boundary escape symlinks (relative & absolute)
         let esc_rel = usr_lib.join("escape_rel.tbd");
         symlink("../../../outside_secret.txt", &esc_rel).unwrap();
         let esc_abs = usr_lib.join("escape_abs.tbd");
-        symlink(&outside, &esc_abs).unwrap();
+        symlink(&outside_real, &esc_abs).unwrap();
 
         // 6. Broken symlink
         let broken = usr_lib.join("broken.tbd");
         symlink("does_not_exist.tbd", &broken).unwrap();
 
-        // 7. Internal absolute symlink staying inside boundary
+        // 7. Internal absolute symlink staying inside boundary (use resolved
+        // `sdk_real` so macOS `/var` -> `/private/var` symlinked temp dirs stay
+        // lexically inside the boundary root).
         let int_abs = usr_lib.join("internal_abs.tbd");
-        symlink(&sys_b, &int_abs).unwrap();
-
-        let sdk_real = resolve_path_lexically(&sdk, None).unwrap();
+        symlink(sdk_real.join("usr/lib/libSystem.B.tbd"), &int_abs).unwrap();
         assert_eq!(
             resolve_path_lexically(&sdk_real.join("usr/lib/libSystem.tbd"), Some(&sdk_real))
                 .unwrap(),
