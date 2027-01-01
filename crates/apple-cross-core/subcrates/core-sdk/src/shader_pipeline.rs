@@ -172,6 +172,52 @@ fn which_tool(_candidates: &[&str]) -> Option<PathBuf> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn try_clang_cuda_device_ptx(clang_bin: &Path, full_cu: &str, arch: &str) -> Option<String> {
+    let tmp_in = core_macho::constants::safe_temp_dir()
+        .join(format!("ac_cuda_{}.cu", next_shader_tmp_id()));
+    let tmp_out = core_macho::constants::safe_temp_dir()
+        .join(format!("ac_cuda_{}.ptx", next_shader_tmp_id()));
+    if fs::write(&tmp_in, full_cu.as_bytes()).is_err() {
+        return None;
+    }
+    let offload = format!("--offload-arch={arch}");
+    let target_attempts: [&[&str]; 2] = [&[], &["-target", "x86_64-unknown-linux-gnu"]];
+    let mut found: Option<String> = None;
+    for extra in target_attempts {
+        let _ = fs::remove_file(&tmp_out);
+        let ok = Command::new(clang_bin)
+            .args(extra)
+            .args([
+                "-x",
+                "cuda",
+                "--cuda-device-only",
+                &offload,
+                "-nocudainc",
+                "-nocudalib",
+                "-Wno-unknown-cuda-version",
+                "-O3",
+                "-S",
+            ])
+            .arg(&tmp_in)
+            .arg("-o")
+            .arg(&tmp_out)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if ok {
+            if let Ok(raw_ptx) = fs::read_to_string(&tmp_out) {
+                if raw_ptx.contains(".version") && raw_ptx.contains(".entry") {
+                    found = Some(raw_ptx);
+                    break;
+                }
+            }
+        }
+    }
+    let _ = fs::remove_file(&tmp_in);
+    let _ = fs::remove_file(&tmp_out);
+    found
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn find_nvptx_capable_clang() -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     let names = ["clang", "clang-21", "clang-20", "clang-19", "clang-18"];
@@ -201,14 +247,23 @@ fn find_nvptx_capable_clang() -> Option<PathBuf> {
             candidates.push(p);
         }
     }
+    const PROBE_CU: &str =
+        "#define __global__ __attribute__((global))\nextern \"C\" __global__ void _ac_nvptx_probe(void) {}\n";
     for cand in candidates {
-        if let Ok(out) = Command::new(&cand).arg("-print-targets").output() {
-            if out.status.success() {
-                let stdout = String::from_utf8_lossy(&out.stdout);
-                if stdout.contains("nvptx64") || stdout.contains("nvptx") {
-                    return Some(cand);
+        let has_nvptx_target = Command::new(&cand)
+            .arg("-print-targets")
+            .output()
+            .is_ok_and(|out| {
+                if !out.status.success() {
+                    return false;
                 }
-            }
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                stdout.contains("nvptx64") || stdout.contains("nvptx")
+            });
+        if has_nvptx_target
+            && try_clang_cuda_device_ptx(&cand, PROBE_CU, "sm_75").is_some()
+        {
+            return Some(cand);
         }
     }
     None
@@ -3653,52 +3708,22 @@ pub fn compile_cuda_to_ptx(
     if !builtin_only {
         if let Some(clang_bin) = find_nvptx_capable_clang() {
             let full_cu = format!("{CLEAN_ROOM_CUDA_DEVICE_PRELUDE}\n{cu_src}\n");
-            let tmp_in = core_macho::constants::safe_temp_dir().join(format!("ac_cuda_{}.cu", next_shader_tmp_id()));
-            let tmp_out = core_macho::constants::safe_temp_dir().join(format!("ac_cuda_{}.ptx", next_shader_tmp_id()));
-            let _ = fs::write(&tmp_in, full_cu.as_bytes());
-            let offload = format!("--offload-arch={arch}");
-            if let Ok(out) = Command::new(&clang_bin)
-                .args([
-                    "-x",
-                    "cuda",
-                    "--cuda-device-only",
-                    &offload,
-                    "-nocudainc",
-                    "-nocudalib",
-                    "-Wno-unknown-cuda-version",
-                    "-O3",
-                    "-S",
-                ])
-                .arg(&tmp_in)
-                .arg("-o")
-                .arg(&tmp_out)
-                .output()
-            {
-                let _ = fs::remove_file(&tmp_in);
-                if out.status.success() {
-                    if let Ok(raw_ptx) = fs::read_to_string(&tmp_out) {
-                        let _ = fs::remove_file(&tmp_out);
-                        if raw_ptx.contains(".version") && raw_ptx.contains(".entry") {
-                            // Sanitize upstream LLVM comment banner to remain clean-room safe
-                            let clean_ptx = raw_ptx
-                                .lines()
-                                .map(|l| {
-                                    if l.trim_start().starts_with("//") && l.contains("LLVM NVPTX") {
-                                        "// Emitted by Clang NVPTX64 Zero-nvcc Backend"
-                                    } else {
-                                        l
-                                    }
-                                })
-                                .collect::<Vec<_>>()
-                                .join("\n")
-                                + "\n";
-                            return Ok((clean_ptx, format!("clang-nvptx64-{arch}")));
+            if let Some(raw_ptx) = try_clang_cuda_device_ptx(&clang_bin, &full_cu, arch) {
+                // Sanitize upstream LLVM comment banner to remain clean-room safe
+                let clean_ptx = raw_ptx
+                    .lines()
+                    .map(|l| {
+                        if l.trim_start().starts_with("//") && l.contains("LLVM NVPTX") {
+                            "// Emitted by Clang NVPTX64 Zero-nvcc Backend"
+                        } else {
+                            l
                         }
-                    }
-                }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    + "\n";
+                return Ok((clean_ptx, format!("clang-nvptx64-{arch}")));
             }
-            let _ = fs::remove_file(&tmp_in);
-            let _ = fs::remove_file(&tmp_out);
         }
     }
     let _ = builtin_only;
