@@ -355,9 +355,10 @@ def detect_effective_runner_vcpus() -> int:
 
 def _prebuilt_release_asset_name(*, sys_platform: str | None = None, host_arch: str | None = None, environ: Mapping[str, str] | None = None) -> str | None:
     env = os.environ if environ is None else environ
-    plat = (sys.platform if sys_platform is None else sys_platform).strip().lower()
+    raw_plat = ("win32" if os.name == "nt" else sys.platform) if sys_platform is None else sys_platform
+    plat = raw_plat.strip().lower()
     arch = (get_host_arch() if host_arch is None else host_arch).strip().lower()
-    if os.name == "nt" or plat in ("win32", "windows"):
+    if plat in ("win32", "windows", "nt", "cygwin", "msys"):
         if arch in ("x86_64", "amd64"):
             return "apple-cross-core-windows-x86_64.exe"
         if arch in ("aarch64", "arm64"):
@@ -524,6 +525,17 @@ def ensure_rust_core_binary(
     src_hash = compute_crate_source_hash(crate_dir)
     if not src_hash:
         return None
+    if crate_dir.resolve() == (Path(__file__).resolve().parent.parent / "crates" / "apple-cross-core").resolve():
+        alt_exp = env.get("APPLE_CROSS_CORE_BIN", "").strip()
+        if alt_exp:
+            p_alt = Path(alt_exp)
+            if p_alt.is_file():
+                return p_alt.resolve()
+        cargo_tdir = env.get("CARGO_TARGET_DIR", "").strip()
+        if cargo_tdir and not force_rebuild:
+            cand_tdir = Path(cargo_tdir) / "release" / _BINARY_NAME
+            if cand_tdir.is_file() and _verify_core_binary(cand_tdir):
+                return cand_tdir.resolve()
 
     cache_root = _resolve_tool_cache_dir(tool_cache_dir, env)
     is_ohos = is_harmonyos_environment(env)
@@ -657,10 +669,11 @@ def get_rust_core_binary(
     env = os.environ if environ is None else environ
     if is_rust_core_disabled(env):
         return None
-    explicit = env.get("APPLE_CROSS_RUST_CORE_BIN", "").strip()
+    explicit = (env.get("APPLE_CROSS_RUST_CORE_BIN", "") or env.get("APPLE_CROSS_CORE_BIN", "")).strip()
+    cargo_tdir = env.get("CARGO_TARGET_DIR", "").strip()
     ios_mode = "ios-native" if _is_ios_native_host(env) else ("ashell" if is_ashell_environment(env) else "std")
     cache_key = (
-        f"{ios_mode}:{explicit}",
+        f"{ios_mode}:{explicit}:{cargo_tdir}",
         str(tool_cache_dir or env.get("APPLE_CROSS_TOOL_CACHE", "") or env.get("RUNNER_TOOL_CACHE", "")),
         str(get_crate_dir()),
         auto_build,
@@ -688,7 +701,13 @@ def configure_mobile_gpu_env(environ: Mapping[str, str] | None = None) -> dict[s
     `APPLE_CROSS_VULKAN_LIB` (`$PREFIX/lib/libvulkan.so`) when unset in the parent environment.
     """
     out = dict(os.environ if environ is None else environ)
-    if os.name == "nt":
+    if (
+        os.name == "nt"
+        and environ is None
+        and not out.get("PREFIX")
+        and not out.get("TERMUX_VERSION")
+        and not out.get("OHOS_ARCH")
+    ):
         return out
 
     prefix = out.get("PREFIX", "").strip().rstrip("/")
@@ -1187,12 +1206,15 @@ def get_rust_core_wasm(environ: Mapping[str, str] | None = None) -> Path | None:
     env = os.environ if environ is None else environ
     if is_rust_core_disabled(env):
         return None
-    explicit = env.get("APPLE_CROSS_RUST_CORE_WASM", "").strip()
+    explicit = (env.get("APPLE_CROSS_RUST_CORE_WASM", "") or env.get("APPLE_CROSS_WASM_PATH", "")).strip()
     if explicit:
         p = Path(explicit)
         if p.is_file():
             return p
     candidates: list[Path] = []
+    cargo_tdir = env.get("CARGO_TARGET_DIR", "").strip()
+    if cargo_tdir:
+        candidates.append(Path(cargo_tdir) / "wasm32-wasip1" / "release" / "apple-cross-core.wasm")
     home_val = env.get("HOME", "").strip()
     if home_val:
         candidates.append(Path(home_val) / "Library" / "bin" / "apple-cross-core.wasm")

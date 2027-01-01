@@ -674,14 +674,15 @@ pub fn run_build_lean_rust(cfg: &BuildLeanRustConfig) -> Result<BuildLeanRustRep
         };
 
         // (slice_id, platform, variant, platform_id, minos, [(arch, triple, sdk_name)])
-        let matrix: &[(
-            &str,
-            &str,
-            Option<&str>,
+        type FusionMatrixRow<'a> = (
+            &'a str,
+            &'a str,
+            Option<&'a str>,
             u32,
-            &str,
-            &[(&str, &str, &str)],
-        )] = &[
+            &'a str,
+            &'a [(&'a str, &'a str, &'a str)],
+        );
+        let matrix: &[FusionMatrixRow<'_>] = &[
             (
                 "macos-arm64_x86_64",
                 "macos",
@@ -746,9 +747,8 @@ pub fn run_build_lean_rust(cfg: &BuildLeanRustConfig) -> Result<BuildLeanRustRep
             ),
         ];
 
-        let slice_results: Vec<
-            Result<(String, String, Option<String>, Vec<String>, PathBuf, usize, usize), String>,
-        > = std::thread::scope(|s| {
+        type FusionBuiltSlice = (String, String, Option<String>, Vec<String>, PathBuf, usize, usize);
+        let slice_results: Vec<Result<FusionBuiltSlice, String>> = std::thread::scope(|s| {
             let mut handles = Vec::with_capacity(matrix.len());
             for &(slice_id, plat, var_opt, plat_id, minos, arches) in matrix {
                 let clang_ref = &clang_bin;

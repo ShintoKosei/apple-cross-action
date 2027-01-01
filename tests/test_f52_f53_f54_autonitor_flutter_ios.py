@@ -24,6 +24,8 @@ from typing import Any
 
 import pytest
 
+from src import rust_core
+
 from src import (
     build_ios_gen_snapshot,
     flutter_ios_builder,
@@ -286,6 +288,8 @@ def test_f52_f53_f54_live_autonitor_release_aot_ipa_with_native_assets_and_ios26
     lld = find_llvm_tool("ld64.lld")
     nm = find_llvm_tool("llvm-nm")
     assert clang and lld and nm
+    if os.name == "nt" or (rust_core.get_rust_core_binary() is None and shutil.which("rcodesign") is None):
+        pytest.skip("Requires POSIX host and either apple-cross-core or rcodesign for live iOS IPA signing")
 
     # Stage a writable copy of iPhoneOS.sdk BackgroundTasks + core linkage surface (or patch sdk overlay)
     ios_sdk = tmp_path / "iPhoneOS.sdk"
@@ -749,6 +753,8 @@ def test_f54_swiftui_25_files_and_swift_plugin_compile_and_link_wiring(
     (fake_flutter / "bin" / "internal" / "engine.version").write_text(AUTONITOR_ENGINE + "\n", encoding="utf-8")
     (fake_flutter / "bin" / "cache" / "dart-sdk" / "bin" / "snapshots").mkdir(parents=True)
     (fake_flutter / "bin" / "cache" / "dart-sdk" / "bin" / "dart").write_text("#!/bin/sh\n", encoding="utf-8")
+    (fake_flutter / "bin" / "cache" / "dart-sdk" / "bin" / "dart.exe").write_bytes(b"MZ_FAKE_DART")
+    (fake_flutter / "bin" / "cache" / "dart-sdk" / "bin" / "dart.bat").write_text("@echo off\r\n", encoding="utf-8")
     (fake_flutter / "bin" / "cache" / "dart-sdk" / "bin" / "snapshots" / "frontend_server.dart.snapshot").write_bytes(b"S")
     (fake_flutter / "bin" / "cache" / "artifacts" / "engine" / "common" / "flutter_patched_sdk").mkdir(parents=True)
     (fake_flutter / "bin" / "cache" / "artifacts" / "engine" / "linux-x64").mkdir(parents=True)

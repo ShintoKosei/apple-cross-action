@@ -1270,10 +1270,9 @@ pub fn decode_standard_message_codec_to_json(data: &[u8]) -> Result<JsonValue, S
             let v = u16::from_le_bytes(data[*pos..*pos + 2].try_into().unwrap()) as usize;
             *pos += 2;
             Ok(v)
+        } else if *pos + 4 > data.len() {
+            Err("Truncated 32-bit size in StandardMessageCodec".to_string())
         } else {
-            if *pos + 4 > data.len() {
-                return Err("Truncated 32-bit size in StandardMessageCodec".to_string());
-            }
             let v = u32::from_le_bytes(data[*pos..*pos + 4].try_into().unwrap()) as usize;
             *pos += 4;
             Ok(v)
@@ -1521,10 +1520,10 @@ fn sha256_hex_clean(data: &[u8]) -> String {
         }
         let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
             (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
-        for i in 0..64 {
+        for (&ki, &wi) in K.iter().zip(w.iter()) {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
-            let temp1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let temp1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(ki).wrapping_add(wi);
             let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let maj = (a & b) ^ (a & c) ^ (b & c);
             let temp2 = s0.wrapping_add(maj);

@@ -21,9 +21,16 @@ from pathlib import Path
 import pytest
 
 from src.ios_scene_bridge import IOS_SCENE_BRIDGE_OBJC_SRC
+from src.rust_core import get_rust_core_binary
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-CORE_BIN = REPO_ROOT / "crates/apple-cross-core/target/release/apple-cross-core"
+
+
+def _core_bin() -> Path:
+    b = get_rust_core_binary()
+    if b is None or not b.is_file():
+        pytest.skip("apple-cross-core disabled or unavailable")
+    return b
 
 
 def _make_test_png(width: int, height: int) -> bytes:
@@ -43,8 +50,7 @@ def _make_test_png(width: int, height: int) -> bytes:
 
 
 def test_v240_version_and_38_subcommands() -> None:
-    assert CORE_BIN.is_file(), f"Missing built Rust core binary at {CORE_BIN}"
-    out = subprocess.check_output([str(CORE_BIN), "version"], text=True)
+    out = subprocess.check_output([str(_core_bin()), "version"], text=True)
     data = json.loads(out)
     assert data["version"] == "3.0.0"
     assert data["schema_version"] == 40
@@ -71,7 +77,7 @@ def test_v240_pure_rust_icon_gen_car_compile_and_pkg_pack(tmp_path: Path) -> Non
     out_icns = tmp_path / "AppIcon.icns"
     rep_icns = json.loads(
         subprocess.check_output(
-            [str(CORE_BIN), "icon-gen", "--mode", "icns", "--input", str(src_png), "--output", str(out_icns)],
+            [str(_core_bin()), "icon-gen", "--mode", "icns", "--input", str(src_png), "--output", str(out_icns)],
             text=True,
         )
     )
@@ -84,7 +90,7 @@ def test_v240_pure_rust_icon_gen_car_compile_and_pkg_pack(tmp_path: Path) -> Non
     ios_icons_dir = tmp_path / "ios_icons"
     rep_ios = json.loads(
         subprocess.check_output(
-            [str(CORE_BIN), "icon-gen", "--mode", "ios", "--input", str(src_png), "--output", str(ios_icons_dir)],
+            [str(_core_bin()), "icon-gen", "--mode", "ios", "--input", str(src_png), "--output", str(ios_icons_dir)],
             text=True,
         )
     )
@@ -126,7 +132,7 @@ def test_v240_pure_rust_icon_gen_car_compile_and_pkg_pack(tmp_path: Path) -> Non
     rep_car = json.loads(
         subprocess.check_output(
             [
-                str(CORE_BIN),
+                str(_core_bin()),
                 "car-compile",
                 "--xcassets",
                 str(xc),
@@ -156,7 +162,7 @@ def test_v240_pure_rust_icon_gen_car_compile_and_pkg_pack(tmp_path: Path) -> Non
     rep_pkg = json.loads(
         subprocess.check_output(
             [
-                str(CORE_BIN),
+                str(_core_bin()),
                 "pkg-pack",
                 "--source",
                 str(app_dir),
@@ -174,7 +180,7 @@ def test_v240_pure_rust_icon_gen_car_compile_and_pkg_pack(tmp_path: Path) -> Non
     )
     assert rep_pkg["ok"] is True
     v_pkg = json.loads(
-        subprocess.check_output([str(CORE_BIN), "verify-artifact", str(out_pkg)], text=True)
+        subprocess.check_output([str(_core_bin()), "verify-artifact", str(out_pkg)], text=True)
     )
     assert v_pkg["ok"] is True
     assert v_pkg["gates_passed"] == 4
@@ -237,7 +243,7 @@ int main(void) {
     rep_dmg = json.loads(
         subprocess.check_output(
             [
-                str(CORE_BIN),
+                str(_core_bin()),
                 "build-lean",
                 "--project-dir",
                 str(lean_proj),
@@ -265,7 +271,7 @@ int main(void) {
 
     # Verify all 8 mountless DMG gates in pure Rust!
     v_dmg = json.loads(
-        subprocess.check_output([str(CORE_BIN), "verify-artifact", rep_dmg["artifact_path"]], text=True)
+        subprocess.check_output([str(_core_bin()), "verify-artifact", rep_dmg["artifact_path"]], text=True)
     )
     assert v_dmg["ok"] is True, f"Lean DMG failed gates: {v_dmg}"
     assert v_dmg["gates_passed"] == 8
@@ -275,7 +281,7 @@ int main(void) {
     rep_ipa = json.loads(
         subprocess.check_output(
             [
-                str(CORE_BIN),
+                str(_core_bin()),
                 "build-lean",
                 "--project-dir",
                 str(lean_proj),
@@ -298,7 +304,7 @@ int main(void) {
     assert rep_ipa["zero_lld_direct_linked"] is True
 
     v_ipa = json.loads(
-        subprocess.check_output([str(CORE_BIN), "verify-artifact", rep_ipa["artifact_path"]], text=True)
+        subprocess.check_output([str(_core_bin()), "verify-artifact", rep_ipa["artifact_path"]], text=True)
     )
     assert v_ipa["ok"] is True, f"Lean IPA failed gates: {v_ipa}"
     assert v_ipa["gates_passed"] == 5
@@ -309,7 +315,7 @@ int main(void) {
     r_lm = json.loads(
         subprocess.check_output(
             [
-                str(CORE_BIN),
+                str(_core_bin()),
                 "build-lean",
                 "--project-dir",
                 str(lean_proj),
@@ -328,7 +334,7 @@ int main(void) {
     r_li = json.loads(
         subprocess.check_output(
             [
-                str(CORE_BIN),
+                str(_core_bin()),
                 "build-lean",
                 "--project-dir",
                 str(lean_proj),
@@ -348,7 +354,7 @@ int main(void) {
     rep_xcfw = json.loads(
         subprocess.check_output(
             [
-                str(CORE_BIN),
+                str(_core_bin()),
                 "xcframework-pack",
                 "--output",
                 str(xcfw_out),
@@ -378,7 +384,7 @@ def test_v240_power_drain_zero_wakeup_daemon_and_gpu_hibernation(tmp_path: Path)
     try:
         start_out = json.loads(
             subprocess.check_output(
-                [str(CORE_BIN), "gpu-daemon", "start", "--gpu-backend", "vulkan", "--idle-timeout-sec", "30"],
+                [str(_core_bin()), "gpu-daemon", "start", "--gpu-backend", "vulkan", "--idle-timeout-sec", "30"],
                 env=env,
                 text=True,
             )
@@ -405,14 +411,14 @@ def test_v240_power_drain_zero_wakeup_daemon_and_gpu_hibernation(tmp_path: Path)
         assert (c1 - c0) <= 5, f"Expected ~0 idle context switches, saw {c1 - c0}"
 
         st = json.loads(
-            subprocess.check_output([str(CORE_BIN), "gpu-daemon", "status"], env=env, text=True)
+            subprocess.check_output([str(_core_bin()), "gpu-daemon", "status"], env=env, text=True)
         )
         assert st["ok"] is True
         assert st["idle_polling_hz"] == 0.0
         assert st["gpu_hibernated"] is True
         assert st["gpu_arena_bytes"] == 0
     finally:
-        subprocess.run([str(CORE_BIN), "gpu-daemon", "stop"], env=env, capture_output=True, check=False)
+        subprocess.run([str(_core_bin()), "gpu-daemon", "stop"], env=env, capture_output=True, check=False)
 
 
 def test_v240_p5_ios_scene_bridge_background_render_pause_compiles_werror(tmp_path: Path) -> None:

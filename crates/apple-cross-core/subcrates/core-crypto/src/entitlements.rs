@@ -724,9 +724,11 @@ pub fn run_entitlements_sanitize(
                 }
             }
             for mandatory_bool_key in ["get-task-allow", "beta-reports-active"] {
-                if !retained_map.contains_key(mandatory_bool_key) {
+                if let std::collections::btree_map::Entry::Vacant(e) =
+                    retained_map.entry(mandatory_bool_key.to_string())
+                {
                     if let Some(v @ PlistVal::Bool(_)) = wl.get(mandatory_bool_key) {
-                        retained_map.insert(mandatory_bool_key.to_string(), v.clone());
+                        e.insert(v.clone());
                     }
                 }
             }

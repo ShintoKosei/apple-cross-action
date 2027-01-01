@@ -312,8 +312,8 @@ pub fn cmd_worker_node(args: &[String]) -> i32 {
             let _ = fs::write(pf, actual_addr.to_string());
         }
         let mut handled = 0usize;
-        for incoming in listener.incoming() {
-            if let Ok(mut stream) = incoming {
+        for mut stream in listener.incoming().flatten() {
+            {
                 let mut line = String::new();
                 if let Ok(rd_clone) = stream.try_clone() {
                     let mut reader = BufReader::new(rd_clone);

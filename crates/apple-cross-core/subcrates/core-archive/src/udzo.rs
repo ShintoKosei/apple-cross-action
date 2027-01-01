@@ -554,7 +554,8 @@ pub fn compress_sector_source_to_udzo<S: IsoSectorSource>(
     }
 
     let encode_runs = || -> Result<Vec<EncodedRun>, String> {
-        let zipped: Vec<(PlannedRun, Option<(Vec<u8>, u32)>)> =
+        type PlannedZipItem = (PlannedRun, Option<(Vec<u8>, u32)>);
+        let zipped: Vec<PlannedZipItem> =
             planned.into_iter().zip(preloaded_raw).collect();
         #[cfg(not(target_arch = "wasm32"))]
         let plan_iter = zipped.into_par_iter();

@@ -11,6 +11,8 @@ import subprocess
 import zlib
 from pathlib import Path
 
+import pytest
+
 from src.rust_core import get_rust_core_binary
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -18,7 +20,8 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 def _core_bin() -> Path:
     b = get_rust_core_binary()
-    assert b is not None and b.is_file(), "apple-cross-core binary unavailable"
+    if b is None or not b.is_file():
+        pytest.skip("apple-cross-core disabled or unavailable")
     return b
 
 

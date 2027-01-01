@@ -4021,7 +4021,7 @@ fn parse_module(idx: &IndexedTokens) -> Result<ParsedModule, String> {
                     parse_fnptr_sig_params(p_slice, &mut tenv).unwrap_or_else(|_| {
                         (
                             Vec::new(),
-                            p_slice.iter().any(|t| *t == Tok::Ellipsis),
+                            p_slice.contains(&Tok::Ellipsis),
                         )
                     });
                 let _has_byval = matches!(first_ty, CType::Struct(_))
@@ -4186,8 +4186,8 @@ fn parse_module(idx: &IndexedTokens) -> Result<ParsedModule, String> {
     }
     while let Some(cur_idx) = queue.pop_front() {
         if let FuncBodySource::Tokens { start, end } = funcs[cur_idx].body {
-            for pos in start..end {
-                if let Tok::Ident(callee) = &toks[pos] {
+            for tok in &toks[start..end] {
+                if let Tok::Ident(callee) = tok {
                     // Mark reachable both for direct calls `callee(...)` AND function-pointer decay `fp = callee` / `tbl = { callee }`!
                     if let Some(&t_idx) = name_to_idx.get(callee) {
                         if !reachable[t_idx] {
@@ -8984,13 +8984,11 @@ impl<'a> ModuleEmitter<'a> {
                             *pos = rp + 1;
                             return Ok(out_ty);
                         }
-                        "__builtin_expect" => {
-                            if !arg_ranges.is_empty() {
-                                let mut ap = arg_ranges[0].0;
-                                let ety = self.compile_assign(&mut ap, arg_ranges[0].1, fctx)?;
-                                *pos = rp + 1;
-                                return Ok(ety);
-                            }
+                        "__builtin_expect" if !arg_ranges.is_empty() => {
+                            let mut ap = arg_ranges[0].0;
+                            let ety = self.compile_assign(&mut ap, arg_ranges[0].1, fctx)?;
+                            *pos = rp + 1;
+                            return Ok(ety);
                         }
                         _ => {}
                     }
@@ -10765,14 +10763,14 @@ fn decode_signed_imm19(word: u32) -> isize {
 /// Rocket Stage 1C: `-O1` Peephole, Store-to-Load Forwarding & Branch-Safe Dead-Instruction Optimizer.
 ///
 /// Runs 2 deterministic linear passes over `ir`:
-/// 1) Eliminates redundant `STR Xr, [SP, #off]` -> `LDR Xr, [SP, #off]` round-trips (keeping the store,
+/// 1. Eliminates redundant `STR Xr, [SP, #off]` -> `LDR Xr, [SP, #off]` round-trips (keeping the store,
 ///    removing the load when `rd == rs`, or forwarding into a zero-memory-latency `ORR Xd, XZR, Xs`
 ///    register move when `rd != rs`).
-/// 2) Eliminates immediately overwritten same-slot `STR [SP, #off]` -> `STR [SP, #off]` pairs and
+/// 2. Eliminates immediately overwritten same-slot `STR [SP, #off]` -> `STR [SP, #off]` pairs and
 ///    consecutive duplicate `LDR Xr, [SP, #off]` -> `LDR Xr, [SP, #off]` loads.
-/// 3) Eliminates identity moves (`ORR Xr, XZR, Xr` / `MOV_REG_X Xr, Xr`), zero-immediate adds
+/// 3. Eliminates identity moves (`ORR Xr, XZR, Xr` / `MOV_REG_X Xr, Xr`), zero-immediate adds
 ///    (`ADD_X_IMM12 Xr, Xr, #0` without relocation), and fallthrough `B +1` jumps.
-/// 4) Exact prefix-sum PC remapping updates all `OP_B_IMM26`, `OP_CBZ_X`, `OP_CBNZ_X` displacements,
+/// 4. Exact prefix-sum PC remapping updates all `OP_B_IMM26`, `OP_CBZ_X`, `OP_CBNZ_X` displacements,
 ///    `func_offsets`, and `PendingTextReloc::ir_index` entries with zero control-flow or relocation drift.
 #[inline]
 fn is_pure_x0_only_op(op: [u32; 4], forbidden_slot: u32) -> bool {
@@ -11051,9 +11049,9 @@ fn optimize_ir_peephole_o1(
 
         let mut old_to_new = vec![0usize; n + 1];
         let mut cur = 0usize;
-        for idx in 0..n {
-            old_to_new[idx] = cur;
-            if keep[idx] {
+        for (slot, &kept) in old_to_new[..n].iter_mut().zip(keep[..n].iter()) {
+            *slot = cur;
+            if kept {
                 cur += 1;
             }
         }
@@ -11169,9 +11167,9 @@ impl SyncModuleBase {
         }
     }
 
-    fn lower_one_func<'a>(
+    fn lower_one_func(
         &self,
-        indexed: &'a IndexedTokens,
+        indexed: &IndexedTokens,
         f: &ParsedFuncDecl,
         isa: TargetIsa,
     ) -> Result<PerFuncShard, String> {
@@ -12115,7 +12113,8 @@ pub fn compile_c_objc_universal2_mega_batch_in_memory(
     let (platform_id, minos_packed) = parse_platform_and_minos(platform, deployment_target);
     let avg_ms = (t0.elapsed().as_secs_f64() * 1000.0) / (tus.len().max(1) as f64);
 
-    let assemble_pair = |(i, lres): (usize, Result<(LoweredTuOwned, LoweredTuOwned), String>)| -> Result<((Vec<u8>, GpuCompileReport), (Vec<u8>, GpuCompileReport)), String> {
+    type CompiledObjPair = ((Vec<u8>, GpuCompileReport), (Vec<u8>, GpuCompileReport));
+    let assemble_pair = |(i, lres): (usize, Result<(LoweredTuOwned, LoweredTuOwned), String>)| -> Result<CompiledObjPair, String> {
         let (low_arm, low_x86) = lres?;
         let (is, ie) = arm_ranges[i];
         let x86_enc = cpu_encode_x86_64_ir(&low_x86.ir);

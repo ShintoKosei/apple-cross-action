@@ -589,6 +589,7 @@ fn build_exports_trie_multi(exports: &[(String, u64)]) -> Vec<u8> {
 }
 
 /// Synthesizes legacy `dyld2 / dyld3` `LC_DYLD_INFO_ONLY` (`0x8000_0022`) rebase & bind bytecode streams.
+#[allow(clippy::too_many_arguments)]
 fn encode_legacy_dyld_info_opcodes(
     dc_seg_idx: u8,
     data_seg_idx: u8,
@@ -1046,10 +1047,12 @@ pub fn link_macho_image_in_memory(
                             .ok_or_else(|| format!("Invalid symbol index {r_sym}"))?;
                         if (sym.n_type & 0x0E) == 0 {
                             ensure_got(r_sym as usize, &mut need_got_for_sym, &mut got_sym_order);
-                            if !need_stub_for_sym.contains_key(&(r_sym as usize)) {
+                            if let std::collections::hash_map::Entry::Vacant(e) =
+                                need_stub_for_sym.entry(r_sym as usize)
+                            {
                                 let st_i = stub_sym_order.len();
                                 stub_sym_order.push(r_sym as usize);
-                                need_stub_for_sym.insert(r_sym as usize, st_i);
+                                e.insert(st_i);
                             }
                         }
                     }
@@ -1093,10 +1096,12 @@ pub fn link_macho_image_in_memory(
                             .ok_or_else(|| format!("Invalid symbol index {r_sym}"))?;
                         if (sym.n_type & 0x0E) == 0 {
                             ensure_got(r_sym as usize, &mut need_got_for_sym, &mut got_sym_order);
-                            if !need_stub_for_sym.contains_key(&(r_sym as usize)) {
+                            if let std::collections::hash_map::Entry::Vacant(e) =
+                                need_stub_for_sym.entry(r_sym as usize)
+                            {
                                 let st_i = stub_sym_order.len();
                                 stub_sym_order.push(r_sym as usize);
-                                need_stub_for_sym.insert(r_sym as usize, st_i);
+                                e.insert(st_i);
                             }
                         }
                     }
@@ -2400,6 +2405,7 @@ pub fn link_universal2_executable_in_memory(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn link_universal2_image_in_memory(
     arm64_objects: &[(&str, &[u8])],
     x86_64_objects: &[(&str, &[u8])],
@@ -2588,14 +2594,12 @@ pub fn run_gpu_direct_link(cfg: &GpuDirectLinkConfig) -> Result<GpuDirectLinkRep
             .extension()
             .and_then(|s| s.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("framework"));
-    let kind = if is_framework_bundle {
-        MachoOutputKind::Dylib
-    } else if cfg
+    let is_dylib_ext = cfg
         .output
         .extension()
         .and_then(|s| s.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("dylib"))
-    {
+        .is_some_and(|e| e.eq_ignore_ascii_case("dylib"));
+    let kind = if is_framework_bundle || is_dylib_ext {
         MachoOutputKind::Dylib
     } else {
         MachoOutputKind::parse_str(&cfg.output_kind)

@@ -175,7 +175,7 @@ All 16 actions expose consistent inputs (`runs.using: "node24"`, zero npm depend
 
 </details>
 
-## 5. 🦀 Pure-Rust Core (`v3.0.0`, `51` Subcommands), Zero-`lld` `Universal2` Linker & `Lean 4 + Rust` Zero-Copy Fusion
+## 5. 🦀 Pure-Rust Core (`v3.0.0`, `55` Subcommands), Zero-`lld` `Universal2` Linker & `Lean 4 + Rust` Zero-Copy Fusion
 
 `crates/apple-cross-core` is a **zero-C-dependency, zero-FFI-crate** 5-member pure-Rust workspace (`edition = "2024"`, **`rustc >= 1.85.0`** MSRV) embedding **7 zero-`nvcc` CUDA / Vulkan / Apple Metal 3.1 compute kernels** (desktop pinned VRAM + **Mobile Zero-Copy Unified Memory `0x07` / `StorageModeShared` & ARMv8 `FEAT_SHA256`**): a **3-Stage Rocket `Mega-Batch` GPU Compiler** (`sdk-symtab`, `-O1` IR peephole `-12.1%` ops, **100% pure-GPU on `zlib`, `cJSON` & 33K-LOC `gumbo-parser`**, `141/247` `SDL3` `484K` IR ops), an **In-Memory Zero-`.o` Zero-`ld64.lld` Direct `MH_EXECUTE` Linker (`gpu-direct-link` / `--direct-link`)**, **4-Way Byte-Identical `gpu-prelink`**, **Sub-ms `TCP_NODELAY` `gpu-daemon`**, **`lsp-bsp`** IDE config, and a **6-Chain Shader/CUDA Pipeline**:
 
@@ -185,14 +185,14 @@ cargo build --release --manifest-path crates/apple-cross-core/Cargo.toml
 RUSTFLAGS="-C target-feature=+simd128" cargo build --release --target wasm32-wasip1 --manifest-path crates/apple-cross-core/Cargo.toml
 cargo build --release --target aarch64-apple-ios --manifest-path crates/apple-cross-core/Cargo.toml
 
-# 2. Run 59 workspace tests, zero-lld direct-link A/B build, SourceKit-LSP/clangd BSP & 6-chain shader self-test
+# 2. Run 71 workspace tests, zero-lld direct-link A/B build, SourceKit-LSP/clangd BSP & 6-chain shader self-test
 cargo test --workspace --release --locked --manifest-path crates/apple-cross-core/Cargo.toml
 ./crates/apple-cross-core/target/release/apple-cross-core gpu-build-project --spec project.json --ab-compare --direct-link
 ./crates/apple-cross-core/target/release/apple-cross-core lsp-bsp --project-dir . --platform ios --deployment-target 17.0
 ./crates/apple-cross-core/target/release/apple-cross-core shader-matrix --run-self-test
 ```
 
-- **Release Gate Snapshot (`v3.0.0`)**: 5-member pure-Rust + Lean-4-verified workspace exposing **`55` subcommands** & **`16` Actions** (**Route A Zero-Clang `arm64 + x86_64` `Universal2`**: 128-TU **`255.2 ms` Cold (`36.63x` e2e / `44.89x` cl)** & **`95.3 ms` Incremental (`98.11x`)**, **Pure WASI `0xCAFEBABE` `Universal2 .dmg` `126.2 ms`**; **Rocket Stages 1–3 + `rust-gpu-cc`**: Lean 4 `bv_decide` `formal-verify` (`725,525` cases) + `Win-ARM64`/`Android-x86_64` + 4-ISA `worker-node` green mesh, native **`LoongArch64` & `RISC-V 64` `ELF64`** + **Huawei Ascend (`AscendCL` + `AscendC` Cube `16x16`)**, **`xpu-cc` (`NPU-cc` ONNX Opset 18 + Hexagon `HVX vlut32` + Cloud `TPU-cc` Pallas)**, and **`rust-gpu-cc` Zero-`.o` MIR -> HISA Polonius -> `Universal2 .dmg` (`6.88 ms`)**; **Rust `71 passed, 0 warnings`**, `pytest` **`402 passed`**).
+- **Release Gate Snapshot (`v3.0.0`)**: 5-member pure-Rust + Lean-4-verified workspace exposing **`55` subcommands** & **`16` Actions** (WASI `apple-cross-core.wasm` **`4.87 MiB` / `5,103,798 B`**; **Physical RTX 4090 Route A Zero-Clang `Universal2 .dmg`**: 128-TU **`242.62 ms` WSL2 Cold** / **`187.35 ms` Incremental** (`404.13 ms` Win NTFS, byte-identical `19,401 B` `8/8` gates), **400-TU Zero-`lld` `178.43 ms` Win wall (`54.77 ms` core / `0.26 ms` link)**; **Rocket Stages 1–3 + `rust-gpu-cc` (`rustc 1.101.0`)**: Lean 4 `bv_decide` `formal-verify` (`725,525` cases) + `LoongArch64`/`RISC-V 64` `ELF64` + **Huawei Ascend Cube `16x16`** + **`xpu-cc` ONNX Opset 18 (`88.96 MiB/s` DirectML `14.60x` / `79.75 MiB/s` CUDA 13 `12.62x`, `0` bit errors)** + **`rust-gpu-cc` (`15.05 ms` WSL2 Stage B / `36.11 ms` A+B, `4.12x` Win vs `cargo`, `102x–165x` less disk)**; **Rust `71 passed, 0 warnings`**, `pytest` **`412 passed` (`414` total, `0 failed`)**).
 
 ### 🛡️ GitHub Actions Runner & Host Hardware GPU Acceleration + SDK Compliance Support Matrix
 
@@ -200,18 +200,18 @@ cargo test --workspace --release --locked --manifest-path crates/apple-cross-cor
 | :--- | :--- | :--- | :--- |
 | **🍎 `macos-14` / `macos-15` & Local Mac (Apple Silicon M1–M4)** | **100% Native Xcode SDK (`0 B` download, no `accept-apple-sdk-license` needed, native Apple EULA)** | **`macos-metal` Apple Metal 3.1 Zero-Copy UMA (`MTLStorageModeShared`)** + ARMv8 `FEAT_SHA256` | **`39.21x` Zero-`lld` `Universal2` link** *(Measured)* · **Zero `hdiutil`/Keychain hangs** · **`3x–8x` UMA GPU kernel offload** *(Estimated)* |
 | **🐧 `ubuntu-24.04` / `ubuntu-24.04-arm` & `windows-latest` (Free CPU)** | On-demand Apple CLT (`accept-apple-sdk-license: "true"`, post-job wiped) or **`minimal-stubs` / `skip-sdk`** | Auto-filters software Mesa `llvmpipe` Vulkan -> **`cpu-simd` Lockstep (`AVX-512`/`AVX2`+`SHA-NI` / `NEON`+`FEAT_SHA256`)** | **`0` macOS CI minute cost (`10x` cheaper)** · **`6.49x` `SHA-NI` `codesign`** · **`31.62x` mountless 8-gate `.dmg` verify** *(Measured)* |
-| **🚀 Larger GPU Runners (`T4`/`L4`) & Workstations (`RTX 4090`)** | On-demand Apple CLT, `local-sdk-path`, or `minimal-stubs` | **`linux-cuda` / `win-cuda` / `wsl2-cuda` (`PTX64 sm_75`, zero `nvcc`)** + Discrete **Hardware `Vulkan SPIR-V`** | **`14.99x–109.4x` Stage 3 `.c -> .dmg`** · **`2.25 ms` 1-line warm VRAM incremental** · **`5,210 MB/s` SHA-256** *(Measured on RTX 4090)* |
+| **🚀 Larger GPU Runners (`T4`/`L4`) & Workstations (`RTX 4090`)** | On-demand Apple CLT, `local-sdk-path`, or `minimal-stubs` | **`linux-cuda` / `win-cuda` / `wsl2-cuda` (`PTX64 sm_75`, zero `nvcc`)** + **`ONNX CUDA 13 / DirectML`** | **`6.30x–109.4x` Stage 3 `.c -> .dmg`** · **`0.262 ms` kernel (`3.21 ms` wall) 1-line VRAM rebuild** · **`2.35 GiB/s` DFA & `3.94 GiB/s` GPU SHA-256 (`27.32 GiB/s` CPU SHA-NI)** *(Measured on RTX 4090, 1+5 runs)* |
 | **🤖 Termux · 🏵️ HarmonyOS 7 · 📱 iOS/iPadOS `a-Shell`** | On-device `.sdk-shared-pool` CAS (`-75%` disk) or WASI sysroot | **`termux-vulkan` / `harmonyos-vulkan` `0x07` UMA** + **`ios-metal` Metal 3.1 UMA** + WASI `+simd128` | **`4x` lower zero-copy UMA GPU threshold** · **`61.24x` warm WASI `batch`** · **`41.12x` Lean 4 + SIMD Rust** *(Measured)* |
 
 ### ⚡ Whole-Project GPU OFF vs GPU ON Speed Comparison (Dual-Host Physical NVIDIA RTX 4090)
 
 | Workload / Pipeline Stage | GPU OFF Baseline | CPU SIMD / Multi-Core | Physical **RTX 4090** GPU ON (`cuda` / `vulkan`) | Speedup |
 | :--- | :---: | :---: | :--- | :---: |
-| **Stage 3 `0-.o` `0-lld` `.c → .dmg` (`Gumbo` / `400-TU`)** | `1,431 ms` (`400-TU` `5,581 ms`) | **`95.47 ms`** (`400-TU` **`51.04 ms`**) | **RTX 4090 `wsl2-cuda` `93.87 ms`** · **Stage 3 In-Memory Link `0.41–1.54 ms` (`24x–80x` vs `lld`)** | **🚀 `14.99x`–`109.4x`** |
-| **Resident `TCP_NODELAY` `gpu-daemon` Incremental** | `1,723–2,326 ms` (11× cold) | **`0.92 ms` 1-line edit** (`4.30 ms` wall) | **Ping `0.56 ms`** · **`wsl2-cuda` 1-line `2.25 ms`** · 11× serial **`24.36 ms`** (`win-cuda` `419.3 ms`) | **🚀 `20.8x`–`70.8x`** |
-| **Real OSS GPU Hit (`zlib`/`cJSON`/`Gumbo`/`SDL3`)** | `zlib` `897 ms` · `cJSON` `364 ms` | **`zlib` `54.8 ms` · `cJSON` `20.6 ms`** | **`zlib` `15/15` (`100%`), `cJSON` `2/2` (`100%`), `Gumbo` `17/17` (`-12.1%` IR), `SDL3` `141/247` (`484K` IR)** | **🚀 `16.38x`–`17.62x`** |
-| **L1 4 MiB DFA + 32 MiB `codesign` & Bundle Pack** | `Bevy` `2,163 ms` (`879 ms` 21-proc) | `Bevy` `883 ms` (`108.9 ms` DMG) | **RTX 4090 `win-cuda` DFA `1.55 ms` (`2,588 MB/s`, `2.72x` CPU)** · SHA-256 **`5,210 MB/s`** warm | **🚀 `2.45x`–`3.19x`** |
-| **8-SDK Cold Synthesis & Swift DAG (`gpu-swift-scan`)** | `2m 31s` (`2 GiB` `ENOSPC`) | `.sdk-shared-pool/` **`10.26s`** | **`964 MiB` disk (`-75%`)** · **RTX 4090 `win-cuda` 128-file Swift DAG `0.36 ms`** (`wsl2-cuda` `0.67 ms`) | **🚀 `20x`–`25x`** |
+| **Stage 3 `0-.o` `0-lld` `.c → .dmg` (`Gumbo` / `400-TU`)** | `429.62 ms` `Gumbo-12` (`400-TU` `5,581 ms`) | **`54.77 ms` `400-TU` core** (`178.43 ms` Win wall) | **RTX 4090 `wsl2-cuda` `Gumbo-12` `67.55 ms` (`6.30x`)** · **In-Memory Direct Link `0.26–0.30 ms`** | **🚀 `6.30x`–`109.4x`** |
+| **Resident `TCP_NODELAY` `gpu-daemon` Incremental** | `159.19–2,326 ms` (cold) | **`0.262 ms` WSL2 kernel** (`3.21 ms` CLI wall) | **WSL2 Ping `1.06 ms` / 1-line `3.21 ms` wall** · **Win NTFS `4.91 ms` kernel (`30.04 ms` wall)** | **🚀 `20.8x`–`70.8x`** |
+| **`rust-gpu-cc` (`rustc 1.101.0` MIR → `Universal2 .dmg`)** | `cargo --release`: `508.91 ms` Win / `54.66 ms` WSL2 | **Stage B `15.05 ms` WSL2** (`13.88 ms` core) | **A+B `36.11 ms` WSL2 (`1.51x`) / `123.39 ms` Win (`4.12x`, Stage B `13.11x`)** · **`102x–165x` less disk** | **🚀 `1.51x`–`13.11x`** |
+| **L1 4 MiB DFA + 16 MiB `codesign` & ONNX Multi-EP** | ORT CPU `228.8–236.1 ms` (`real_c99` 49-file) | **i9-13900KF `SHA-NI` `27.32 GiB/s`** (`0.57 ms`) | **RTX 4090 `win-cuda` DFA `1.66 ms` (`2.347 GiB/s`, `2.29x` CPU)** · **ONNX DirectML `15.67 ms` (`14.60x`) / CUDA `18.71 ms` (`12.62x`)** | **🚀 `2.29x`–`14.60x`** |
+| **8-SDK Cold Synthesis, L2 Codegen & Swift DAG** | `2m 31s` (`2 GiB` `ENOSPC`) | `.sdk-shared-pool/` **`10.26s`** (`-75%` disk) | **RTX 4090 `wsl2-cuda` L2 `9,362.5 TU/s` (`1.86M ops/s`)** · **128-file Swift DAG `0.38 ms` WSL2 / `0.59 ms` Win** | **🚀 `20x`–`25x`** |
 
 <details><summary><b>Expand: Standalone All-Platform GPU & Shader Compilation Matrix (macOS Apple Silicon · Linux · Windows Native · WSL2 · Android · HarmonyOS · iOS)</b></summary>
 

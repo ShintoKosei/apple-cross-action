@@ -1823,6 +1823,7 @@ pub(crate) fn compile_slice_objects_via_clang(
     results.into_iter().collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn link_macho_slice_via_lld(
     lld_bin: &str,
     arch: &str,
@@ -2106,7 +2107,8 @@ pub fn run_build_lean(cfg: &BuildLeanConfig) -> Result<BuildLeanReport, String> 
     if fmt == "xcframework" || fmt == "xcfw" {
         let clang_bin = find_host_clang()?;
         // (slice_id, platform, variant, [(arch, triple, sdk_name)])
-        let matrix: &[(&str, &str, Option<&str>, &[(&str, &str, &str)])] = &[
+        type LeanMatrixRow<'a> = (&'a str, &'a str, Option<&'a str>, &'a [(&'a str, &'a str, &'a str)]);
+        let matrix: &[LeanMatrixRow<'_>] = &[
             (
                 "macos-arm64_x86_64",
                 "macos",
@@ -2152,9 +2154,10 @@ pub fn run_build_lean(cfg: &BuildLeanConfig) -> Result<BuildLeanReport, String> 
         ];
 
         // Parallelize across all 6 slices using std::thread::scope!
-        let mut built_slices: Vec<(String, String, Option<String>, Vec<String>, PathBuf, usize)> =
+        type BuiltLeanSlice = (String, String, Option<String>, Vec<String>, PathBuf, usize);
+        let mut built_slices: Vec<BuiltLeanSlice> =
             Vec::with_capacity(matrix.len());
-        let slice_results: Vec<Result<(String, String, Option<String>, Vec<String>, PathBuf, usize), String>> =
+        let slice_results: Vec<Result<BuiltLeanSlice, String>> =
             std::thread::scope(|s| {
                 let mut handles = Vec::with_capacity(matrix.len());
                 for &(slice_id, plat, var_opt, arches) in matrix {

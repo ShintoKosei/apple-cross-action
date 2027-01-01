@@ -464,8 +464,8 @@ fn synthesize_bridge_host_c99(
     bundle_id: &str,
     external_entry: Option<&str>,
 ) -> String {
-    let safe_app = app_name.replace('\\', "").replace('"', "");
-    let safe_bid = bundle_id.replace('\\', "").replace('"', "");
+    let safe_app = app_name.replace(['\\', '"'], "");
+    let safe_bid = bundle_id.replace(['\\', '"'], "");
     if let Some(sym) = external_entry {
         let clean_sym = sanitize_c_ident(sym.trim_start_matches('_'));
         format!(

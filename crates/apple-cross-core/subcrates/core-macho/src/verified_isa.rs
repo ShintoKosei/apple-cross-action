@@ -56,9 +56,9 @@ pub fn verified_byte_to_packed_monoid64(b: u8) -> u64 {
 #[inline(always)]
 pub fn verified_byte_to_mat9x9_i8(b: u8) -> [[i8; 9]; 9] {
     let mut mat = [[0i8; 9]; 9];
-    for i in 0..9usize {
+    for (i, row) in mat.iter_mut().enumerate() {
         let nxt = step_dfa_cpu(i as u32, b) as usize;
-        mat[i][nxt.min(8)] = 1;
+        row[nxt.min(8)] = 1;
     }
     mat
 }
@@ -67,12 +67,12 @@ pub fn verified_byte_to_mat9x9_i8(b: u8) -> [[i8; 9]; 9] {
 #[inline(always)]
 pub fn verified_matmul_9x9_i8(a: &[[i8; 9]; 9], b: &[[i8; 9]; 9]) -> [[i8; 9]; 9] {
     let mut c = [[0i8; 9]; 9];
-    for i in 0..9usize {
-        for k in 0..9usize {
-            let a_ik = a[i][k] as i32;
+    for (c_row, a_row) in c.iter_mut().zip(a.iter()) {
+        for (&a_val, b_row) in a_row.iter().zip(b.iter()) {
+            let a_ik = a_val as i32;
             if a_ik != 0 {
-                for j in 0..9usize {
-                    c[i][j] = (c[i][j] as i32 + a_ik * (b[k][j] as i32)) as i8;
+                for (dst, &b_val) in c_row.iter_mut().zip(b_row.iter()) {
+                    *dst = (*dst as i32 + a_ik * (b_val as i32)) as i8;
                 }
             }
         }
@@ -225,10 +225,10 @@ pub fn run_formal_verification_suite(lean_spec_path: Option<&Path>) -> FormalVer
         for b2 in 0..256usize {
             let prod = verified_matmul_9x9_i8(&mats[b1], &mats[b2]);
             let comp = verified_compose_packed_monoid64(packed[b1], packed[b2]);
-            for s in 0..9usize {
+            for (s, prod_row) in prod.iter().enumerate() {
                 let expected = step_dfa_cpu(step_dfa_cpu(s as u32, b1 as u8), b2 as u8) as usize;
                 let from_packed = ((comp >> (s * 4)) & 0xF) as usize;
-                if from_packed != expected || prod[s][expected] != 1 {
+                if from_packed != expected || prod_row[expected] != 1 {
                     t2_ok = false;
                 }
                 t2_cases += 1;

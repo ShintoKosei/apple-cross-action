@@ -44,7 +44,7 @@ use std::time::Instant;
 fn next_shader_tmp_id() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(1);
-    format!("{}_{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed))
+    format!("{}_{}", core_macho::constants::safe_process_id(), SEQ.fetch_add(1, Ordering::Relaxed))
 }
 
 pub const SPIRV_MAGIC_LE: u32 = 0x0723_0203;
@@ -168,6 +168,49 @@ fn which_tool(candidates: &[&str]) -> Option<PathBuf> {
 
 #[cfg(target_arch = "wasm32")]
 fn which_tool(_candidates: &[&str]) -> Option<PathBuf> {
+    None
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn find_nvptx_capable_clang() -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let names = ["clang", "clang-21", "clang-20", "clang-19", "clang-18"];
+    let exts: &[&str] = if cfg!(windows) { &[".exe", ""] } else { &[""] };
+    if let Some(path_var) = env::var_os("PATH") {
+        for dir in env::split_paths(&path_var) {
+            for name in &names {
+                for ext in exts {
+                    let p = dir.join(format!("{name}{ext}"));
+                    if p.is_file() && !candidates.contains(&p) {
+                        candidates.push(p);
+                    }
+                }
+            }
+        }
+    }
+    for fixed in [
+        "/usr/bin/clang",
+        "/usr/bin/clang-21",
+        "/usr/bin/clang-20",
+        "/usr/bin/clang-19",
+        "/usr/bin/clang-18",
+        "C:\\Program Files\\LLVM\\bin\\clang.exe",
+    ] {
+        let p = PathBuf::from(fixed);
+        if p.is_file() && !candidates.contains(&p) {
+            candidates.push(p);
+        }
+    }
+    for cand in candidates {
+        if let Ok(out) = Command::new(&cand).arg("-print-targets").output() {
+            if out.status.success() {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                if stdout.contains("nvptx64") || stdout.contains("nvptx") {
+                    return Some(cand);
+                }
+            }
+        }
+    }
     None
 }
 
@@ -1999,8 +2042,8 @@ pub fn compile_glsl_to_spirv(
                 "fragment" | "frag" => "-fshader-stage=frag",
                 _ => "-fshader-stage=comp",
             };
-            let tmp_in = env::temp_dir().join(format!("ac_sh_{}.glsl", next_shader_tmp_id()));
-            let tmp_out = env::temp_dir().join(format!("ac_sh_{}.spv", next_shader_tmp_id()));
+            let tmp_in = core_macho::constants::safe_temp_dir().join(format!("ac_sh_{}.glsl", next_shader_tmp_id()));
+            let tmp_out = core_macho::constants::safe_temp_dir().join(format!("ac_sh_{}.spv", next_shader_tmp_id()));
             let _ = fs::write(&tmp_in, glsl_src.as_bytes());
             if let Ok(st) = Command::new(&glslc)
                 .args([st_flag, "-O"])
@@ -2035,8 +2078,8 @@ pub fn compile_glsl_to_spirv(
                 "fragment" | "frag" => "frag",
                 _ => "comp",
             };
-            let tmp_in = env::temp_dir().join(format!("ac_sh_gv_{}.glsl", next_shader_tmp_id()));
-            let tmp_out = env::temp_dir().join(format!("ac_sh_gv_{}.spv", next_shader_tmp_id()));
+            let tmp_in = core_macho::constants::safe_temp_dir().join(format!("ac_sh_gv_{}.glsl", next_shader_tmp_id()));
+            let tmp_out = core_macho::constants::safe_temp_dir().join(format!("ac_sh_gv_{}.spv", next_shader_tmp_id()));
             let _ = fs::write(&tmp_in, glsl_src.as_bytes());
             if let Ok(st) = Command::new(&glslang)
                 .args(["-V", "-S", st_flag])
@@ -2082,8 +2125,8 @@ pub fn compile_hlsl_to_spirv(
     if !builtin_only {
         if let Some(dxc) = which_tool(&["dxc"]) {
             let ep = if entry_point.is_empty() { "CSMain" } else { entry_point };
-            let tmp_in = env::temp_dir().join(format!("ac_hlsl_{}.hlsl", next_shader_tmp_id()));
-            let tmp_out = env::temp_dir().join(format!("ac_hlsl_{}.spv", next_shader_tmp_id()));
+            let tmp_in = core_macho::constants::safe_temp_dir().join(format!("ac_hlsl_{}.hlsl", next_shader_tmp_id()));
+            let tmp_out = core_macho::constants::safe_temp_dir().join(format!("ac_hlsl_{}.spv", next_shader_tmp_id()));
             let _ = fs::write(&tmp_in, hlsl_src.as_bytes());
             if let Ok(st) = Command::new(&dxc)
                 .args(["-spirv", "-T", "cs_6_0", "-E", ep])
@@ -2180,7 +2223,7 @@ pub fn transpile_spirv_to_msl(
     #[cfg(not(target_arch = "wasm32"))]
     if !builtin_only {
         if let Some(sc) = which_tool(&["spirv-cross"]) {
-            let tmp_in = env::temp_dir().join(format!("ac_spvc_{}.spv", next_shader_tmp_id()));
+            let tmp_in = core_macho::constants::safe_temp_dir().join(format!("ac_spvc_{}.spv", next_shader_tmp_id()));
             let _ = fs::write(&tmp_in, spv_bytes);
             if let Ok(out) = Command::new(&sc)
                 .arg(&tmp_in)
@@ -2330,10 +2373,8 @@ pub fn transpile_spirv_to_msl(
                     consts.insert(ops[1], lit);
                 }
             }
-            59 => {
-                if ops.len() >= 3 && ops[2] != 7 {
-                    global_vars.push((ops[1], ops[0], ops[2]));
-                }
+            59 if ops.len() >= 3 && ops[2] != 7 => {
+                global_vars.push((ops[1], ops[0], ops[2]));
             }
             _ => {}
         }
@@ -2592,10 +2633,8 @@ pub fn transpile_spirv_to_msl(
                     merge_stack.push(merge_lbl);
                 }
             }
-            253 if in_entry => {
-                if !merge_stack.is_empty() {
-                    msl.push_str(&format!("{indent}return;\n"));
-                }
+            253 if in_entry && !merge_stack.is_empty() => {
+                msl.push_str(&format!("{indent}return;\n"));
             }
             _ => {}
         }
@@ -2882,8 +2921,8 @@ pub fn compile_msl_to_air(
     if !builtin_only {
         // Tier 1: BYO Apple offline `metal` / Windows `metal.exe`
         if let Some(metal_bin) = find_apple_metal_tool("metal", platform) {
-            let tmp_in = env::temp_dir().join(format!("ac_msl_{}.metal", next_shader_tmp_id()));
-            let tmp_out = env::temp_dir().join(format!("ac_msl_{}.air", next_shader_tmp_id()));
+            let tmp_in = core_macho::constants::safe_temp_dir().join(format!("ac_msl_{}.metal", next_shader_tmp_id()));
+            let tmp_out = core_macho::constants::safe_temp_dir().join(format!("ac_msl_{}.air", next_shader_tmp_id()));
             let _ = fs::write(&tmp_in, msl_src.as_bytes());
             if let Ok(out) = Command::new(&metal_bin)
                 .arg("-c")
@@ -2923,8 +2962,8 @@ pub fn compile_msl_to_air(
             "/usr/lib/llvm-18/bin/llvm-as",
         ]) {
             let ll = synthesize_air_llvm_ll(&entries, platform, deploy_target);
-            let tmp_ll = env::temp_dir().join(format!("ac_air_{}.ll", next_shader_tmp_id()));
-            let tmp_bc = env::temp_dir().join(format!("ac_air_{}.air", next_shader_tmp_id()));
+            let tmp_ll = core_macho::constants::safe_temp_dir().join(format!("ac_air_{}.ll", next_shader_tmp_id()));
+            let tmp_bc = core_macho::constants::safe_temp_dir().join(format!("ac_air_{}.air", next_shader_tmp_id()));
             let _ = fs::write(&tmp_ll, ll.as_bytes());
             if let Ok(out) = Command::new(&llvm_as)
                 .arg(&tmp_ll)
@@ -2995,8 +3034,8 @@ pub fn pack_air_to_metallib(
     #[cfg(not(target_arch = "wasm32"))]
     if !builtin_only {
         if let Some(ml_bin) = find_apple_metal_tool("metallib", platform) {
-            let tmp_in = env::temp_dir().join(format!("ac_ml_{}.air", next_shader_tmp_id()));
-            let tmp_out = env::temp_dir().join(format!("ac_ml_{}.metallib", next_shader_tmp_id()));
+            let tmp_in = core_macho::constants::safe_temp_dir().join(format!("ac_ml_{}.air", next_shader_tmp_id()));
+            let tmp_out = core_macho::constants::safe_temp_dir().join(format!("ac_ml_{}.metallib", next_shader_tmp_id()));
             let _ = fs::write(&tmp_in, air_bytes);
             if let Ok(out) = Command::new(&ml_bin)
                 .arg(&tmp_in)
@@ -3612,16 +3651,10 @@ pub fn compile_cuda_to_ptx(
 
     #[cfg(not(target_arch = "wasm32"))]
     if !builtin_only {
-        if let Some(clang_bin) = which_tool(&[
-            "clang",
-            "clang-21",
-            "clang-20",
-            "clang-19",
-            "clang-18",
-        ]) {
+        if let Some(clang_bin) = find_nvptx_capable_clang() {
             let full_cu = format!("{CLEAN_ROOM_CUDA_DEVICE_PRELUDE}\n{cu_src}\n");
-            let tmp_in = env::temp_dir().join(format!("ac_cuda_{}.cu", next_shader_tmp_id()));
-            let tmp_out = env::temp_dir().join(format!("ac_cuda_{}.ptx", next_shader_tmp_id()));
+            let tmp_in = core_macho::constants::safe_temp_dir().join(format!("ac_cuda_{}.cu", next_shader_tmp_id()));
+            let tmp_out = core_macho::constants::safe_temp_dir().join(format!("ac_cuda_{}.ptx", next_shader_tmp_id()));
             let _ = fs::write(&tmp_in, full_cu.as_bytes());
             let offload = format!("--offload-arch={arch}");
             if let Ok(out) = Command::new(&clang_bin)
@@ -4218,7 +4251,7 @@ mod tests {
                 C[row * N + col] = acc;
             }
         "#;
-        if which_tool(&["clang", "clang-21", "clang-20", "clang-19", "clang-18"]).is_some() {
+        if find_nvptx_capable_clang().is_some() {
             let (ptx, drv) = compile_cuda_to_ptx(gemm_cu, "sm_75", false)
                 .expect("Clang zero-nvcc GEMM with __syncthreads failed");
             assert!(drv.starts_with("clang-nvptx64-"), "unexpected driver {drv}");

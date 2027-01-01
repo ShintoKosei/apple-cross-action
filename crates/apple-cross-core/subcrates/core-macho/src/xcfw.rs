@@ -610,20 +610,16 @@ pub fn run_xcframework_pack(cfg: &XcframeworkPackConfig) -> Result<XcframeworkPa
             .unwrap_or("libSlice.a");
         let dst_bin = slice_dir.join(bin_name);
         if spec.binary_path.is_dir() {
-            for ent in walkdir::WalkDir::new(&spec.binary_path)
-                .follow_links(false)
-                .into_iter()
-                .flatten()
-            {
-                let rel = ent.path().strip_prefix(&spec.binary_path).unwrap_or(ent.path());
+            for ent in crate::constants::safe_walk_dir(&spec.binary_path, false) {
+                let rel = ent.path.strip_prefix(&spec.binary_path).unwrap_or(&ent.path);
                 let target = dst_bin.join(rel);
-                if ent.file_type().is_dir() {
+                if !ent.is_symlink && ent.is_dir() {
                     fs::create_dir_all(&target).map_err(|e| e.to_string())?;
-                } else if ent.file_type().is_file() {
+                } else if !ent.is_symlink && ent.is_file() {
                     if let Some(p) = target.parent() {
                         fs::create_dir_all(p).map_err(|e| e.to_string())?;
                     }
-                    fs::copy(ent.path(), &target).map_err(|e| e.to_string())?;
+                    fs::copy(&ent.path, &target).map_err(|e| e.to_string())?;
                 }
             }
         } else {
@@ -635,14 +631,14 @@ pub fn run_xcframework_pack(cfg: &XcframeworkPackConfig) -> Result<XcframeworkPa
             if hdir.is_dir() {
                 let dst_hdr = slice_dir.join("Headers");
                 fs::create_dir_all(&dst_hdr).map_err(|e| e.to_string())?;
-                for ent in walkdir::WalkDir::new(hdir).follow_links(false).into_iter().flatten() {
-                    if ent.file_type().is_file() {
-                        let rel = ent.path().strip_prefix(hdir).unwrap_or(ent.path());
+                for ent in crate::constants::safe_walk_dir(hdir, false) {
+                    if !ent.is_symlink && ent.is_file() {
+                        let rel = ent.path.strip_prefix(hdir).unwrap_or(&ent.path);
                         let target = dst_hdr.join(rel);
                         if let Some(p) = target.parent() {
                             fs::create_dir_all(p).map_err(|e| e.to_string())?;
                         }
-                        fs::copy(ent.path(), &target).map_err(|e| e.to_string())?;
+                        fs::copy(&ent.path, &target).map_err(|e| e.to_string())?;
                         has_headers = true;
                     }
                 }
@@ -788,14 +784,16 @@ fn extract_defined_ext_symbols_from_macho64_obj(obj: &[u8]) -> Vec<String> {
                     let strx = u32::from_le_bytes(obj[e..e + 4].try_into().unwrap()) as usize;
                     let n_type = obj[e + 4];
                     // N_EXT = 0x01, N_TYPE = 0x0E, N_UNDF = 0x00, N_STAB = 0xE0
-                    if (n_type & 0xE0) == 0 && (n_type & 0x01) != 0 && (n_type & 0x0E) != 0 {
-                        if strx < strtab.len() {
-                            let tail = &strtab[strx..];
-                            let nul = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
-                            if nul > 0 {
-                                if let Ok(s) = std::str::from_utf8(&tail[..nul]) {
-                                    syms.push(s.to_string());
-                                }
+                    if (n_type & 0xE0) == 0
+                        && (n_type & 0x01) != 0
+                        && (n_type & 0x0E) != 0
+                        && strx < strtab.len()
+                    {
+                        let tail = &strtab[strx..];
+                        let nul = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
+                        if nul > 0 {
+                            if let Ok(s) = std::str::from_utf8(&tail[..nul]) {
+                                syms.push(s.to_string());
                             }
                         }
                     }
@@ -937,7 +935,9 @@ fn detect_bsd_archive_cpu(ar: &[u8]) -> Result<(u32, u32), String> {
     Err("BSD `.a` archive contains zero 64-bit Mach-O `.o` members to infer CPU architecture".to_string())
 }
 
-fn extract_thin_slices_from_bytes(label: &str, raw: &[u8]) -> Result<(bool, Vec<(u32, u32, Vec<u8>)>), String> {
+type ThinArchSlice = (u32, u32, Vec<u8>);
+
+fn extract_thin_slices_from_bytes(label: &str, raw: &[u8]) -> Result<(bool, Vec<ThinArchSlice>), String> {
     if raw.len() < 8 {
         return Err(format!("{label}: input too small ({} bytes)", raw.len()));
     }
@@ -1081,7 +1081,7 @@ pub fn lipo_combine_slices_in_memory(
 
     let esz = if is_fat64 { 32 } else { 20 };
     let mut report_slices = Vec::with_capacity(slices.len());
-    for (idx, ((cpu, sub, sl), (off, sz, abits))) in slices.into_iter().zip(meta.into_iter()).enumerate() {
+    for (idx, ((cpu, sub, sl), (off, sz, abits))) in slices.into_iter().zip(meta).enumerate() {
         let b = 8 + idx * esz;
         out[b..b + 4].copy_from_slice(&cpu.to_be_bytes());
         out[b + 4..b + 8].copy_from_slice(&sub.to_be_bytes());

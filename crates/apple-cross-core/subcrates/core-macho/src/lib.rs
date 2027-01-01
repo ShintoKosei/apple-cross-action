@@ -14,3 +14,4 @@ pub mod multiarch_elf;
 pub mod verified_isa;
 pub mod xcfw;
 pub mod xpu_cc;
+use walkdir as _;

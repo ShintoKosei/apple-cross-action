@@ -15,11 +15,27 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { WASI } from "node:wasi";
 
-function buildPreopens(extraDirs) {
-  const preopens = { ".": process.cwd() };
+function winToGuestPath(rawPath) {
+  const norm = String(rawPath).replace(/\\/g, "/");
+  if (/^[A-Za-z]:(\x2f|$)/.test(norm)) {
+    const drive = norm[0].toLowerCase();
+    const rest = norm.slice(2);
+    return `/${drive}${rest.startsWith("/") ? rest : `/${rest}`}`;
+  }
+  return norm;
+}
+
+function buildPreopensAndMappings(extraDirs) {
+  const cwd = process.cwd();
+  const preopens = { ".": cwd };
+  const winPairs = [];
   if (process.platform !== "win32") {
     preopens["/"] = "/";
     preopens["/tmp"] = "/tmp";
+  } else {
+    const cwdGuest = winToGuestPath(cwd);
+    preopens[cwdGuest] = cwd;
+    winPairs.push([cwd.replace(/\\/g, "/").replace(/\/+$/, ""), cwdGuest.replace(/\/+$/, "")]);
   }
   for (const raw of extraDirs) {
     const idx = raw.indexOf("::");
@@ -27,24 +43,179 @@ function buildPreopens(extraDirs) {
       const hostDir = raw.slice(0, idx);
       const guestDir = raw.slice(idx + 2);
       preopens[guestDir] = hostDir;
+      if (process.platform === "win32") {
+        winPairs.push([hostDir.replace(/\\/g, "/").replace(/\/+$/, ""), guestDir.replace(/\/+$/, "")]);
+      }
+    } else if (process.platform === "win32") {
+      const hostResolved = path.resolve(raw);
+      const guestDir = winToGuestPath(hostResolved);
+      preopens[guestDir] = hostResolved;
+      winPairs.push([hostResolved.replace(/\\/g, "/").replace(/\/+$/, ""), guestDir.replace(/\/+$/, "")]);
     } else {
       preopens[raw] = raw;
     }
   }
-  return preopens;
+  winPairs.sort((a, b) => b[0].length - a[0].length);
+  return { preopens, winPairs };
+}
+
+function mapGuestArg(tok, winPairs) {
+  if (process.platform !== "win32" || typeof tok !== "string") {
+    return tok;
+  }
+  const norm = tok.replace(/\\/g, "/");
+  const normLow = norm.toLowerCase();
+  for (const [hPre, gPre] of winPairs) {
+    const hLow = hPre.toLowerCase();
+    if (normLow === hLow) {
+      return gPre;
+    }
+    if (normLow.startsWith(`${hLow}/`)) {
+      return `${gPre}${norm.slice(hPre.length)}`;
+    }
+  }
+  if (/^[A-Za-z]:\x2f/.test(norm)) {
+    return winToGuestPath(norm);
+  }
+  return tok;
+}
+
+function wrapWin32WasiImport(origImport, preopens, instanceRef) {
+  if (process.platform !== "win32") {
+    return origImport;
+  }
+  const ENOSYS = 52;
+  const EBADF = 8;
+  const ENOTDIR = 54;
+  const decoder = new TextDecoder("utf-8");
+  const encoder = new TextEncoder();
+  const fdPaths = new Map();
+  const preopenNorm = new Map();
+  for (const [g, h] of Object.entries(preopens)) {
+    preopenNorm.set(g, h);
+    preopenNorm.set(g.replace(/\/+$/, "") || "/", h);
+  }
+  const getMem = () => {
+    const mem = instanceRef.instance?.exports?.memory;
+    if (!mem) return null;
+    return { bytes: new Uint8Array(mem.buffer), view: new DataView(mem.buffer) };
+  };
+  return {
+    ...origImport,
+    fd_prestat_dir_name(fd, pathPtr, pathLen) {
+      const rc = origImport.fd_prestat_dir_name(fd, pathPtr, pathLen);
+      if (rc === 0) {
+        const mem = getMem();
+        if (mem) {
+          const guest = decoder.decode(mem.bytes.subarray(pathPtr, pathPtr + pathLen)).replace(/\0+$/, "");
+          const host = preopenNorm.get(guest) ?? preopenNorm.get(guest.replace(/\/+$/, "") || "/");
+          if (host) {
+            fdPaths.set(fd, path.resolve(host));
+          }
+        }
+      }
+      return rc;
+    },
+    path_open(dirfd, dirflags, pathPtr, pathLen, oflags, rightsBase, rightsInh, fdflags, openedFdPtr) {
+      const rc = origImport.path_open(
+        dirfd,
+        dirflags,
+        pathPtr,
+        pathLen,
+        oflags,
+        rightsBase,
+        rightsInh,
+        fdflags,
+        openedFdPtr
+      );
+      if (rc === 0) {
+        const mem = getMem();
+        const baseHost = fdPaths.get(dirfd);
+        if (mem && baseHost) {
+          const rel = decoder.decode(mem.bytes.subarray(pathPtr, pathPtr + pathLen)).replace(/\0+$/, "");
+          const newFd = mem.view.getUint32(openedFdPtr, true);
+          fdPaths.set(newFd, path.resolve(baseHost, rel));
+        }
+      }
+      return rc;
+    },
+    fd_close(fd) {
+      fdPaths.delete(fd);
+      return origImport.fd_close(fd);
+    },
+    fd_readdir(fd, bufPtr, bufLen, cookie, bufusedPtr) {
+      const rc = origImport.fd_readdir(fd, bufPtr, bufLen, cookie, bufusedPtr);
+      if (rc !== ENOSYS) {
+        return rc;
+      }
+      const mem = getMem();
+      const hostDir = fdPaths.get(fd);
+      if (!mem || !hostDir) {
+        return EBADF;
+      }
+      let dirents;
+      try {
+        dirents = fs.readdirSync(hostDir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+      } catch {
+        return ENOTDIR;
+      }
+      const all = [
+        { name: ".", dType: 3 },
+        { name: "..", dType: 3 },
+        ...dirents.map((d) => ({
+          name: d.name,
+          dType: d.isDirectory() ? 3 : d.isSymbolicLink() ? 7 : d.isFile() ? 4 : 0,
+        })),
+      ];
+      let used = 0;
+      const startIdx = Number(cookie);
+      for (let i = startIdx; i < all.length && used < bufLen; i += 1) {
+        const ent = all[i];
+        const nameBytes = encoder.encode(ent.name);
+        const recLen = 24 + nameBytes.length;
+        const rec = new Uint8Array(recLen);
+        const rv = new DataView(rec.buffer);
+        rv.setBigUint64(0, BigInt(i + 1), true);
+        rv.setBigUint64(8, BigInt(i + 1), true);
+        rv.setUint32(16, nameBytes.length, true);
+        rv.setUint8(20, ent.dType);
+        rec.set(nameBytes, 24);
+        const toCopy = Math.min(recLen, bufLen - used);
+        mem.bytes.set(rec.subarray(0, toCopy), bufPtr + used);
+        used += toCopy;
+      }
+      mem.view.setUint32(bufusedPtr, used, true);
+      return 0;
+    },
+  };
 }
 
 function runSingleInstance(compiledModule, argvList, extraDirs) {
+  const { preopens, winPairs } = buildPreopensAndMappings(extraDirs);
+  const mappedArgs = argvList.map((a) => mapGuestArg(a, winPairs));
+  const cwd = process.cwd();
+  const guestPwd = process.platform === "win32" ? winToGuestPath(cwd) : cwd;
+  const guestTmp = process.env.APPLE_CROSS_WASI_TMPDIR
+    ? mapGuestArg(process.env.APPLE_CROSS_WASI_TMPDIR, winPairs)
+    : `${guestPwd.replace(/\/+$/, "")}/.apple-cross-wasi-tmp`;
+  const wasiEnv = {
+    ...process.env,
+    PWD: guestPwd,
+    APPLE_CROSS_WASI_TMPDIR: guestTmp,
+  };
   const wasi = new WASI({
     version: "preview1",
-    args: ["apple-cross-core", ...argvList],
-    env: process.env,
-    preopens: buildPreopens(extraDirs),
+    args: ["apple-cross-core", ...mappedArgs],
+    env: wasiEnv,
+    preopens,
     returnOnExit: true,
   });
+  const instanceRef = { instance: null };
+  const wasiImport = wrapWin32WasiImport(wasi.wasiImport, preopens, instanceRef);
   const instance = new WebAssembly.Instance(compiledModule, {
-    wasi_snapshot_preview1: wasi.wasiImport,
+    wasi_snapshot_preview1: wasiImport,
   });
+  instanceRef.instance = instance;
   return wasi.start(instance) ?? 0;
 }
 
@@ -140,7 +311,7 @@ if (reuseModule) {
       })
     );
   }
-  process.exit(exitCode);
+  process.exitCode = exitCode;
 } else {
   const ts = performance.now();
   const rc = runSingleInstance(compiledModule, positional, extraDirs);
@@ -159,5 +330,5 @@ if (reuseModule) {
       })
     );
   }
-  process.exit(rc);
+  process.exitCode = rc;
 }

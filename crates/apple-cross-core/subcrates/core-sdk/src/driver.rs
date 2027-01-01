@@ -354,7 +354,7 @@ fn make_temp_path(prefix: &str, suffix: &str) -> PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    env::temp_dir().join(format!("{prefix}{pid}-{seq}-{nanos}{suffix}"))
+    core_macho::constants::safe_temp_dir().join(format!("{prefix}{pid}-{seq}-{nanos}{suffix}"))
 }
 
 #[derive(Debug, Default, Clone, Deserialize, Serialize)]

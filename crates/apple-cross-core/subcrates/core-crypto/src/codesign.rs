@@ -36,7 +36,6 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
-use walkdir::WalkDir;
 
 const MH_CIGAM_64: u32 = 0xCFFA_EDFE;
 const LC_SEGMENT_64: u32 = 0x19;
@@ -1182,10 +1181,11 @@ fn sign_macho64_slice(
     // before the first section for inserting `LC_CODE_SIGNATURE`, reclaim non-essential metadata
     // load commands (`LC_LINKER_OPTIMIZATION_HINT`, `LC_ATOM_INFO`, `LC_NOTE`, `LC_SOURCE_VERSION`,
     // `LC_DATA_IN_CODE`, `LC_SEGMENT_SPLIT_INFO`, `LC_FUNCTION_STARTS`) in-place!
-    if layout.codesig_pos.is_none() && (32u64 + layout.sizeofcmds as u64 + 16) > layout.min_section_off {
-        if reclaim_thin_macho64_headerpad(&mut buf, layout.min_section_off) {
-            layout = parse_macho64_layout(&buf)?;
-        }
+    if layout.codesig_pos.is_none()
+        && (32u64 + layout.sizeofcmds as u64 + 16) > layout.min_section_off
+        && reclaim_thin_macho64_headerpad(&mut buf, layout.min_section_off)
+    {
+        layout = parse_macho64_layout(&buf)?;
     }
 
     // 3. Ensure LC_CODE_SIGNATURE load command exists (append if absent)
@@ -1418,10 +1418,11 @@ pub fn sign_macho_bytes(
             slices_meta.push((cpu, sub, sl_off, sl_sz, align_bits, resv));
         }
 
-        let mut signed_slices: Vec<(u32, u32, Vec<u8>, u32, u32)> = Vec::with_capacity(nfat);
+        type SignedMachoSlice = (u32, u32, Vec<u8>, u32, u32);
+        let mut signed_slices: Vec<SignedMachoSlice> = Vec::with_capacity(nfat);
         #[cfg(not(target_arch = "wasm32"))]
         if slices_meta.len() >= 2 {
-            let par_res: Vec<Result<(u32, u32, Vec<u8>, u32, u32), String>> =
+            let par_res: Vec<Result<SignedMachoSlice, String>> =
                 std::thread::scope(|s| {
                     let mut hs = Vec::with_capacity(slices_meta.len());
                     for &(cpu, sub, sl_off, sl_sz, align_bits, resv) in &slices_meta {
@@ -1795,11 +1796,7 @@ fn build_code_resources_xml(content_root: &Path, main_exec_rel: Option<&str>) ->
     }
     let mut sealed_nested_bundles: HashSet<String> = HashSet::new();
 
-    for ent in WalkDir::new(content_root)
-        .follow_links(false)
-        .into_iter()
-        .filter_map(|e| e.ok())
-    {
+    for ent in core_macho::constants::safe_walk_dir(content_root, false) {
         if ent.depth() == 0 {
             continue;
         }
@@ -2427,11 +2424,7 @@ fn sign_bundle_recursive(
     // 1. Bottom-up: find and sign direct nested bundles first (deepest-first)
     if deep {
         let mut nested_bundles: Vec<PathBuf> = Vec::new();
-        for ent in WalkDir::new(&layout.content_root)
-            .follow_links(false)
-            .into_iter()
-            .filter_map(|e| e.ok())
-        {
+        for ent in core_macho::constants::safe_walk_dir(&layout.content_root, false) {
             if ent.depth() == 0 || !ent.file_type().is_dir() || ent.path_is_symlink() {
                 continue;
             }
@@ -2482,11 +2475,7 @@ fn sign_bundle_recursive(
             .unwrap_or_default();
         let main_canon = layout.main_exec_path.as_deref().map(canonicalize_clean);
         let mut loose_machos: Vec<PathBuf> = Vec::new();
-        for ent in WalkDir::new(&layout.content_root)
-            .follow_links(false)
-            .into_iter()
-            .filter_map(|e| e.ok())
-        {
+        for ent in core_macho::constants::safe_walk_dir(&layout.content_root, false) {
             if !ent.file_type().is_file() || ent.path_is_symlink() {
                 continue;
             }

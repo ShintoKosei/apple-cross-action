@@ -170,10 +170,8 @@ fn inflate_udif_dmg_image(raw: &[u8]) -> Result<(Vec<u8>, usize), String> {
                     });
                     total_img_bytes += comp_len;
                 }
-                0x0000_0002 | 0x0000_0000 => {
-                    if sector_cnt > 0 && sector_cnt <= 262_144 {
-                        total_img_bytes += sector_cnt * 512;
-                    }
+                0x0000_0002 | 0x0000_0000 if sector_cnt > 0 && sector_cnt <= 262_144 => {
+                    total_img_bytes += sector_cnt * 512;
                 }
                 _ => {}
             }
@@ -212,7 +210,8 @@ fn inflate_udif_dmg_image(raw: &[u8]) -> Result<(Vec<u8>, usize), String> {
                 .clamp(2, 8)
                 .min(zplans.len());
             let batch_sz = zplans.len().div_ceil(workers);
-            let decoded_batches: Vec<Result<Vec<(usize, usize, Vec<u8>)>, String>> =
+            type DecodedZlibBatch = Vec<(usize, usize, Vec<u8>)>;
+            let decoded_batches: Vec<Result<DecodedZlibBatch, String>> =
                 std::thread::scope(|s| {
                     let mut hs = Vec::with_capacity(workers);
                     for chunk in zplans.chunks(batch_sz) {
@@ -251,9 +250,7 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     let mut i = 0usize;
     while i <= limit {
         // Fast byte-skip to next matching `first` byte, then check trailing anchor byte before full slice compare
-        let Some(rel) = haystack[i..=limit].iter().position(|&b| b == first) else {
-            return None;
-        };
+        let rel = haystack[i..=limit].iter().position(|&b| b == first)?;
         let pos = i + rel;
         if haystack[pos + nlen - 1] == last && &haystack[pos..pos + nlen] == needle {
             return Some(pos);
@@ -583,7 +580,7 @@ fn verify_ipa_bytes(
             }
 
             let mut macho_err = false;
-            for (_idx, (n, b)) in entries.iter().enumerate() {
+            for (n, b) in entries.iter() {
                 if b.len() >= 32 && is_macho_or_fat_magic(&b[..4]) {
                     match verify_macho_slice_in_ram(n, b, cfg) {
                         Ok(()) => macho_verified += 1,

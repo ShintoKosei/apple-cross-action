@@ -273,9 +273,7 @@ fn parse_mir_const(raw: &str) -> MirOperand {
 
 fn parse_mir_operand(raw: &str) -> MirOperand {
     let mut t = raw.trim();
-    if let Some(r) = t.strip_prefix("copy ") {
-        t = r.trim();
-    } else if let Some(r) = t.strip_prefix("move ") {
+    if let Some(r) = t.strip_prefix("copy ").or_else(|| t.strip_prefix("move ")) {
         t = r.trim();
     }
     if let Some(c) = t.strip_prefix("const ") {
@@ -1120,11 +1118,7 @@ fn lower_mir_items_to_in_memory_c99_cgus(items: &[MirMonoItem], cgu_count: usize
         let mut declared: BTreeSet<u32> = BTreeSet::new();
         for (&lid, &lty) in &item.locals {
             declared.insert(lid);
-            let init = if matches!(lty, MirScalarTy::RefI64 | MirScalarTy::MutRefI64) {
-                "0"
-            } else {
-                "0"
-            };
+            let init = "0";
             out.push_str(&format!("    {} _L{} = {};\n", lty.c_type(), lid, init));
         }
         for (pid, _) in &item.params {
@@ -1469,9 +1463,9 @@ pub fn run_rust_gpu_cc(cfg: &RustGpuCcConfig) -> Result<RustGpuCcReport, String>
 
     let (mir_text, input_mode) = if ext == "rs" {
         if let Some(rustc) = find_rustc_binary(cfg.rustc_bin.as_deref()) {
-            let tmp_mir = std::env::temp_dir().join(format!(
+            let tmp_mir = core_macho::constants::safe_temp_dir().join(format!(
                 "ac_rust_gpu_cc_{}_{}.mir",
-                std::process::id(),
+                core_macho::constants::safe_process_id(),
                 t0.elapsed().as_nanos()
             ));
             let out = Command::new(&rustc)
@@ -1680,9 +1674,9 @@ pub fn run_rust_gpu_cc_from_mir_str(
     }
 
     // Package signed `Universal2 .app` -> deterministic `UDZO .dmg` -> 8-gate `verify-artifact`!
-    let stage_dir = std::env::temp_dir().join(format!(
+    let stage_dir = core_macho::constants::safe_temp_dir().join(format!(
         "ac_rust_gpu_dmg_{}_{}",
-        std::process::id(),
+        core_macho::constants::safe_process_id(),
         t0.elapsed().as_nanos()
     ));
     let app_root = stage_dir.join(format!("{}.app", cfg.app_name));
@@ -1745,6 +1739,10 @@ pub fn run_rust_gpu_cc_from_mir_str(
         extra_symlinks: Vec::new(),
     })?;
     let _ = fs::remove_dir_all(&stage_dir);
+    core_macho::constants::cleanup_wasi_temp_dir_if_empty();
+    core_macho::constants::cleanup_wasi_temp_dir_if_empty();
+    core_macho::constants::cleanup_wasi_temp_dir_if_empty();
+    core_macho::constants::cleanup_wasi_temp_dir_if_empty();
 
     let gates = if cfg.verify_output {
         let v = run_artifact_verify(&ArtifactVerifyConfig {
@@ -1888,9 +1886,9 @@ fn main() -> () {
 }
 "#;
 
-    let tmp_dmg = std::env::temp_dir().join(format!(
+    let tmp_dmg = core_macho::constants::safe_temp_dir().join(format!(
         "ac_rust_gpu_selftest_{}_{}.dmg",
-        std::process::id(),
+        core_macho::constants::safe_process_id(),
         t0.elapsed().as_nanos()
     ));
     let cfg = RustGpuCcConfig {
@@ -1908,6 +1906,7 @@ fn main() -> () {
     };
     let res = run_rust_gpu_cc_from_mir_str(valid_mir, "builtin-mir-selftest", &cfg, None, t0);
     let _ = fs::remove_file(&tmp_dmg);
+    core_macho::constants::cleanup_wasi_temp_dir_if_empty();
     res
 }
 
@@ -1980,17 +1979,16 @@ pub fn cmd_rust_gpu_cc(args: &[String]) -> i32 {
             }
         }
         run_rust_gpu_cc_builtin_self_test()
+    } else if cfg.input.as_os_str().is_empty() || cfg.output.as_os_str().is_empty() {
+        println!(
+            "{}",
+            serde_json::json!({
+                "ok": false,
+                "error": "rust-gpu-cc requires `--input <file.mir|file.rs> --output <out.dmg|out.macho|out.o>` or `--self-test`"
+            })
+        );
+        return 2;
     } else {
-        if cfg.input.as_os_str().is_empty() || cfg.output.as_os_str().is_empty() {
-            println!(
-                "{}",
-                serde_json::json!({
-                    "ok": false,
-                    "error": "rust-gpu-cc requires `--input <file.mir|file.rs> --output <out.dmg|out.macho|out.o>` or `--self-test`"
-                })
-            );
-            return 2;
-        }
         run_rust_gpu_cc(&cfg)
     };
 
@@ -2038,10 +2036,10 @@ fn compute_crc_step(_1: i64, _2: i64) -> i64 {
 }
 "#;
         for isa in ["loongarch64", "riscv64"] {
-            let out_o = std::env::temp_dir().join(format!(
+            let out_o = core_macho::constants::safe_temp_dir().join(format!(
                 "ac_mir_elf_{}_{}.o",
                 isa,
-                std::process::id()
+                core_macho::constants::safe_process_id()
             ));
             let cfg = RustGpuCcConfig {
                 input: PathBuf::new(),

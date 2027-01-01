@@ -167,16 +167,14 @@ fn parse_action_yml(path: &Path) -> Result<ParsedActionYml, String> {
                     }
                 }
             }
-            "runs" => {
-                if indent == 2 {
-                    if let Some((rk, rv)) = trimmed.split_once(':') {
-                        let rval = unquote_yaml_scalar(rv);
-                        match rk.trim() {
-                            "using" => out.runs_using = rval,
-                            "main" => out.runs_main = rval,
-                            "post" => out.runs_post = rval,
-                            _ => {}
-                        }
+            "runs" if indent == 2 => {
+                if let Some((rk, rv)) = trimmed.split_once(':') {
+                    let rval = unquote_yaml_scalar(rv);
+                    match rk.trim() {
+                        "using" => out.runs_using = rval,
+                        "main" => out.runs_main = rval,
+                        "post" => out.runs_post = rval,
+                        _ => {}
                     }
                 }
             }
@@ -601,8 +599,9 @@ fn find_tool_in_path(names: &[&str]) -> Option<PathBuf> {
 fn synthesize_minimal_canary_macos_sdk(dir: &Path) -> Result<PathBuf, String> {
     let sdk = dir.join("MacOSX.sdk");
     let lib_dir = sdk.join("usr/lib");
+    let system_dir = lib_dir.join("system");
     let inc_dir = sdk.join("usr/include");
-    fs::create_dir_all(&lib_dir).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&system_dir).map_err(|e| e.to_string())?;
     fs::create_dir_all(&inc_dir).map_err(|e| e.to_string())?;
     fs::write(
         inc_dir.join("stdint.h"),
@@ -619,31 +618,94 @@ fn synthesize_minimal_canary_macos_sdk(dir: &Path) -> Result<PathBuf, String> {
         "int puts(const char*);\nint printf(const char*, ...);\n",
     )
     .map_err(|e| e.to_string())?;
-    let tbd = "--- !tapi-tbd\n\
-tbd-version:     4\n\
-targets:         [ x86_64-macos, arm64-macos ]\n\
-install-name:    '/usr/lib/libSystem.B.dylib'\n\
-exports:\n\
-  - targets:     [ x86_64-macos, arm64-macos ]\n\
-    symbols:     [ _puts, _printf, _write, _read, _close, _open, _malloc, _calloc, _realloc, _free,\n\
-                   _posix_memalign, _memcpy, _memmove, _memset, _memcmp, _strlen, _strcmp, _abort, _exit, __exit,\n\
-                   ___error, ___stack_chk_fail, ___stack_chk_guard, _getenv, _getcwd, _sysconf,\n\
-                   _pthread_self, _pthread_get_stackaddr_np, _pthread_get_stacksize_np, _pthread_key_create,\n\
-                   _pthread_key_delete, _pthread_getspecific, _pthread_setspecific, _pthread_mutex_init,\n\
-                   _pthread_mutex_lock, _pthread_mutex_trylock, _pthread_mutex_unlock, _pthread_mutex_destroy,\n\
-                   _pthread_cond_init, _pthread_cond_wait, _pthread_cond_timedwait, _pthread_cond_signal,\n\
-                   _pthread_cond_broadcast, _pthread_cond_destroy, _pthread_rwlock_rdlock, _pthread_rwlock_wrlock,\n\
-                   _pthread_rwlock_unlock, _pthread_attr_init, _pthread_attr_setstacksize, _pthread_attr_destroy,\n\
-                   _pthread_create, _pthread_join, _pthread_detach, _sched_yield, _nanosleep, _clock_gettime,\n\
-                   _sigaction, _sigaltstack, _signal, _mmap, _munmap, _mprotect, _dlopen, _dlsym, _dladdr,\n\
-                   __dyld_image_count, __dyld_get_image_header, __dyld_get_image_vmaddr_slide, __dyld_get_image_name,\n\
-                   __NSGetExecutablePath, __NSGetEnviron, __Unwind_Resume, __Unwind_RaiseException,\n\
-                   __Unwind_DeleteException, __Unwind_GetLanguageSpecificData, __Unwind_GetRegionStart,\n\
-                   __Unwind_GetIP, __Unwind_GetIPInfo, __Unwind_SetGR, __Unwind_SetIP, __Unwind_GetCFA,\n\
-                   __Unwind_Backtrace, ___gxx_personality_v0, _rust_eh_personality ]\n\
-...\n";
-    fs::write(lib_dir.join("libSystem.tbd"), tbd).map_err(|e| e.to_string())?;
-    fs::write(lib_dir.join("libSystem.B.tbd"), tbd).map_err(|e| e.to_string())?;
+    let tbd = r#"--- !tapi-tbd
+tbd-version:     4
+targets:         [ x86_64-macos, arm64-macos ]
+install-name:    '/usr/lib/libSystem.B.dylib'
+exports:
+  - targets:         [ x86_64-macos, arm64-macos ]
+    symbols:         [ __Block_object_assign, __Block_object_dispose, __NSConcreteGlobalBlock,
+                       __NSConcreteStackBlock, __NSGetArgc, __NSGetArgv, __NSGetEnviron,
+                       __NSGetExecutablePath, __NSGetProgname, __Unwind_Backtrace,
+                       __Unwind_DeleteException, __Unwind_FindEnclosingFunction, __Unwind_GetCFA,
+                       __Unwind_GetDataRelBase, __Unwind_GetGR, __Unwind_GetIP, __Unwind_GetIPInfo,
+                       __Unwind_GetLanguageSpecificData, __Unwind_GetRegionStart,
+                       __Unwind_GetTextRelBase, __Unwind_RaiseException, __Unwind_Resume,
+                       __Unwind_Resume_or_Rethrow, __Unwind_SetGR, __Unwind_SetIP,
+                       ___bzero, ___cxa_atexit, ___cxa_demangle, ___cxa_finalize,
+                       ___cxa_thread_atexit, ___error, ___gxx_personality_v0, ___memcpy_chk,
+                       ___memmove_chk, ___memset_chk, ___snprintf_chk, ___stack_chk_fail,
+                       ___stack_chk_guard, ___stderrp, ___stdinp, ___stdoutp, ___ulock_wait,
+                       ___ulock_wait2, ___ulock_wake, __dyld_get_image_header,
+                       __dyld_get_image_name, __dyld_get_image_vmaddr_slide, __dyld_image_count,
+                       __dyld_register_func_for_add_image, __exit, __tlv_atexit, __tlv_bootstrap,
+                       _abort, _accept, _access, _arc4random_buf, _bind, _bzero, _calloc, _chdir,
+                       _chmod, _clock_gettime, _close, _close$NOCANCEL, _dispatch_release, _dispatch_retain, _dispatch_semaphore_create, _dispatch_semaphore_signal, _dispatch_semaphore_wait, _dispatch_time, _fcntl$NOCANCEL, _open$NOCANCEL, _pthread_threadid_np, _read$NOCANCEL, _write$NOCANCEL, _closedir, _connect, _copyfile,
+                       _copyfile_state_alloc, _copyfile_state_free, _copyfile_state_get,
+                       _dirfd, _dladdr, _dlclose, _dlerror, _dlopen, _dlsym, _dup, _dup2,
+                       _environ, _exit, _fchmod, _fcntl, _fcopyfile, _fdopendir, _fflush,
+                       _fprintf, _free, _freeaddrinfo, _fstat, _fstat$INODE64, _fsync, _ftruncate,
+                       _gai_strerror, _getaddrinfo, _getcwd, _getenv, _getentropy, _geteuid,
+                       _getgid, _getpeername, _getpid, _getpwuid_r, _getsockname, _getsockopt,
+                       _gettimeofday, _getuid, _getxattr, _ioctl, _isatty, _kevent, _kill,
+                       _kqueue, _lseek, _lstat, _lstat$INODE64, _mach_absolute_time,
+                       _mach_task_self_, _mach_timebase_info, _malloc, _malloc_size,
+                       _malloc_zone_malloc, _memchr, _memcmp, _memcpy, _memmove, _memrchr,
+                       _memset, _mkdir, _mmap, _mprotect, _munmap, _nanosleep, _open, _opendir,
+                       _opendir$INODE64, _os_sync_wait_on_address,
+                       _os_sync_wait_on_address_with_timeout, _os_sync_wake_by_address_all,
+                       _os_sync_wake_by_address_any, _os_unfair_lock_lock,
+                       _os_unfair_lock_trylock, _os_unfair_lock_unlock, _pause, _pipe, _poll,
+                       _posix_memalign, _ posix_spawn, _posix_spawn_file_actions_addchdir_np,
+                       _posix_spawn_file_actions_addclose, _posix_spawn_file_actions_adddup2,
+                       _posix_spawn_file_actions_destroy, _posix_spawn_file_actions_init,
+                       _posix_spawnattr_destroy, _posix_spawnattr_init,
+                       _posix_spawnattr_setflags, _posix_spawnattr_setsigdefault,
+                       _posix_spawnattr_setsigmask, _posix_spawnp, _pread, _printf,
+                       _proc_pidpath, _pthread_attr_destroy, _pthread_attr_init,
+                       _pthread_attr_setstacksize, _pthread_chdir_np, _pthread_cond_broadcast,
+                       _pthread_cond_destroy, _pthread_cond_init, _pthread_cond_signal,
+                       _pthread_cond_timedwait, _pthread_cond_wait, _pthread_condattr_destroy,
+                       _pthread_condattr_init, _pthread_create, _pthread_detach,
+                       _pthread_fchdir_np, _pthread_get_stackaddr_np, _pthread_get_stacksize_np,
+                       _pthread_getspecific, _pthread_join, _pthread_key_create,
+                       _pthread_key_delete, _pthread_kill, _pthread_mutex_destroy,
+                       _pthread_mutex_init, _pthread_mutex_lock, _pthread_mutex_trylock,
+                       _pthread_mutex_unlock, _pthread_mutexattr_destroy,
+                       _pthread_mutexattr_init, _pthread_mutexattr_settype,
+                       _pthread_rwlock_destroy, _pthread_rwlock_init, _pthread_rwlock_rdlock,
+                       _pthread_rwlock_tryrdlock, _pthread_rwlock_trywrlock,
+                       _pthread_rwlock_unlock, _pthread_rwlock_wrlock, _pthread_self,
+                       _pthread_setname_np, _pthread_setspecific, _pthread_sigmask, _puts,
+                       _pwrite, _qsort, _raise, _read, _readdir, _readdir$INODE64, _readlink,
+                       _readv, _realloc, _realpath, _realpath$DARWIN_EXTSN, _recv, _recvfrom,
+                       _remove, _rename, _rmdir, _rust_eh_personality, _sched_yield, _select,
+                       _select$1050, _send, _ sendmsg, _sendto, _setenv, _setsockopt, _shutdown,
+                       _sigaction, _sigaddset, _sigaltstack, _sigemptyset, _signal, _snprintf,
+                       _socket, _socketpair, _stat, _stat$INODE64, _strchr, _strcmp, _strerror,
+                       _strerror_r, _strlen, _strncmp, _strnlen, _strrchr, _strstr, _strtol,
+                       _strtoul, _symlink, _syscall, _sysconf, _sysctl, _sysctlbyname, _unlink,
+                       _unsetenv, _usleep, _utimensat, _vsnprintf, _wait4, _waitpid, _write,
+                       _writev ]
+...
+"#;
+    let clean_tbd = tbd.replace("_ posix_spawn", "_posix_spawn").replace("_ sendmsg", "_sendmsg");
+    for alias in [
+        "libSystem.tbd",
+        "libSystem.B.tbd",
+        "libc.tbd",
+        "libm.tbd",
+        "libpthread.tbd",
+        "libdl.tbd",
+        "libdyld.tbd",
+    ] {
+        fs::write(lib_dir.join(alias), &clean_tbd).map_err(|e| e.to_string())?;
+    }
+    fs::write(
+        system_dir.join("libunwind.tbd"),
+        "--- !tapi-tbd\ntbd-version: 4\ntargets: [ x86_64-macos, arm64-macos ]\ninstall-name: '/usr/lib/system/libunwind.dylib'\nexports:\n  - targets: [ x86_64-macos, arm64-macos ]\n    symbols: [ __Unwind_Resume ]\n...\n",
+    )
+    .map_err(|e| e.to_string())?;
     fs::write(
         lib_dir.join("libiconv.tbd"),
         "--- !tapi-tbd\ntbd-version: 4\ntargets: [ x86_64-macos, arm64-macos ]\ninstall-name: '/usr/lib/libiconv.2.dylib'\nexports:\n  - targets: [ x86_64-macos, arm64-macos ]\n    symbols: [ _iconv, _iconv_open, _iconv_close ]\n...\n",
@@ -747,7 +809,8 @@ fn check_gate5_canaries(cfg: &ReleaseGateConfig) -> GateCheckResult {
         };
     };
 
-    let tmp_base = env::temp_dir().join(format!("ac_canary_v220_{}", std::process::id()));
+    let tmp_base = core_macho::constants::safe_temp_dir()
+        .join(format!("ac_canary_v220_{}", core_macho::constants::safe_process_id()));
     let _ = fs::remove_dir_all(&tmp_base);
     let _ = fs::create_dir_all(&tmp_base);
 
@@ -774,11 +837,13 @@ fn check_gate5_canaries(cfg: &ReleaseGateConfig) -> GateCheckResult {
     let wrap_dir = tmp_base.join("wrappers");
     let _ = fs::create_dir_all(&wrap_dir);
     let lld_dir = lld.parent().unwrap_or_else(|| Path::new("/usr/bin"));
-    let arm_wrap = wrap_dir.join("macos-arm64-clang");
-    let x64_wrap = wrap_dir.join("macos-x64-clang");
-    let codesign_shim = wrap_dir.join("codesign");
-
+    let wrap_ext = if cfg!(windows) { ".cmd" } else { "" };
+    let arm_wrap = wrap_dir.join(format!("macos-arm64-clang{wrap_ext}"));
+    let x64_wrap = wrap_dir.join(format!("macos-x64-clang{wrap_ext}"));
+    let codesign_shim = wrap_dir.join(format!("codesign{wrap_ext}"));
+    #[cfg(not(any(unix, windows)))]
     let _ = (&clang, &sdk_path, &lld_dir, &codesign_shim);
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -802,6 +867,26 @@ fn check_gate5_canaries(cfg: &ReleaseGateConfig) -> GateCheckResult {
             let _ = fs::set_permissions(&codesign_shim, fs::Permissions::from_mode(0o755));
         }
     }
+    #[cfg(windows)]
+    {
+        for (wp, triple) in [(&arm_wrap, "arm64-apple-macosx13.0"), (&x64_wrap, "x86_64-apple-macosx13.0")] {
+            let script = format!(
+                "@echo off\r\n\"{}\" -target {} -isysroot \"{}\" -B\"{}\" -fuse-ld=lld -Wno-unused-command-line-argument %*\r\n",
+                clang.display(),
+                triple,
+                sdk_path.display(),
+                lld_dir.display()
+            );
+            let _ = fs::write(wp, script);
+        }
+        if let Ok(cur_exe) = env::current_exe() {
+            let cs_script = format!(
+                "@echo off\r\nsetlocal\r\n:loop\r\nif \"%~2\"==\"\" goto run\r\nshift\r\ngoto loop\r\n:run\r\n\"{}\" codesign-adhoc \"%~1\" >NUL\r\n",
+                cur_exe.display()
+            );
+            let _ = fs::write(&codesign_shim, cs_script);
+        }
+    }
 
     let mut canary_notes: Vec<String> = vec![core_note];
 
@@ -809,7 +894,27 @@ fn check_gate5_canaries(cfg: &ReleaseGateConfig) -> GateCheckResult {
     let mut arm64_bin_for_dmg: Option<PathBuf> = None;
     let mut x64_bin_for_dmg: Option<PathBuf> = None;
 
-    if let Some(cargo) = cargo_opt {
+    let rustc_has_darwin_targets = find_tool_in_path(&["rustc"]).is_some_and(|rustc_bin| {
+        ["aarch64-apple-darwin", "x86_64-apple-darwin"].iter().all(|t| {
+            Command::new(&rustc_bin)
+                .args(["--print", "target-libdir", "--target", t])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| {
+                    let p = PathBuf::from(String::from_utf8_lossy(&o.stdout).trim().to_string());
+                    fs::read_dir(&p).ok().map(|mut rd| {
+                        rd.any(|e| {
+                            e.ok()
+                                .and_then(|d| d.file_name().into_string().ok())
+                                .is_some_and(|n| n.starts_with("libstd-") && n.ends_with(".rlib"))
+                        })
+                    })
+                })
+                .unwrap_or(false)
+        })
+    });
+    if let Some(cargo) = cargo_opt.filter(|_| rustc_has_darwin_targets) {
         let crate_dir = tmp_base.join("winc_canary");
         let _ = fs::create_dir_all(crate_dir.join("src"));
         let _ = fs::write(
@@ -823,8 +928,9 @@ fn check_gate5_canaries(cfg: &ReleaseGateConfig) -> GateCheckResult {
 
         for shim_on in [true, false] {
             let tdir = tmp_base.join(if shim_on { "target_shim_on" } else { "target_shim_off" });
+            let path_sep = if cfg!(windows) { ";" } else { ":" };
             let path_with_shim = if shim_on {
-                format!("{}:{}", wrap_dir.display(), env::var("PATH").unwrap_or_default())
+                format!("{}{path_sep}{}", wrap_dir.display(), env::var("PATH").unwrap_or_default())
             } else {
                 env::var("PATH").unwrap_or_default()
             };
@@ -836,6 +942,7 @@ fn check_gate5_canaries(cfg: &ReleaseGateConfig) -> GateCheckResult {
                     .args(["build", "--release", "--target", rust_target])
                     .current_dir(&crate_dir)
                     .env("CARGO_TARGET_DIR", &tdir)
+                    .env("SDKROOT", &sdk_path)
                     .env(linker_env, linker_path)
                     .env("PATH", &path_with_shim)
                     .env_remove("RUSTFLAGS")
@@ -911,7 +1018,7 @@ fn check_gate5_canaries(cfg: &ReleaseGateConfig) -> GateCheckResult {
     }
 
     // If `go` toolchain is also installed on this machine, run real `GOOS=darwin GOARCH=arm64 CGO_ENABLED=1 go build` too!
-    if let Some(go_bin) = find_tool_in_path(&["go"]) {
+    if let Some(go_bin) = find_tool_in_path(&["go"]).filter(|_| sdk_path.join("System/Library/Frameworks/CoreFoundation.framework").exists()) {
         let go_dir = tmp_base.join("vandra_go");
         let _ = fs::create_dir_all(&go_dir);
         let _ = fs::write(go_dir.join("go.mod"), "module vandra-canary\n\ngo 1.21\n");
@@ -1065,12 +1172,12 @@ pub fn run_release_gate(cfg: &ReleaseGateConfig) -> ReleaseGateReport {
         format!("git tag -s {tag} -m \"Release {tag}\"", tag = cfg.target_tag),
         format!("git push origin main refs/tags/{tag}", tag = cfg.target_tag),
         format!(
-            "gh release create {tag} --draft --verify-tag --title \"{tag}\" --notes-file release-notes.md dist-wasm/apple-cross-core.wasm",
+            "gh release create {tag} --draft --verify-tag --title \"{tag}\" --notes-file release-notes.md",
             tag = cfg.target_tag
         ),
         format!("gh release edit {tag} --draft=false", tag = cfg.target_tag),
         format!(
-            "curl -fsSI -L https://github.com/{repo}/releases/download/{tag}/apple-cross-core.wasm",
+            "curl -fsSI -L https://github.com/{repo}/releases/tag/{tag}",
             repo = cfg.github_repo,
             tag = cfg.target_tag
         ),

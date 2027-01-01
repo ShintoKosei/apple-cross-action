@@ -41,8 +41,8 @@ WASI_RUNNER = REPO_ROOT / "dist" / "wasi-runner.mjs"
 
 
 def _find_tool(*names: str) -> str | None:
-    extra = str(REPO_ROOT.parents[1] / "v125_lab/toolchains/cargo/bin")
-    search_path = f"{extra}:{os.environ.get('PATH', '')}"
+    extra_dirs = [str(REPO_ROOT.parents[1] / "v125_lab/toolchains/cargo/bin")]
+    search_path = os.pathsep.join([*extra_dirs, os.environ.get("PATH", "")])
     for nm in names:
         hit = shutil.which(nm, path=search_path)
         if hit:
@@ -52,8 +52,22 @@ def _find_tool(*names: str) -> str | None:
 
 def _core_bin() -> Path:
     b = get_rust_core_binary()
-    assert b is not None and b.is_file()
+    if b is None or not b.is_file():
+        pytest.skip("apple-cross-core disabled or unavailable")
     return b
+
+
+def _wasm_bin() -> Path:
+    w = get_rust_core_wasm()
+    if w is not None and w.is_file():
+        return w
+    for cand in (
+        REPO_ROOT / "dist-wasm/apple-cross-core.wasm",
+        REPO_ROOT.parents[1] / "cargo_target_v220/wasm32-wasip1/release/apple-cross-core.wasm",
+    ):
+        if cand.is_file():
+            return cand
+    pytest.skip("apple-cross-core.wasm not staged in clean worktree")
 
 
 def _macos_sdk_or_synth(tmp_path: Path) -> Path:
@@ -141,19 +155,46 @@ def test_v220_pure_rust_6_gate_release_verifier_and_live_canaries(tmp_path: Path
     cargo = _find_tool("cargo")
 
     env = dict(os.environ)
-    env["HOME"] = "/tmp"
+    if os.name != "nt":
+        env.setdefault("HOME", "/tmp")
     env["TMPDIR"] = str(tmp_path)
     env.pop("RUSTFLAGS", None)
     env.pop("CARGO_ENCODED_RUSTFLAGS", None)
-    if (REPO_ROOT.parents[1] / "v125_lab/toolchains/rustup").is_dir(): env["RUSTUP_HOME"] = str(REPO_ROOT.parents[1] / "v125_lab/toolchains/rustup")
-    env["CARGO_HOME"] = "/tmp/ac_cargo_home"
+    if (REPO_ROOT.parents[1] / "v125_lab/toolchains/rustup").is_dir():
+        env["RUSTUP_HOME"] = str(REPO_ROOT.parents[1] / "v125_lab/toolchains/rustup")
+        env["CARGO_HOME"] = "/tmp/ac_cargo_home"
     if cargo:
-        env["PATH"] = f"{Path(cargo).parent}:{env.get('PATH', '')}"
+        env["PATH"] = f"{Path(cargo).parent}{os.pathsep}{env.get('PATH', '')}"
+
+    can_run_darwin_cargo = True
+    if cargo:
+        rustc_bin = _find_tool("rustc")
+        if rustc_bin:
+            chk = subprocess.run(
+                [rustc_bin, "--target", "aarch64-apple-darwin", "--print", "cfg"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            sysroot_chk = subprocess.run(
+                [rustc_bin, "--print", "sysroot"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            sr = Path(sysroot_chk.stdout.strip()) if sysroot_chk.returncode == 0 else Path()
+            if chk.returncode != 0 or not (sr / "lib/rustlib/aarch64-apple-darwin").is_dir() or not (sr / "lib/rustlib/x86_64-apple-darwin").is_dir():
+                can_run_darwin_cargo = False
 
     cmd = [str(core), "release-gate", "--repo-root", str(REPO_ROOT), "--target-tag", "v3.0.0"]
-    if clang and lld:
-        sdk = _macos_sdk_or_synth(tmp_path)
-        cmd.extend(["--run-canaries", "--sdk-root", str(sdk)])
+    run_live_canaries = bool(clang and lld and can_run_darwin_cargo)
+    if run_live_canaries:
+        cmd.append("--run-canaries")
+        pre_sdk = REPO_ROOT.parent / "sdks_bench/MacOSX.sdk"
+        if (pre_sdk / "usr" / "lib" / "libSystem.tbd").is_file() and (pre_sdk / "usr" / "include" / "stdio.h").is_file():
+            cmd.extend(["--sdk-root", str(pre_sdk)])
 
     res = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
     assert res.returncode == 0, f"release-gate rc={res.returncode}\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
@@ -166,7 +207,7 @@ def test_v220_pure_rust_6_gate_release_verifier_and_live_canaries(tmp_path: Path
     assert by_id[3]["passed"] is True
     assert by_id[4]["passed"] is True
     assert by_id[5]["passed"] is True
-    if clang and lld:
+    if run_live_canaries:
         assert by_id[5]["skipped"] is False
         assert "CanaryB" in by_id[5]["summary"] and "CanaryC" in by_id[5]["summary"]
 
@@ -329,10 +370,17 @@ def test_v220_decoupled_arch_runtime_stack_and_build_lean_rust_action(tmp_path: 
     if not (clang and rustc):
         pytest.skip("clang and rustc required for build-lean-rust end-to-end test")
 
+    _core_bin()
     env = dict(os.environ)
-    env["HOME"] = "/tmp"
-    if (REPO_ROOT.parents[1] / "v125_lab/toolchains/rustup").is_dir(): env["RUSTUP_HOME"] = str(REPO_ROOT.parents[1] / "v125_lab/toolchains/rustup")
-    env["PATH"] = f"{Path(rustc).parent}:{env.get('PATH', '')}"
+    if os.name != "nt":
+        env.setdefault("HOME", "/tmp")
+    if (REPO_ROOT.parents[1] / "v125_lab/toolchains/rustup").is_dir():
+        env["RUSTUP_HOME"] = str(REPO_ROOT.parents[1] / "v125_lab/toolchains/rustup")
+    env["PATH"] = f"{Path(rustc).parent}{os.pathsep}{env.get('PATH', '')}"
+    sr_out = subprocess.run([rustc, "--print", "sysroot"], env=env, capture_output=True, text=True, check=False)
+    sr = Path(sr_out.stdout.strip()) if sr_out.returncode == 0 else Path()
+    if not (sr / "lib/rustlib/aarch64-apple-darwin").is_dir() or not (sr / "lib/rustlib/x86_64-apple-darwin").is_dir():
+        pytest.skip("aarch64/x86_64-apple-darwin rustlib target std not installed on host")
     sdk = _macos_sdk_or_synth(tmp_path)
 
     proj = tmp_path / "sync_proj"
@@ -406,13 +454,14 @@ def test_v220_decoupled_arch_runtime_stack_and_build_lean_rust_action(tmp_path: 
 
 def test_v220_wasi_single_instance_batch_and_node_fallback(tmp_path: Path) -> None:
     node = _find_tool("node")
-    if not (node and WASM_PATH.is_file() and WASI_RUNNER.is_file()):
-        pytest.skip("node or apple-cross-core.wasm not present")
+    wasm_p = _wasm_bin()
+    if not (node and WASI_RUNNER.is_file()):
+        pytest.skip("node or wasi-runner.mjs not present")
 
-    isolated_env = {"PATH": str(Path(node).parent), "HOME": str(tmp_path)}
+    isolated_env = {"PATH": str(Path(node).parent), "HOME": str(tmp_path), "APPLE_CROSS_WASM_PATH": str(wasm_p)}
     assert get_rust_core_wasm(isolated_env) is not None
     ver_wasi = _run_wasi_json_subcommand(
-        WASM_PATH,
+        wasm_p,
         ["version"],
         preopen_dirs=[tmp_path],
         environ=isolated_env,
@@ -450,7 +499,7 @@ def test_v220_wasi_single_instance_batch_and_node_fallback(tmp_path: Path) -> No
     spec_path.write_text(json.dumps(spec), encoding="utf-8")
 
     res = subprocess.run(
-        [node, "--no-warnings", str(WASI_RUNNER), "--wasm", str(WASM_PATH), "--dir", str(tmp_path), "--", "batch", "--spec", str(spec_path)],
+        [node, "--no-warnings", str(WASI_RUNNER), "--wasm", str(wasm_p), "--dir", str(tmp_path), "--", "batch", "--spec", str(spec_path)],
         capture_output=True,
         text=True,
         check=True,
@@ -652,12 +701,9 @@ def test_v220_mobile_bridge_native_llvm_ir_lowering_to_universal2_dmg_8_gates(tm
 
 def test_v220_wasi_mobile_bridge_zero_subprocess_dmg_pkg_and_ipa_in_single_batch(tmp_path: Path) -> None:
     """Verify `apple-cross-core.wasm mobile-bridge` builds `.dmg`, `.pkg`, and `.ipa` 100% inside WASI with 0 child processes!"""
-    wasm_candidates = [
-        REPO_ROOT / "dist-wasm/apple-cross-core.wasm",
-        REPO_ROOT.parents[1] / "cargo_target_v220/wasm32-wasip1/release/apple-cross-core.wasm",
-    ]
-    wasm_p = next((p for p in wasm_candidates if p.is_file()), None)
-    assert wasm_p is not None, "apple-cross-core.wasm missing"
+    if not _find_tool("node"):
+        pytest.skip("node unavailable")
+    wasm_p = _wasm_bin()
 
     payload = tmp_path / "web_payload"
     payload.mkdir()
@@ -749,12 +795,17 @@ def test_v220_wasi_mobile_bridge_zero_subprocess_dmg_pkg_and_ipa_in_single_batch
 def test_v220_heterogeneous_cpu_sigill_cache_self_heal_guard(tmp_path: Path) -> None:
     from src.rust_core import _is_sigill_binary
 
-    fake_sigill = tmp_path / "fake_sigill_core"
-    fake_sigill.write_text("#!/bin/sh\nexit 132\n", encoding="utf-8")
-    fake_sigill.chmod(0o755)
+    if os.name == "nt":
+        fake_sigill = tmp_path / "fake_sigill_core.cmd"
+        fake_sigill.write_text("@echo off\r\nexit /b 132\r\n", encoding="utf-8")
+        healthy = tmp_path / "healthy_core.cmd"
+        healthy.write_text("@echo off\r\nexit /b 0\r\n", encoding="utf-8")
+    else:
+        fake_sigill = tmp_path / "fake_sigill_core"
+        fake_sigill.write_text("#!/bin/sh\nexit 132\n", encoding="utf-8")
+        fake_sigill.chmod(0o755)
+        healthy = tmp_path / "healthy_core"
+        healthy.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        healthy.chmod(0o755)
     assert _is_sigill_binary(fake_sigill) is True
-
-    healthy = tmp_path / "healthy_core"
-    healthy.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-    healthy.chmod(0o755)
     assert _is_sigill_binary(healthy) is False

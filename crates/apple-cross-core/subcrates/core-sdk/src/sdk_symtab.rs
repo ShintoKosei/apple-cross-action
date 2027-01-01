@@ -314,9 +314,7 @@ pub fn sanitize_apple_c_attributes_fast(src: &str) -> String {
                         p += 1;
                     }
                     out.push(b' ');
-                    for _ in 0..nl_count {
-                        out.push(b'\n');
-                    }
+                    out.resize(out.len() + nl_count, b'\n');
                     i = p;
                     continue;
                 }

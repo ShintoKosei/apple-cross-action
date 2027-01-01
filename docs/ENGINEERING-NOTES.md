@@ -191,7 +191,7 @@ Completed end-to-end build, cold-launch, and pixel-level UI audit across `Androi
 
 - **Two Root-Caused & Live-Lit Real-Game Breakthroughs**:
   1. **`Unity 6000 Demo` (`Unity6000-Demo-RealGame-ios-arm64.ipa`)**: **`27,066,467 B` (`25.81 MiB`)**, SHA-256 `e939a88be3ba72e6083f7036932888c9ca34620fe2989c2c532d4148a6bf767c`. Root cause of initial crash: missing `Trampoline/Classes/main.mm` caused `NSBundle.principalClass` to fall back to `RenderPluginDelegate`, throwing `+[RenderPluginDelegate getInstance]: unrecognized selector` at `_Z18UnityFrameworkLoadv + 220`. Rebuilt from official Unity `6000.5.9f1` export with full `Data/` scene + `179` IL2CPP translation units + `F49` fix -> **`FULL PASS` (`0` crashes)** on `iDroid Beta 27.2.1`, rendering rotating 3D primary & orbiting satellite cubes (`Frame 178 -> 297`, `~48 FPS`) with live `OnGUI` tap counter (`0 -> 1`).
-  2. **`Bevy 2D Shapes` (`Bevy2DShapes-ios-arm64.ipa`)**: **`16,874,967 B` (`16.09 MiB`)**, SHA-256 `ce28a0c4d8d217c6bb5feab49193f83f087aa65d67157f1304bb`. Root cause of earlier vGPU freeze: heavy 3D PBR + 4x MSAA without `F42` `_acsbSyncFullBleedSubviews`. Rebuilt on Bevy `0.15.3` (zero `bevy_pbr`, `Msaa::Off`, `Backends::METAL`, `F38+F42` SceneBridge + official bird icon) -> **`FULL PASS` (`0` crashes)**, smoothly rendering 7 orbiting/rotating 2D shapes + HUD.
+  2. **`Bevy 2D Shapes` (`Bevy2DShapes-ios-arm64.ipa`)**: **`16,874,967 B` (`16.09 MiB`)**, SHA-256 `ce28a0c4d8d217c6bb5feab49193f83f087aa65d60288e54042d67157f1304bb`. Root cause of earlier vGPU freeze: heavy 3D PBR + 4x MSAA without `F42` `_acsbSyncFullBleedSubviews`. Rebuilt on Bevy `0.15.3` (zero `bevy_pbr`, `Msaa::Off`, `Backends::METAL`, `F38+F42` SceneBridge + official bird icon) -> **`FULL PASS` (`0` crashes)**, smoothly rendering 7 orbiting/rotating 2D shapes + HUD.
 - **Complete 18-Artifact Multi-Host Live Verification Ledger (`probe_free=True`, `F43` opaque RGB `180x180`, `macho-verify --platform ios --strict-codesign --check-nested` PASS)**:
 
 | # | Host | Artifact Filename | Bundle ID | Exact Size | SHA-256 | Stage C Live Result (`iOS 27.2.1`) |
@@ -347,3 +347,23 @@ Completed end-to-end build, cold-launch, and pixel-level UI audit across `Androi
 | `scheme` | `gambit/gambit` (`6fc1820fad2f`) | `12,081 B` (`8`) | `255.0 ms` | **`78.2 ms` (`3.26x`)** | **`46.5 ms` (`5.49x`)** | `e8e622c7e7295982...` |
 | `fortran` | `Reference-LAPACK/lapack` (`68961fa13f40`) | `24,358 B` (`8`) | `1209.1 ms` | **`181.5 ms` (`6.66x`)** | **`139.4 ms` (`8.67x`)** | `002b1cfba3b7a2f7...` |
 | `obfuscated` | `adamyaxley/Obfuscate` (`5390a353f4e8`) | `12,959 B` (`8`) | `317.6 ms` | **`212.4 ms` (`1.50x`)** | **`131.9 ms` (`2.41x`)** | `7db4f94b5546c2eb...` |
+
+## 8. Physical NVIDIA RTX 4090 Dual-Host (`Windows Native NTFS` + `WSL2 GPU-PV`), ONNX Multi-EP & `rustc 1.101.0` `rust-gpu-cc` Ledger (`v3.0.0`)
+
+- **Testbed Fingerprints (`2027-01-01T10:42:54Z`, `1 Warmup + 5 Formal Runs`, Median / P95)**:
+  - **Host 1A (Windows Native NTFS)**: `Windows NT 10.0.26300.0`, `13th Gen Intel Core i9-13900KF` (`24C/32T`, `31.8 GiB` RAM), `NVIDIA GeForce RTX 4090` (`24,564 MiB` VRAM, driver `621.47`, PCIe Gen 4), `rustc 1.101.0 (4fe83d837)`, `Node v24.18.0`, `onnxruntime-directml 1.24.4`.
+  - **Host 1B (WSL2 Ubuntu GPU-PV)**: `Linux 6.18.58.1-microsoft-standard-WSL2` (`glibc 2.43`), `RTX 4090` (`/usr/lib/wsl/lib/libcuda.so.1`, driver `621.47`), `rustc 1.101.0`, `Ubuntu clang 21.1.8` + `ld64.lld 21.1.8`, `g++ 15.2.0`, `onnxruntime-gpu 1.32.0` (CUDA 13).
+- **`gpu-bench` (64 TU / 16 MiB Mach-O, `bit_exact_parity == true`)**:
+  - `win-cuda` (zero-`nvcc` PTX64 JIT): 9-state DFA **`2.3472` / `2.4637 GiB/s`** (`1.66 ms`, **`2.29x`** vs Win CPU `1.0231 GiB/s`), L2 68-op `6,760.0 TU/s`, SHA-256 `3.9408 GiB/s` (`3.96 ms`), Swift DAG `0.59 ms`; Win `cpu-simd` hardware `SHA-NI` **`27.3164` / `29.1216 GiB/s`** (`0.57 ms`).
+  - `wsl2-cuda`: DFA `1.3458 GiB/s` (`2.90 ms`), L2 68-op **`9,362.5` / `11,094.7 TU/s`** (`1,863,145` IR ops/s), SHA-256 `3.7116 GiB/s`, Swift DAG **`0.38` / `0.53 ms`**.
+- **Byte-Identical Cross-OS End-to-End Pipelines (`Win == WSL2` SHA-256 Parity)**:
+  - `128-TU` Route A (`PATH=""` Zero-Clang `Universal2 .dmg` `19,401 B`, SHA-256 `57c306ec8b46859516e419d5d09ea22c31d625719fc073d7e733670844462beb`, `8/8` gates): WSL2 Cold **`242.62` / `249.24 ms`** (`189.44 ms` cl) & 1-file Incremental **`187.35` / `195.34 ms`** (`19,418 B`, SHA-256 `dfc1ddc4fe06aec3e8e707cd5239aee55e74704965787718fe5684d27a5c4d6b`); Win Cold `404.13 ms`.
+  - `400-TU` Zero-`lld` Direct Link (`18,478 B`, SHA-256 `40196ef17c098f03ef4eb257bf5788e69176e522e0db08645172ba6654c47bac`, `0` `.o` files): Win wall **`178.43` / `187.93 ms`** (`54.77 ms` core, `0.26 ms` link); WSL2 wall `230.49 ms`.
+  - `gpu-daemon` 16-TU 1-line Warm VRAM Rebuild: WSL2 **`0.262 ms` kernel / `3.21 ms` wall** (`1.06 ms` ping); Win `4.91 ms` kernel / `30.04 ms` wall (`idle_polling_hz = 0.0`).
+  - Real `google/gumbo-parser@6fd66040` (12 TU, WSL2): GPU OFF `429.62 ms` (`173,367 B`) -> GPU ON **`67.55` / `72.24 ms`** (`239,286 B`, **`6.302x`**, `12/12` pure GPU, `lld_link_ms = 0.30 ms`).
+- **ONNX Runtime Multi-EP (`models/npu_dfa_16.onnx` `86,708 B`, SHA-256 `f753abd66c4048f1023e2bb3bdb2e107effb06e4cac2ca8e0db393452a0f6354`, `0` bit errors)**:
+  - `real_c99` (`49` unmodified files / `41,976` LOC / `91,331` tiles): Win `DmlExecutionProvider` **`15.666` / `16.445 ms` (`88.957 MiB/s`, `14.60x` vs CPU)**; WSL2 `CUDAExecutionProvider` **`18.710` / `43.872 ms` (`74.484 MiB/s`, `12.62x` vs CPU)**.
+  - `stress_16mib` (`1,048,576` tiles): WSL2 `CUDAExecutionProvider` **`200.618 ms` (`79.754 MiB/s`, `12.18x`)**; Win `DmlExecutionProvider` **`203.836 ms` (`78.494 MiB/s`, `12.67x`)**.
+- **`rust-gpu-cc` Live `rustc 1.101.0` vs Clean `cargo build --release` (`bench_app.rs` `1,130 B` -> `8,641 B` `Universal2 .dmg` SHA-256 `298fe2bf5bf55c83ba0840f8cf6c3e91c215869ff2a8cae3bda0694d8b0ee365`, `8/8` gates, Polonius `223` steps `0` violations, `.debug_str` `-47.7%`)**:
+  - Windows: `84.56 ms` (`rustc --emit=mir`) + `38.82 ms` (`rust-gpu-cc`, `15.27 ms` core) = **`123.39 ms`** vs `508.91 ms` `cargo` (**`4.12x` faster** A+B / **`13.11x`** Stage B, **`164.53x` less disk**).
+  - WSL2: `21.05 ms` + `15.05 ms` (`13.88 ms` core) = **`36.11 ms`** vs `54.66 ms` `cargo` (**`1.51x` faster** A+B / **`3.63x`** Stage B, **`102.18x` less disk**).

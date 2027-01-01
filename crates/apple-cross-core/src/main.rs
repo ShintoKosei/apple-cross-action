@@ -2207,8 +2207,7 @@ fn run_whole_project_once(
                         .map_err(|e| format!("Failed reading {}: {e}", ms.input.display()))
                 })
                 .collect();
-            if raw_srcs.iter().all(|r| r.is_ok()) {
-                let plain_srcs: Vec<String> = raw_srcs.into_iter().map(|r| r.unwrap()).collect();
+            if let Ok(plain_srcs) = raw_srcs.into_iter().collect::<Result<Vec<String>, _>>() {
                 let mem_tus: Vec<core_sdk::gpu_cc::InMemoryMegaTu<'_>> = mega_specs
                     .iter()
                     .enumerate()
@@ -4648,6 +4647,11 @@ fn cmd_batch(args: &[String], exe_dir: &Path) -> i32 {
             continue;
         }
         let ts = std::time::Instant::now();
+        #[cfg(target_os = "wasi")]
+        let norm_argv: Vec<String> = argv.iter().map(|s| normalize_wasi_host_arg(s)).collect();
+        #[cfg(target_os = "wasi")]
+        let rc = dispatch_subcommand_once(&norm_argv[0], &norm_argv[1..], exe_dir);
+        #[cfg(not(target_os = "wasi"))]
         let rc = dispatch_subcommand_once(&argv[0], &argv[1..], exe_dir);
         step_ms.push((ts.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0);
         codes.push(rc);
@@ -4672,7 +4676,23 @@ fn cmd_batch(args: &[String], exe_dir: &Path) -> i32 {
 }
 
 fn main() -> ExitCode {
-    let raw_args: Vec<String> = env::args().collect();
+    #[cfg(target_os = "wasi")]
+    if let Ok(pwd) = env::var("PWD") {
+        let norm_pwd = normalize_wasi_host_arg(pwd.trim());
+        if !norm_pwd.is_empty() {
+            let _ = env::set_current_dir(&norm_pwd);
+        }
+    }
+    let raw_args: Vec<String> = {
+        #[cfg(target_os = "wasi")]
+        {
+            env::args().map(|a| normalize_wasi_host_arg(&a)).collect()
+        }
+        #[cfg(not(target_os = "wasi"))]
+        {
+            env::args().collect()
+        }
+    };
     let argv0 = raw_args
         .first()
         .map(|s| s.as_str())
@@ -4785,6 +4805,17 @@ fn main() -> ExitCode {
     };
 
     exit_with_code(rc)
+}
+
+#[cfg(target_os = "wasi")]
+fn normalize_wasi_host_arg(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && (bytes[2] == 0x5C || bytes[2] == b'/') {
+        let drive = (bytes[0] as char).to_ascii_lowercase();
+        let rest: String = raw[2..].chars().map(|c| if c == '\\' { '/' } else { c }).collect();
+        return format!("/{drive}{rest}");
+    }
+    raw.to_string()
 }
 
 #[cfg(test)]

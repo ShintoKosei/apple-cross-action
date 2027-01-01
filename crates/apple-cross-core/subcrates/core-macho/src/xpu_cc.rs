@@ -278,7 +278,7 @@ pub fn xpu_tensor_dfa_lex_mask(src: &[u8]) -> DfaMaskOutput {
         let base = gid * 64;
         let mut st = start_states[gid];
         let mut delta: i32 = 0;
-        for off in 0..dst_chunk.len() {
+        for (off, dst_byte) in dst_chunk.iter_mut().enumerate() {
             let pos = base + off;
             let ch = src[pos];
             let nxt = step_dfa_cpu(st, ch);
@@ -305,7 +305,7 @@ pub fn xpu_tensor_dfa_lex_mask(src: &[u8]) -> DfaMaskOutput {
                 }
             }
             if out_b != ch {
-                dst_chunk[off] = out_b;
+                *dst_byte = out_b;
             }
             st = nxt;
         }
@@ -463,10 +463,11 @@ fn encode_onnx_node(
 ///
 /// `tile_len` must be a power of two in `2..=64` (default `16` or `64`).
 /// Inputs:
-///   - `src_bytes`: `INT64 [B, tile_len]` (each entry in `0..=255`)
+/// - `src_bytes`: `INT64 [B, tile_len]` (each entry in `0..=255`)
+///
 /// Outputs:
-///   - `block_transitions`: `FLOAT [B, 9, 9]` (exact composite 9-state transition matrix for each tile!)
-///   - `block_raw_brace_deltas`: `INT64 [B]` (raw `{` minus `}` net delta per tile)
+/// - `block_transitions`: `FLOAT [B, 9, 9]` (exact composite 9-state transition matrix for each tile!)
+/// - `block_raw_brace_deltas`: `INT64 [B]` (raw `{` minus `}` net delta per tile)
 pub fn emit_npu_dfa_onnx_model(tile_len: usize) -> Result<Vec<u8>, String> {
     if !tile_len.is_power_of_two() || !(2..=64).contains(&tile_len) {
         return Err(format!("tile_len must be a power of 2 in 2..=64, got {tile_len}"));
@@ -474,10 +475,10 @@ pub fn emit_npu_dfa_onnx_model(tile_len: usize) -> Result<Vec<u8>, String> {
 
     let lut = get_dfa_tensor_lut_256x9x9();
     let mut dfa_lut_f32 = Vec::with_capacity(256 * 9 * 9);
-    for b in 0..256usize {
-        for r in 0..9usize {
-            for c in 0..9usize {
-                dfa_lut_f32.push(lut[b][r][c] as f32);
+    for mat in lut.iter() {
+        for row in mat.iter() {
+            for &cell in row.iter() {
+                dfa_lut_f32.push(cell as f32);
             }
         }
     }
@@ -778,13 +779,11 @@ pub fn ascend_aicore_cube16_dfa_lex_mask(src: &[u8]) -> DfaMaskOutput {
     #[inline]
     fn pad_9x9_to_cube16(m9: &[[i8; 9]; 9]) -> [[i8; 16]; 16] {
         let mut m16 = [[0i8; 16]; 16];
-        for r in 0..9 {
-            for c in 0..9 {
-                m16[r][c] = m9[r][c];
-            }
+        for (dst_row, src_row) in m16.iter_mut().zip(m9.iter()) {
+            dst_row[..9].copy_from_slice(src_row);
         }
-        for d in 9..16 {
-            m16[d][d] = 1;
+        for (d, row) in m16.iter_mut().enumerate().skip(9) {
+            row[d] = 1;
         }
         m16
     }
@@ -792,20 +791,20 @@ pub fn ascend_aicore_cube16_dfa_lex_mask(src: &[u8]) -> DfaMaskOutput {
     #[inline]
     fn cube_mmad_16x16_i8(a: &[[i8; 16]; 16], b: &[[i8; 16]; 16]) -> [[i8; 16]; 16] {
         let mut l0c = [[0i32; 16]; 16];
-        for i in 0..16 {
-            for k in 0..16 {
-                let aik = a[i][k] as i32;
+        for (l0c_row, a_row) in l0c.iter_mut().zip(a.iter()) {
+            for (&a_val, b_row) in a_row.iter().zip(b.iter()) {
+                let aik = a_val as i32;
                 if aik != 0 {
-                    for j in 0..16 {
-                        l0c[i][j] += aik * (b[k][j] as i32);
+                    for (acc, &b_val) in l0c_row.iter_mut().zip(b_row.iter()) {
+                        *acc += aik * (b_val as i32);
                     }
                 }
             }
         }
         let mut out = [[0i8; 16]; 16];
-        for i in 0..16 {
-            for j in 0..16 {
-                out[i][j] = l0c[i][j] as i8;
+        for (out_row, l0c_row) in out.iter_mut().zip(l0c.iter()) {
+            for (dst, &val) in out_row.iter_mut().zip(l0c_row.iter()) {
+                *dst = val as i8;
             }
         }
         out
@@ -814,8 +813,8 @@ pub fn ascend_aicore_cube16_dfa_lex_mask(src: &[u8]) -> DfaMaskOutput {
     let lut9 = get_dfa_tensor_lut_256x9x9();
     let num_chunks = src.len().div_ceil(64);
     let mut ident16 = [[0i8; 16]; 16];
-    for d in 0..16 {
-        ident16[d][d] = 1;
+    for (d, row) in ident16.iter_mut().enumerate() {
+        row[d] = 1;
     }
 
     let reduce_cube16_chunk = |gid: usize| -> [[i8; 16]; 16] {
@@ -846,13 +845,10 @@ pub fn ascend_aicore_cube16_dfa_lex_mask(src: &[u8]) -> DfaMaskOutput {
     let mut cur_state: usize = 0;
     for (gid, mat) in chunk_mats.iter().enumerate() {
         start_states[gid] = cur_state as u32;
-        let mut next_s = 0usize;
-        for col in 0..9 {
-            if mat[cur_state][col] != 0 {
-                next_s = col;
-                break;
-            }
-        }
+        let next_s = mat[cur_state][..9]
+            .iter()
+            .position(|&v| v != 0)
+            .unwrap_or(0);
         cur_state = next_s;
     }
     let end_dfa_state = cur_state as u32;
@@ -862,7 +858,7 @@ pub fn ascend_aicore_cube16_dfa_lex_mask(src: &[u8]) -> DfaMaskOutput {
         let base = gid * 64;
         let mut st = start_states[gid];
         let mut delta: i32 = 0;
-        for off in 0..dst_chunk.len() {
+        for (off, dst_byte) in dst_chunk.iter_mut().enumerate() {
             let pos = base + off;
             let ch = src[pos];
             let nxt = step_dfa_cpu(st, ch);
@@ -889,7 +885,7 @@ pub fn ascend_aicore_cube16_dfa_lex_mask(src: &[u8]) -> DfaMaskOutput {
                 }
             }
             if out_b != ch {
-                dst_chunk[off] = out_b;
+                *dst_byte = out_b;
             }
             st = nxt;
         }

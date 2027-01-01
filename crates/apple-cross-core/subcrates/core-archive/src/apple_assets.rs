@@ -165,8 +165,8 @@ pub fn decode_png_rgba(raw: &[u8]) -> Result<RgbaImage, String> {
                 }
             }
             2 => {
-                for i in 0..stride {
-                    cur_row[i] = src[i].wrapping_add(prev_row[i]);
+                for ((dst, &s), &up) in cur_row.iter_mut().zip(src.iter()).zip(prev_row.iter()) {
+                    *dst = s.wrapping_add(up);
                 }
             }
             3 => {
@@ -436,10 +436,10 @@ pub fn generate_icns_bytes(src_png_or_icns: &[u8]) -> Result<Vec<u8>, String> {
 
     let mut size_cache: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
     for &(_, sz) in &ICNS_SLOTS {
-        if !size_cache.contains_key(&sz) {
+        if let std::collections::btree_map::Entry::Vacant(e) = size_cache.entry(sz) {
             let resized = resize_rgba_square(&base, sz);
             let png = encode_png(&resized, false)?;
-            size_cache.insert(sz, png);
+            e.insert(png);
         }
     }
 
@@ -1295,8 +1295,8 @@ pub fn run_car_compile(cfg: &CarCompileConfig) -> Result<CarCompileReport, Strin
         if !root.is_dir() {
             continue;
         }
-        for entry in walkdir::WalkDir::new(root).follow_links(false).into_iter().flatten() {
-            let p = entry.path();
+        for entry in core_macho::constants::safe_walk_dir(root, false) {
+            let p = entry.path.as_path();
             if !p.is_dir() {
                 continue;
             }

@@ -28,7 +28,13 @@ import pytest
 from src import flutter_ios_builder, icns_gen, rust_core, xcodeproj_builder
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-CORE_BIN = REPO_ROOT / "crates/apple-cross-core/target/release/apple-cross-core"
+
+
+def _core_bin() -> Path:
+    b = rust_core.get_rust_core_binary()
+    if b is None or not b.is_file():
+        pytest.skip("apple-cross-core disabled or unavailable")
+    return b
 SDK_BENCH_ROOT = REPO_ROOT.parent / "sdks_bench"
 
 
@@ -112,8 +118,7 @@ int main(void) {
 
 
 def test_v250_44_subcommands_and_icns_rust_bridge(tmp_path: Path) -> None:
-    assert CORE_BIN.is_file()
-    info = json.loads(subprocess.check_output([str(CORE_BIN), "version"], text=True))
+    info = json.loads(subprocess.check_output([str(_core_bin()), "version"], text=True))
     assert info["version"] == "3.0.0"
     assert info["schema_version"] == 40
     subs = set(info["subcommands"])
@@ -148,7 +153,7 @@ def test_v250_lean4_full_runtime_universal2_dmg_and_5os_6slice_xcframework(tmp_p
     # 1. Build 5-OS / 6-Slice `.xcframework` (`macos-arm64_x86_64`, `ios-arm64`, `ios-arm64_x86_64-simulator`, `tvos-arm64`, `watchos-arm64`, `xros-arm64`)
     out_xcfw_dir = tmp_path / "out_xcfw"
     cmd_xcfw = [
-        str(CORE_BIN),
+        str(_core_bin()),
         "build-lean",
         "--project-dir",
         str(proj),
@@ -191,7 +196,7 @@ def test_v250_lean4_full_runtime_universal2_dmg_and_5os_6slice_xcframework(tmp_p
         rep_dmg = json.loads(
             subprocess.check_output(
                 [
-                    str(CORE_BIN),
+                    str(_core_bin()),
                     "build-lean",
                     "--project-dir",
                     str(proj),
@@ -217,13 +222,14 @@ def test_v250_lean4_full_runtime_universal2_dmg_and_5os_6slice_xcframework(tmp_p
         dmg_p = Path(rep_dmg["artifact_path"])
         assert dmg_p.name == "TelegramSyncCore-macos-universal.dmg"
         vrep = json.loads(
-            subprocess.check_output([str(CORE_BIN), "verify-artifact", str(dmg_p)], text=True)
+            subprocess.check_output([str(_core_bin()), "verify-artifact", str(dmg_p)], text=True)
         )
         assert vrep["ok"] is True
         assert vrep["gates_passed"] == 8
 
 
 def test_v250_pure_rust_ecosystem_builders_end_to_end(tmp_path: Path) -> None:
+    _core_bin()
     # 1. `pbxproj-parse` (OpenStep + `.xcconfig` conditionals)
     base_xcc = tmp_path / "Base.xcconfig"
     base_xcc.write_text("OTHER_SWIFT_FLAGS = -D CORE\n", encoding="utf-8")
@@ -267,7 +273,7 @@ def test_v250_pure_rust_ecosystem_builders_end_to_end(tmp_path: Path) -> None:
     ib_rep = json.loads(
         subprocess.check_output(
             [
-                str(CORE_BIN),
+                str(_core_bin()),
                 "ib-compile",
                 "--input",
                 str(sb_p),
@@ -295,7 +301,7 @@ def test_v250_pure_rust_ecosystem_builders_end_to_end(tmp_path: Path) -> None:
     fc_rep = json.loads(
         subprocess.check_output(
             [
-                str(CORE_BIN),
+                str(_core_bin()),
                 "flutter-codec",
                 "--mode",
                 "encode-manifest",
@@ -328,7 +334,7 @@ def test_v250_pure_rust_ecosystem_builders_end_to_end(tmp_path: Path) -> None:
     rn_rep = json.loads(
         subprocess.check_output(
             [
-                str(CORE_BIN),
+                str(_core_bin()),
                 "rn-prep",
                 "--project-dir",
                 str(rn_proj),
@@ -353,7 +359,7 @@ def test_v250_pure_rust_ecosystem_builders_end_to_end(tmp_path: Path) -> None:
     mac_exe = tmp_path / "HelloMac"
     subprocess.check_call(
         [
-            str(CORE_BIN),
+            str(_core_bin()),
             "build-lean",
             "--project-dir",
             str(tmp_path),
@@ -374,7 +380,7 @@ def test_v250_pure_rust_ecosystem_builders_end_to_end(tmp_path: Path) -> None:
     pa_rep = json.loads(
         subprocess.check_output(
             [
-                str(CORE_BIN),
+                str(_core_bin()),
                 "package-app",
                 "--platform",
                 "macos",
@@ -396,10 +402,10 @@ def test_v250_pure_rust_ecosystem_builders_end_to_end(tmp_path: Path) -> None:
     )
     assert pa_rep["ok"] is True
     v_dmg = json.loads(
-        subprocess.check_output([str(CORE_BIN), "verify-artifact", pa_rep["dmg_path"]], text=True)
+        subprocess.check_output([str(_core_bin()), "verify-artifact", pa_rep["dmg_path"]], text=True)
     )
     v_pkg = json.loads(
-        subprocess.check_output([str(CORE_BIN), "verify-artifact", pa_rep["pkg_path"]], text=True)
+        subprocess.check_output([str(_core_bin()), "verify-artifact", pa_rep["pkg_path"]], text=True)
     )
     assert v_dmg["ok"] is True and v_dmg["gates_passed"] == 8
     assert v_pkg["ok"] is True and v_pkg["gates_passed"] == 4

@@ -28,7 +28,6 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Instant;
-use walkdir::WalkDir;
 
 pub const MH_MAGIC_64: u32 = 0xFEED_FACF;
 pub const FAT_MAGIC: u32 = 0xCAFE_BABE;
@@ -888,19 +887,13 @@ pub fn run_macho_align(paths: &[PathBuf], check_only: bool) -> Result<MachoAlign
                 candidates.push(root.clone());
             }
         } else if meta.is_dir() {
-            for ent in WalkDir::new(root)
-                .follow_links(false)
-                .into_iter()
-                .filter_entry(|e| {
-                    !(e.file_type().is_dir()
-                        && e.file_name()
-                            .to_str()
-                            .is_some_and(|n| n.to_ascii_lowercase().ends_with(".dsym")))
-                })
-            {
-                let Ok(e) = ent else { continue };
-                if e.file_type().is_file() && is_linked_macho_file(e.path()) {
-                    candidates.push(e.into_path());
+            for ent in crate::constants::safe_walk_dir_filtered(root, false, |e| {
+                !(e.is_dir()
+                    && e.file_name_str()
+                        .is_some_and(|n| n.to_ascii_lowercase().ends_with(".dsym")))
+            }) {
+                if !ent.is_symlink && ent.is_file() && is_linked_macho_file(&ent.path) {
+                    candidates.push(ent.path);
                 }
             }
         }
@@ -2077,18 +2070,15 @@ pub fn run_macho_verify(opts: &MachoVerifyOptions) -> MachoVerifyReport {
             continue;
         }
         if target.is_dir() {
-            let mut machos: Vec<PathBuf> = WalkDir::new(target)
-                .follow_links(false)
-                .into_iter()
-                .filter_entry(|e| {
-                    !(e.file_type().is_dir()
-                        && e.file_name()
-                            .to_str()
+            let mut machos: Vec<PathBuf> =
+                crate::constants::safe_walk_dir_filtered(target, false, |e| {
+                    !(e.is_dir()
+                        && e.file_name_str()
                             .is_some_and(|n| n.to_ascii_lowercase().ends_with(".dsym")))
                 })
-                .filter_map(|e| e.ok())
-                .filter(|e| e.file_type().is_file() && is_linked_macho_file(e.path()))
-                .map(|e| e.into_path())
+                .into_iter()
+                .filter(|e| !e.is_symlink && e.is_file() && is_linked_macho_file(&e.path))
+                .map(|e| e.path)
                 .collect();
             machos.sort();
             if machos.is_empty() {

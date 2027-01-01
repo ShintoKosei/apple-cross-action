@@ -175,7 +175,7 @@ jobs:
 
 </details>
 
-## 五、🦀 全链路纯 Rust 核心（`v3.0.0`、`51` 子命令）、零 `lld` `Universal2` 直链引擎与 `Lean 4 + Rust` 零拷贝融合栈
+## 五、🦀 全链路纯 Rust 核心（`v3.0.0`、`55` 子命令）、零 `lld` `Universal2` 直链引擎与 `Lean 4 + Rust` 零拷贝融合栈
 
 `crates/apple-cross-core` 是**零 C 构建依赖、零外部 FFI crate** 的 5 成员纯 Rust 微工作区（`edition = "2024"`、**`rustc >= 1.85.0`** MSRV），内嵌 **7 颗免 `nvcc` CUDA / Vulkan / Apple Metal 3.1 硬件计算核函数**（桌面锁页显存 + **移动端零拷贝统一内存 `0x07` / `StorageModeShared` 与 ARMv8 `FEAT_SHA256` 硬件指令**）：**三级火箭 `Mega-Batch` GPU 编译器**（`sdk-symtab`、`-O1` 窥孔优化减 `12.1%` 指令，**`zlib`、`cJSON` 与 3.3 万行 `gumbo-parser` 100% 纯 GPU 直通**、`SDL3` `141/247` 文件 `48.4 万` IR）、**零 `.o` 落盘零 `ld64.lld` 内存直出 `MH_EXECUTE` 直链器（`gpu-direct-link` / `--direct-link`）**、**4 路一致 `gpu-prelink`**、**亚毫秒 `TCP_NODELAY` `gpu-daemon`**、**`lsp-bsp`** 零 Mac IDE 补全及 **6 链路着色器管线**：
 
@@ -185,14 +185,14 @@ cargo build --release --manifest-path crates/apple-cross-core/Cargo.toml
 RUSTFLAGS="-C target-feature=+simd128" cargo build --release --target wasm32-wasip1 --manifest-path crates/apple-cross-core/Cargo.toml
 cargo build --release --target aarch64-apple-ios --manifest-path crates/apple-cross-core/Cargo.toml
 
-# 2. 运行 59 项工作区单测、零 lld 内存直链对照构建、SourceKit-LSP/clangd 补全生成与 6 链路着色器自检
+# 2. 运行 71 项工作区单测、零 lld 内存直链对照构建、SourceKit-LSP/clangd 补全生成与 6 链路着色器自检
 cargo test --workspace --release --locked --manifest-path crates/apple-cross-core/Cargo.toml
 ./crates/apple-cross-core/target/release/apple-cross-core gpu-build-project --spec project.json --ab-compare --direct-link
 ./crates/apple-cross-core/target/release/apple-cross-core lsp-bsp --project-dir . --platform ios --deployment-target 17.0
 ./crates/apple-cross-core/target/release/apple-cross-core shader-matrix --run-self-test
 ```
 
-- **发版门禁快照（`v3.0.0`）**：5 成员纯 Rust + Lean 4 形式化验证工作区共 **`55` 项子命令** 与 **`16` 个 Action**（**路线 A 零 Clang `arm64 + x86_64` `Universal2`**：128-TU **冷构建 `255.2 ms`（`36.63x` / `44.89x`）**、**增量 `95.3 ms`（`98.11x`）**，**纯 WASI 零子进程 `0xCAFEBABE` `Universal2 .dmg` `126.2 ms`**；**三级火箭 + `rust-gpu-cc` 全合入**：Lean 4 `bv_decide` `formal-verify`（`725,525` 用例）+ `Win-ARM64`/`Android-x86_64` + 4 架构 `worker-node` 低碳算力网、原生 **`LoongArch64` 与 `RISC-V 64` `ELF64`** + **华为昇腾（`AscendCL` + `AscendC` Cube `16x16`）**、**`xpu-cc`（`NPU-cc` ONNX Opset 18 + Hexagon `HVX vlut32` + 云端 `TPU-cc` Pallas）** 及 **`rust-gpu-cc` 零 `.o` MIR -> HISA Polonius -> `Universal2 .dmg`（`6.88 ms`）**；**Rust `71 passed` 零告警**，`pytest` **`402 passed`**）。
+- **发版门禁快照（`v3.0.0`）**：5 成员纯 Rust + Lean 4 形式化验证工作区共 **`55` 项子命令** 与 **`16` 个 Action**（WASI `apple-cross-core.wasm` **`4.87 MiB` / `5,103,798 B`**；**物理 RTX 4090 路线 A 零 Clang `Universal2 .dmg`**：128-TU **WSL2 冷构建 `242.62 ms`** / **增量 `187.35 ms`**（Win NTFS `404.13 ms`，双端逐字节一致 `19,401 B` `8/8` 门禁），**400-TU 零 `lld` 直链 Win 墙钟 `178.43 ms`（内核 `54.77 ms` / 直链 `0.26 ms`）**；**三级火箭 + `rust-gpu-cc`（`rustc 1.101.0`）**：Lean 4 `bv_decide` `formal-verify`（`725,525` 用例）+ `LoongArch64`/`RISC-V 64` `ELF64` + **华为昇腾 Cube `16x16`** + **`xpu-cc` ONNX Opset 18（DirectML `88.96 MiB/s` `14.60x` / CUDA 13 `79.75 MiB/s` `12.62x` 零误差）** + **`rust-gpu-cc`（WSL2 阶段 B `15.05 ms` / A+B `36.11 ms`，Win 较 `cargo` 快 `4.12x`、省磁盘 `102x–165x`）**；**Rust `71 passed` 零告警**，`pytest` **`412 passed`（共 `414` 项、`0 failed`）**）。
 
 ### 🛡️ GitHub Actions Runner 与全宿主硬件级 GPU 加速及 SDK 合规支持矩阵
 
@@ -200,18 +200,18 @@ cargo test --workspace --release --locked --manifest-path crates/apple-cross-cor
 | :--- | :--- | :--- | :--- |
 | **🍎 `macos-14` / `macos-15` 及本地 Mac（Apple Silicon M1–M4）** | **100% 复用预装官方 Xcode SDK（`0 B` 下载、免填 `accept-apple-sdk-license`、原生 Apple 宿主许可零顾虑）** | **`macos-metal` Apple Metal 3.1 零拷贝统一内存（`MTLStorageModeShared`）** + ARMv8 `FEAT_SHA256` | **零 `lld` `Universal2` 直链快 `39.21x`** *（沙盒实测）* · **零 `hdiutil`/钥匙串卡死** · **UMA GPU 核函数卸载快 `3x–8x`** *（预计）* |
 | **🐧 `ubuntu-24.04` / `ubuntu-24.04-arm` 与 `windows-latest`（免费 CPU）** | 按需拉取官方 CLT（`accept-apple-sdk-license: "true"`，结束自动擦除）或 **`minimal-stubs` / `skip-sdk`** | 自动过滤软件模拟 Mesa `llvmpipe` Vulkan -> **`cpu-simd` 锁步指令集（`AVX-512`/`AVX2`+`SHA-NI` / `NEON`+`FEAT_SHA256`）** | **`0` macOS CI 账单（省 `10x` 计费倍率）** · **`SHA-NI` 签名快 `6.49x`** · **免挂载 8 门禁 `.dmg` 深验快 `31.62x`** *（沙盒实测）* |
-| **🚀 Larger GPU Runner（`T4`/`L4`）与独显工作站（`RTX 4090`）** | 按需 CLT、`local-sdk-path` 或 `minimal-stubs` | **`linux-cuda` / `win-cuda` / `wsl2-cuda`（`PTX64 sm_75` 免 `nvcc`）** + 独立显卡 **硬件 `Vulkan SPIR-V`** | **第三级 `.c -> .dmg` 快 `14.99x–109.4x`** · **热显存改 1 行增量 `2.25 ms`** · **SHA-256 `5,210 MB/s`** *（RTX 4090 实测）* |
+| **🚀 Larger GPU Runner（`T4`/`L4`）与独显工作站（`RTX 4090`）** | 按需 CLT、`local-sdk-path` 或 `minimal-stubs` | **`linux-cuda` / `win-cuda` / `wsl2-cuda`（`PTX64 sm_75` 免 `nvcc`）** + **`ONNX CUDA 13 / DirectML`** | **第三级 `.c -> .dmg` 快 `6.30x–109.4x`** · **热显存改 1 行内核 `0.262 ms`（墙钟 `3.21 ms`）** · **DFA `2.35 GiB/s` & GPU SHA-256 `3.94 GiB/s`（CPU SHA-NI `27.32 GiB/s`）** *（RTX 4090 `1+5` 轮中位数）* |
 | **🤖 Termux · 🏵️ 鸿蒙 7 · 📱 iOS/iPadOS `a-Shell`** | 端侧 `.sdk-shared-pool` 硬链池（省 `75%` 磁盘）或 WASI sysroot | **`termux-vulkan` / `harmonyos-vulkan` `0x07` UMA** + **`ios-metal` Metal 3.1 UMA** + WASI `+simd128` | **零拷贝 UMA 触发门槛降 `4x`** · **WASI 热态 `batch` 快 `61.24x`** · **Lean 4 + SIMD Rust 快 `41.12x`** *（实测）* |
 
 ### ⚡ 整项目 GPU 关闭 vs GPU 开启构建速度对比（物理 NVIDIA RTX 4090 双端实测）
 
 | 真实工程 / 构建管线阶段 | 关闭加速基线（GPU OFF） | 无独显 CPU SIMD / 多核 | 物理 **RTX 4090** 开启加速（`cuda` / `vulkan`） | 实测加速比 |
 | :--- | :---: | :---: | :--- | :---: |
-| **第三级 `0-.o` `0-lld` `.c → .dmg`（`Gumbo` / `400-TU`）** | `1,431 ms`（`400-TU` `5,581 ms`） | **`95.47 ms`**（`400-TU` **`51.04 ms`**） | **RTX 4090 `wsl2-cuda` `93.87 ms`** · **第三级内存直链 `0.41–1.54 ms`（较 `lld` 快 `24x–80x`）** | **🚀 `14.99x`–`109.4x`** |
-| **`TCP_NODELAY` `gpu-daemon` 亚毫秒级增量重编** | `1,723–2,326 ms`（11× 冷启） | **改 1 行 `0.92 ms`**（端到端 `4.30 ms`） | **心跳 `0.56 ms`** · **`wsl2-cuda` 改 1 行 `2.25 ms`** · 11× 串行 **`24.36 ms`**（`win-cuda` `419.3 ms`） | **🚀 `20.8x`–`70.8x`** |
-| **真实开源 C99 直通（`zlib`/`cJSON`/`Gumbo`/`SDL3`）** | `zlib` `897 ms` · `cJSON` `364 ms` | **`zlib` `54.8 ms` · `cJSON` `20.6 ms`** | **`zlib` `15/15`（`100%`）、`cJSON` `2/2`（`100%`）、`Gumbo` `17/17`（`-12.1%` IR）、`SDL3` `141/247`（`48.4 万` IR）** | **🚀 `16.38x`–`17.62x`** |
-| **L1 4 MiB DFA + 32 MiB `codesign` 与封包** | `Bevy` `2,163 ms`（21 进程 `879 ms`） | `Bevy` `883 ms`（DMG `108.9 ms`） | **RTX 4090 `win-cuda` DFA `1.55 ms`（`2,588 MB/s`，`2.72x` CPU）** · 热态 SHA-256 **`5,210 MB/s`** | **🚀 `2.45x`–`3.19x`** |
-| **8-SDK 全家桶冷合成与 Swift DAG 拓扑扫描** | `2m 31s`（`2 GiB` 爆盘） | `.sdk-shared-pool/` **`10.26s`** | **仅占 `964 MiB`（省 `75%`）** · **RTX 4090 `win-cuda` 128 文件 Swift DAG `0.36 ms`**（`wsl2-cuda` `0.67 ms`） | **🚀 `20x`–`25x`** |
+| **第三级 `0-.o` `0-lld` `.c → .dmg`（`Gumbo` / `400-TU`）** | `Gumbo-12` `429.62 ms`（`400-TU` `5,581 ms`） | **`400-TU` 内核 `54.77 ms`**（Win 墙钟 `178.43 ms`） | **RTX 4090 `wsl2-cuda` `Gumbo-12` `67.55 ms`（`6.30x`）** · **内存零 `lld` 直链 `0.26–0.30 ms`** | **🚀 `6.30x`–`109.4x`** |
+| **`TCP_NODELAY` `gpu-daemon` 亚毫秒级增量重编** | `159.19–2,326 ms`（冷启） | **WSL2 内核 `0.262 ms`**（CLI 墙钟 `3.21 ms`） | **WSL2 心跳 `1.06 ms` / 改 1 行墙钟 `3.21 ms`** · **Win NTFS 内核 `4.91 ms`（墙钟 `30.04 ms`）** | **🚀 `20.8x`–`70.8x`** |
+| **`rust-gpu-cc`（`rustc 1.101.0` MIR → `Universal2 .dmg`）** | `cargo --release`：Win `508.91 ms` / WSL2 `54.66 ms` | **WSL2 阶段 B `15.05 ms`**（内核 `13.88 ms`） | **A+B WSL2 `36.11 ms`（`1.51x`）/ Win `123.39 ms`（`4.12x`，阶段 B `13.11x`）** · **省磁盘 `102x–165x`** | **🚀 `1.51x`–`13.11x`** |
+| **L1 4 MiB DFA + 16 MiB `codesign` 与 ONNX 双 EP** | ORT CPU `228.8–236.1 ms`（49 文件真实 C99） | **i9-13900KF `SHA-NI` `27.32 GiB/s`**（`0.57 ms`） | **RTX 4090 `win-cuda` DFA `1.66 ms`（`2.347 GiB/s`，`2.29x` CPU）** · **ONNX DirectML `15.67 ms`（`14.60x`）/ CUDA `18.71 ms`（`12.62x`）** | **🚀 `2.29x`–`14.60x`** |
+| **8-SDK 冷合成、L2 机器码编码与 Swift DAG** | `2m 31s`（`2 GiB` 爆盘） | `.sdk-shared-pool/` **`10.26s`**（省 `75%`） | **RTX 4090 `wsl2-cuda` L2 `9,362.5 TU/s`（`1.86M ops/s`）** · **128 文件 Swift DAG WSL2 `0.38 ms` / Win `0.59 ms`** | **🚀 `20x`–`25x`** |
 
 <details><summary><b>展开查看：独立全平台 GPU 与着色器编译能力矩阵（macOS Apple Silicon · Linux · Windows Native · WSL2 · Android · HarmonyOS · iOS）</b></summary>
 

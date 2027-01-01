@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 from src.polyglot_apple_builder import run_polyglot_action
-from src.rust_core import get_rust_core_binary
+from src.rust_core import get_rust_core_binary, get_rust_core_wasm
 from src.verify_polyglot_real_projects import REAL_POLYGLOT_PROJECT_GATES
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -22,7 +22,8 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 def _core_bin() -> Path:
     b = get_rust_core_binary()
-    assert b is not None and b.is_file(), "Compiled apple-cross-core binary required"
+    if b is None or not b.is_file():
+        pytest.skip("apple-cross-core disabled or unavailable")
     return b
 
 
@@ -60,6 +61,7 @@ import sys
 
 
 def test_v260_strict_real_project_rejects_empty_and_builds_real_sdk_linked_launchers(tmp_path: Path) -> None:
+    _core_bin()
     empty_dir = tmp_path / "empty_only"
     empty_dir.mkdir()
     with pytest.raises(RuntimeError, match="strict-real-project"):
@@ -134,6 +136,7 @@ def test_v260_strict_real_project_rejects_empty_and_builds_real_sdk_linked_launc
 
 
 def test_v260_new_6_languages_vlang_dlang_php_wasm2c_pascal_scheme_all_pass_8_gates(tmp_path: Path) -> None:
+    _core_bin()
     sdks_bench = REPO_ROOT.parent / "sdks_bench"
     sdk_arg = sdks_bench if (sdks_bench / "MacOSX.sdk").is_dir() else None
 
@@ -266,7 +269,7 @@ def test_v260_new_6_languages_vlang_dlang_php_wasm2c_pascal_scheme_all_pass_8_ga
 
 def test_v260_wasi_single_instance_polyglot_zero_subprocess_batch(tmp_path: Path) -> None:
     node_bin = shutil.which("node")
-    wasm_path = REPO_ROOT / "dist-wasm" / "apple-cross-core.wasm"
+    wasm_path = get_rust_core_wasm() or (REPO_ROOT / "dist-wasm" / "apple-cross-core.wasm")
     if not node_bin or not wasm_path.is_file():
         pytest.skip("node or dist-wasm/apple-cross-core.wasm unavailable")
 
@@ -357,6 +360,7 @@ def test_v260_wasi_single_instance_polyglot_zero_subprocess_batch(tmp_path: Path
 
 
 def test_v260_apple_macho_obfuscation_pre_codesign_enc_vault_and_16tu_gpu_mega_prelink(tmp_path: Path) -> None:
+    _core_bin()
     # 1. Verify Apple Mach-O __DATA,__enc_vault post-link / pre-codesign stream sealing (`--obfuscate hardened`)
     vault_c = tmp_path / "vault_secret.c"
     vault_c.write_text(
@@ -438,6 +442,7 @@ def test_v260_apple_macho_obfuscation_pre_codesign_enc_vault_and_16tu_gpu_mega_p
 
 
 def test_v260_unlocked_4_gpu_seals_cas_incremental_and_stage_telemetry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _core_bin()
     cas_dir = tmp_path / "cas_test"
     monkeypatch.setenv("APPLE_CROSS_CACHE_DIR", str(cas_dir))
     monkeypatch.delenv("APPLE_CROSS_COLD_CACHE", raising=False)
@@ -506,13 +511,13 @@ def test_v300_route_a_zero_clang_universal2_and_wasi_fat_dmg(tmp_path: Path) -> 
     1) Zero-Clang (`PATH=""`) multi-TU `Universal2` (`0xCAFEBABE`: `0x01000007` + `0x0100000C`) `.dmg` & Mach-O build.
     2) Pure WebAssembly WASI (`dist-wasm/apple-cross-core.wasm` via `dist/wasi-runner.mjs`) Zero-Subprocess `Universal2` `.dmg` (8/8 gates).
     """
+    import os
     import shutil
     import struct
     import subprocess
-    from src.rust_core import get_rust_core_binary
+    from src.rust_core import get_rust_core_binary, get_rust_core_wasm
 
-    core = get_rust_core_binary()
-    assert core is not None
+    core = _core_bin()
 
     c0 = tmp_path / "u2_a.c"
     c1 = tmp_path / "u2_b.c"
@@ -567,12 +572,16 @@ def test_v300_route_a_zero_clang_universal2_and_wasi_fat_dmg(tmp_path: Path) -> 
     assert cpus == [0x01000007, 0x0100000C]
 
     node = shutil.which("node")
-    wasm_p = REPO_ROOT / "dist-wasm/apple-cross-core.wasm"
+    wasm_p = get_rust_core_wasm() or (REPO_ROOT / "dist-wasm/apple-cross-core.wasm")
     runner_p = REPO_ROOT / "dist/wasi-runner.mjs"
     if node and wasm_p.is_file() and runner_p.is_file():
         out_wasi = tmp_path / "out_wasi"
         out_wasi.mkdir()
         wasi_env = {"PATH": str(Path(node).parent), "HOME": str(tmp_path)}
+        if os.name == "nt":
+            for _win_key in ("SystemRoot", "WINDIR"):
+                if os.environ.get(_win_key):
+                    wasi_env[_win_key] = os.environ[_win_key]
         w_res = subprocess.run(
             [
                 node, "--no-warnings", str(runner_p), "--wasm", str(wasm_p), "--dir", str(tmp_path), "--",

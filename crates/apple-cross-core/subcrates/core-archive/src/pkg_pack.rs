@@ -263,6 +263,7 @@ fn collect_payload_nodes(
         ".".to_string()
     };
 
+    #[allow(clippy::type_complexity)]
     fn walk_dir_sorted(
         base: &Path,
         cur: &Path,

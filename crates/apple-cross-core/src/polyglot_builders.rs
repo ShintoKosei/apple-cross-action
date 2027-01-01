@@ -505,8 +505,8 @@ fn seal_thin_macho64_slice(slice: &mut [u8], seed: u64) -> (usize, usize) {
                                     end += 1;
                                 }
                                 data[pos] = b'E';
-                                for k in (pos + 4)..end {
-                                    data[k] ^= vault_keystream_byte(seed, k - (pos + 4));
+                                for (off, byte) in data[(pos + 4)..end].iter_mut().enumerate() {
+                                    *byte ^= vault_keystream_byte(seed, off);
                                 }
                                 sealed_sections += 1;
                                 sealed_bytes += end - (pos + 4);
@@ -537,8 +537,8 @@ fn seal_thin_macho64_slice(slice: &mut [u8], seed: u64) -> (usize, usize) {
                         let data = &mut slice[foff..foff + sz];
                         if &data[0..4] == b"ACV1" {
                             data[0] = b'E';
-                            for idx in 4..sz {
-                                data[idx] ^= vault_keystream_byte(seed, idx - 4);
+                            for (k, b) in data[4..sz].iter_mut().enumerate() {
+                                *b ^= vault_keystream_byte(seed, k);
                             }
                             sealed_sections += 1;
                             sealed_bytes += sz - 4;
@@ -1361,7 +1361,7 @@ fn compile_clang_tus_sharded_batched(
 
 /// Real Darwin C99 BEAM `mix release` bootstrapper (`_NSGetExecutablePath` + `setenv("RELEASE_ROOT")` + `execv` `rel/bin/<app> start`)!
 fn real_beam_execv_launcher_c99(rel_name: &str) -> String {
-    let safe_rel = rel_name.replace('\\', "").replace('"', "");
+    let safe_rel = rel_name.replace(['\\', '"'], "");
     format!(
         r#"#include <stdint.h>
 #include <stddef.h>
@@ -1398,8 +1398,8 @@ int main(int argc, char **argv) {{
 
 /// Real Darwin C99 JVM `dlopen("libjli.dylib")` -> `dlsym("JLI_Launch")` + `PlugIns/jre/bin/java -jar` launcher!
 fn real_jvm_jli_dlopen_launcher_c99(jar_name: &str, main_class: &str) -> String {
-    let safe_jar = jar_name.replace('\\', "").replace('"', "");
-    let safe_cls = main_class.replace('\\', "").replace('"', "");
+    let safe_jar = jar_name.replace(['\\', '"'], "");
+    let safe_cls = main_class.replace(['\\', '"'], "");
     format!(
         r#"#include <stdint.h>
 #include <stddef.h>
@@ -1603,8 +1603,8 @@ pub fn run_polyglot_build(cfg: &PolyglotBuildConfig) -> Result<PolyglotBuildRepo
         ));
     }
 
-    let safe_app = cfg.app_name.replace('\\', "").replace('"', "");
-    let safe_bid = cfg.bundle_id.replace('\\', "").replace('"', "");
+    let safe_app = cfg.app_name.replace(['\\', '"'], "");
+    let safe_bid = cfg.bundle_id.replace(['\\', '"'], "");
     let mod_ident = sanitize_ident(&cfg.app_name);
 
     let mut arm64_objs: Vec<PathBuf> = Vec::new();
@@ -1702,10 +1702,8 @@ pub fn run_polyglot_build(cfg: &PolyglotBuildConfig) -> Result<PolyglotBuildRepo
     match spec.lang {
         "moonbit" | "nim" | "vlang" | "odin" | "dlang" | "haskell" | "pascal" | "scheme" | "wasm2c" | "obfuscated" => {
             let had_compiled = ingest_compiled_sources(&discovered_sources)?;
-            if spec.lang == "haskell" && has_target_sdk {
-                if !link_libs.iter().any(|l| l == "iconv") {
-                    link_libs.push("iconv".to_string());
-                }
+            if spec.lang == "haskell" && has_target_sdk && !link_libs.iter().any(|l| l == "iconv") {
+                link_libs.push("iconv".to_string());
             }
             if !had_compiled {
                 if cfg.strict_real_project {
@@ -1903,7 +1901,7 @@ pub fn run_polyglot_build(cfg: &PolyglotBuildConfig) -> Result<PolyglotBuildRepo
             let gen_c = if has_target_sdk && plat == "macos" {
                 real_jvm_jli_dlopen_launcher_c99(&primary_jar_name, main_cls)
             } else {
-                let clean_cls = main_cls.replace('\\', "").replace('"', "");
+                let clean_cls = main_cls.replace(['\\', '"'], "");
                 format!(
                     "extern int puts(const char *s);\n\
                      const char *ac_jvm_main_class(void) {{ return \"{clean_cls}\"; }}\n\
@@ -3478,7 +3476,7 @@ pub fn run_polyglot_build(cfg: &PolyglotBuildConfig) -> Result<PolyglotBuildRepo
         });
     }
 
-    let icon_seed = (spec.priority_rank * 13) as u8;
+    let icon_seed = spec.priority_rank * 13;
     let icon_arg: PathBuf = {
         #[cfg(not(target_os = "wasi"))]
         {
@@ -3952,7 +3950,7 @@ mod tests {
 
     #[test]
     fn strict_real_project_fails_closed_when_empty_and_passes_with_real_inputs() {
-        let tmp = std::env::temp_dir().join(format!(
+        let tmp = core_macho::constants::safe_temp_dir().join(format!(
             "ac-polyglot-strict-{}",
             core_macho::constants::safe_process_id()
         ));

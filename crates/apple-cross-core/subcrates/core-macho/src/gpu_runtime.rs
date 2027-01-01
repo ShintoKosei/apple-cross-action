@@ -2728,14 +2728,16 @@ impl VulkanBackend {
             };
             // P4 Power Fix: Use kernel DRM/KGSL interrupt-driven `VkFence` + `vkWaitForFences`
             // instead of `vkQueueWaitIdle` global queue polling whenever fence functions exist!
-            let (rc_sub, rc_wait) = if arena.fence != 0
-                && self.vk_reset_fences.is_some()
-                && self.vk_wait_fences.is_some()
-            {
-                let _ = (self.vk_reset_fences.unwrap())(self.device, 1, &arena.fence);
+            let fence_fns = if arena.fence != 0 {
+                self.vk_reset_fences.zip(self.vk_wait_fences)
+            } else {
+                None
+            };
+            let (rc_sub, rc_wait) = if let Some((reset_fn, wait_fn)) = fence_fns {
+                let _ = reset_fn(self.device, 1, &arena.fence);
                 let sub = (self.vk_queue_submit)(self.queue, 1, &si, arena.fence);
                 let wait = if sub == 0 {
-                    (self.vk_wait_fences.unwrap())(self.device, 1, &arena.fence, 1, u64::MAX)
+                    wait_fn(self.device, 1, &arena.fence, 1, u64::MAX)
                 } else {
                     sub
                 };
@@ -5036,6 +5038,7 @@ fn x86_emit_mov_imm64(out: &mut Vec<u8>, dst: u8, val: u64) {
 /// Emits `[base + disp]` memory operand (with optional 1-byte `0x0F` escape or prefixes already pushed by caller if `op2.is_some()`).
 /// Properly emits SIB `0x24` whenever `base & 7 == 4` (`RSP`/`R12`) and `disp8 = 0` whenever `base & 7 == 5` (`RBP`/`R13`)!
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
 fn x86_emit_mem_base_disp(
     out: &mut Vec<u8>,
     prefix_66: bool,
