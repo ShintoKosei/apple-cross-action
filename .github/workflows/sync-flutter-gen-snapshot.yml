@@ -101,7 +101,7 @@ jobs:
             --engine-version "${{ matrix.engine }}" \
             --modes release,profile \
             --output-dir "dist-snap-${{ matrix.arch }}"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: gen-snapshot-${{ matrix.engine }}-${{ matrix.arch }}
           path: dist-snap-${{ matrix.arch }}/gen_snapshot*
