@@ -589,7 +589,7 @@ def test_homebrew_formula_generation(tmp_path: Path) -> None:
     formula_path = tmp_path / "fast-tool.rb"
     written = generate_homebrew_formula(
         name="fast-tool",
-        version="3.2.1",
+        version="3.2.2",
         binary_name="fasttool",
         url_arm64="https://example.com/fasttool-arm64.tar.gz",
         url_x64="https://example.com/fasttool-x64.tar.gz",

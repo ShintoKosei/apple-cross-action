@@ -103,7 +103,20 @@ def run_setup():
     brew_x64 = brew_res.x86_64_dir
   exported = export_toolchain_env(work_dir=work_dir, staged=staged, deployment_target=effective_deployment_target, ios_deployment_target=ios_deployment_target, watchos_deployment_target=watchos_deployment_target, tvos_deployment_target=tvos_deployment_target, visionos_deployment_target=visionos_deployment_target, rcodesign_path=rcodesign_path, dmg_path=dmg_path, install_codesign_shim=install_codesign_shim, nsh_detected=nsh_detected, brew_sysroot_arm64=brew_arm64, brew_sysroot_x64=brew_x64)
   if install_swift:
-    install_swift_toolchain(work_dir=work_dir, sdk_path=staged.sdk_path, bin_dir=exported.bin_dir, deployment_target=effective_deployment_target, swift_version=swift_version, clang_rt_path=staged.clang_rt_path, swift_macosx_dir=staged.swift_macosx_dir, ios_sdk_path=staged.iphoneos_sdk_path, ios_sim_sdk_path=staged.iphonesimulator_sdk_path, ios_deployment_target=ios_deployment_target, clang_rt_ios_path=staged.clang_rt_ios_path, clang_rt_iossim_path=staged.clang_rt_iossim_path, watchos_sdk_path=staged.watchos_sdk_path, watchos_sim_sdk_path=staged.watchsimulator_sdk_path, watchos_deployment_target=watchos_deployment_target, tvos_sdk_path=staged.appletvos_sdk_path, tvos_sim_sdk_path=staged.appletvsimulator_sdk_path, tvos_deployment_target=tvos_deployment_target, visionos_sdk_path=staged.xros_sdk_path, visionos_sim_sdk_path=staged.xrsimulator_sdk_path, visionos_deployment_target=visionos_deployment_target, tool_cache_dir=tool_cache_dir)
+    swift_bundle = install_swift_toolchain(work_dir=work_dir, sdk_path=staged.sdk_path, bin_dir=exported.bin_dir, deployment_target=effective_deployment_target, swift_version=swift_version, clang_rt_path=staged.clang_rt_path, swift_macosx_dir=staged.swift_macosx_dir, ios_sdk_path=staged.iphoneos_sdk_path, ios_sim_sdk_path=staged.iphonesimulator_sdk_path, ios_deployment_target=ios_deployment_target, clang_rt_ios_path=staged.clang_rt_ios_path, clang_rt_iossim_path=staged.clang_rt_iossim_path, watchos_sdk_path=staged.watchos_sdk_path, watchos_sim_sdk_path=staged.watchsimulator_sdk_path, watchos_deployment_target=watchos_deployment_target, tvos_sdk_path=staged.appletvos_sdk_path, tvos_sim_sdk_path=staged.appletvsimulator_sdk_path, tvos_deployment_target=tvos_deployment_target, visionos_sdk_path=staged.xros_sdk_path, visionos_sim_sdk_path=staged.xrsimulator_sdk_path, visionos_deployment_target=visionos_deployment_target, tool_cache_dir=tool_cache_dir)
+    from src.export_env import _ensure_swift_compat_archives
+    _post_roots = [work_dir / 'swift-darwin-resource-dir']
+    if isinstance(swift_bundle, dict) and swift_bundle.get('swift_resource_dir'):
+      _sr = Path(str(swift_bundle['swift_resource_dir']))
+      if _sr not in _post_roots:
+        _post_roots.append(_sr)
+    _ensure_swift_compat_archives(tuple(_post_roots), work_dir)
+    _c56_src = work_dir / 'swift-darwin-resource-dir' / 'iphoneos' / 'libswiftCompatibility56.a'
+    if staged.iphoneos_sdk_path is not None and _c56_src.is_file() and (_c56_src.stat().st_size > 8):
+      _sdk_sw = staged.iphoneos_sdk_path / 'usr' / 'lib' / 'swift'
+      if _sdk_sw.is_dir():
+        import shutil as _sh
+        _sh.copy2(_c56_src, _sdk_sw / 'libswiftCompatibility56.a')
   nsh_path = ''
   if should_install_nsh:
     nsh_info = install_nsh(nsh_version=nsh_version, tool_cache_dir=tool_cache_dir, work_dir=work_dir)

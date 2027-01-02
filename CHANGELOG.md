@@ -2,6 +2,24 @@
 
 All notable changes to `apple-cross-action` (formerly `macos-cross-action`) are documented in this file.
 
+## [v3.2.2] - 2027-01-02
+
+### English
+
+Patch release on the `@v3` line (`crates/apple-cross-core` `3.2.2`, `schema_version=40`, `55` subcommands, `16` GitHub Actions) resolving two final `ld64.lld` executable link gaps for Flutter iOS apps targeting iOS 15.0 (`F74`): Swift 5.6 concurrency back-deployment compatibility stub ordering and duplicate `GeneratedPluginRegistrant` object deduplication.
+
+#### Fixed
+- **Swift 5.6 Back-Deployment Compatibility Archive Population & iOS `< 16.0` Link Stub (`src/cli.py`, `src/flutter_ios_builder.py`, `F74`)**: Invokes `_ensure_swift_compat_archives` immediately after `install_swift_toolchain` stages `swift-darwin-resource-dir` (propagating populated `libswiftCompatibility56.a` into `iPhoneOS.sdk/usr/lib/swift/`), and compiles weak hidden `__swift_FORCE_LOAD_$_swiftCompatibility{50,51,56,Concurrency,Packs,DynamicReplacements,Span}` stub symbols when linking Flutter iOS Swift executables targeting iOS `< 16.0`.
+- **Duplicate `GeneratedPluginRegistrant` Object Elimination (`src/flutter_ios_builder.py`, `F74`)**: Excludes pre-existing `ios/Runner/GeneratedPluginRegistrant.{h,m,mm}` files (and matching `project.pbxproj` references created by `flutter pub get`) during recursive Runner source discovery so only the authoritative `generated/GeneratedPluginRegistrant.m` unit is compiled and linked.
+
+### 简体中文
+
+面向 `@v3` 主线的补丁修复版本（`crates/apple-cross-core` `3.2.2`，`schema_version=40`，保持 `55` 项子命令与 `16` 个 GitHub Action 契约不变），闭环修复面向 iOS 15.0 部署目标的 Flutter iOS 主程序在 `ld64.lld` 最终链接阶段的两项问题（`F74`）：Swift 5.6 并发回退兼容库符号生成时序与 `GeneratedPluginRegistrant` 重复目标文件去重。
+
+#### 修复
+- **Swift 5.6 回退兼容静态库生成时序修正与 iOS `< 16.0` 弱符号桩兜底（`src/cli.py`、`src/flutter_ios_builder.py`，`F74`）**：在 `install_swift_toolchain` 生成 `swift-darwin-resource-dir` 后立即补调 `_ensure_swift_compat_archives`（并同步将非空 `libswiftCompatibility56.a` 写入 `iPhoneOS.sdk/usr/lib/swift/`），同时在链接部署目标 `< 16.0` 的 Flutter iOS Swift 主程序时自动编译注入弱隐藏符号 `__swift_FORCE_LOAD_$_swiftCompatibility{50,51,56,Concurrency,Packs,DynamicReplacements,Span}`。
+- **消除 `GeneratedPluginRegistrant` 重复编译链接冲突（`src/flutter_ios_builder.py`，`F74`）**：在递归扫描 `ios/Runner` 与 `project.pbxproj` 源码时排除 `flutter pub get` 预生成的 `GeneratedPluginRegistrant.{h,m,mm}`，确保全链路仅编译链接唯一的权威 `generated/GeneratedPluginRegistrant.m`。
+
 ## [v3.2.1] - 2027-01-02
 
 ### English

@@ -2262,7 +2262,7 @@ def _discover_runner_sources_recursive(project_dir, runner_dir):
     dirnames[:] = sorted((d for d in dirnames if not d.startswith('.') and d.lower() not in skip_dir_names and (not d.lower().endswith(skip_dir_suffixes)) and (not d.lower().endswith('tests'))))
     cur_dir = Path(root_str)
     for fname in sorted(filenames):
-      if fname.startswith('.'):
+      if fname.startswith('.') or fname.lower() in ('generatedpluginregistrant.m', 'generatedpluginregistrant.mm', 'generatedpluginregistrant.h'):
         continue
       fp = (cur_dir / fname).resolve()
       suf = fp.suffix.lower()
@@ -2281,7 +2281,7 @@ def _discover_runner_sources_recursive(project_dir, runner_dir):
     pbx_txt = pbxproj.read_text(encoding='utf-8', errors='replace')
     for m in re.finditer('path\\s*=\\s*"?([^";\\n]+\\.(?:swift|m|mm|c|cc|cpp|h|hpp))"?\\s*;', pbx_txt):
       rel_p = m.group(1).strip()
-      if '$' in rel_p or 'Pods/' in rel_p or 'Flutter/' in rel_p or ('Tests/' in rel_p):
+      if '$' in rel_p or 'Pods/' in rel_p or 'Flutter/' in rel_p or ('Tests/' in rel_p) or (Path(rel_p).name.lower() in ('generatedpluginregistrant.m', 'generatedpluginregistrant.mm', 'generatedpluginregistrant.h')):
         continue
       for base_cand in (ios_root, runner_dir):
         cand = (base_cand / rel_p).resolve()
@@ -2648,12 +2648,19 @@ def build_flutter_ios(*, project_dir='.', flutter_sdk='', build_mode='release', 
       alt_bridging = next(iter(sorted(runner_dir.rglob('*-Bridging-Header.h'))), None)
       if alt_bridging is not None:
         bridging = alt_bridging
-    sw_cmd = [sw_exe, *_swiftc_target_flags(sw_exe), '-parse-as-library', '-whole-module-optimization', '-module-name', re.sub('[^A-Za-z0-9_]', '_', meta['app_name']) or 'Runner', *[f'-F{d}' for d in dict.fromkeys(extra_fw_dirs)], *[f'-I{d}' for d in dict.fromkeys([*swift_inc_dirs, *spm_inc_dirs])], *[arg for inc_d in dict.fromkeys([*runner_inc_dirs, *spm_inc_dirs]) for arg in ('-Xcc', f'-I{inc_d}')], *[arg for mm_f in spm_modulemaps for arg in ('-Xcc', f'-fmodule-map-file={mm_f}')], '-Xcc', f'-I{gen_dir}', '-c', *[str(s) for s in runner_swift_sources], '-o', str(swift_o)]
+    sw_cmd = [sw_exe, *_swiftc_target_flags(sw_exe), '-parse-as-library', '-whole-module-optimization', '-module-name', re.sub('[^A-Za-z0-9_]', '_', meta['app_name']) or 'Runner', *[f'-F{d}' for d in dict.fromkeys(extra_fw_dirs)], *[f'-I{d}' for d in dict.fromkeys([*swift_inc_dirs, *spm_inc_dirs])], '-Xcc', f'-I{gen_dir}', *[arg for inc_d in dict.fromkeys([*runner_inc_dirs, *spm_inc_dirs]) for arg in ('-Xcc', f'-I{inc_d}')], *[arg for mm_f in spm_modulemaps for arg in ('-Xcc', f'-fmodule-map-file={mm_f}')], '-c', *[str(s) for s in runner_swift_sources], '-o', str(swift_o)]
     if bridging.is_file():
       sw_cmd.extend(['-import-objc-header', str(bridging)])
     log_info(f'Compiling {len(runner_swift_sources)} iOS Swift/SwiftUI source file(s) (target=ios{eff_min_ios})...')
     _run_maybe_spilled(sw_cmd, 'fl-runner-swift-')
     compiled_objs.append(swift_o)
+  if has_swift_units and _parse_ios_version_tuple(eff_min_ios) < (16, 0):
+    compat_c = gen_dir / 'swift_compat_backdeploy.c'
+    compat_lines = [f'__attribute__((weak, visibility("hidden"), used)) char _ac_sc_{idx} __asm__("__swift_FORCE_LOAD_$_swiftCompatibility{suf}") = 0;\n' for idx, suf in enumerate(('50', '51', '56', 'Concurrency', 'Packs', 'DynamicReplacements', 'Span'))]
+    compat_c.write_text(''.join(compat_lines), encoding='utf-8', newline='\n')
+    compat_o = obj_dir / 'swift_compat_backdeploy.o'
+    run_cmd([clang, *base_flags, '-ffreestanding', '-fno-builtin', '-c', str(compat_c), '-o', str(compat_o)])
+    compiled_objs.append(compat_o)
   runner_bin = wd / meta['app_name']
   dedup_fw_dirs = list(dict.fromkeys(extra_fw_dirs))
   dedup_fws = [fw for fw in dict.fromkeys(plugin_frameworks) if fw not in ('Flutter', 'App')]

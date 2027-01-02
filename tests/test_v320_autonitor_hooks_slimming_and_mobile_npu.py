@@ -629,3 +629,128 @@ def test_v321_sync_flutter_gen_snapshot_workflow_marks_engine_releases_prereleas
     assert "--latest=false" in wf_txt
     assert "--draft=false" in wf_txt
     assert re.search(r"--draft(?!\s*=\s*false\b)", wf_txt) is None
+
+
+def test_v322_dedup_runner_plugin_registrant_and_ios15_swift_compat56_stub(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from src import flutter_ios_builder as fib
+
+    proj = tmp_path / "app15"
+    (proj / "lib").mkdir(parents=True)
+    (proj / "lib" / "main.dart").write_text("void main() {}\n", encoding="utf-8")
+    (proj / "pubspec.yaml").write_text("name: app15\nversion: 1.0.0+1\n", encoding="utf-8")
+    runner_dir = proj / "ios" / "Runner"
+    runner_dir.mkdir(parents=True)
+    (runner_dir / "AppDelegate.swift").write_text("import UIKit\n@main class AppDelegate {}\n", encoding="utf-8")
+    # Simulate `flutter pub get` pre-generating ios/Runner/GeneratedPluginRegistrant.{h,m} + pbxproj ref
+    (runner_dir / "GeneratedPluginRegistrant.h").write_text("// pre-existing\n", encoding="utf-8")
+    (runner_dir / "GeneratedPluginRegistrant.m").write_text("// pre-existing\n", encoding="utf-8")
+    (proj / "ios" / "Runner.xcodeproj").mkdir(parents=True)
+    (proj / "ios" / "Runner.xcodeproj" / "project.pbxproj").write_text(
+        '/* Begin PBXFileReference */\n1A = {isa = PBXFileReference; path = "Runner/GeneratedPluginRegistrant.m"; };\n',
+        encoding="utf-8",
+    )
+
+    c_srcs, sw_srcs, _incs = fib._discover_runner_sources_recursive(proj, runner_dir)
+    assert [p.name for p in c_srcs] == []
+    assert [p.name for p in sw_srcs] == ["AppDelegate.swift"]
+
+    # Verify cli.py invokes _ensure_swift_compat_archives AFTER install_swift_toolchain
+    cli_txt = (REPO_ROOT / "src" / "cli.py").read_text(encoding="utf-8")
+    idx_inst = cli_txt.index("install_swift_toolchain(")
+    idx_compat = cli_txt.index("_ensure_swift_compat_archives(", idx_inst)
+    assert idx_compat > idx_inst
+
+    # Verify min_ios_version="15.0" emits and links swift_compat_backdeploy.o with swiftCompatibility56
+    sdk_dir = tmp_path / "fl-sdk"
+    (sdk_dir / "bin" / "cache" / "dart-sdk" / "bin").mkdir(parents=True)
+    dill_stub = tmp_path / "stub.dill"
+    dill_stub.write_bytes(b"DILL")
+    xcfw = tmp_path / "Flutter.xcframework"
+    fw_slice = xcfw / "ios-arm64" / "Flutter.framework"
+    fw_slice.mkdir(parents=True)
+    (fw_slice / "Flutter").write_bytes(b"\xcf\xfa\xed\xfe")
+    (xcfw / "Info.plist").write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<plist version="1.0"><dict><key>AvailableLibraries</key><array><dict>'
+        "<key>LibraryIdentifier</key><string>ios-arm64</string>"
+        "<key>LibraryPath</key><string>Flutter.framework</string>"
+        "<key>SupportedArchitectures</key><array><string>arm64</string></array>"
+        "<key>SupportedPlatform</key><string>ios</string>"
+        "</dict></array></dict></plist>\n",
+        encoding="utf-8",
+    )
+
+    linked_args: list[str] = []
+
+    def fake_run_cmd(cmd, **_kw):
+        args = [str(x) for x in cmd]
+        if "-framework" in args and "Flutter" in args:
+            linked_args.extend(args)
+            Path(args[args.index("-o") + 1]).write_bytes(b"\xcf\xfa\xed\xfe")
+        elif "-o" in args:
+            Path(args[args.index("-o") + 1]).write_bytes(b"OBJ")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr(fib, "locate_flutter_sdk", lambda *_a, **_k: sdk_dir)
+    monkeypatch.setattr(
+        fib,
+        "locate_flutter_host_tools",
+        lambda *_a, **_k: fib.FlutterHostTools(
+            flutter_sdk=sdk_dir,
+            engine_version="243fd",
+            dart_bin=sdk_dir / "bin" / "dart",
+            dartaotruntime_bin=None,
+            frontend_server_snapshot=dill_stub,
+            frontend_server_is_aot=False,
+            patched_sdk_dir=tmp_path,
+            font_subset_bin=None,
+            impellerc_bin=None,
+            host_artifact_dir=tmp_path,
+        ),
+    )
+    monkeypatch.setattr(fib, "fetch_flutter_xcframework", lambda *_a, **_k: xcfw)
+    monkeypatch.setattr(
+        fib,
+        "prepare_dart_plugin_registrant",
+        lambda *_a, **_k: fib.DartPluginRegistrantResult(
+            plugins=(),
+            registrant_path=None,
+            effective_entry_dart=proj / "lib" / "main.dart",
+            generated=False,
+            preserved_existing=False,
+            wrapped_entrypoint=False,
+        ),
+    )
+    monkeypatch.setattr(fib, "compile_kernel_dill", lambda *_a, output_dill, **_k: output_dill.write_bytes(b"DILL"))
+    monkeypatch.setattr(fib, "build_flutter_assets", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        fib,
+        "resolve_ios_gen_snapshot",
+        lambda *_a, **_k: fib.GenSnapshotRunner("stub", ("gen_snapshot",), dill_stub, "243fd"),
+    )
+    monkeypatch.setattr(fib, "compile_aot_app_framework", lambda *_a, **_k: fw_slice)
+    monkeypatch.setattr(fib, "_find_ios_clang", lambda cxx=False: "/usr/bin/clang++" if cxx else "/usr/bin/clang")
+    monkeypatch.setattr(fib, "which_linux_tool", lambda name: "/usr/bin/ios-arm64-swiftc" if "swiftc" in name else None)
+    monkeypatch.setattr(fib, "run_cmd", fake_run_cmd)
+    monkeypatch.setattr(fib, "align_macho64_linkedit_stroff_file", lambda *_a, **_k: None)
+    monkeypatch.setattr(fib, "align_bundle_machos", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        fib,
+        "package_ios",
+        lambda **_kw: {"app-path": str(tmp_path), "ipa-path": str(dill_stub)},
+    )
+
+    wd = tmp_path / "wd15"
+    fib.build_flutter_ios(
+        project_dir=str(proj),
+        build_mode="release",
+        min_ios_version="15.0",
+        enable_native_assets=False,
+        work_dir=wd,
+    )
+    assert any(a.endswith("swift_compat_backdeploy.o") for a in linked_args)
+    assert not any("runner_0_GeneratedPluginRegistrant.o" in a for a in linked_args)
+    compat_src = (wd / "generated" / "swift_compat_backdeploy.c").read_text(encoding="utf-8")
+    assert "__swift_FORCE_LOAD_$_swiftCompatibility56" in compat_src

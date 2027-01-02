@@ -142,12 +142,13 @@ def test_v301_doc_version_consistency_details_spacing_and_tone_hygiene() -> None
         *( [ln for ln in cl_lines[1:4]] ),
     ]
     assert cl_lines[0].startswith(f"## [v{ver}]")
-    assert cl_lines[1].startswith("## [v3.2.0]")
-    assert cl_lines[2].startswith("## [v3.1.0]")
-    assert cl_lines[3].startswith("## [v3.0.1]")
-    assert cl_lines[4].startswith("## [v3.0.0]")
-    assert cl_lines[5].startswith("## [v2.1.1]")
-    assert cl_lines[6].startswith("## [v2.1.0]")
+    assert cl_lines[1].startswith("## [v3.2.1]")
+    assert cl_lines[2].startswith("## [v3.2.0]")
+    assert cl_lines[3].startswith("## [v3.1.0]")
+    assert cl_lines[4].startswith("## [v3.0.1]")
+    assert cl_lines[5].startswith("## [v3.0.0]")
+    assert cl_lines[6].startswith("## [v2.1.1]")
+    assert cl_lines[7].startswith("## [v2.1.0]")
 
     eng_first = (REPO_ROOT / "docs/ENGINEERING-NOTES.md").read_text(encoding="utf-8").splitlines()[0]
     assert f"(`v{ver}`)" in eng_first and "v2.0.0" not in eng_first, (
