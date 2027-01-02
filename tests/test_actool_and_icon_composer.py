@@ -509,3 +509,27 @@ def test_ld64_wrapper_and_shims_run_standalone_without_pythonpath(tmp_path: Path
     assert proc_xc.returncode == 0, f"Direct xcodebuild_shim.py failed: {proc_xc.stderr}"
     assert "actool" in proc_xc.stdout.strip().lower()
 
+    # swift-frontend spawns -load-plugin-executable with a completely sanitized environment
+    # (no APPLE_CROSS_RUST_CORE_BIN, no PYTHONPATH, minimal/empty PATH).
+    shutil.copy2(repo_root / "src" / "swift_macro_plugin_server.py", konan_bin / "swift_macro_plugin_server.py")
+    stripped_env: dict[str, str] = {}
+    if os.name == "nt":
+        for win_k in ("SYSTEMROOT", "WINDIR"):
+            if win_k in os.environ:
+                stripped_env[win_k] = os.environ[win_k]
+    req_body = json.dumps({"getCapability": {"capability": {"protocolVersion": 8}}}).encode("utf-8")
+    req_frame = struct.pack("<Q", len(req_body)) + req_body
+    proc_macro = subprocess.run(
+        [sys.executable, "-I", str(konan_bin / "swift_macro_plugin_server.py")],
+        cwd=str(tmp_path),
+        env=stripped_env,
+        input=req_frame,
+        capture_output=True,
+        check=False,
+    )
+    assert proc_macro.returncode == 0, f"Sanitized swift_macro_plugin_server.py failed: {proc_macro.stderr!r}"
+    assert len(proc_macro.stdout) > 8
+    resp_len = struct.unpack_from("<Q", proc_macro.stdout, 0)[0]
+    resp_obj = json.loads(proc_macro.stdout[8 : 8 + resp_len].decode("utf-8"))
+    assert "getCapabilityResult" in resp_obj
+

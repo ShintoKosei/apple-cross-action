@@ -8,14 +8,10 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import Any, BinaryIO, Mapping
-_REPO_ROOT = str(Path(__file__).resolve().parents[1])
-if _REPO_ROOT not in sys.path:
-  sys.path.insert(0, _REPO_ROOT)
-from src.rust_core import get_rust_template as _ac_get_tpl
 PROTOCOL_VERSION = 8
 INTERCEPTED_MACRO_MODULES = ('FoundationMacros', 'PreviewsMacros', 'SwiftUIMacros', 'SwiftDataMacros', 'TipKitMacros', 'StateReportingMacros', 'AppIntentsMacros', 'FoundationModelsMacros')
-_VAR_DECL_RE = re.compile(_ac_get_tpl('tpl_244'), re.DOTALL)
-_STRUCT_HEADER_RE = re.compile(_ac_get_tpl('tpl_245'))
+_VAR_DECL_RE = re.compile('(?:^|\\s)(public|package|internal|fileprivate|private)?\\s*(?:static\\s+)?var\\s+(`?[A-Za-z_][A-Za-z0-9_]*`?)(?:\\s*:\\s*([^=\\{\\n]+?))?(?:\\s*=\\s*(.+))?$', re.DOTALL)
+_STRUCT_HEADER_RE = re.compile('^(?:(public|package|internal|fileprivate|private)\\s+)?(?:final\\s+)?(?:struct|class)\\s+(`?[A-Za-z_][A-Za-z0-9_]*`?)')
 
 def _strip_comments_and_attrs_head(source):
   s = source.strip()
@@ -125,7 +121,7 @@ def _extract_animatable_properties(decl_source):
       cleaned = _strip_comments_and_attrs_head(line)
       if cleaned.startswith(('var ', 'public var ', 'internal var ', 'package var ')) and 'static ' not in cleaned:
         var_part = cleaned.split('{', 1)[0].strip()
-        m = re.match(_ac_get_tpl('tpl_253'), var_part)
+        m = re.match('^(?:(?:public|internal|package)\\s+)?var\\s+(`?[A-Za-z_][A-Za-z0-9_]*`?)\\s*:\\s*([^=]+?)(?:\\s*=.*)?$', var_part)
         has_computed_body = '{' in cleaned and '=' not in cleaned.split('{', 1)[0] and ('get' in cleaned or 'return' in cleaned or ('didSet' not in cleaned and 'willSet' not in cleaned))
         if m and (not pending_ignored) and (not has_computed_body):
           pname = m.group(1).strip()
@@ -160,7 +156,7 @@ def _extract_animatable_properties(decl_source):
 def _build_animatable_pair_member(access_prefix, props):
   vis = f'{access_prefix} ' if access_prefix in ('public', 'package') else ''
   if not props:
-    return f"{vis}{_ac_get_tpl('tpl_249')}"
+    return f'{vis}var animatableData: SwiftUICore.EmptyAnimatableData {{\n    get {{ .init() }}\n    set {{}}\n}}'
   if len(props) == 1:
     name, t0 = props[0]
     return f'{vis}var animatableData: {t0} {{\n    get {{ {name} }}\n    set {{ {name} = newValue }}\n}}'
@@ -200,7 +196,7 @@ def expand_animatable_macro(*, macro_role, decl_source, extended_type_source='')
     access, props = _extract_animatable_properties(decl_source)
     return ([_build_animatable_pair_member(access, props)], [])
   return ([], [])
-_CLASS_HEADER_RE = re.compile(_ac_get_tpl('tpl_246'))
+_CLASS_HEADER_RE = re.compile('^(?:(public|package|internal|fileprivate|private)\\s+)?(final\\s+)?(class|actor)\\s+(`?[A-Za-z_][A-Za-z0-9_]*`?)')
 
 def _extract_attr_call_args(raw_line, attr_name):
   needle = f'@{attr_name}'
@@ -254,7 +250,7 @@ def _is_persisted_stored_var_decl(member_source):
     if not (body_inside.startswith('didSet') or body_inside.startswith('willSet')):
       return (False, '', '', None, None, None)
   head_part = cleaned[:brace_pos].strip() if brace_pos != -1 and (eq_pos == -1 or brace_pos < eq_pos) else cleaned
-  m = re.match(_ac_get_tpl('tpl_247'), head_part, re.DOTALL)
+  m = re.match('^(?:(?:public|package|internal|fileprivate|private)\\s+)?var\\s+(`?[A-Za-z_][A-Za-z0-9_]*`?)\\s*:\\s*([^=\\n]+?)(?:\\s*=\\s*(.+))?$', head_part, re.DOTALL)
   if not m:
     return (False, '', '', None, None, None)
   pname = m.group(1).strip()
@@ -289,7 +285,7 @@ def _parse_model_class_info(decl_source):
         combined = (' '.join(attr_Carry) + ' ' + line).strip() if attr_Carry else line
         attr_Carry.clear()
         stripped_member = _strip_comments_and_attrs_head(combined)
-        if re.match(_ac_get_tpl('tpl_254'), stripped_member):
+        if re.match('^(?:(?:public|package|internal|fileprivate|private|required|convenience)\\s+)*init\\s*[\\(<]', stripped_member):
           has_explicit_init = True
         ok, pname, ptype, def_expr, a_args, r_args = _is_persisted_stored_var_decl(combined)
         if ok:
@@ -342,7 +338,7 @@ def expand_swiftdata_model_macro(*, macro_role, decl_source, extended_type_sourc
         meta_expr = f'SwiftData.Schema.Relationship({r_args})' if r_args else 'SwiftData.Schema.Relationship()'
       meta_items.append(f'        SwiftData.Schema.PropertyMetadata(name: "{bare}", keypath: \\{cls_name}.{pname}, defaultValue: {def_arg}, metadata: {meta_expr})')
     meta_body = ',\n'.join(meta_items)
-    members = [f'@Transient private var _$backingData: any SwiftData.BackingData<{cls_name}> = {cls_name}.createBackingData()', f'{vis}var persistentBackingData: any SwiftData.BackingData<{cls_name}> {{\n    get {{ self._$backingData }}\n    set {{ self._$backingData = newValue }}\n}}', f'{vis}static var schemaMetadata: [SwiftData.Schema.PropertyMetadata] {{\n    return [\n{meta_body}\n    ]\n}}', f'{vis}{req_kw}init(backingData: any SwiftData.BackingData<{cls_name}>) {{\n' + ''.join((f"    _{p[0].strip('`')} = _SwiftDataNoType()\n" for p in props)) + f'    self._$backingData = backingData\n}}', _ac_get_tpl('tpl_250'), f'internal nonisolated func access<Member>(keyPath: KeyPath<{cls_name}, Member>) {{\n    _$observationRegistrar.access(self, keyPath: keyPath)\n}}', f"{_ac_get_tpl('tpl_251')}{cls_name}{_ac_get_tpl('tpl_252')}", 'struct _SwiftDataNoType {}']
+    members = [f'@Transient private var _$backingData: any SwiftData.BackingData<{cls_name}> = {cls_name}.createBackingData()', f'{vis}var persistentBackingData: any SwiftData.BackingData<{cls_name}> {{\n    get {{ self._$backingData }}\n    set {{ self._$backingData = newValue }}\n}}', f'{vis}static var schemaMetadata: [SwiftData.Schema.PropertyMetadata] {{\n    return [\n{meta_body}\n    ]\n}}', f'{vis}{req_kw}init(backingData: any SwiftData.BackingData<{cls_name}>) {{\n' + ''.join((f"    _{p[0].strip('`')} = _SwiftDataNoType()\n" for p in props)) + f'    self._$backingData = backingData\n}}', '@Transient private let _$observationRegistrar = Observation.ObservationRegistrar()', f'internal nonisolated func access<Member>(keyPath: KeyPath<{cls_name}, Member>) {{\n    _$observationRegistrar.access(self, keyPath: keyPath)\n}}', f'internal nonisolated func withMutation<Member, MutationResult>(keyPath: KeyPath<{cls_name}, Member>, _ mutation: () throws -> MutationResult) rethrows -> MutationResult {{\n    try _$observationRegistrar.withMutation(of: self, keyPath: keyPath, mutation)\n}}', 'struct _SwiftDataNoType {}']
     if not has_init and all((p[2] is not None for p in props)):
       init_assigns = ''.join((f'    self.{p[0]} = {p[2]}\n' for p in props if p[2] is not None))
       members.append(f'{vis}init() {{\n{init_assigns}}}')
@@ -374,7 +370,7 @@ def expand_swiftdata_model_actor_macro(*, macro_role, decl_source, extended_type
   if macro_role in ('extension', 'conformance'):
     return ([f'extension {actor_name}: SwiftData.ModelActor {{}}'], [])
   if macro_role == 'member':
-    return ([f'{vis}nonisolated let modelExecutor: any SwiftData.ModelExecutor', f'{vis}nonisolated let modelContainer: SwiftData.ModelContainer', f"{vis}{_ac_get_tpl('tpl_255')}"], [])
+    return ([f'{vis}nonisolated let modelExecutor: any SwiftData.ModelExecutor', f'{vis}nonisolated let modelContainer: SwiftData.ModelContainer', f'{vis}init(modelContainer: SwiftData.ModelContainer) {{\n    let modelContext = SwiftData.ModelContext(modelContainer)\n    self.modelExecutor = SwiftData.DefaultSerialModelExecutor(modelContext: modelContext)\n    self.modelContainer = modelContainer\n}}'], [])
   return ([], [])
 
 def _extract_query_element_type(result_type):
@@ -394,7 +390,7 @@ def expand_swiftdata_query_macro(*, macro_role, decl_source, attr_source=''):
   if call_args is None:
     call_args = _extract_attr_call_args(decl_source, 'Query') or ''
   cleaned = _strip_comments_and_attrs_head(decl_source)
-  m = re.match(_ac_get_tpl('tpl_248'), cleaned)
+  m = re.match('^(?:(public|package|internal|fileprivate|private)(?:\\(set\\))?\\s+)?var\\s+(`?[A-Za-z_][A-Za-z0-9_]*`?)\\s*:\\s*([^=\\{\\n]+)', cleaned)
   if not m:
     return ([], [])
   access = (m.group(1) or '').strip()
