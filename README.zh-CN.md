@@ -8,7 +8,7 @@
 | :--- | :--- |
 | **持续集成与发布** | [![CI](https://img.shields.io/github/actions/workflow/status/ShintoKosei/apple-cross-action/ci.yml?branch=main&logo=githubactions&logoColor=white&label=CI)](https://github.com/ShintoKosei/apple-cross-action/actions/workflows/ci.yml) [![Rust Core](https://img.shields.io/github/actions/workflow/status/ShintoKosei/apple-cross-action/rust-core.yml?branch=main&logo=rust&logoColor=white&label=Rust%20Core)](https://github.com/ShintoKosei/apple-cross-action/actions/workflows/rust-core.yml) [![Release](https://img.shields.io/github/v/release/ShintoKosei/apple-cross-action?display_name=tag&logo=github&logoColor=white&label=Release)](https://github.com/ShintoKosei/apple-cross-action/releases) [![Marketplace](https://img.shields.io/badge/Marketplace-apple--cross--action-2563EB?logo=githubactions&logoColor=white)](https://github.com/marketplace/actions/macos-cross-compile-dmg-packager-linux) [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-2563EB?logo=apache&logoColor=white)](LICENSE) |
 | **GPU 与 WASI 引擎** | [![CUDA PTX64](https://img.shields.io/badge/GPU-CUDA%20PTX64-76B900?logo=nvidia&logoColor=white)](docs/REFERENCE.md) [![Vulkan SPIR-V + UMA](https://img.shields.io/badge/GPU-Vulkan%20SPIR--V%20%2B%20UMA-AC162C?logo=vulkan&logoColor=white)](docs/REFERENCE.md) [![Apple Metal 3.1](https://img.shields.io/badge/GPU-Metal%203.1%20UMA-1D1D1F?logo=apple&logoColor=white)](docs/REFERENCE.md) [![WASI simd128](https://img.shields.io/badge/WASI-simd128-654FF0?logo=webassembly&logoColor=white)](https://github.com/ShintoKosei/llvm-apple-wasi) |
-| **NPU / TPU 与形式化** | [![xpu-cc ONNX Opset 18](https://img.shields.io/badge/NPU-ONNX%20Opset%2018%20%7C%20HVX-0F766E)](https://github.com/ShintoKosei/xpu-cc) [![Ascend Da Vinci Cube](https://img.shields.io/badge/Ascend-Cube%2016x16-C2410C)](https://github.com/ShintoKosei/xpu-cc) [![Cloud TPU Pallas](https://img.shields.io/badge/TPU-Pallas%20MXU-1D4ED8)](https://github.com/ShintoKosei/xpu-cc) [![Lean 4.15 137 Theorems](https://img.shields.io/badge/Formal-Lean%204%20(137%20Theorems)-4F46E5)](formal/Formal.lean) |
+| **NPU / TPU 与形式化** | [![xpu-cc ONNX Opset 18](https://img.shields.io/badge/NPU-ONNX%20Opset%2018%20%7C%20HVX-0F766E)](https://github.com/ShintoKosei/xpu-cc) [![Ascend Da Vinci Cube](https://img.shields.io/badge/Ascend-Cube%2016x16-C2410C)](https://github.com/ShintoKosei/xpu-cc) [![Cloud TPU Pallas](https://img.shields.io/badge/TPU-Pallas%20MXU-1D4ED8)](https://github.com/ShintoKosei/xpu-cc) [![Lean 4.15 147 Theorems](https://img.shields.io/badge/Formal-Lean%204%20(147%20Theorems)-4F46E5)](formal/Formal.lean) |
 
 支持在 **Linux、Windows（原生 NTFS 与 WSL2）、Android Termux、HarmonyOS 7、iPhone/iPad `a-Shell`** 以及原生 GitHub **`macos-14`/`macos-15` Runner（启用 Apple Metal 3.1 统一内存 GPU 加速）** 上，将 **14 类主流编程语言/跨端框架 + 16 门扩展语言与通用 `Wasm2C` 原生 AOT** 编译、签名并封装为 **macOS（`.dmg`/`.pkg`）**、**iOS/iPadOS（`.ipa`/`.tipa`）** 及 **watchOS / tvOS / visionOS** 产物；默认零账号零证书即可完成自签名构建，按需配置 `.p12`/`.p8` 即可接入正式证书签名、Apple 公证与 TestFlight 分发。
 
@@ -45,7 +45,7 @@ flowchart LR
 | :--- | :---: | :---: | :---: | :---: |
 | **🧡 Swift** — `nicklockwood/SwiftFormat` · `element-hq/element-x-ios` · `WatchNotes` *(`.dmg` / `.ipa` / watchOS)* | 🟢 `.dmg` · ✅ `.ipa` | 🧬 `.bc` / ✅ WSL2 | ✅ 原生 Swift 6 | 🧬 a-Shell `.bc` / ✅ 原生 |
 | **💙 Objective-C** — `objective-see/KnockKnock` · `VLCPlayer (MobileVLCKit 3.7)` *(`.dmg` / `.ipa`)* | 🟢 `.dmg` & `.ipa` | 🟢 原生 & WSL2 | 🟢 `.dmg` & `.ipa` | ✅ a-Shell WASI & 原生 |
-| **⚙️ C (CMake / `vcpkg`)** — `libsdl-org/SDL (SDL3)` *(五端 `.ipa` · `Universal2 .dmg` · `6-Slice .xcframework`)* | 🟢 五端全通 | 🟢 原生 & WSL2 | 🟢 五端全通 | 🟢 a-Shell WASI & 原生 |
+| **⚙️ C (CMake / `vcpkg`)** — `libsdl-org/SDL (SDL3)` *(五端 `.ipa` · `Universal2 .dmg` · `CMAKE_FIND_ROOT_PATH_MODE_PACKAGE=BOTH`)* | 🟢 五端全通 | 🟢 原生 & WSL2 | 🟢 五端全通 | 🟢 a-Shell WASI & 原生 |
 | **🎮 C++ / ObjC++** — `ocornut/imgui (Metal)` · `DISTRHO / CLAP` *(`.dmg` / `.pkg` / `.vst3` / `.clap`)* | ✅ `.dmg` & `.pkg` | ✅ 原生 & WSL2 | ✅ `.dmg` & `.pkg` | ✅ a-Shell WASI & 原生 |
 | **🦀 Rust** — `DEEIX-AI/Winc` · `DioxusLabs/dioxus` · `tauri-apps/tauri (v2)` · `#[gpu_kernel]` *(`Universal2 .dmg` / `.ipa` / `MTLB`)* | 🟢 `.dmg` & `.ipa` | 🟢 原生 & WSL2 | 🟢 `.dmg` & `.ipa` | 🧬 a-Shell `.bc` / ✅ 原生 |
 | **⚡ Zig** — `zigtools/zls` · `floooh/pacman.zig (Sokol Metal)` *(`Universal2 .dmg` / `.ipa`)* | 🟢 `.dmg` & `.ipa` | 🟢 原生 & WSL2 | 🟢 `.dmg` & `.ipa` | 🧬 a-Shell `.bc` / ✅ 原生 |
@@ -55,7 +55,7 @@ flowchart LR
 | **🟣 C# / F# (.NET 11)** — `AvaloniaUI/Avalonia` *(18-Mach-O `Universal2 .dmg` / NativeAOT `.ipa`)* | ✅ `.dmg` & `.ipa` | ✅ 原生 & WSL2 | ✅ ARM64 AOT 出包 | 🧬 a-Shell AOT 桥接 |
 | **🌐 TypeScript / JS** — `expo/examples (RN 0.81)` · `electron` · `ts-stub` `ACJSIMG1` + `//@apple-cross kernel` *(`.dmg` / `.pkg` / `.ipa`)* | 🟢 `.dmg` / `.pkg` / `.ipa` | 🟢 原生 & WSL2 | 🟢 H5 · ✅ Expo | ✅ 小程序 · 🧬 RN 桥接 |
 | **🐍 Python 3.13** — `beeware/toga` *(88-Mach-O `Universal2 .dmg` / `.ipa`)* | ✅ `.dmg` & `.ipa` | ✅ 原生 & WSL2 | ✅ Python 3.13 封包 | 🧬 a-Shell Py3.13 桥接 |
-| **🐦 Dart / Flutter** — `localsend/localsend` *(Release AOT + Rust FFI + `hook/build.dart` `.dmg` / `.ipa`)* | 🟢 `.dmg` & `.ipa` | ✅ `.dmg` / 🟢 WSL2 | 🟢 `.dmg` & `.ipa` | 🧬 a-Shell / ✅ 原生 |
+| **🐦 Dart / Flutter** — `localsend/localsend` *(Release AOT + `package:hooks` `build.dart`/`link.dart` C & Rust FFI `.dmg` / `.ipa`)* | 🟢 `.dmg` & `.ipa` | ✅ `.dmg` / 🟢 WSL2 | 🟢 `.dmg` & `.ipa` | 🧬 a-Shell / ✅ 原生 |
 | **🤖 Godot 4 & 🕹️ Unity 6** — `godot-demo-projects` · `daggerfall-unity` · `Unity 6000` *(`.dmg` / `.ipa`)* | 🟢 `.dmg` & `.ipa` | ✅ 原生 / 🟢 WSL2 | ✅ 模板导出 & IL2CPP | 🧬 a-Shell `.pck` / IL2CPP |
 
 <details><summary><b>展开查看：其余 16 门扩展语言、科学计算与 Wasm2C 原生 AOT 支持矩阵（Lean 4 · Lua · MoonBit · Nim · V · Odin · D · Ruby · PHP · Scala · Elixir · Haskell · Pascal · OCaml · Scheme · Fortran · Wasm2C）</b></summary>
@@ -84,7 +84,7 @@ flowchart LR
 
 </details>
 
-## 三、快速上手（`@v3`）
+## 三、快速上手（`@v3`，亦可精确锁定 `@v3.2.2`）
 
 ```yaml
 jobs:
@@ -195,7 +195,7 @@ cargo test --workspace --release --locked --manifest-path crates/apple-cross-cor
 ./crates/apple-cross-core/target/release/apple-cross-core shader-matrix --run-self-test
 ```
 
-- **版本基线指标（`v3.2.2`）**：5 成员纯 Rust + Lean 4 形式化验证工作区提供 **`55` 项子命令** 与 **`16` 个 Action**（WASI `apple-cross-core.wasm` **`4.87 MiB`**；**物理 RTX 4090 单次解析双架构零 Clang `Universal2 .dmg`**：128-TU **WSL2 冷构建 `242.62 ms`** / **增量 `187.35 ms`**（Win NTFS `404.13 ms`，双端逐字节一致 `19,401 B`），**400-TU 零 `lld` 直链 Win 墙钟 `178.43 ms`（内核 `54.77 ms` / 直链 `0.26 ms`）**；**物理一加 15（`SM8850` / `Adreno 840` / `Hexagon V73`）三宿主实测**：`android-termux-vulkan` 统一内存零拷贝 4 MiB DFA **`0.3578 GiB/s`**（较本机 CPU 快 **`2.54x`**、较桌面 PCIe Vulkan 快 **`26.50x`**），ARMv8 `SHA2` **`4.2673 GiB/s`**，手机端直出 128-TU `.dmg` **`70.63 ms`** / `.ipa` **`77.02 ms`**（iOS `27.2.1` 冷启 **`585.46 ms`** 零崩溃），`HarmonyOS 7` 8-SDK 热缓存 **`20.95 ms`（`1,674.6x`）**；**形式化与异构后端**：Lean 4 `bv_decide`（`725,525` 用例）+ `LoongArch64`/`RISC-V 64` `ELF64` + **昇腾 Cube `16x16`** + **`xpu-cc` ONNX Opset 18（DirectML `88.96 MiB/s` `14.60x` / CUDA 13 `79.75 MiB/s` `12.62x`）** + **`rust-gpu-cc`（WSL2 `36.11 ms`，Win 较 `cargo` 快 `4.12x`、省磁盘 `102x–165x`）**；**Rust/TS 双层 GPU 核函数降级（`SPIR-V 1.5 psb64` + Metal 3 `MTLB`）与 `ts-stub` 免链接器 `ACJSIMG1` 封包**；**Rust `75 passed` 零告警**，`pytest` **`426+ passed`**）。
+- **版本基线指标（`v3.2.2`）**：5 成员纯 Rust + Lean 4 形式化验证工作区（`formal/` 共 `13` 文件、`147` 项定理）提供 **`55` 项子命令** 与 **`16` 个 Action**（WASI `apple-cross-core.wasm` **`5.03 MiB`**；**物理 RTX 4090 单次解析双架构零 Clang `Universal2 .dmg`**：128-TU **WSL2 冷构建 `242.62 ms`** / **增量 `187.35 ms`**（Win NTFS `404.13 ms`，双端逐字节一致 `19,401 B`），**400-TU 零 `lld` 直链 Win 墙钟 `178.43 ms`（内核 `54.77 ms` / 直链 `0.26 ms`）**；**物理一加 15（`SM8850` / `Adreno 840` / `Hexagon V73`）三宿主实测**：`android-termux-vulkan` 统一内存零拷贝 4 MiB DFA **`0.3578 GiB/s`**（较本机 CPU 快 **`2.54x`**、较桌面 PCIe Vulkan 快 **`26.50x`**），ARMv8 `SHA2` **`4.2673 GiB/s`**，手机端直出 128-TU `.dmg` **`70.63 ms`** / `.ipa` **`77.02 ms`**（iOS `27.2.1` 冷启 **`585.46 ms`** 零崩溃），`HarmonyOS 7` 8-SDK 热缓存 **`20.95 ms`（`1,674.6x`）**；**形式化与异构后端**：Lean 4 `bv_decide`（`725,525` 用例）+ `LoongArch64`/`RISC-V 64` `ELF64` + **昇腾 Cube `16x16`** + **天玑 / 麒麟鸿蒙 NEXT 宿主功能孪生与交叉工具链适配** + **`xpu-cc` ONNX Opset 18（DirectML `88.96 MiB/s` `14.60x` / CUDA 13 `79.75 MiB/s` `12.62x`）** + **`rust-gpu-cc`（WSL2 `36.11 ms`，Win 较 `cargo` 快 `4.12x`、省磁盘 `102x–165x`）**；**Rust/TS 双层 GPU 核函数降级（`SPIR-V 1.5 psb64` + Metal 3 `MTLB`）与 `ts-stub` 免链接器 `ACJSIMG1` 封包**；**Rust `75 passed` 零告警**，`pytest` **`415+ passed`**）。
 
 ### 🛡️ GitHub Actions Runner 与全宿主硬件加速及 SDK 装配矩阵
 
@@ -241,7 +241,7 @@ cargo test --workspace --release --locked --manifest-path crates/apple-cross-cor
 ## 七、完整文档、姊妹仓与开源许可
 
 - **[全量参考手册](docs/REFERENCE.md)** — 全部 16 个 Action（`@v3`，向下兼容 `@v2` / `@v1`）输入输出、`apple-cross` 与纯 Rust `apple-cross-core` CLI（`55` 项子命令）、5 大非 Mac 宿主平台与原生 macOS Metal 模式、多生态构建与 TestFlight / 公证 / `cleanup-guard`。
-- **[工程发现与实测台账](docs/ENGINEERING-NOTES.md)** — 全量工程发现归档（`F01`–`F64` + `B1`–`B9`）、桌面 RTX 4090 与一加 15（`SM8850` / `Adreno 840` / `Hexagon V73` / `HarmonyOS 7` / `iOS 27.2.1`）真机审计及完整 SHA-256 产物台账。
+- **[工程发现与实测台账](docs/ENGINEERING-NOTES.md)** — 全量工程发现归档（`F01`–`F74`）、桌面 RTX 4090 与一加 15（`SM8850` / `Adreno 840` / `Hexagon V73` / `HarmonyOS 7` / `iOS 27.2.1`）真机审计及完整 SHA-256 产物台账。
 - **[版本更新日志](CHANGELOG.md)** — 完整中英双语发布历史（`v3.2.2` 至 `v1.0.0`）。
 
 | 场景需求 | 推荐仓库 | 许可证 |

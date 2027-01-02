@@ -1,3 +1,4 @@
+# Usage: uses: ShintoKosei/apple-cross-action/actions/package@v3 (or pin an exact release tag such as @v3.2.2 / @v3.2.0; @v2 and @v1 remain supported)
 name: "Package, Sign, Notarize, and Verify macOS App & DMG"
 author: "ShintoKosei"
 description: "Bundle native binaries, pre-built .app directories, or JVM jlink runtimes into signed macOS .app bundles and UDIF UDZO .dmg images on Linux."

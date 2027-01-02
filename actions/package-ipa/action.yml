@@ -1,3 +1,4 @@
+# Usage: uses: ShintoKosei/apple-cross-action/actions/package-ipa@v3 (or pin an exact release tag such as @v3.2.2 / @v3.2.0; @v2 and @v1 remain supported)
 name: "Package, Sign, and Verify iOS .ipa / .tipa (Zero-Mac)"
 author: "ShintoKosei"
 description: "Assemble, strip, bottom-up sign, and verify iOS .ipa/.tipa bundles on Linux without macOS runners or Xcode."

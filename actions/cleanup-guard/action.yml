@@ -1,3 +1,4 @@
+# Usage: uses: ShintoKosei/apple-cross-action/actions/cleanup-guard@v3 (or pin an exact release tag such as @v3.2.2 / @v3.2.0; @v2 and @v1 remain supported)
 name: "Unconditional Secret Shredder & Transient SDK Cleanup Guard"
 author: "ShintoKosei"
 description: "Zero-dependency Node 24 guard that securely overwrite-shreds Apple signing secrets and removes transient dirs."

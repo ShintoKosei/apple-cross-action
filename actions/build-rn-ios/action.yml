@@ -1,3 +1,4 @@
+# Usage: uses: ShintoKosei/apple-cross-action/actions/build-rn-ios@v3 (or pin an exact release tag such as @v3.2.2 / @v3.2.0; @v2 and @v1 remain supported)
 name: "Build React Native / Expo iOS App to Signed .ipa (Zero-Mac)"
 author: "ShintoKosei"
 description: "Bundle JS/TS + Hermes .hbc, stage React-Core-prebuilt XCFrameworks, cross-compile RCTAppDelegate to signed .ipa."

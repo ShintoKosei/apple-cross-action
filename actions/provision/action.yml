@@ -1,3 +1,4 @@
+# Usage: uses: ShintoKosei/apple-cross-action/actions/provision@v3 (or pin an exact release tag such as @v3.2.2 / @v3.2.0; @v2 and @v1 remain supported)
 name: "Provision Apple Profiles & Align Entitlements (Zero-Keychain)"
 author: "ShintoKosei"
 description: "Fetch or create Apple .mobileprovision profiles via App Store Connect API v1 and align embedded entitlements."

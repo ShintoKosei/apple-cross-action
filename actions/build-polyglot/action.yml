@@ -1,3 +1,4 @@
+# Usage: uses: ShintoKosei/apple-cross-action/actions/build-polyglot@v3 (or pin an exact release tag such as @v3.2.2 / @v3.2.0; @v2 and @v1 remain supported)
 name: "Build 24-Language Polyglot Apple Apps (.dmg / .pkg / .ipa)"
 author: "ShintoKosei"
 description: "Compile 16 polyglot tiers (MoonBit, Nim, V, Odin, D/Crystal, Lua, mruby, PHP, Scala, Wasm2C, Elixir, Haskell, Pascal, OCaml, Scheme, Fortran)."

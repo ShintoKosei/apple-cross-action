@@ -173,18 +173,73 @@ def test_changelog_all_releases_strictly_bilingual_and_zero_hype_terms() -> None
         assert len(en_body) >= 40 and len(zh_body) >= 30, f"CHANGELOG section `{hdr}` has empty EN/ZH body"
 
     banned = (
+        "\u51c0\u780d",
+        "\u9632\u9524",
+        "\u95ed\u73af",
+        "\u6253\u901a",
+        "\u8dd1\u7eff",
+        "\u5168\u7eff",
+        "\u95e8\u7981",
+        "\u91cd\u578b\u515c\u5e95",
+        "\u6b7b\u9501\u62e6\u622a",
+        "\u4e00\u6b65\u5230\u4f4d",
         "\u4e09\u7ea7\u706b\u7bad",
+        "\u706b\u7bad",
         "Three-Stage Roc" + "ket",
         "Roc" + "ket Stage",
         "Roc" + "ketCore",
+        "Roc" + "ket",
         "Seals Un" + "locked",
         "\u7fa4\u8702",
         "\u7834\u58c1",
         "\u738b\u724c",
         "\u9632\u7ffb\u8f66",
         "\u8def\u7ebf A",
+        "\u515c\u5e95",
+        "Route A",
+        "fast" + "fetch",
+        "Fast" + "fetch",
     )
-    for rel_doc in ("CHANGELOG.md", "README.md", "README.zh-CN.md", "docs/ENGINEERING-NOTES.md", "docs/REFERENCE.md"):
+    for rel_doc in (
+        "CHANGELOG.md",
+        "README.md",
+        "README.zh-CN.md",
+        "docs/ENGINEERING-NOTES.md",
+        "docs/REFERENCE.md",
+        "AGENTS.md",
+    ):
         content = (REPO_ROOT / rel_doc).read_text(encoding="utf-8")
         for term in banned:
             assert term not in content, f"{rel_doc} must not contain colloquial/internal term {term!r}"
+
+
+def test_structured_changelog_sections_agents_md_and_pr_concurrency_governance() -> None:
+    agents_md = REPO_ROOT / "AGENTS.md"
+    assert agents_md.is_file(), "Root AGENTS.md must exist at repository root"
+    assert not (REPO_ROOT / "docs" / "AGENTS.md").exists(), "AGENTS.md must never be placed inside docs/"
+
+    cl_text = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    sections = re.split(r"(?m)^(?=## \[v)", cl_text)[1:]
+    for sec in sections[:6]:
+        hdr = sec.splitlines()[0]
+        en_i = sec.index("### English")
+        zh_i = sec.index("### 简体中文")
+        en_part = sec[en_i:zh_i]
+        zh_part = sec[zh_i:]
+        for marker in ("Highlights:", "Changes:", "Features:", "Bugfixes:", "SHA256SUMS.txt"):
+            assert marker in en_part, f"{hdr} EN missing release-note section marker {marker!r}"
+        for marker in ("核心亮点：", "变更：", "新增特性：", "问题修复：", "SHA256SUMS.txt"):
+            assert marker in zh_part, f"{hdr} ZH missing release-note section marker {marker!r}"
+        for b in en_part.split("Bugfixes:\n", 1)[1].split("\n\n", 1)[0].splitlines():
+            assert b.startswith("* Fixed ") and "**" not in b and b.endswith(")"), f"Invalid EN Bugfix bullet in {hdr}: {b}"
+        for b in zh_part.split("问题修复：\n", 1)[1].split("\n\n", 1)[0].splitlines():
+            assert b.startswith("* 修复") and "**" not in b and b.endswith(")"), f"Invalid ZH Bugfix bullet in {hdr}: {b}"
+
+    for wf_rel in (".github/workflows/ci.yml", ".github/workflows/rust-core.yml"):
+        wf_data = yaml.safe_load((REPO_ROOT / wf_rel).read_text(encoding="utf-8"))
+        on_block = wf_data.get("on") or wf_data.get(True) or {}
+        pr_cfg = on_block.get("pull_request") or {}
+        assert pr_cfg.get("branches") == ["main"], f"{wf_rel} pull_request must target branches: [main]"
+        conc = wf_data.get("concurrency") or {}
+        assert conc.get("group") == "${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}"
+        assert conc.get("cancel-in-progress") == "${{ github.event_name == 'pull_request' }}"

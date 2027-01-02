@@ -1,3 +1,4 @@
+# Usage: uses: ShintoKosei/apple-cross-action@v3 (or pin an exact release tag such as @v3.2.2 / @v3.2.0; @v2 and @v1 remain supported)
 name: "Apple Cross-Compile & DMG/IPA Packager (Linux)"
 description: "Zero-Mac 5-OS Apple compiler, Rust signer, DMG/IPA/PKG packager & TestFlight uploader (Linux, Win, Termux, OHOS, iOS)"
 author: "ShintoKosei"

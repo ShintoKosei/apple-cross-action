@@ -1,3 +1,4 @@
+# Usage: uses: ShintoKosei/apple-cross-action/actions/verify@v3 (or pin an exact release tag such as @v3.2.2 / @v3.2.0; @v2 and @v1 remain supported)
 name: "Verify macOS & iOS Artifacts (Mach-O, IPA, Linkage, Entitlements, DMG/PKG/XCFramework)"
 author: "ShintoKosei"
 description: "Zero-SDK verifier for macOS/iOS Mach-O, .ipa/.tipa, @rpath linkage, entitlements, .dmg, .pkg, and .xcframework."
