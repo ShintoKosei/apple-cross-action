@@ -24,6 +24,7 @@ on:
       - "tests/test_v200_harmonyos_and_codesign.py"
       - ".github/workflows/rust-core.yml"
   pull_request:
+    branches: [main]
     paths:
       - "crates/apple-cross-core/**"
       - "src/common.py"
@@ -50,8 +51,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: rust-core-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   rust-core:

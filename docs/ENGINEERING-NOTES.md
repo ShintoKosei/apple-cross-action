@@ -42,13 +42,13 @@ In `v3.2.0`, legacy `v1/v2` duplicate pure-Python binary/archive/SDK/Mach-O fall
 
 | Lean 4.15.0 Module (`formal/`, Zero Mathlib, `0 sorry` / `0 axiom`) | Theorems | Verified Compiler / Runtime Invariant |
 | :--- | :---: | :--- |
-| `Formal/Basic.lean` & `Formal/SemiringHom.lean` | 32 | 9-nibble packed monoid associativity & `9×9` Boolean/Counting/Tropical/Viterbi matrix homomorphism (`589,824` pairs) |
+| `Formal/Basic.lean` & `Formal/SemiringHom.lean` | 40 | 9-nibble packed monoid associativity & `9×9` Boolean/Counting/Tropical/Viterbi matrix homomorphism (`589,824` pairs) |
 | `Formal/IsaRoundtrip.lean` | 14 | `bv_decide` bitfield round-trips for `RISC-V 64 AUIPC+ADDI`, `LoongArch64 B26`, `x86_64 REX+ModRM`, and `dyld4` `bind64` |
 | `Formal/UniformityLattice.lean` & `Formal/BarrierSoundness.lean` | 40 | 2-point `{Uniform, Divergent}` join-semilattice, monotone transfer fixpoint, and SIMT barrier deadlock freedom |
 | `Formal/Dominators.lean`, `PostDominators.lean` & `CfgEquivalence.lean` | 26 | `Dom`/`PDom` reverse-CFG duality, RPO acyclicity, and Tier-1 AST vs Tier-2 `_call_stack[64]` bisimulation |
 | `Formal/MobileNpuPrecision.lean` | 9 | Unbounded one-hot `FP16`/`INT8` zero-overflow & IEEE 754 `binary16` `[-2048, 2048]` tropical block renormalization |
 | `Formal/ContainerFraming.lean` & `HooksUriAndMachoAlign.lean` | 10 | `ACJSIMG1`/`MTLB` non-overlap, RFC 3986 trailing-`/` `F70` path preservation, and 8B Mach-O `stroff` / `LC_ID_DYLIB` sizing |
-| `VerifiedBackend.lean` & `Formal.lean` | 6 | Standalone freestanding compatibility kernel & root umbrella import (`13` files, `109,944 B`, `137` theorems total) |
+| `VerifiedBackend.lean` & `Formal.lean` | 8 | Standalone freestanding compatibility kernel & root umbrella import (`13` files, `109,944 B`, `147` theorems total) |
 
 ## 3. Physical NVIDIA RTX 4090 Dual-Host Benchmark Ledger (`Windows Native NTFS` + `WSL2 GPU-PV`)
 
@@ -67,5 +67,5 @@ In `v3.2.0`, legacy `v1/v2` duplicate pure-Python binary/archive/SDK/Mach-O fall
 | Mobile SoC Family | Primary NPU Runtime & Offline Format | Mandatory Hardware Alignment & Guard | UMA Vulkan Fallback & Verification Status |
 | :--- | :--- | :--- | :--- |
 | **Snapdragon 8 Elite (`SM8850`)** | QNN HTP (`libQnnHtp.so`) + Hexagon HVX `vlut32` | 128-byte HVX vector / 1024-bit VLIW packet | **Adreno 840** Vulkan 1.3 (`subgroupSize=64`) — **Physical OnePlus 15 Verified** |
-| **Dimensity `8300 / 9200 / 9300 / 9400+`** | NeuroPilot Neuron (`libneuron_adapter_mgvi.so`, `.dla` `MTKDLA1`) | **16-byte `MDLA 16C`** (`SYM INT8`/`FP16`, no `INT32`/NNAPI) | **Immortalis-G715/G720/G925** Vulkan 1.3 (`subgroupSize=16`) — **CI ABI/SPIR-V/Tile Verified; Retail Device Latency Pending** |
-| **Kirin `9000S / 9010 / 9020`** | HarmonyOS NEXT CANN (`libhiai_foundation.so` `.om`/`.omc`) + mutex NNRt | **32-byte `smmu_davinci`** constant slab + `OH_NNExecutor` mutex | **Maleoon 910/920** Vulkan 1.2/1.3 (`SIMD32`, `HOST_CACHED` readback) — **CI ABI/SPIR-V/32B Verified; Retail Device Latency Pending** |
+| **Dimensity `8300 / 9200 / 9300 / 9400+`** | NeuroPilot Neuron (`libneuron_adapter_mgvi.so`, `.dla` `MTKDLA1`) | **16-byte `MDLA 16C`** (`SYM INT8`/`FP16`, no `INT32`/NNAPI) | **Immortalis-G715/G720/G925** Vulkan 1.3 (`subgroupSize=16`) — **Host Functional Twin & Cross-Toolchain Adaptation Verified** |
+| **Kirin `9000S / 9010 / 9020`** | HarmonyOS NEXT CANN (`libhiai_foundation.so` `.om`/`.omc`) + mutex NNRt | **32-byte `smmu_davinci`** constant slab + `OH_NNExecutor` mutex | **Maleoon 910/920** Vulkan 1.2/1.3 (`SIMD32`, `HOST_CACHED` readback) — **Host Functional Twin & Cross-Toolchain Adaptation Verified** |

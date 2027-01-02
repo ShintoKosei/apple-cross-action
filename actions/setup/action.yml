@@ -1,3 +1,4 @@
+# Usage: uses: ShintoKosei/apple-cross-action/actions/setup@v3 (or pin an exact release tag such as @v3.2.2 / @v3.2.0; @v2 and @v1 remain supported)
 name: "Setup Apple (macOS & iOS) Cross-Compilation Toolchain"
 description: "Stage Apple macOS/iOS SDK (zero redistribution), LLVM wrappers, CMake/Meson toolchains, Rust/Go/SwiftPM cross env, rcodesign, and libdmg-hfsplus on Linux."
 author: "ShintoKosei"

@@ -8,7 +8,7 @@
 | :--- | :--- |
 | **CI & Release** | [![CI](https://img.shields.io/github/actions/workflow/status/ShintoKosei/apple-cross-action/ci.yml?branch=main&logo=githubactions&logoColor=white&label=CI)](https://github.com/ShintoKosei/apple-cross-action/actions/workflows/ci.yml) [![Rust Core](https://img.shields.io/github/actions/workflow/status/ShintoKosei/apple-cross-action/rust-core.yml?branch=main&logo=rust&logoColor=white&label=Rust%20Core)](https://github.com/ShintoKosei/apple-cross-action/actions/workflows/rust-core.yml) [![Release](https://img.shields.io/github/v/release/ShintoKosei/apple-cross-action?display_name=tag&logo=github&logoColor=white&label=Release)](https://github.com/ShintoKosei/apple-cross-action/releases) [![Marketplace](https://img.shields.io/badge/Marketplace-apple--cross--action-2563EB?logo=githubactions&logoColor=white)](https://github.com/marketplace/actions/macos-cross-compile-dmg-packager-linux) [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-2563EB?logo=apache&logoColor=white)](LICENSE) |
 | **GPU & WASI** | [![CUDA PTX64](https://img.shields.io/badge/GPU-CUDA%20PTX64-76B900?logo=nvidia&logoColor=white)](docs/REFERENCE.md) [![Vulkan SPIR-V + UMA](https://img.shields.io/badge/GPU-Vulkan%20SPIR--V%20%2B%20UMA-AC162C?logo=vulkan&logoColor=white)](docs/REFERENCE.md) [![Apple Metal 3.1](https://img.shields.io/badge/GPU-Metal%203.1%20UMA-1D1D1F?logo=apple&logoColor=white)](docs/REFERENCE.md) [![WASI simd128](https://img.shields.io/badge/WASI-simd128-654FF0?logo=webassembly&logoColor=white)](https://github.com/ShintoKosei/llvm-apple-wasi) |
-| **NPU / TPU / Formal** | [![xpu-cc ONNX Opset 18](https://img.shields.io/badge/NPU-ONNX%20Opset%2018%20%7C%20HVX-0F766E)](https://github.com/ShintoKosei/xpu-cc) [![Ascend Da Vinci Cube](https://img.shields.io/badge/Ascend-Cube%2016x16-C2410C)](https://github.com/ShintoKosei/xpu-cc) [![Cloud TPU Pallas](https://img.shields.io/badge/TPU-Pallas%20MXU-1D4ED8)](https://github.com/ShintoKosei/xpu-cc) [![Lean 4.15 137 Theorems](https://img.shields.io/badge/Formal-Lean%204%20(137%20Theorems)-4F46E5)](formal/Formal.lean) |
+| **NPU / TPU / Formal** | [![xpu-cc ONNX Opset 18](https://img.shields.io/badge/NPU-ONNX%20Opset%2018%20%7C%20HVX-0F766E)](https://github.com/ShintoKosei/xpu-cc) [![Ascend Da Vinci Cube](https://img.shields.io/badge/Ascend-Cube%2016x16-C2410C)](https://github.com/ShintoKosei/xpu-cc) [![Cloud TPU Pallas](https://img.shields.io/badge/TPU-Pallas%20MXU-1D4ED8)](https://github.com/ShintoKosei/xpu-cc) [![Lean 4.15 147 Theorems](https://img.shields.io/badge/Formal-Lean%204%20(147%20Theorems)-4F46E5)](formal/Formal.lean) |
 
 Compile, sign, and package **14 mainstream programming languages/frameworks + 16 extended languages and universal `Wasm2C` native AOT** into installable **macOS (`.dmg`/`.pkg`)**, **iOS/iPadOS (`.ipa`/`.tipa`)**, and **watchOS / tvOS / visionOS** artifacts directly on **Linux, Windows (Native NTFS & WSL2), Android Termux, HarmonyOS 7, iPhone/iPad `a-Shell`**, or native GitHub **`macos-14`/`macos-15` Runners (with Apple Metal 3.1 UMA GPU acceleration)** — works out of the box with zero Apple account or certificates, with optional `.p12`/`.p8` credentials for production signing, notarization, and TestFlight delivery.
 
@@ -45,7 +45,7 @@ flowchart LR
 | :--- | :---: | :---: | :---: | :---: |
 | **🧡 Swift** — `nicklockwood/SwiftFormat` · `element-hq/element-x-ios` · `WatchNotes` *(`.dmg` / `.ipa` / watchOS)* | 🟢 `.dmg` · ✅ `.ipa` | 🧬 `.bc` / ✅ WSL2 | ✅ Native Swift 6 | 🧬 a-Shell `.bc` / ✅ Native |
 | **💙 Objective-C** — `objective-see/KnockKnock` · `VLCPlayer (MobileVLCKit 3.7)` *(`.dmg` / `.ipa`)* | 🟢 `.dmg` & `.ipa` | 🟢 Native & WSL2 | 🟢 `.dmg` & `.ipa` | ✅ a-Shell WASI & Native |
-| **⚙️ C (CMake / `vcpkg`)** — `libsdl-org/SDL (SDL3)` *(5-OS `.ipa` · `Universal2 .dmg` · `6-Slice .xcframework`)* | 🟢 5-OS All Pass | 🟢 Native & WSL2 | 🟢 5-OS All Pass | 🟢 a-Shell WASI & Native |
+| **⚙️ C (CMake / `vcpkg`)** — `libsdl-org/SDL (SDL3)` *(5-OS `.ipa` · `Universal2 .dmg` · `CMAKE_FIND_ROOT_PATH_MODE_PACKAGE=BOTH`)* | 🟢 5-OS All Pass | 🟢 Native & WSL2 | 🟢 5-OS All Pass | 🟢 a-Shell WASI & Native |
 | **🎮 C++ / ObjC++** — `ocornut/imgui (Metal)` · `DISTRHO / CLAP` *(`.dmg` / `.pkg` / `.vst3` / `.clap`)* | ✅ `.dmg` & `.pkg` | ✅ Native & WSL2 | ✅ `.dmg` & `.pkg` | ✅ a-Shell WASI & Native |
 | **🦀 Rust** — `DEEIX-AI/Winc` · `DioxusLabs/dioxus` · `tauri-apps/tauri (v2)` · `#[gpu_kernel]` *(`Universal2 .dmg` / `.ipa` / `MTLB`)* | 🟢 `.dmg` & `.ipa` | 🟢 Native & WSL2 | 🟢 `.dmg` & `.ipa` | 🧬 a-Shell `.bc` / ✅ Native |
 | **⚡ Zig** — `zigtools/zls` · `floooh/pacman.zig (Sokol Metal)` *(`Universal2 .dmg` / `.ipa`)* | 🟢 `.dmg` & `.ipa` | 🟢 Native & WSL2 | 🟢 `.dmg` & `.ipa` | 🧬 a-Shell `.bc` / ✅ Native |
@@ -55,7 +55,7 @@ flowchart LR
 | **🟣 C# / F# (.NET 11)** — `AvaloniaUI/Avalonia` *(18-Mach-O `Universal2 .dmg` / NativeAOT `.ipa`)* | ✅ `.dmg` & `.ipa` | ✅ Native & WSL2 | ✅ ARM64 AOT Pack | 🧬 a-Shell AOT Bridge |
 | **🌐 TypeScript / JS** — `expo/examples (RN 0.81)` · `electron` · `ts-stub` `ACJSIMG1` + `//@apple-cross kernel` *(`.dmg` / `.pkg` / `.ipa`)* | 🟢 `.dmg` / `.pkg` / `.ipa` | 🟢 Native & WSL2 | 🟢 H5 · ✅ Expo | ✅ MiniApp · 🧬 RN Bridge |
 | **🐍 Python 3.13** — `beeware/toga` *(88-Mach-O `Universal2 .dmg` / `.ipa`)* | ✅ `.dmg` & `.ipa` | ✅ Native & WSL2 | ✅ Python 3.13 Pack | 🧬 a-Shell Py3.13 Bridge |
-| **🐦 Dart / Flutter** — `localsend/localsend` *(Release AOT + Rust FFI + `hook/build.dart` `.dmg` / `.ipa`)* | 🟢 `.dmg` & `.ipa` | ✅ `.dmg` / 🟢 WSL2 | 🟢 `.dmg` & `.ipa` | 🧬 a-Shell / ✅ Native |
+| **🐦 Dart / Flutter** — `localsend/localsend` *(Release AOT + `package:hooks` `build.dart`/`link.dart` C & Rust FFI `.dmg` / `.ipa`)* | 🟢 `.dmg` & `.ipa` | ✅ `.dmg` / 🟢 WSL2 | 🟢 `.dmg` & `.ipa` | 🧬 a-Shell / ✅ Native |
 | **🤖 Godot 4 & 🕹️ Unity 6** — `godot-demo-projects` · `daggerfall-unity` · `Unity 6000` *(`.dmg` / `.ipa`)* | 🟢 `.dmg` & `.ipa` | ✅ Native / 🟢 WSL2 | ✅ Template & IL2CPP | 🧬 a-Shell `.pck` / IL2CPP |
 
 <details><summary><b>Expand: Additional 16 Extended Languages, Scientific Toolchains & Wasm2C Native AOT Matrix (Lean 4 · Lua · MoonBit · Nim · V · Odin · D · Ruby · PHP · Scala · Elixir · Haskell · Pascal · OCaml · Scheme · Fortran · Wasm2C)</b></summary>
@@ -84,7 +84,7 @@ flowchart LR
 
 </details>
 
-## 3. Quickstart (`@v3`)
+## 3. Quickstart (`@v3`, or pin exact `@v3.2.2`)
 
 ```yaml
 jobs:
@@ -195,7 +195,7 @@ cargo test --workspace --release --locked --manifest-path crates/apple-cross-cor
 ./crates/apple-cross-core/target/release/apple-cross-core shader-matrix --run-self-test
 ```
 
-- **Release Baseline (`v3.2.2`)**: 5-member pure-Rust + Lean-4-verified workspace providing **`55` subcommands** & **`16` Actions** (WASI `apple-cross-core.wasm` **`4.87 MiB`**; **Physical RTX 4090 Dual-IR Zero-Clang `Universal2 .dmg`**: 128-TU **`242.62 ms` WSL2 Cold** / **`187.35 ms` Incremental** (`404.13 ms` Win NTFS, byte-identical `19,401 B`), **400-TU Zero-`lld` `178.43 ms` Win wall (`54.77 ms` core / `0.26 ms` link)**; **Physical OnePlus 15 (`SM8850` / `Adreno 840` / `Hexagon V73`) Tri-Host Benchmark**: `android-termux-vulkan` Zero-Copy UMA 4 MiB DFA **`0.3578 GiB/s`** (**`2.54x`** vs phone CPU, **`26.50x`** vs desktop PCIe Vulkan), ARMv8 `SHA2` **`4.2673 GiB/s`**, on-device 128-TU `.dmg` **`70.63 ms`** / `.ipa` **`77.02 ms`** (iOS `27.2.1` cold launch **`585.46 ms`**, `0` crashes), `HarmonyOS 7` 8-SDK warm cache **`20.95 ms` (`1,674.6x`)**; **Formal & Heterogeneous Backends**: Lean 4 `bv_decide` (`725,525` cases) + `LoongArch64`/`RISC-V 64` `ELF64` + **Ascend Cube `16x16`** + **`xpu-cc` ONNX Opset 18 (`88.96 MiB/s` DirectML `14.60x` / `79.75 MiB/s` CUDA 13 `12.62x`)** + **`rust-gpu-cc` (`36.11 ms` WSL2, `4.12x` Win vs `cargo`, `102x–165x` less disk)**; **Two-Tier Rust/TS GPU Kernel Lowering (`SPIR-V 1.5 psb64` + Metal 3 `MTLB`) + `ts-stub` Linkerless `ACJSIMG1`**; **Rust `75 passed, 0 warnings`**, `pytest` **`426+ passed`**).
+- **Release Baseline (`v3.2.2`)**: 5-member pure-Rust + Lean-4-verified workspace (`13` `formal/` files, `147` theorems) providing **`55` subcommands** & **`16` Actions** (WASI `apple-cross-core.wasm` **`5.03 MiB`**; **Physical RTX 4090 Dual-IR Zero-Clang `Universal2 .dmg`**: 128-TU **`242.62 ms` WSL2 Cold** / **`187.35 ms` Incremental** (`404.13 ms` Win NTFS, byte-identical `19,401 B`), **400-TU Zero-`lld` `178.43 ms` Win wall (`54.77 ms` core / `0.26 ms` link)**; **Physical OnePlus 15 (`SM8850` / `Adreno 840` / `Hexagon V73`) Tri-Host Benchmark**: `android-termux-vulkan` Zero-Copy UMA 4 MiB DFA **`0.3578 GiB/s`** (**`2.54x`** vs phone CPU, **`26.50x`** vs desktop PCIe Vulkan), ARMv8 `SHA2` **`4.2673 GiB/s`**, on-device 128-TU `.dmg` **`70.63 ms`** / `.ipa` **`77.02 ms`** (iOS `27.2.1` cold launch **`585.46 ms`**, `0` crashes), `HarmonyOS 7` 8-SDK warm cache **`20.95 ms` (`1,674.6x`)**; **Formal & Heterogeneous Backends**: Lean 4 `bv_decide` (`725,525` cases) + `LoongArch64`/`RISC-V 64` `ELF64` + **Ascend Cube `16x16`** + **Dimensity / Kirin HarmonyOS NEXT host functional twin & cross-toolchain adaptation** + **`xpu-cc` ONNX Opset 18 (`88.96 MiB/s` DirectML `14.60x` / `79.75 MiB/s` CUDA 13 `12.62x`)** + **`rust-gpu-cc` (`36.11 ms` WSL2, `4.12x` Win vs `cargo`, `102x–165x` less disk)**; **Two-Tier Rust/TS GPU Kernel Lowering (`SPIR-V 1.5 psb64` + Metal 3 `MTLB`) + `ts-stub` Linkerless `ACJSIMG1`**; **Rust `75 passed, 0 warnings`**, `pytest` **`415+ passed`**).
 
 ### 🛡️ GitHub Actions Runner & Host Hardware Acceleration + SDK Staging Matrix
 
@@ -241,7 +241,7 @@ cargo test --workspace --release --locked --manifest-path crates/apple-cross-cor
 ## 7. Documentation, Companion Repositories & License
 
 - **[Complete Reference](docs/REFERENCE.md)** — Full inputs/outputs for all 16 Actions (`@v3`, backwards-compatible with `@v2` / `@v1`), local `apple-cross` & pure-Rust `apple-cross-core` CLIs (`55` subcommands), 5 non-Mac host platforms + native macOS Metal mode, multi-ecosystem builders, and TestFlight / Notarization / `cleanup-guard`.
-- **[Engineering Notes & Artifact Ledger](docs/ENGINEERING-NOTES.md)** — Complete engineering findings archive (`F01`–`F64` + `B1`–`B9`), physical RTX 4090 & OnePlus 15 (`SM8850` / `Adreno 840` / `Hexagon V73` / `HarmonyOS 7` / `iOS 27.2.1`) hardware audits, and full SHA-256 artifact ledger.
+- **[Engineering Notes & Artifact Ledger](docs/ENGINEERING-NOTES.md)** — Complete engineering findings archive (`F01`–`F74`), physical RTX 4090 & OnePlus 15 (`SM8850` / `Adreno 840` / `Hexagon V73` / `HarmonyOS 7` / `iOS 27.2.1`) hardware audits, and full SHA-256 artifact ledger.
 - **[Changelog](CHANGELOG.md)** — Full bilingual release history (`v3.2.2` down to `v1.0.0`).
 
 | Use Case | Recommended Repository | License |

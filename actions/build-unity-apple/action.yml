@@ -1,3 +1,4 @@
+# Usage: uses: ShintoKosei/apple-cross-action/actions/build-unity-apple@v3 (or pin an exact release tag such as @v3.2.2 / @v3.2.0; @v2 and @v1 remain supported)
 name: "Build Unity StandaloneOSX (.dmg) & Unity-iPhone IL2CPP (.ipa) Zero-Mac"
 author: "ShintoKosei"
 description: "Package Unity StandaloneOSX .app with Hardened Runtime to signed .dmg or compile Unity-iPhone IL2CPP to signed .ipa."

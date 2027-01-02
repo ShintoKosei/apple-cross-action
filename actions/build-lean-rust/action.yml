@@ -1,3 +1,4 @@
+# Usage: uses: ShintoKosei/apple-cross-action/actions/build-lean-rust@v3 (or pin an exact release tag such as @v3.2.2 / @v3.2.0; @v2 and @v1 remain supported)
 name: "Build Lean 4 & Zero-Copy SIMD Rust for All 5 Apple OSes"
 author: "ShintoKosei"
 description: "Compile decoupled Lean 4, #![no_std] SIMD Rust, or fused Lean+Rust into Zero-lld .dmg, .ipa, .dylib, .framework, or 5-OS .xcframework."

@@ -1,3 +1,4 @@
+# Usage: uses: ShintoKosei/apple-cross-action/actions/upload-testflight@v3 (or pin an exact release tag such as @v3.2.2 / @v3.2.0; @v2 and @v1 remain supported)
 name: "Upload iOS .ipa or macOS .pkg to TestFlight (Pure HTTPS ASC v1)"
 author: "ShintoKosei"
 description: "Concurrent chunked App Store Connect v1/buildUploads uploader for iOS .ipa and macOS .pkg with zero macOS tools."

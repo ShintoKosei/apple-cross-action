@@ -1,3 +1,4 @@
+# Usage: uses: ShintoKosei/apple-cross-action/actions/build-flutter-ios@v3 (or pin an exact release tag such as @v3.2.2 / @v3.2.0; @v2 and @v1 remain supported)
 name: "Build Flutter iOS App to Signed .ipa (Zero-Mac)"
 author: "ShintoKosei"
 description: "Compile Flutter iOS apps (Release/Profile AOT, Dart Native Assets hook/build.dart, iOS 26+ SwiftUI hybrid host, SwiftPM/podspec/Cargokit) to signed .ipa without macOS."

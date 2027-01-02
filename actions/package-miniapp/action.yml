@@ -1,3 +1,4 @@
+# Usage: uses: ShintoKosei/apple-cross-action/actions/package-miniapp@v3 (or pin an exact release tag such as @v3.2.2 / @v3.2.0; @v2 and @v1 remain supported)
 name: "Package Mini-Program & Hybrid WebView to iOS .ipa / macOS .dmg"
 author: "ShintoKosei"
 description: "Turn H5/WebView, FinClip WeChat Mini-Programs, or uni-app offline SDKs into signed iOS .ipa/.tipa & macOS .dmg on Linux."

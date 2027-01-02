@@ -6,131 +6,303 @@ All notable changes to `apple-cross-action` (formerly `macos-cross-action`) are 
 
 ### English
 
-Patch release on the `@v3` line (`crates/apple-cross-core` `3.2.2`, `schema_version=40`, `55` subcommands, `16` GitHub Actions) resolving two final `ld64.lld` executable link gaps for Flutter iOS apps targeting iOS 15.0 (`F74`): Swift 5.6 concurrency back-deployment compatibility stub ordering and duplicate `GeneratedPluginRegistrant` object deduplication.
+Highlights:
+* Populated Swift 5.6 back-deployment compatibility archives after Swift toolchain installation
+* Added automatic iOS 15 Swift concurrency compatibility link stubs for Flutter
+* Eliminated duplicate Flutter plugin registrant object files during iOS linking
 
-#### Fixed
-- **Swift 5.6 Back-Deployment Compatibility Archive Population & iOS `< 16.0` Link Stub (`src/cli.py`, `src/flutter_ios_builder.py`, `F74`)**: Invokes `_ensure_swift_compat_archives` immediately after `install_swift_toolchain` stages `swift-darwin-resource-dir` (propagating populated `libswiftCompatibility56.a` into `iPhoneOS.sdk/usr/lib/swift/`), and compiles weak hidden `__swift_FORCE_LOAD_$_swiftCompatibility{50,51,56,Concurrency,Packs,DynamicReplacements,Span}` stub symbols when linking Flutter iOS Swift executables targeting iOS `< 16.0`.
-- **Duplicate `GeneratedPluginRegistrant` Object Elimination (`src/flutter_ios_builder.py`, `F74`)**: Excludes pre-existing `ios/Runner/GeneratedPluginRegistrant.{h,m,mm}` files (and matching `project.pbxproj` references created by `flutter pub get`) during recursive Runner source discovery so only the authoritative `generated/GeneratedPluginRegistrant.m` unit is compiled and linked.
+Changes:
+* Synchronized `apple-cross-core` workspace and Python package metadata to `3.2.2` while preserving the 55-subcommand, 16-Action `@v3` contract.
+
+Features:
+* Added weak hidden Swift 5.6 back-deployment compatibility symbol emission when linking Flutter iOS Swift executables targeting iOS below 16.0.
+
+Bugfixes:
+* Fixed undefined `__swift_FORCE_LOAD_$_swiftCompatibility56` linker errors on iOS 15 targets caused by running compatibility archive synthesis before Swift resource staging, by populating archives post-install and copying `libswiftCompatibility56.a` into `iPhoneOS.sdk` (Flutter / Swift, Linux / Windows)
+* Fixed duplicate `_OBJC_CLASS_$_GeneratedPluginRegistrant` linker errors when `flutter pub get` pre-generated `ios/Runner/GeneratedPluginRegistrant.m`, by excluding pre-existing `GeneratedPluginRegistrant.{h,m,mm}` files during recursive Runner source discovery (Flutter / iOS, All Non-Mac Hosts)
+
+SHA256 checksums for release assets are verified in CI and recorded in SHA256SUMS.txt.
 
 ### 简体中文
 
-面向 `@v3` 主线的补丁修复版本（`crates/apple-cross-core` `3.2.2`，`schema_version=40`，保持 `55` 项子命令与 `16` 个 GitHub Action 契约不变），闭环修复面向 iOS 15.0 部署目标的 Flutter iOS 主程序在 `ld64.lld` 最终链接阶段的两项问题（`F74`）：Swift 5.6 并发回退兼容库符号生成时序与 `GeneratedPluginRegistrant` 重复目标文件去重。
+核心亮点：
+* 修正工具链安装后 Swift 5.6 兼容库生成时序
+* 新增面向 iOS 15 的 Swift 并发弱符号桩
+* 消除 Flutter iOS 链接阶段的重复插件注册表
 
-#### 修复
-- **Swift 5.6 回退兼容静态库生成时序修正与 iOS `< 16.0` 弱符号桩兜底（`src/cli.py`、`src/flutter_ios_builder.py`，`F74`）**：在 `install_swift_toolchain` 生成 `swift-darwin-resource-dir` 后立即补调 `_ensure_swift_compat_archives`（并同步将非空 `libswiftCompatibility56.a` 写入 `iPhoneOS.sdk/usr/lib/swift/`），同时在链接部署目标 `< 16.0` 的 Flutter iOS Swift 主程序时自动编译注入弱隐藏符号 `__swift_FORCE_LOAD_$_swiftCompatibility{50,51,56,Concurrency,Packs,DynamicReplacements,Span}`。
-- **消除 `GeneratedPluginRegistrant` 重复编译链接冲突（`src/flutter_ios_builder.py`，`F74`）**：在递归扫描 `ios/Runner` 与 `project.pbxproj` 源码时排除 `flutter pub get` 预生成的 `GeneratedPluginRegistrant.{h,m,mm}`，确保全链路仅编译链接唯一的权威 `generated/GeneratedPluginRegistrant.m`。
+变更：
+* 统一更新 `apple-cross-core` 工作区与 Python 包版本号至 `3.2.2`，保持 55 项子命令与 16 个 Action 的 `@v3` 接口契约兼容。
+
+新增特性：
+* 支持在链接部署目标低于 iOS 16.0 的 Flutter iOS Swift 主程序时自动编译注入 Swift 5.6 回退兼容弱隐藏符号桩。
+
+问题修复：
+* 修复因兼容归档合成早于 Swift 资源目录装配导致 iOS 15 目标链接报 `__swift_FORCE_LOAD_$_swiftCompatibility56` 未定义符号的问题，改为在工具链安装后补齐归档并同步写入 `iPhoneOS.sdk` (Flutter / Swift, Linux / Windows)
+* 修复 `flutter pub get` 预生成 `ios/Runner/GeneratedPluginRegistrant.m` 引发 `_OBJC_CLASS_$_GeneratedPluginRegistrant` 重复符号链接失败的问题，在递归扫描 Runner 与工程文件时排除预生成的注册表源码 (Flutter / iOS, 全非 Mac 宿主)
+
+发布资产的 SHA256 校验和已在 CI 中完成校验并记录于 SHA256SUMS.txt。
 
 ## [v3.2.1] - 2027-01-02
 
 ### English
 
-Patch release on the `@v3` line (`crates/apple-cross-core` `3.2.1`, `schema_version=40`, `55` subcommands, `16` GitHub Actions) resolving three Flutter iOS plugin compilation gaps encountered during full-stack zero-Mac `.ipa` packaging (`F73`): mixed Swift + Objective-C plugin header emission ordering and Clang/Swift module directory isolation, remote SwiftPM dependency resolution for CocoaPods-style Flutter plugins, and plugin `.storyboard`/`.xib` resource compilation.
+Highlights:
+* Ordered mixed Swift and Objective-C Flutter plugin builds with isolated modulemaps
+* Resolved remote SwiftPM dependencies for CocoaPods-style Flutter iOS plugins
+* Compiled Flutter plugin storyboard and XIB resources into iOS app bundles
+* Classified engine-pinned Flutter `gen_snapshot` cache tags as GitHub Pre-releases
 
-#### Fixed
-- **Mixed Swift + Objective-C Flutter Plugin Compile Ordering & Module Directory Isolation (`src/flutter_ios_builder.py`, `F73`)**: Compiles plugin Swift sources (`swiftc -emit-module -emit-objc-header-path`) before plugin C/Objective-C sources so mixed plugins (such as `flutter_foreground_task`) find `<module>-Swift.h` immediately, and isolates synthesized Clang `module.modulemap` + umbrella headers inside `clang-modules/` (passed solely to `clang`, staged after each plugin's own `.m` units finish) so `swift-modules/<module>.swiftmodule` is never shadowed when `AppDelegate.swift` imports the plugin Swift module directly.
-- **Remote SwiftPM Dependency Resolution for Podspec Flutter Plugins (`src/swiftpm_dep_builder.py`, `src/flutter_ios_builder.py`, `F73`)**: Discovers sibling `Package.swift` manifests on `podspec` plugins, resolves workspace lockfile pins from `ios/Runner.xcworkspace/xcshareddata/swiftpm/Package.resolved` (with plugin-level `Package.resolved` fallbacks), and builds remote SwiftPM products (such as `apple/swift-collections` `Collections` imported by `flutter_inappwebview_ios`) into `swift-modules/` and static `.a` archives prior to plugin compilation.
-- **Flutter Plugin `.storyboard` & `.xib` Resource Compilation (`src/flutter_ios_builder.py`, `F73`)**: Expands `s.resources` globs in plugin `.podspec` specifications and compiles Interface Builder `.storyboard` and `.xib` assets (such as `WebView.storyboard`) into `.storyboardc`/`.nib` bundles inside the application resource stage, plus auto-detects `#import <Framework/...>` system framework dependencies across pure Objective-C plugin headers and sources.
+Changes:
+* Configured automated engine-pinned `engine-*` `gen_snapshot` releases with `--prerelease --latest=false` so binary cache tags never override the repository `Latest` release badge.
+
+Features:
+* Flutter iOS plugin SwiftPM and Interface Builder resource integration
+  * Discovered sibling `Package.swift` manifests on `podspec` plugins and resolved workspace `Runner.xcworkspace` `Package.resolved` pins
+  * Built remote SwiftPM package products such as `apple/swift-collections` into Swift modules and static archives before plugin compilation
+  * Compiled plugin `.podspec` `s.resources` `.storyboard` and `.xib` files into `.storyboardc` and `.nib` bundles alongside Objective-C system framework detection
+
+Bugfixes:
+* Fixed missing `<module>-Swift.h` header errors and Swift module shadowing in mixed Swift and Objective-C Flutter plugins by compiling plugin Swift sources first and isolating Clang `module.modulemap` umbrellas inside `clang-modules/` (Flutter / Plugins, Linux / Windows)
+* Fixed engine-pinned `gen_snapshot` cache releases claiming the repository `Latest` badge by enforcing `--prerelease --latest=false` on creation and `--prerelease --draft=false` on updates (CI / Release, GitHub Actions)
+
+SHA256 checksums for release assets are verified in CI and recorded in SHA256SUMS.txt.
 
 ### 简体中文
 
-面向 `@v3` 主线的补丁修复版本（`crates/apple-cross-core` `3.2.1`，`schema_version=40`，保持 `55` 项子命令与 `16` 个 GitHub Action 契约不变），一次性闭环修复全栈 Flutter iOS 免 Mac `.ipa` 构建中发现的三项插件编译缺口（`F73`）：混合 Swift + Objective-C 插件头文件生成顺序与模块目录隔离、CocoaPods 形态 Flutter 插件的远程 SwiftPM 依赖构建，以及插件 `.storyboard`/`.xib` 界面资源编译。
+核心亮点：
+* 修正混合插件编译顺序并隔离模块目录
+* 支持构建 Podspec 插件远程 SwiftPM 依赖
+* 支持编译插件 Storyboard 与 XIB 资源
+* 将引擎预编译快照缓存包统一标记为预发布版
 
-#### 修复
-- **混合 Swift + Objective-C 插件编译顺序与 Clang/Swift 模块目录隔离（`src/flutter_ios_builder.py`，`F73`）**：改为先编译插件 Swift 源码生成 `.swiftmodule` 与 `<module>-Swift.h`，再编译插件 C/Objective-C 源码（解决 `flutter_foreground_task` 等混合插件找不到 `<module>-Swift.h` 的问题），并将供 `clang` `@import` 使用的 `module.modulemap` 与伞头文件独立隔离至 `clang-modules/`（且在本插件 `.m` 编译完成后落盘），确保 `AppDelegate.swift` 直接 `import` 插件模块时绝不遮蔽 `swift-modules/` 中的原生 `.swiftmodule`。
-- **Podspec 形态 Flutter 插件的远程 SwiftPM 依赖解析与构建（`src/swiftpm_dep_builder.py`、`src/flutter_ios_builder.py`，`F73`）**：为 `podspec` 插件自动关联同级 `Package.swift`，支持读取工程级 `ios/Runner.xcworkspace/xcshareddata/swiftpm/Package.resolved` 锁定版本（兼容插件自带 `Package.resolved` 兜底），并在插件编译前复用 `_SpmWorkspaceBuilder` 先行构建远程 SwiftPM 产物（如 `flutter_inappwebview_ios` 依赖的 `apple/swift-collections` `Collections` 模块）。
-- **Flutter 插件 `.storyboard` / `.xib` 资源编译与纯 ObjC 系统框架自动扫描（`src/flutter_ios_builder.py`，`F73`）**：解析插件 `.podspec` 的 `s.resources` 字段并通过 `compile_ib_asset` 将 `.storyboard`/`.xib`（如 `WebView.storyboard`）编译进应用资源目录，同时自动扫描纯 Objective-C 插件源码与公开头文件中的 `#import <Framework/...>` 系统框架依赖。
+变更：
+* 为自动同步的 `engine-*` Flutter `gen_snapshot` 缓存发布配置 `--prerelease --latest=false`，确保二进制缓存标签不会覆盖主仓 `Latest` 正式版标识。
+
+新增特性：
+* Flutter iOS 插件远程 SwiftPM 依赖与界面资源编译支持
+  * 为 `podspec` 形态插件自动识别同级 `Package.swift` 并解析工程级 `Runner.xcworkspace` `Package.resolved` 版本锁定
+  * 在插件编译前自动拉取并构建远程 SwiftPM 依赖产物（如 `apple/swift-collections`）至模块目录与静态库
+  * 解析插件 `.podspec` `s.resources` 中的 `.storyboard` 与 `.xib` 资源编译进应用包，并自动扫描纯 ObjC 插件系统框架依赖
+
+问题修复：
+* 修复混合 Swift 与 Objective-C Flutter 插件编译时找不到 `<module>-Swift.h` 及遮蔽原生 `.swiftmodule` 的问题，改为先编译插件 Swift 源码并将 Clang `module.modulemap` 独立隔离至 `clang-modules/` (Flutter / Plugins, Linux / Windows)
+* 修复 `engine-*` 预编译 `gen_snapshot` 缓存发布抢占仓库 `Latest` 标签的问题，在发布工作流中强制启用 `--prerelease --latest=false` 与 `--prerelease --draft=false` (CI / Release, GitHub Actions)
+
+发布资产的 SHA256 校验和已在 CI 中完成校验并记录于 SHA256SUMS.txt。
 
 ## [v3.2.0] - 2027-01-02
 
 ### English
 
-Feature, formal-verification, and architecture slimming release on the `@v3` line (`crates/apple-cross-core` `3.2.0`, `schema_version=40`, `55` subcommands, `16` GitHub Actions) resolving the `ShintoKosei/autonitor` Flutter iOS Dart `package:hooks` / `objective_c-9.6.4` cross-compilation URI and toolchain shim bugs (`F70`), adding MediaTek Dimensity (`NeuroPilot` + `Immortalis`) and HiSilicon Kirin (`HarmonyOS NEXT CANN Kit / NNRt` + `Maleoon`) mobile heterogeneous adaptation (`F71`/`F72`), expanding `formal/` into a 13-file zero-Mathlib Lean 4.15.0 proof library (`137` theorems), retiring legacy `v1/v2` duplicate pure-Python binary fallbacks so Rust accounts for `80%+` of repository source code, and distilling `docs/ENGINEERING-NOTES.md` by `~80 KB`.
+Highlights:
+* Fixed Flutter Dart `package:hooks` URI resolution and embedded framework naming
+* Added host functional twin and cross-toolchain adaptation for mobile NPUs
+* Expanded zero-Mathlib Lean 4.15.0 formal verification suite to 147 theorems
+* Added Xcode 26 `.icon` composer, `actool` shim, and whole-disk UDIF parity
+* Retired duplicate legacy Python binary helpers, raising Rust above 80.5 percent
 
-#### Added, Fixed & Slimmed
-- **Flutter iOS Dart `package:hooks` `1.x`/`2.x` & `code_assets` `2.2` Closure (`src/flutter_ios_builder.py`, `crates/apple-cross-core/src/flutter_hooks.rs`, `subcrates/core-sdk/src/hooks_macho_framework.rs`, `F70`)**: Appends mandatory RFC 3986 trailing `/` to `package_root`, `out_dir`, and `out_dir_shared` in both `BuildInput` and `LinkInput` (fixing `objective_c-9.6.4/hook/build.dart` `input.packageRoot.resolve('src/')` and Rust FFI `input.packageRoot.resolve('net-rust/')` path truncation while keeping `out_file` and `c_compiler.{ar,cc,ld}` free of trailing `/`), strips `.dylib`/`.so`/`.a` suffixes when deriving embedded iOS `.framework` names (`objective_c.framework/objective_c`), prevents duplicate `assets_for_linking` collection when `hook/link.dart` runs, and unconditionally generates per-build `hook-toolchain-bin/{xcrun,strip,ranlib}` shims pinned to `iPhoneOS.sdk` and `llvm-strip`.
-- **MediaTek Dimensity & HiSilicon Kirin / HarmonyOS NEXT Adaptation (`subcrates/core-macho/src/mobile_hetero.rs`, `dimensity_neuropilot.rs`, `kirin_harmony_cann.rs`, `F71`/`F72`)**: Implements NeuroPilot dynamic `dlopen` probing (`libneuron_adapter_mgvi.so` / `libneuronusdk_adapter.mtk.so`), `16C`-aligned `MTKDLA1` `.dla` packaging, and Arm `Immortalis-G715/G720/G925` Vulkan 1.3 `SubgroupSize 16` SPIR-V emission alongside HarmonyOS NEXT `aarch64-linux-ohos` CANN Kit (`libhiai_foundation.so` `.om` & `Kirin9020` `.omc`), mutex-serialized NNRt (`libneural_network_runtime.so`), 32-byte `smmu_davinci` constant alignment, Maleoon 910/920 `SIMD32` `HOST_CACHED` Vulkan readback, and `CMAKE_FIND_ROOT_PATH_MODE_PACKAGE BOTH` (`F69`) CMake cross-toolchains.
-- **13-Module Lean 4.15.0 Formal Proof Library (`formal/Formal/*.lean`, `109,944 B`, `137` Theorems)**: Expands `formal/` into a modular, zero-Mathlib, zero-`sorry`, zero-`axiom` Lean 4.15.0 suite proving packed monoid & semiring matrix homomorphisms, multi-ISA `bv_decide` bitfield round-trips, SIMT `{Uniform, Divergent}` barrier convergence, `Dom`/`PDom` reverse-CFG duality, Tier-1 vs Tier-2 `_call_stack[64]` CFG bisimulation, IEEE 754 `FP16` `[-2048, 2048]` tropical block renormalization, `ACJSIMG1`/`MTLB` container framing, and RFC 3986 trailing-`/` URI resolution.
-- **Legacy `v1/v2` Pure-Python Duplicate Retirement & Documentation Distillation (`src/*.py`, `.gitattributes`, `docs/ENGINEERING-NOTES.md`)**: Marks `tests/** linguist-vendored` in `.gitattributes`, trims `udif_dmg_writer.py`, `synthesize_ios_sdk.py`, `verify_artifacts.py`, `macho_align.py`, `xcodeproj_builder.py` (`parse_pbxproj`), `swiftpm_dep_builder.py` (`cache-gc`), and `fetch_apple_clt.py` (`fetch-clt-range`) into thin `apple-cross-core` forwarding layers (raising Rust above `80.5%` and Lean to `#3`), and compresses `docs/ENGINEERING-NOTES.md` from `101 KB` to `~20 KB` while preserving all `F01`–`F72` root causes and physical RTX 4090 / OnePlus 15 benchmark ledgers.
-- **Xcode 26 `.icon` Composer, `xcrun actool` Shim & Pre-Built `mygo.json` `Assets.car` Injection (`src/xcassets_compiler.py`, `src/actool_shim.py`, `src/xcodebuild_shim.py`, `src/export_env.py`, `src/package_macos.py`)**: Compiles Xcode 26 `.icon` bundles (`icon.json` `srgb:`/`display-p3:`/`#RRGGBB[AA]`/gradient fills and visible `groups[].layers[]` with zero-Pillow stdlib PNG compositing fallback) and `AppIcon.appiconset` (`any` + `dark` appearances) into `BOMStore` `Assets.car` + `.icns`/iOS icon sets, provides standalone `actool` and `xcrun actool` (`--find` + `xml1`/`binary1`/`human-readable-text` + `--output-partial-info-plist`), auto-injects `Assets.car` and `CFBundleIconName` from `mygo.json` `macos.icon` before Mode-2 `.app` signing without mutating pre-built Mach-O digests/entitlements or existing `AppIcon.icns`, and aligns whole-disk UDIF `.dmg` containers with native macOS `hdiutil verify` + kernel `hdiutil attach`.
+Changes:
+* Retired duplicate legacy `v1`/`v2` pure-Python binary, archive, SDK, and Mach-O helpers in favor of thin forwarding layers over `apple-cross-core` (`schema_version=40`, `55` subcommands, `16` GitHub Actions), and condensed `docs/ENGINEERING-NOTES.md` to `~20 KB`.
+* Marked `tests/**` as `linguist-vendored` in `.gitattributes` so repository language statistics reflect production Rust (`>80.5%`), Python, and Lean 4 source code.
+
+Features:
+* Mobile NPU and HarmonyOS NEXT host functional twin & cross-toolchain adaptation
+  * Added MediaTek Dimensity NeuroPilot dynamic `dlopen` symbol probing, `16C`-aligned `MTKDLA1` `.dla` framing, and Arm Immortalis Vulkan 1.3 `SubgroupSize 16` SPIR-V lowering
+  * Added HarmonyOS NEXT `aarch64-linux-ohos` CANN Kit `.om`/`.omc` framing, mutex-serialized NNRt `OH_NNExecutor` adaptation, 32-byte `smmu_davinci` constant alignment, and Maleoon `SIMD32` `HOST_CACHED` readback
+* Modular 13-file Lean 4.15.0 formal verification library (`147` theorems, zero Mathlib, zero `sorry`)
+  * Proved 9-state packed monoid associativity, `9x9` semiring matrix homomorphisms, and 4-ISA `bv_decide` bitfield round-trips
+  * Proved SIMT `{Uniform, Divergent}` barrier convergence, `Dom`/`PDom` reverse-CFG duality, Tier-1 vs Tier-2 `_call_stack[64]` bisimulation, `FP16` tropical renormalization, and RFC 3986 trailing-slash URI resolution
+* Xcode 26 `.icon` composer and `xcrun actool` CLI compatibility
+  * Compiled Xcode 26 `.icon` bundles and `AppIcon.appiconset` (`any` and `dark` appearances) into `BOMStore` `Assets.car` and `.icns`/iOS icon sets with a stdlib PNG compositing fallback
+  * Added standalone `actool` and `xcrun actool` (`--find`, `xml1`/`binary1`/`human-readable-text`, `--output-partial-info-plist`) plus automatic `mygo.json` `macos.icon` `Assets.car` injection for pre-built `.app` bundles
+
+Bugfixes:
+* Fixed `hook/build.dart` and `hook/link.dart` relative path truncation in `objective_c` and Rust FFI packages caused by missing directory trailing slashes, by enforcing RFC 3986 trailing `/` on `package_root`, `out_dir`, and `out_dir_shared`, stripping `.dylib`/`.so`/`.a` from framework stems, and staging flag-order-independent `xcrun`/`strip` shims (Flutter / Native Assets, Linux)
+* Fixed CMake `find_package()` failing to locate external `vcpkg` and Homebrew host packages under strict sysroot isolation by setting `CMAKE_FIND_ROOT_PATH_MODE_PACKAGE` to `BOTH` while keeping `LIBRARY` and `INCLUDE` at `ONLY` (#3, CMake, macOS / iOS / HarmonyOS)
+* Fixed Kotlin/Native `konanc` out-of-tree linker execution and `swift-frontend` sanitized-environment plugin invocation failing with `ModuleNotFoundError: No module named 'src'` by making `ld64_wrapper.py` and `swift_macro_plugin_server.py` 100% stdlib-standalone (Kotlin/Native & Swift Macros, Linux / Windows)
+* Fixed whole-disk UDIF `.dmg` metadata rejection under native macOS `hdiutil verify` and `hdiutil attach` by aligning `plst`, `blocksDescriptor`, and `ImageVariant` descriptors (DMG / UDIF, macOS / All Hosts)
+
+SHA256 checksums for release assets are verified in CI and recorded in SHA256SUMS.txt.
 
 ### 简体中文
 
-面向 `@v3` 主线的功能增强、形式化扩充与架构瘦身版本（`crates/apple-cross-core` `3.2.0`，`schema_version=40`，保持 `55` 项子命令与 `16` 个 GitHub Action 契约不变）：完整修复 `ShintoKosei/autonitor` Flutter iOS 编译中命中的 Dart `package:hooks` / `objective_c-9.6.4` 目录尾部斜杠与工具链垫片问题（`F70`），新增联发科天玑（`NeuroPilot` + `Immortalis`）与海思麒麟（鸿蒙 NEXT `CANN Kit / NNRt` + `Maleoon`）移动异构适配（`F71`/`F72`），将 `formal/` 升级为 13 模块零 Mathlib 依赖的 Lean 4.15.0 形式化证明库（共 `137` 项定理），淘汰 `v1/v2` 时期重复的纯 Python 二进制兜底实现使全仓 Rust 占比跃升至 `80%+`（Lean 升至第三大语言），并将 `docs/ENGINEERING-NOTES.md` 精炼压缩逾 `80 KB`。
+核心亮点：
+* 修复 Dart hooks 尾部斜杠与框架命名
+* 新增天玑与麒麟鸿蒙 NEXT 宿主功能孪生适配
+* 扩充零依赖 Lean 4 证明库至 147 项定理
+* 新增 Xcode 26 图标编译与 actool 垫片
+* 精简旧版重复 Python 代码提升 Rust 占比
 
-#### 新增、修复与架构瘦身
-- **Flutter iOS Dart `package:hooks` `1.x`/`2.x` 与 `code_assets` `2.2` 闭环修复（`src/flutter_ios_builder.py`、`crates/apple-cross-core/src/flutter_hooks.rs`、`subcrates/core-sdk/src/hooks_macho_framework.rs`，`F70`）**：为 `BuildInput` 与 `LinkInput` 中的 `package_root`、`out_dir`、`out_dir_shared` 强制补齐 RFC 3986 尾部 `/`（彻底解决 `objective_c-9.6.4/hook/build.dart` `input.packageRoot.resolve('src/')` 与 `autonitor` Rust FFI `input.packageRoot.resolve('net-rust/')` 丢失末级目录名的问题，同时确保 `out_file` 与 `c_compiler.{ar,cc,ld}` 严格不带尾部 `/`）；在派生内嵌 `.framework` 名称时自动剥离 `.dylib`/`.so`/`.a` 后缀（生成标准 `objective_c.framework/objective_c`）；消除存在 `hook/link.dart` 时对 `assets_for_linking` 的重复收集；在非 macOS 宿主无条件生成绑定 `iPhoneOS.sdk`（无视参数顺序）与 `llvm-strip` 的 `hook-toolchain-bin/{xcrun,strip,ranlib}` 垫片。
-- **联发科天玑与海思麒麟 / 鸿蒙 NEXT 移动异构适配（`subcrates/core-macho/src/mobile_hetero.rs`、`dimensity_neuropilot.rs`、`kirin_harmony_cann.rs`，`F71`/`F72`）**：实现天玑 NeuroPilot 动态 `dlopen` 符号探测（`libneuron_adapter_mgvi.so` / `libneuronusdk_adapter.mtk.so`）、`16C` 通道对齐 `MTKDLA1` `.dla` 封包与 Arm `Immortalis-G715/G720/G925` Vulkan 1.3 `SubgroupSize 16` SPIR-V 代码生成；同步支持鸿蒙 NEXT `aarch64-linux-ohos` CANN Kit（`libhiai_foundation.so`，区分通用 `.om` 与 `Kirin9020` 硬件绑定 `.omc`）、互斥锁保护的 NNRt（`libneural_network_runtime.so`）、防止 `smmu_davinci` 页表转换故障的 32 字节常量张量对齐、Maleoon 910/920 `SIMD32` `HOST_CACHED` 回读策略，以及默认设置 `CMAKE_FIND_ROOT_PATH_MODE_PACKAGE BOTH`（`F69`）的 CMake 交叉工具链生成器。
-- **13 模块 Lean 4.15.0 形式化证明库（`formal/Formal/*.lean`，`109,944 B`，`137` 项定理）**：构建零 Mathlib、零 `sorry`、零自定义公理的多模块证明体系，覆盖 9 状态半环矩阵同态、四架构 `bv_decide` 位域往返、SIMT 线程一致性数据流格与屏障无死锁、支配树/后支配树反向图对偶、双层 CFG `_call_stack[64]` 互模拟、IEEE 754 `FP16` `[-2048, 2048]` 热带半环分块重归一化、`ACJSIMG1`/`MTLB` 容器不重叠，以及 `autonitor` RFC 3986 尾部斜杠路径解析定理。
-- **淘汰 `v1/v2` 纯 Python 双份兜底实现与工程笔记精炼（`src/*.py`、`.gitattributes`、`docs/ENGINEERING-NOTES.md`）**：在 `.gitattributes` 中配置 `tests/** linguist-vendored`，将 `udif_dmg_writer.py`、`synthesize_ios_sdk.py`、`verify_artifacts.py`、`macho_align.py`、`xcodeproj_builder.py`（`parse_pbxproj`）、`swiftpm_dep_builder.py`（`cache-gc`）及 `fetch_apple_clt.py`（`fetch-clt-range`）裁剪为转发至 `apple-cross-core` 的薄胶水层（使全仓 Linguist 统计中 Rust 占比超过 `80.5%`，Lean 跃居第三大语言），并将 `docs/ENGINEERING-NOTES.md` 从 `101 KB` 压缩至 `~20 KB` 核心干货。
-- **Xcode 26 `.icon` 图标合成器、`xcrun actool` 垫片与预构建包 `mygo.json` `Assets.car` 自动注入（`src/xcassets_compiler.py`、`src/actool_shim.py`、`src/xcodebuild_shim.py`、`src/export_env.py`、`src/package_macos.py`）**：支持解析编译 Xcode 26 `.icon` 目录（`icon.json` `srgb:`/`display-p3:`/`#RRGGBB[AA]`/渐变填充与可见 `groups[].layers[]` 图层叠加，内置免 Pillow 纯标准库 8-bit PNG 合成回退）及 `AppIcon.appiconset`（含 `any` 与 `dark` 外观），直出 `BOMStore` `Assets.car` 与 `.icns`/iOS 图标组；提供独立 `actool` 包装器与 `xcrun actool`（支持 `--find`、`xml1`/`binary1`/`human-readable-text` 及 `--output-partial-info-plist`）；在 Mode-2 预构建 `.app` 签名前自动按上层 `mygo.json` `macos.icon` 编译注入 `Assets.car` 与 `CFBundleIconName`（原样保留已有 `AppIcon.icns` 及预构建 Mach-O 4B `stroff`、哈希、`CS_RUNTIME` 与嵌套权限），并将整盘 UDIF `.dmg` 容器全面对齐 macOS 原生 `hdiutil verify` 与内核 `hdiutil attach`。
+变更：
+* 淘汰 `v1`/`v2` 时期重复的纯 Python 二进制、归档、SDK 与 Mach-O 辅助实现，收敛为转发至 `apple-cross-core` 的薄胶水层（`schema_version=40`，`55` 项子命令，`16` 个 Action），并将 `docs/ENGINEERING-NOTES.md` 精炼至约 `20 KB`。
+* 在 `.gitattributes` 中将 `tests/**` 标记为 `linguist-vendored`，使仓库语言统计客观反映核心 Rust（`>80.5%`）、Python 与 Lean 4 源码占比。
+
+新增特性：
+* 移动 NPU 与鸿蒙 NEXT 宿主功能孪生与交叉工具链适配
+  * 新增联发科天玑 NeuroPilot 动态 `dlopen` 符号探测、`16C` 通道对齐 `MTKDLA1` `.dla` 封包与 Arm Immortalis Vulkan 1.3 `SubgroupSize 16` SPIR-V 代码生成
+  * 新增鸿蒙 NEXT `aarch64-linux-ohos` CANN Kit `.om`/`.omc` 模型封装、互斥锁串行化 NNRt `OH_NNExecutor` 适配、32 字节 `smmu_davinci` 常量张量对齐与 Maleoon `SIMD32` `HOST_CACHED` 回读配置
+* 13 文件模块化 Lean 4.15.0 形式化证明库（`147` 项定理，零 Mathlib、零 `sorry`）
+  * 完成 9 状态打包单子结合律、`9x9` 半环矩阵同态与四指令集 `bv_decide` 位域往返证明
+  * 完成 SIMT 线程一致性屏障收敛、支配树/后支配树反向图对偶、双层 CFG `_call_stack[64]` 互模拟、`FP16` 热带半环分块重归一化与 RFC 3986 尾部斜杠路径解析证明
+* Xcode 26 `.icon` 图标合成器与 `xcrun actool` 命令行兼容层
+  * 支持将 Xcode 26 `.icon` 目录与 `AppIcon.appiconset`（含 `any` 与 `dark` 外观）编译为 `BOMStore` `Assets.car` 与 `.icns`/iOS 图标集，内置纯标准库 PNG 图层合成回退机制
+  * 提供独立 `actool` 与 `xcrun actool`（支持 `--find`、`xml1`/`binary1`/`human-readable-text`、`--output-partial-info-plist`），并支持按 `mygo.json` `macos.icon` 向预构建 `.app` 自动注入 `Assets.car`
+
+问题修复：
+* 修复 `BuildInput` 与 `LinkInput` 中 `package_root`、`out_dir`、`out_dir_shared` 缺少尾部 `/` 导致 `objective_c` 与 Rust FFI `hook/build.dart` 相对路径截断的问题，同时剥离内嵌 `.framework` 名称中的 `.dylib`/`.so`/`.a` 后缀并生成无视参数顺序的 `xcrun`/`strip` 垫片 (Flutter / Native Assets, Linux)
+* 修复严格 sysroot 隔离下 CMake `find_package()` 无法检索外部 `vcpkg` 与 Homebrew 包的问题，将 `CMAKE_FIND_ROOT_PATH_MODE_PACKAGE` 设为 `BOTH` 并保持 `LIBRARY` 与 `INCLUDE` 为 `ONLY` (#3, CMake, macOS / iOS / HarmonyOS)
+* 修复 `ld64_wrapper.py` 被复制至 `~/.konan` 目录外执行及 `swift_macro_plugin_server.py` 在 `swift-frontend` 净空环境变量下启动时报 `ModuleNotFoundError` 的问题，改为纯标准库独立运行脚本 (Kotlin/Native & Swift Macros, Linux / Windows)
+* 修复整盘 UDIF `.dmg` 在原生 macOS `hdiutil verify` 与 `hdiutil attach` 挂载校验下的描述符对齐差异，统一 `plst`、`blocksDescriptor` 与 `ImageVariant` 字段格式 (DMG / UDIF, macOS / 全宿主)
+
+发布资产的 SHA256 校验和已在 CI 中完成校验并记录于 SHA256SUMS.txt。
 
 ## [v3.1.0] - 2027-01-02
 
 ### English
 
-Feature release on the `@v3` line (`crates/apple-cross-core` `3.1.0`, `schema_version=40`, `55` subcommands, `16` GitHub Actions) adding a clean-room two-tier GPU control-flow lowering middle-end with static uniform-barrier verification, a zero-`unsafe` `#![no_std]` Rust `#[gpu_kernel]` frontend supporting both `LogicalStorageBuffer` and `PhysicalStorageBuffer64` (`SPIR-V 1.5` + Apple Metal 3.1), a non-invasive comment-directive TypeScript GPU kernel compiler (`//@apple-cross kernel`), and a linkerless `Universal2` Mach-O stub + `ACJSIMG1` bundle packager for TypeScript/JavaScript projects (`polyglot-build --lang ts-stub`).
+Highlights:
+* Added two-tier GPU control-flow lowering with static uniform-barrier verification
+* Added zero-unsafe `#![no_std]` Rust `#[gpu_kernel]` frontend for SPIR-V and Metal
+* Added non-invasive comment-directive TypeScript GPU compute kernel compiler
+* Added linkerless `Universal2` Mach-O stub and `ACJSIMG1` TypeScript packager
 
-#### Added & Upgraded
-- **Two-Tier GPU CFG Lowering & Static Uniform-Barrier Verifier (`crates/apple-cross-core/subcrates/core-sdk/src/gpu_kernel_lower.rs`)**: Implements Cooper-Harvey-Kennedy immediate dominators (`idom`), virtual-exit post-dominators (`ipdom`), and natural-loop back-edge recovery to lower reducible, call-free CFGs directly into structured `If`/`Switch`/`WhileLoop` ASTs (`NativeStructuredFastPath`) with zero state-machine dispatch overhead, while automatically routing irreducible multi-entry loops, device recursion, and indirect calls through an explicit private-call-stack dispatcher (`StateMachineCallStackFallback`). Fixed-point uniformity dataflow rejects `workgroup` and `subgroup` barriers reachable under thread-divergent control flow at compile time.
-- **Zero-`unsafe` `#![no_std]` Rust `#[gpu_kernel]` Frontend & Dual GPU Addressing Modes (`gpu_kernel_lower.rs`, `rust_gpu_cc.rs`, `shader_pipeline.rs`)**: Extends `rust-gpu-cc` (`--target gpu`, `--format spirv|msl|air|metallib`, `--gpu-addressing storage-buffer|psb64`, `--emit-gpu-prelude <dir>`) and `shader-compile` (`--chain rust-to-spirv|rust-to-msl|rust-to-air|rust-to-metallib`) to compile zero-`unsafe` `#![no_std]` Rust compute kernels (`Buffer<T>`, `BufferMut<T>`, `Shared<T, N>`, `gpu::*`, `sync::*`) directly into portable Vulkan/UMA `StorageBuffer` descriptors + Metal `[[buffer(i)]]` bindings or Vulkan 1.2+ `SPIR-V 1.5` `PhysicalStorageBuffer64` PushConstants `(u64 ptr, u32 len)` + Metal 3 64-bit device pointer casts.
-- **Non-Invasive Comment-Directive TypeScript GPU Kernel Compiler (`gpu_kernel_lower.rs`, `shader_pipeline.rs`)**: Adds `shader-compile --chain ts-to-spirv|ts-to-msl|ts-to-air|ts-to-metallib`, compiling standard valid TypeScript numeric compute kernels annotated with `//@apple-cross kernel [workgroup(X, Y, Z)]` and `//@apple-cross shared` directly in-process to `.spv`, `.metal`, `.air` (`0x0B17C0DE`), and Apple `MTLB` `.metallib` containers while statically rejecting GC/heap JavaScript constructs (`new`, closures, string/object literals, `async`/`await`, `try`/`catch`, `class`, `eval`) inside GPU functions.
-- **Zero-Clang Linkerless `Universal2` Mach-O Stub + `ACJSIMG1` TypeScript/JS Packager (`polyglot_builders.rs`)**: Extends `polyglot-build` (`--lang ts-stub` / `typescript` / `ts` / `javascript` / `js`) to erase TypeScript type annotations, automatically compile any `//@apple-cross kernel` functions into bundled `default.metallib` + `default.spv` resources, seal the JS payload in a SHA-256-verified `ACJSIMG1` container, and link a compact `<64 KiB` `0xCAFEBABE` `Universal2` (`arm64` + `x86_64`) or thin `arm64` iOS Mach-O launcher stub completely in memory without Clang, `ld64.lld`, or external JS bundler binaries.
+Changes:
+* Advanced `apple-cross-core` to `3.1.0` on the `@v3` line while maintaining 100% compatibility across all `55` CLI subcommands and `16` GitHub Actions.
+
+Features:
+* Two-tier GPU CFG lowering middle-end and static uniform-barrier verifier
+  * Lowered reducible call-free CFGs directly into structured `If`/`Switch`/`WhileLoop` ASTs via Cooper-Harvey-Kennedy dominators and virtual-exit post-dominators
+  * Routed irreducible multi-entry loops, device recursion, and indirect calls through an explicit `_call_stack[64]` state-machine fallback while rejecting divergent barriers at compile time
+* Dual-addressing Rust `#[gpu_kernel]` and TypeScript `//@apple-cross kernel` compilers
+  * Supported both portable `LogicalStorageBuffer` descriptors and Vulkan 1.2+ `SPIR-V 1.5` `PhysicalStorageBuffer64` / Metal 3 64-bit device pointers in `rust-gpu-cc` and `shader-compile`
+  * Compiled standard TypeScript numeric functions annotated with `//@apple-cross kernel` in-process to `.spv`, `.metal`, `.air`, and Apple `MTLB` `.metallib` containers
+* Added `polyglot-build --lang ts-stub` to package TypeScript/JavaScript sources and bundled `.metallib`/`.spv` shaders into signed `<64 KiB` `Universal2` Mach-O executables without Clang or `ld64.lld`.
+
+Bugfixes:
+* Fixed potential SIMT hardware hangs from `workgroup` or `subgroup` barriers inside thread-divergent branches by enforcing monotone fixed-point uniformity verification prior to SPIR-V and MSL emission (GPU Lowering, All Hosts)
+
+SHA256 checksums for release assets are verified in CI and recorded in SHA256SUMS.txt.
 
 ### 简体中文
 
-面向 `@v3` 主线的功能更新版本（`crates/apple-cross-core` `3.1.0`，`schema_version=40`，保持 `55` 项子命令与 `16` 个 GitHub Action 契约不变），新增带静态一致性屏障校验的双层 GPU 控制流降级中端、支持逻辑描述符与 64 位物理设备地址双寻址模式的零 `unsafe` `#![no_std]` Rust `#[gpu_kernel]` 前端、零语法侵入的 TypeScript 注释指令 GPU 核函数编译器（`//@apple-cross kernel`），以及面向 TypeScript/JavaScript 应用的免 Clang 零链接器 `Universal2` Mach-O 启动桩与 `ACJSIMG1` 封包管线（`polyglot-build --lang ts-stub`）。
+核心亮点：
+* 新增带一致性屏障校验的双层 GPU 降级中端
+* 新增双寻址零 unsafe Rust GPU 核函数前端
+* 新增零侵入 TypeScript GPU 核函数编译
+* 新增免链接器 Universal2 启动桩与脚本打包器
 
-#### 新增与升级
-- **双层 GPU 控制流降级中端与静态一致性屏障校验器（`crates/apple-cross-core/subcrates/core-sdk/src/gpu_kernel_lower.rs`）**：基于 Cooper-Harvey-Kennedy 直接支配树（`idom`）、虚拟出口后支配树（`ipdom`）与自然循环回边识别，将可归约无递归控制流直接还原为原生 `If`/`Switch`/`WhileLoop` 结构化语法树（`NativeStructuredFastPath`，零状态机分发开销）；仅对不可归约多入口循环、设备端递归调用及间接函数调用自动启用显式私有调用栈与状态机回退通道（`StateMachineCallStackFallback`）。内置不动点线程一致性数据流分析，在编译期直接拦截线程分歧分支内的 `workgroup` / `subgroup` 同步屏障以避免硬件死锁。
-- **零 `unsafe` `#![no_std]` Rust `#[gpu_kernel]` 前端与双 GPU 寻址 ABI（`gpu_kernel_lower.rs`、`rust_gpu_cc.rs`、`shader_pipeline.rs`）**：扩展 `rust-gpu-cc`（`--target gpu`、`--format spirv|msl|air|metallib`、`--gpu-addressing storage-buffer|psb64`、`--emit-gpu-prelude <dir>`）与 `shader-compile`（`--chain rust-to-spirv|rust-to-msl|rust-to-air|rust-to-metallib`），支持将零 `unsafe` `#![no_std]` Rust 计算核函数（`Buffer<T>`、`BufferMut<T>`、`Shared<T, N>`、`gpu::*`、`sync::*`）直接编译为兼容移动端统一内存的逻辑 `StorageBuffer` + Metal `[[buffer(i)]]` 绑定，或 Vulkan 1.2+ `SPIR-V 1.5` `PhysicalStorageBuffer64` PushConstants `(u64 ptr, u32 len)` + Metal 3 64 位设备指针直访模式。
-- **零侵入注释指令 TypeScript GPU 核函数编译器（`gpu_kernel_lower.rs`、`shader_pipeline.rs`）**：新增 `shader-compile --chain ts-to-spirv|ts-to-msl|ts-to-air|ts-to-metallib`，支持直接将带 `//@apple-cross kernel [workgroup(X, Y, Z)]` 与 `//@apple-cross shared` 注释指令的标准合法 `.ts` 数值计算函数在进程内编译为 `.spv`、`.metal`、`.air`（`0x0B17C0DE`）与 Apple `MTLB` `.metallib` 库（允许单文件混合宿主 TS 代码与 GPU 核函数），并在编译期静态拦截 GPU 函数内的全部 GC/堆分配语法（`new`、闭包、字符串/对象字面量、`async`/`await`、`try`/`catch`、`class`、`eval`）。
-- **免 Clang 零链接器 `Universal2` Mach-O 启动桩与 `ACJSIMG1` TypeScript/JS 打包器（`polyglot_builders.rs`）**：在 `polyglot-build` 中支持 `--lang ts-stub`（兼容 `typescript`、`ts`、`javascript`、`js` 别名），自动擦除 TypeScript 类型标注、提取并进程内编译源码中的 `//@apple-cross kernel` 为随包 `default.metallib` 与 `default.spv` 资源，将脚本载荷封装为带 SHA-256 完整性摘要的 `ACJSIMG1` 容器，并在内存中直接合成签名完整的 `<64 KiB` `0xCAFEBABE` `Universal2`（`arm64` + `x86_64`）macOS `.dmg`/`.pkg` 或 iOS `arm64` `.ipa` 应用包，全程无需外部 Clang、`ld64.lld` 或大型脚本运行时打包器。
+变更：
+* 将 `@v3` 主线 `apple-cross-core` 升级至 `3.1.0`，保持全部 `55` 项子命令与 `16` 个 GitHub Action 接口契约向下兼容。
+
+新增特性：
+* 双层 GPU 控制流降级中端与静态一致性屏障校验器
+  * 基于 Cooper-Harvey-Kennedy 支配树与虚拟出口后支配树，将可归约无递归控制流直接还原为结构化 `If`/`Switch`/`WhileLoop` 语法树
+  * 对不可归约多入口循环与设备端递归自动切换至 `_call_stack[64]` 状态机回退通道，并在编译期拒绝分歧分支内的同步屏障
+* 双寻址 Rust `#[gpu_kernel]` 与 TypeScript `//@apple-cross kernel` 编译器
+  * 在 `rust-gpu-cc` 与 `shader-compile` 中支持逻辑 `StorageBuffer` 描述符与 `SPIR-V 1.5` `PhysicalStorageBuffer64` / Metal 3 64 位设备指针
+  * 支持将带 `//@apple-cross kernel` 注释指令的标准 TypeScript 数值函数在进程内直编为 `.spv`、`.metal`、`.air` 与 `MTLB` `.metallib`
+* 在 `polyglot-build` 中新增 `--lang ts-stub`，无需外部 Clang 或 `ld64.lld` 即可在内存中合成含 `ACJSIMG1` 脚本载荷与着色器资源的 `<64 KiB` `Universal2` Mach-O 应用包。
+
+问题修复：
+* 修复线程分歧分支内误用 `workgroup` 或 `subgroup` 同步屏障可能引发的 SIMT 硬件挂起问题，在生成 SPIR-V 与 MSL 前强制执行单调不动点一致性校验 (GPU 编译中端, 全宿主)
+
+发布资产的 SHA256 校验和已在 CI 中完成校验并记录于 SHA256SUMS.txt。
 
 ## [v3.0.1] - 2027-01-02
 
 ### English
 
-Resolves [Issue #3](https://github.com/ShintoKosei/apple-cross-action/issues/3) for cross-compiling `vcpkg` packages (`arm64-osx`, `x64-osx`, `arm64-ios`, and custom Apple triplets) across Linux, Windows, Android Termux, and HarmonyOS 7 hosts, unifies `v3.0.1` (`@v3`) documentation and collapsible mainstream/extended language tables, and enforces bilingual (`### English` + `### 简体中文`) release-note validation in CI and `release.yml`.
+Highlights:
+* Added unprefixed `install_name_tool` and `otool` aliases for `vcpkg` builds
+* Protected headless HarmonyOS containers from Vulkan driver initialization faults
+* Enforced bilingual English and Chinese release notes validation in CI
 
-#### Added & Fixed
-- **`vcpkg` Apple Mach-O Post-Build Tool Aliases (`src/export_env.py`, `src/host_adapter.py`, `src/xcodebuild_shim.py`, `src/brew_deps.py`)**: Stages bare `install_name_tool` (`-> llvm-install-name-tool` / `llvm-objcopy` multicall) and `otool` (`-> llvm-otool` / `llvm-objdump` multicall, alongside unversioned `llvm-otool` and Windows `lipo.exe` with NTFS `ReparsePoint == 0`) directly into `bin_dir` (`GITHUB_PATH`) on non-macOS hosts, supporting `vcpkg` `postbuildlint` and `@rpath` fixups (`otool -l`/`-L` + `install_name_tool -id`/`-change`/`-add_rpath`) without shadowing GNU `ar`/`strip`/`ranlib`/`nm` during host-triplet builds or `/usr/bin/otool` on `macos-14`/`15`.
-- **Unified `--print-prog-name=otool` / `nm` & Headless HarmonyOS Vulkan Guard (`src/export_env.py`, `src/host_adapter.py`, `crates/apple-cross-core/subcrates/core-sdk/src/driver.rs`, `subcrates/core-macho/src/gpu_runtime.rs`)**: Extends Clang wrapper and pure-Rust `driver` `--print-prog-name` lookup tables with `otool -> llvm-otool` and `nm -> llvm-nm`, and skips Vulkan initialization inside headless HarmonyOS containers lacking `render_service` / `samgr` IPC sockets.
-- **Documentation Version Alignment & Bilingual Release Gate (`README.md`, `README.zh-CN.md`, `CHANGELOG.md`, `docs/*.md`, `.github/workflows/release.yml`, `crates/apple-cross-core/src/release_gate.rs`)**: Aligns all 16 Action references and manuals to `v3.0.1` (`@v3`), separates the 14 mainstream languages/frameworks from the collapsible 16-language/`Wasm2C` extended matrix, ensures blank lines after `</details>` blocks, archives the OnePlus 15 (`SM8850`) + RTX 4090 benchmark ledger, and enforces bilingual `### English` + `### 简体中文` `CHANGELOG.md` sections before publishing GitHub Releases.
-- **macOS Python 3.10+ Runtime Discovery & 5-Platform CI Matrix Hardening (`dist/runner.mjs`, `.github/workflows/rust-core.yml`, `.github/workflows/release.yml`)**: Prefers `Python >= 3.10` across Homebrew (`/opt/homebrew/bin/python3`, `/usr/local/bin/python3`) and `PATH` before Apple Xcode `/usr/bin/python3` (3.9) on `macos-15`, adds `windows-11-arm` and `macos-15` to `Rust Core` CI, and sets `fail-fast: false` across release matrices.
+Changes:
+* Unified `@v3` documentation tables separating the 14 mainstream ecosystems from the collapsible 16-language and `Wasm2C` extended matrix, and added `windows-11-arm` plus `macos-15` to `Rust Core` CI.
+
+Features:
+* Added unprefixed `install_name_tool` and `otool` shims (plus `--print-prog-name=otool`/`nm` mappings and Windows NTFS zero-symlink `.exe` copies) to `GITHUB_PATH` on non-macOS hosts without shadowing host GNU `ar`, `strip`, `ranlib`, or `nm`.
+* Added automated bilingual (English and Simplified Chinese) `CHANGELOG.md` verification in `release-gate` and `.github/workflows/release.yml`.
+
+Bugfixes:
+* Fixed `vcpkg` Apple triplet (`arm64-osx`, `x64-osx`, `arm64-ios`) post-build `@rpath` fixups failing on Linux and Windows due to missing unprefixed `otool` and `install_name_tool` binaries on `PATH` (#3, CMake / vcpkg, Linux / Windows / Termux / HarmonyOS)
+* Fixed Vulkan probing crashes inside headless HarmonyOS containers lacking `render_service` or `samgr` IPC sockets by skipping `vkCreateInstance` when graphics IPC is absent (GPU Runtime, HarmonyOS 7)
+* Fixed `write_text(..., newline="\n")` failures on `macos-15` runners when `/usr/bin/python3` resolved to Xcode Python 3.9 by preferring Homebrew and `PATH` `Python >= 3.10` in `dist/runner.mjs` (Node 24 Runner, macOS)
+
+SHA256 checksums for release assets are verified in CI and recorded in SHA256SUMS.txt.
 
 ### 简体中文
 
-解决 [Issue #3](https://github.com/ShintoKosei/apple-cross-action/issues/3) 中在 Linux、Windows、Android Termux 与 HarmonyOS 7 宿主交叉构建 `vcpkg` 包（`arm64-osx`、`x64-osx`、`arm64-ios` 等 Apple triplet）缺少裸名 Mach-O 工具的问题，统一全仓 `v3.0.1`（`@v3`）文档版本号与主流/扩展语言折叠矩阵，并在 CI 与 `release.yml` 中增加中英双语（`### English` + `### 简体中文`）发行说明校验。
+核心亮点：
+* 新增兼容 vcpkg 的裸名 Mach-O 工具别名
+* 修复无头鸿蒙容器的 Vulkan 初始化保护
+* 在 CI 与发布管线中启用中英双语发行说明自动校验
 
-#### 新增与修复
-- **`vcpkg` Apple Mach-O 构建后置工具别名（`src/export_env.py`、`src/host_adapter.py`、`src/xcodebuild_shim.py`、`src/brew_deps.py`）**：在非原生 macOS 宿主向 `bin_dir`（`GITHUB_PATH`）注入 `install_name_tool` 与 `otool`（含无版本号 `llvm-otool` 与 Windows `lipo.exe`，支持 `llvm-objcopy` / `llvm-objdump` `argv[0]` 多合一回退；POSIX 采用软链，Windows NTFS 采用 `shutil.copy2` 保持 `ReparsePoint == 0`），支持 `vcpkg` 构建后置 `@rpath` 检查与改写，且不覆盖宿主 GNU `ar`/`strip`/`ranlib`/`nm` 或原生 macOS `/usr/bin/otool`。
-- **补齐 `--print-prog-name=otool` / `nm` 映射与无头 HarmonyOS Vulkan 保护（`src/export_env.py`、`src/host_adapter.py`、`crates/apple-cross-core/subcrates/core-sdk/src/driver.rs`、`subcrates/core-macho/src/gpu_runtime.rs`）**：在 Shell 包装器、Windows 驱动与纯 Rust 多合一 `driver` 中补齐 `otool -> llvm-otool` 与 `nm -> llvm-nm` 查询支持，并在缺少 `render_service` / `samgr` IPC 套接字的 HarmonyOS 无头容器中自动跳过 Vulkan 初始化。
-- **全仓文档版本对齐与双语发版校验（`README.md`、`README.zh-CN.md`、`CHANGELOG.md`、`docs/*.md`、`.github/workflows/release.yml`、`crates/apple-cross-core/src/release_gate.rs`）**：统一 16 个 Action 示例与参考手册至 `v3.0.1`（`@v3`，保留 `@v2`/`@v1` 兼容说明），首屏直出 14 类主流语言与跨端框架并将 16 门扩展语言与 `Wasm2C` 收纳至折叠面板，补齐 `</details>` 后空行，归档一加 15（`SM8850`）与 RTX 4090 实测数据，并强制要求 GitHub Release 发行说明具备完整中英双语章节。
-- **macOS Python 3.10+ 自动选型与 5 平台 CI 矩阵加固（`dist/runner.mjs`、`.github/workflows/rust-core.yml`、`.github/workflows/release.yml`）**：在 `darwin` 宿主优先探测 Homebrew（`/opt/homebrew/bin/python3`、`/usr/local/bin/python3`）及 `PATH` 中 `Python >= 3.10` 解释器，避免误用 Xcode 自带 Python 3.9 引发 `write_text(..., newline="\n")` 异常；在 `Rust Core` 矩阵补齐 `windows-11-arm` 与 `macos-15`，并在发布矩阵全面开启 `fail-fast: false`。
+变更：
+* 统一全仓 `@v3` 文档结构，区分 14 类主流语言框架与 16 门扩展语言折叠矩阵，并在 `Rust Core` CI 矩阵中新增 `windows-11-arm` 与 `macos-15`。
+
+新增特性：
+* 在非原生 macOS 宿主向 `GITHUB_PATH` 注入裸名 `install_name_tool` 与 `otool` 垫片（含 `--print-prog-name=otool`/`nm` 映射及 Windows NTFS 零软链副本），且不覆盖宿主 GNU `ar`/`strip`/`ranlib`/`nm`。
+* 在 `release-gate` 与 `.github/workflows/release.yml` 中新增 `CHANGELOG.md` 中英双语章节完整性自动校验。
+
+问题修复：
+* 修复 `vcpkg` 在交叉构建 `arm64-osx`、`x64-osx`、`arm64-ios` 包时因 `PATH` 缺少裸名 `otool` 与 `install_name_tool` 导致构建后置 `@rpath` 修正失败的问题 (#3, CMake / vcpkg, Linux / Windows / Termux / HarmonyOS)
+* 修复缺少 `render_service` 或 `samgr` IPC 套接字的无头 HarmonyOS 容器调用 `vkCreateInstance` 崩溃的问题，在无图形服务时自动跳过 Vulkan 初始化 (GPU 运行时, HarmonyOS 7)
+* 修复 `macos-15` Runner 误选 Xcode 自带 Python 3.9 导致 `newline="\n"` 参数报错的问题，在 `dist/runner.mjs` 中优先选择 `Python >= 3.10` 解释器 (Node 24 启动器, macOS)
+
+发布资产的 SHA256 校验和已在 CI 中完成校验并记录于 SHA256SUMS.txt。
 
 ## [v3.0.0] - 2027-01-01
 
 ### English
 
-Major `@v3` release (`crates/apple-cross-core` `3.0.0`, `schema_version=40`, `55` subcommands, `16` GitHub Actions) stepping directly from `v2.1.1` while preserving full backwards compatibility with the `@v2` (`14` Actions, `431` inputs, `115` outputs) and `@v1` contracts. Introduces a single-parse dual-IR (`arm64` + `x86_64`) native Mach-O codegen backend, Lean 4 (`bv_decide`) formal bitvector verification, native `LoongArch64` and `RISC-V 64` `ELF64` object code generation, the `xpu-cc` tensorized lexer frontend (ONNX Opset 18, Qualcomm Hexagon HVX `vlut32`, Huawei Ascend `AscendC`, Cloud TPU `Pallas`), the `rust-gpu-cc` direct Rust MIR compiler, 30-language + `Wasm2C` build support (`actions/build-polyglot`), and out-of-the-box Flutter iOS Release AOT & Dart Native Assets. Verified across physical NVIDIA GeForce RTX 4090 (Windows Native & WSL2) and Qualcomm Snapdragon 8 Elite (`SM8850`, OnePlus 15 across Termux, HarmonyOS 7, and ARM64 iOS `27.2.1`).
+Highlights:
+* Added single-parse dual-IR `arm64` and `x86_64` native Mach-O codegen
+* Added Lean 4 bitvector verification and `LoongArch64` plus `RISC-V 64` backends
+* Introduced `xpu-cc` tensorized lexer and `rust-gpu-cc` direct Rust MIR compiler
+* Expanded ecosystem builders to 30 languages, `Wasm2C`, and Flutter AOT
 
-#### Added & Upgraded
-- **Single-Parse Dual-IR (`arm64` + `x86_64`) Native Mach-O Backend (`core-macho::gpu_runtime`, `core-sdk::gpu_cc`)**: Adds a 68-opcode variable-length 64-bit Darwin/System V `x86_64` encoder (`cpu_encode_x86_64_ir`) with 2-pass `rel32` branch resolution, RIP-relative relocation folding, Red-Zone-safe integer division/shifts, and IEEE-754 `UCOMISD` handling alongside `AAPCS64` `arm64`. `compile_c_objc_universal2_mega_batch_in_memory` runs preprocessing, lexical scanning, and AST parsing once per translation unit to lower both `arm64` and `x86_64` slices in memory, enabling zero-Clang `0xCAFEBABE` `Universal2` `.dmg`/`.pkg`/`.dylib`/`.framework` builds on native hosts and `wasm32-wasip1` WASI (`a-Shell`).
-- **Lean 4 Formal Verification, Multi-ISA `ELF64` Backends & Distributed Worker Mesh (`formal/VerifiedBackend.lean`, `verified_isa.rs`, `multiarch_elf.rs`, `worker_mesh.rs`)**: Adds zero-`sorry` Lean 4 `bv_decide` proofs and `formal-verify` (`725,525` exhaustive bitvector and `9x9` transition-matrix homomorphism checks), native 68-opcode `LoongArch64` (`EM_LOONGARCH=258`, `LP64D`) and `RISC-V 64` (`EM_RISCV=243`, `RV64IMAFD`) `ELF64` relocatable object emitters (`0` `<unknown>` instructions under `llvm-objdump`), `windows-11-arm` (`apple-cross-core-windows-arm64.exe`) release binaries, and `worker-node` LAN distributed compilation with energy telemetry.
-- **Heterogeneous Tensorized Lexer Frontend (`xpu-cc`) & Mobile/Ascend Compute Runtimes (`xpu_cc.rs`, `gpu_runtime.rs`)**: Implements `9x9` semiring matrix-multiply lexical masking (`--gpu-backend xpu`), a zero-dependency ONNX IR v8 / Opset 18 model emitter (verified bit-exact on ONNX Runtime CPU, Windows DirectML `88.96 MiB/s`, and CUDA 13 `79.75 MiB/s`), Qualcomm Hexagon NPU V73 1024-bit `HVX` `vlut32` C kernels, dynamic `dlopen("libascendcl.so")` Huawei Ascend runtime + `AscendC` `16x16x16` Cube kernel emission, Google Cloud TPU JAX `Pallas` associative-scan kernels, and zero-copy Unified Memory (`0x07` UMA Vulkan on Termux/HarmonyOS 7 + Apple Metal 3.1 `MTLStorageModeShared`).
-- **Direct Rust MIR Compiler (`rust-gpu-cc`) & In-Memory Mach-O Direct Linker (`rust_gpu_cc.rs`, `gpu_direct_linker.rs`, `sdk_symtab.rs`)**: Compiles `rustc --emit=mir` outputs through relational borrow checking and `.debug_str` deduplication directly into signed `Universal2 .dmg` and `LoongArch64`/`RISC-V 64` `ELF64` executables without intermediate `.o`/`.rlib` files; adds Apple SDK C99 symbol indexing (`sdk-symtab`), `-O1` IR peephole optimization, shared-preamble `Auto-PCH`, content-addressed caching, and in-memory `gpu-direct-link` (`MH_EXECUTE`, `MH_DYLIB`, `.framework`, and `MH_BUNDLE`).
-- **30-Language + `Wasm2C` Build Matrix & Flutter iOS Release AOT (`actions/build-polyglot`, `polyglot_builders.rs`, `actions/build-flutter-ios`)**: Adds `actions/build-polyglot@v3` (`polyglot-build`, verified across 17 upstream open-source repositories) with optional `--obfuscate hardened` `__DATA,__enc_vault` string encryption, plus automatic `gen_snapshot` resolution (`ShintoKosei/flutter-ios-gen-snapshot` and ARM64 `ikernel` fat-binary thinning), Dart Native Assets (`hook/build.dart` `code_assets` `@rpath` `.framework` packaging), and iOS 26+ multi-file SwiftUI / `.xcstrings` / SVG `.xcassets` compilation for Flutter iOS.
+Changes:
+* Promoted `@v3` (`apple-cross-core` `3.0.0`, `schema_version=40`, `55` subcommands, `16` GitHub Actions) directly from `v2.1.1` while preserving full backwards compatibility with `@v2` (`14` Actions, `431` inputs, `115` outputs) and `@v1`.
+
+Features:
+* Single-parse dual-IR Mach-O backend and multi-ISA `ELF64` code generation
+  * Added a 68-opcode 64-bit `x86_64` encoder alongside `AAPCS64` `arm64` to emit zero-Clang `Universal2` Mach-O bundles in memory across native hosts and `wasm32-wasip1`
+  * Added `LoongArch64` (`EM_LOONGARCH=258`) and `RISC-V 64` (`EM_RISCV=243`) `ELF64` object emitters, Lean 4 `bv_decide` verification (`725,525` cases), and `worker-node` LAN distributed compilation
+* Heterogeneous tensorized lexer (`xpu-cc`) and direct Rust MIR compiler (`rust-gpu-cc`)
+  * Added `9x9` semiring lexical masking with zero-dependency ONNX Opset 18 export, Hexagon HVX `vlut32`, Ascend `AscendC` `16x16x16` Cube kernels, Cloud TPU `Pallas`, and mobile `0x07` UMA Vulkan / Metal 3.1
+  * Added `rust-gpu-cc` to lower `rustc --emit=mir` directly into signed `Universal2 .dmg` and `ELF64` binaries without intermediate `.o`/`.rlib` artifacts, paired with `gpu-direct-link` and `sdk-symtab`
+* Added `actions/build-polyglot@v3` (`30` languages + `Wasm2C` + `--obfuscate hardened`) and out-of-the-box Flutter iOS Release AOT (`gen_snapshot` resolution, Dart Native Assets `.framework` wrapping, and iOS 26+ multi-file SwiftUI compilation).
+
+Bugfixes:
+* Fixed missing iOS 26 `BGContinuedProcessingTask` symbols in synthesized `BackgroundTasks.framework` stubs and fat Darwin `gen_snapshot` execution on ARM64 Linux by patching `BackgroundTasks.tbd` and auto-thinning `0xcafebabe` slices (Flutter / iOS SDK, ARM64 Linux)
+
+SHA256 checksums for release assets are verified in CI and recorded in SHA256SUMS.txt.
 
 ### 简体中文
 
-正式发布 `@v3` 主版本（`crates/apple-cross-core` `3.0.0`，`schema_version=40`，共 `55` 项子命令与 `16` 个 GitHub Action），自 `v2.1.1` 直接演进，并保持对 `@v2`（`14` 个 Action、`431` 项输入、`115` 项输出）与 `@v1` 接口契约的完整向下兼容。本版本新增单次解析双架构（`arm64` + `x86_64`）原生 Mach-O 编译后端、Lean 4（`bv_decide`）形式化位向量验证、原生 `LoongArch64` 与 `RISC-V 64` `ELF64` 目标码后端、`xpu-cc` 张量化词法前端（ONNX Opset 18、高通 Hexagon HVX `vlut32`、华为昇腾 `AscendC`、Google Cloud TPU `Pallas`）、`rust-gpu-cc` Rust MIR 原生直编器、30 门语言 + `Wasm2C` 构建支持（`actions/build-polyglot`），以及开箱即用的 Flutter iOS Release AOT 与 Dart Native Assets 支持；已在桌面 NVIDIA GeForce RTX 4090（Windows 原生与 WSL2）及高通骁龙 8 至尊版（`SM8850`，一加 15 Termux、HarmonyOS 7 与 ARM64 iOS `27.2.1`）上完成实机验证。
+核心亮点：
+* 新增单次解析双架构原生 Mach-O 编译后端
+* 新增 Lean 4 位向量验证与龙芯及 RISC-V 后端
+* 引入张量化词法前端与 Rust MIR 直编器
+* 扩展多语言构建至 30 门语言与 Flutter AOT
 
-#### 新增与升级
-- **单次解析双架构（`arm64` + `x86_64`）原生 Mach-O 编译后端（`core-macho::gpu_runtime`、`core-sdk::gpu_cc`）**：在 `AAPCS64` `arm64` 后端基础上新增 68 操作码变长 64 位 Darwin/System V `x86_64` 机器码编码器（`cpu_encode_x86_64_ir`，支持双遍 `rel32` 分支解析、RIP 相对重定位折叠、Red-Zone 安全整数乘除移位与 IEEE-754 `UCOMISD` 浮点语义）。`compile_c_objc_universal2_mega_batch_in_memory` 对每个编译单元仅执行一次预处理、一次词法扫描与一次 AST 解析即可在内存中同步降级生成 `arm64` 与 `x86_64` 双架构切片，支持本机与 `wasm32-wasip1` WASI（`a-Shell`）零外部 Clang 子进程直出 `0xCAFEBABE` `Universal2` `.dmg`/`.pkg`/`.dylib`/`.framework`。
-- **Lean 4 形式化验证、多架构 `ELF64` 后端与分布式编译节点（`formal/VerifiedBackend.lean`、`verified_isa.rs`、`multiarch_elf.rs`、`worker_mesh.rs`）**：新增零 `sorry` 的 Lean 4 `bv_decide` 形式化证明与 `formal-verify` 子命令（覆盖 `725,525` 组位向量编码与 `9x9` 状态转移矩阵同态穷举校验），新增原生 68 操作码 `LoongArch64`（`EM_LOONGARCH=258`、`LP64D`）与 `RISC-V 64`（`EM_RISCV=243`、`RV64IMAFD`）`ELF64` 可重定位目标文件生成器（经 `llvm-objdump` 校验 `0` 未知指令），发布矩阵新增 `windows-11-arm`（`apple-cross-core-windows-arm64.exe`），并提供支持能耗统计的 `worker-node` 局域网多架构分布式编译节点。
-- **异构张量化词法前端（`xpu-cc`）与移动端/昇腾计算运行时（`xpu_cc.rs`、`gpu_runtime.rs`）**：实现基于 `9x9` 半环矩阵乘法的词法注释/字符串掩码引擎（`--gpu-backend xpu`）、零外部依赖 ONNX IR v8 / Opset 18 模型导出器（经 ONNX Runtime CPU、Windows DirectML `88.96 MiB/s` 与 CUDA 13 `79.75 MiB/s` 逐位一致性验证）、高通 Hexagon NPU V73 1024-bit `HVX` `vlut32` C 算子、免编译依赖 `dlopen("libascendcl.so")` 华为昇腾运行时与 `AscendC` `16x16x16` Cube 核函数生成器、Google Cloud TPU JAX `Pallas` 前缀扫描算子，以及移动端统一内存零拷贝支持（Termux / HarmonyOS 7 `0x07` UMA Vulkan 与 Apple Metal 3.1 `MTLStorageModeShared`）。
-- **Rust MIR 原生直编器（`rust-gpu-cc`）与内存 Mach-O 直链器（`rust_gpu_cc.rs`、`gpu_direct_linker.rs`、`sdk_symtab.rs`）**：支持直接读取 `rustc --emit=mir` 输出，经关系型借用校验与 `.debug_str` 内容寻址去重后在内存中直出已签名 `Universal2 .dmg` 及 `LoongArch64`/`RISC-V 64` `ELF64` 可执行文件，全程不落盘中间 `.o`/`.rlib`；同步提供 Apple SDK C99 头文件符号索引（`sdk-symtab`）、`-O1` IR 窥孔优化、共享前缀 `Auto-PCH`、内容寻址缓存以及支持 `MH_EXECUTE`、`MH_DYLIB`、`.framework` 与 `MH_BUNDLE` 的内存直链器 `gpu-direct-link`。
-- **30 门语言与 `Wasm2C` 构建矩阵及 Flutter iOS Release AOT（`actions/build-polyglot`、`polyglot_builders.rs`、`actions/build-flutter-ios`）**：新增 `actions/build-polyglot@v3`（`polyglot-build`，已在 17 个上游开源项目上完成构建与产物结构校验）及 `--obfuscate hardened` `__DATA,__enc_vault` 字符串加密节保护；为 Flutter iOS 补齐 `gen_snapshot` 自动获取（`ShintoKosei/flutter-ios-gen-snapshot` 与 ARM64 `ikernel` 胖二进制自动瘦身）、Dart Native Assets（`hook/build.dart` `code_assets` 自动封装 `@rpath` `.framework`）以及 iOS 26+ 多文件 SwiftUI / `.xcstrings` / SVG `.xcassets` 编译支持。
+变更：
+* 自 `v2.1.1` 正式演进发布 `@v3` 主版本（`apple-cross-core` `3.0.0`，`schema_version=40`，共 `55` 项子命令与 `16` 个 Action），完整保留对 `@v2`（`14` 个 Action、`431` 项输入、`115` 项输出）与 `@v1` 的向下兼容。
+
+新增特性：
+* 单次解析双架构 Mach-O 后端与多指令集 `ELF64` 目标码生成
+  * 在 `arm64` 基础上新增 68 操作码 64 位 `x86_64` 编码器，支持本机与 `wasm32-wasip1` 免 Clang 内存直出 `Universal2` Mach-O 产物
+  * 新增 `LoongArch64` 与 `RISC-V 64` `ELF64` 目标文件生成器、Lean 4 `bv_decide`（`725,525` 用例）校验子命令及 `worker-node` 分布式编译节点
+* 异构张量化词法前端（`xpu-cc`）与 Rust MIR 原生直编器（`rust-gpu-cc`）
+  * 实现 `9x9` 半环词法掩码与零依赖 ONNX Opset 18 导出，支持高通 Hexagon HVX `vlut32`、昇腾 `AscendC` Cube、Cloud TPU `Pallas` 及移动端 UMA Vulkan / Metal 3.1
+  * 支持直接将 `rustc --emit=mir` 编译链接为已签名 `Universal2 .dmg` 与 `ELF64` 可执行文件（免 `.o`/`.rlib` 落盘），配套提供 `gpu-direct-link` 与 `sdk-symtab`
+* 新增 `actions/build-polyglot@v3`（覆盖 30 门语言、`Wasm2C` 与 `--obfuscate hardened` 段加密）及开箱即用的 Flutter iOS Release AOT（`gen_snapshot` 自动获取、Dart Native Assets 框架封装与 iOS 26+ 多文件 SwiftUI 编译）。
+
+问题修复：
+* 修复合成 iOS SDK 中缺少 iOS 26 `BGContinuedProcessingTask` 符号以及 ARM64 Linux 执行胖二进制 `gen_snapshot` 失败的问题，自动补齐 `BackgroundTasks.tbd` 符号并对 `0xcafebabe` 胖二进制执行切片瘦身 (Flutter / iOS SDK, ARM64 Linux)
+
+发布资产的 SHA256 校验和已在 CI 中完成校验并记录于 SHA256SUMS.txt。
 
 ## [v2.1.1] - 2027-01-01
 
@@ -148,7 +320,7 @@ Hotfix release on the `@v2` line resolving [Issue #2](https://github.com/ShintoK
 面向 `@v2` 主线的热修复版本，解决 [Issue #2](https://github.com/ShintoKosei/apple-cross-action/issues/2) 中预构建 macOS `.app` 应用包（按 `dacsang97/gorca` Go `CGO_ENABLED=0` 主程序 + `Contents/Resources/` 嵌套守护进程布局完整复现校验）的三大问题：在 `PLATFORM_MACOS` 上原样保留合法 4 字节对齐的 `LC_SYMTAB.stroff`（零字节偏移变动）、重签时自动继承已有的 Hardened Runtime（`-o runtime` / `CS_RUNTIME`）标志位与嵌套 Helper 独立内嵌 `entitlements`，并在 `Contents/_CodeSignature/CodeResources` 中生成符合 Apple `BundleDiskRep` `"Resources/"` 规范的省略规则与嵌套 `<cdhash>` 封存条目，消除 macOS 原生 `/usr/bin/codesign --verify --deep --strict` 报出的 `resource envelope is obsolete (custom omit rules)`（`errSecCSWeakResourceRules` `-67013`）。
 
 #### 修复
-- **按平台区分的 `LC_SYMTAB.stroff` 对齐与校验（`crates/apple-cross-core/subcrates/core-macho/src/macho.rs`、`src/macho_align.py`、`src/verify_artifacts.py`）**：识别 `LC_BUILD_VERSION` / `LC_VERSION_MIN_MACOSX` 为 `PLATFORM_MACOS (1)` 时接受 macOS `dyld` 原生合法的 4 字节 `stroff` 对齐，不再强行插入 4 字节 NUL 垫片改动签名前 `__LINKEDIT` 与二进制签名不变哈希（同时在 iOS/tvOS/watchOS/visionOS 上继续保持 `dyld4` 8 字节对齐修复与门禁）。
+- **按平台区分的 `LC_SYMTAB.stroff` 对齐与校验（`crates/apple-cross-core/subcrates/core-macho/src/macho.rs`、`src/macho_align.py`、`src/verify_artifacts.py`）**：识别 `LC_BUILD_VERSION` / `LC_VERSION_MIN_MACOSX` 为 `PLATFORM_MACOS (1)` 时接受 macOS `dyld` 原生合法的 4 字节 `stroff` 对齐，不再强行插入 4 字节 NUL 垫片改动签名前 `__LINKEDIT` 与二进制签名不变哈希（同时在 iOS/tvOS/watchOS/visionOS 上继续保持 `dyld4` 8 字节对齐修复与校验）。
 - **重签自动保留已签名二进制的 Hardened Runtime（`CS_RUNTIME`）与嵌套 Helper 独立权限（`crates/apple-cross-core/subcrates/core-crypto/src/codesign.rs`、`src/package_macos.py`）**：剥离旧 `LC_CODE_SIGNATURE` 前自动解析已有 `SuperBlob`，无损保留 `-o runtime`（`0x10000`）、签名 Identifier 以及主程序和 `Contents/Resources/` 嵌套守护进程各自的 XML（`0xFADE7171`）与 DER（`0xFADE7172`）内嵌权限。
 - **标准 macOS `"Resources/"` `CodeResources` 规则集与嵌套代码 `<cdhash>` 封存（`crates/apple-cross-core/subcrates/core-crypto/src/codesign.rs`）**：严格对齐 Apple 开源 `Security`（`bundlediskrep.cpp` 与 `StaticCode.cpp::allowedResourceOmissions()`），为 macOS `Contents/` 与版本化 `Versions/<ver>` 包输出 `^Resources/.*\.lproj/locversion.plist$` 规则、将 V1 `<files>` 收敛至 `^Resources/` 与 `^version.plist$`，并对 POSIX 嵌套 `.framework`/Helper 采用 `<cdhash>` + `<requirement>` 封存（同时完整兼容 Windows NTFS 扁平化框架虚拟 `<symlink>`）。
 
@@ -207,7 +379,7 @@ Resolves [Issue #1](https://github.com/ShintoKosei/apple-cross-action/issues/1) 
 - **SwiftPM 隐式资源自动发现、`Bundle.module` 与目录保留（`src/swiftpm_dep_builder.py`）**：自动发现未在 `Package.swift` 声明的隐式资源（`*.lproj`、`*.xcassets`、`*.xcstrings`、`*.storyboard`、`*.xib`、`*.xcdatamodeld`、散落 `.strings`/`.stringsdict`），兼容 `bundle: .module` 简写并在存在任意显式/隐式资源时无条件生成 `resource_bundle_accessor.swift`，修复资源目录拍平覆盖问题，写入含 `CFBundleDevelopmentRegion` 的 `.bundle/Info.plist` 并升级 `_SHARED_SPM_CACHE_SCHEMA = 2`。
 
 #### 验收与回归汇总（`v2.0.1`）
-- **上游仓库 `oenderg/percolate@42a9891` 零改动端到端验收**：上游 `bench/inspect.sh Percolate.app` **`11/11 RESULT ok`**（0 缺失）；`Percolate-macos-universal.dmg`（`19,040,484 B` / `18.16 MiB`，SHA-256 `c518eb12f4d4d5d0ace5933164dbdc21de52a1f13d8206fdce8bde48c05f276a`）全过 8/8 免挂载深度门禁与 5 个 Universal2 Mach-O 嵌套严签；`rcodesign 0.29.0` 实证 `percolate-helper` 自动提取内嵌标识与非零 `Info (1)` 槽位，以及 `Percolate.app`（非沙盒）与 `PercolateWidget.appex`（`app-sandbox = true`）严格隔离；**`15/15`** 语种 `*.lproj/Localizable.strings` 哈希互异无覆盖。
+- **上游仓库 `oenderg/percolate@42a9891` 零改动端到端验收**：上游 `bench/inspect.sh Percolate.app` **`11/11 RESULT ok`**（0 缺失）；`Percolate-macos-universal.dmg`（`19,040,484 B` / `18.16 MiB`，SHA-256 `c518eb12f4d4d5d0ace5933164dbdc21de52a1f13d8206fdce8bde48c05f276a`）全过 8/8 免挂载深度校验与 5 个 Universal2 Mach-O 嵌套严签；`rcodesign 0.29.0` 实证 `percolate-helper` 自动提取内嵌标识与非零 `Info (1)` 槽位，以及 `Percolate.app`（非沙盒）与 `PercolateWidget.appex`（`app-sandbox = true`）严格隔离；**`15/15`** 语种 `*.lproj/Localizable.strings` 哈希互异无覆盖。
 - **双宿主全量回归**：Rust `2.0.1`（`rustc 1.85.0` 与 `1.101.0`，0 clippy 警告）：**Windows `40 passed`** / **WSL2 Linux `43 passed`**；全量 `pytest` 在 Windows 原生（`ReparsePoint == 0`）与 WSL2 Linux 均 **`350 passed`**（含新增 `tests/test_v201_swiftpm_implicit_resources.py` 与 `tests/test_v201_tool_copyfiles_entitlements.py`）。
 
 ## [v2.0.0] - 2026-12-30
@@ -238,7 +410,7 @@ Ships the formal **`v2.0.0` release** (introducing floating tag `@v2` while pres
 
 ### 简体中文
 
-正式发布 **`v2.0.0` 里程碑版本**（启用浮动标签 `@v2`，同步保留 `@v1` 兼容 `v1.8.x`），全面打通 **5 大非 Mac 宿主平台（含 Windows 原生与 WSL2 双轨共 6 种运行环境）**：Linux（`x86_64`/`arm64`）、Windows（原生 NTFS `ReparsePoint == 0` 与 WSL2 `ext4`）、Android Termux（`aarch64`）、**HarmonyOS 7 PC 与手机（`ohos-musl`）** 以及双轨 **`📱 iOS/iPadOS a-Shell`（轨道 A `wasm32-wasip1` WASI 与轨道 B 原生 `aarch64-apple-ios`）**。将 `apple-cross-core` 重构为无环 **5 成员纯 Rust 微工作区（`v2.0.0`、MSRV `rustc >= 1.85.0`、零 C 构建依赖）** 并内置纯 Rust `codesign` 与 `asc-jwt`，真实开源 macOS `.dmg` 8 门禁矩阵扩充至 **14 门语言 / 25 项真实开源矩阵条目 / 28 件独立 SHA-256 `.dmg`（100% 通过 8 项免挂载深度门禁）**，新增 `Unity 6000` 真引擎、`MobileVLCKit 3.7.5`、`ExpoNavigation` 3-Tab、`PacmanZig`、`Game 2048`、`WatchNotes` watchOS 10 SwiftUI 与 `DISTRHO/DPF` `.vst3`/`.component` 实测闭环，收口 **16 项新工程发现（`F34`–`F49`）**，并将 `docs/` 收敛为双文档体系（`docs/REFERENCE.md` 与 `docs/ENGINEERING-NOTES.md`）。
+正式发布 **`v2.0.0` 里程碑版本**（启用浮动标签 `@v2`，同步保留 `@v1` 兼容 `v1.8.x`），全面支持 **5 大非 Mac 宿主平台（含 Windows 原生与 WSL2 双轨共 6 种运行环境）**：Linux（`x86_64`/`arm64`）、Windows（原生 NTFS `ReparsePoint == 0` 与 WSL2 `ext4`）、Android Termux（`aarch64`）、**HarmonyOS 7 PC 与手机（`ohos-musl`）** 以及双轨 **`📱 iOS/iPadOS a-Shell`（轨道 A `wasm32-wasip1` WASI 与轨道 B 原生 `aarch64-apple-ios`）**。将 `apple-cross-core` 重构为无环 **5 成员纯 Rust 微工作区（`v2.0.0`、MSRV `rustc >= 1.85.0`、零 C 构建依赖）** 并内置纯 Rust `codesign` 与 `asc-jwt`，真实开源 macOS `.dmg` 8 项深度校验矩阵扩充至 **14 门语言 / 25 项真实开源矩阵条目 / 28 件独立 SHA-256 `.dmg`（100% 通过 8 项免挂载深度校验）**，新增 `Unity 6000` 真引擎、`MobileVLCKit 3.7.5`、`ExpoNavigation` 3-Tab、`PacmanZig`、`Game 2048`、`WatchNotes` watchOS 10 SwiftUI 与 `DISTRHO/DPF` `.vst3`/`.component` 实测验证，收口 **16 项新工程发现（`F34`–`F49`）**，并将 `docs/` 收敛为双文档体系（`docs/REFERENCE.md` 与 `docs/ENGINEERING-NOTES.md`）。
 
 #### 新增与升级
 - **5 成员纯 Rust `apple-cross-core` 微工作区（`v2.0.0`、MSRV `rustc >= 1.85.0`、零 C 依赖）**：
@@ -248,17 +420,17 @@ Ships the formal **`v2.0.0` release** (introducing floating tag `@v2` while pres
   - 新增纯词法软链实体化（循环与越界守卫）与 `safe_process_id()` 根治 WASI `canonicalize()` / `process::id()` panic；在 `subcrates/core-sdk/src/driver.rs` 与 `src/ld64_wrapper.py` 实现 `ld64.lld --help` 并行 `--threads`/`--thinlto-jobs` 毫秒探测与保序去重。
 - **HarmonyOS 7（`ohos-musl`）与双轨 `📱 iOS/iPadOS a-Shell` / 轨道 B `ios-native` 加固**：
   - 在 HarmonyOS `7.0.0.105 SP10`（`aarch64 ohos-musl`、Harmonybrew LLVM `23.1.8`）实机通过 Rust `35/35`、`codesign` `0.23ms`、8-SDK `30.08s` 冷/`24.45ms` 热与真实五端 `SDL3` + `zlib`（含 `wasmtime` 回退），并加固 `configure_harmonyos_cargo_env()` 与 CMake `brew` 隔离。
-  - 在 `📱 iOS/iPadOS a-Shell 2.4.2` 轨道 A（`wasmkit` + `ShintoKosei/llvm-apple-wasi`）实编真实 `SDL3`（`SDL3Snake-ashell-ios-arm64.ipa` `952,550 B` 实机冷启 0 崩溃；`SDL3Snake-ashell-macos-universal.dmg` `2,477,501 B` 过 8/8 门禁）与轨道 B 原生 `aarch64-apple-ios`（`udzo-compress` `28.88x` 加速且 DMG 字节级一致；RootHide Procursus / iOS `27.2` 原生 POSIX Shell 实测 `host_kind="ios-native"` 及原生 `codesign` -> `macho-verify` `3.70ms` -> `zip-pack` 产出 `942,615 B` `.ipa` 独立复核全绿，同步以 `is_core_cli_stem()` 修复 `TRACKB-ARGV0-01` 放行平台后缀二进制）；加固 `bin/apple-cross`、`src/host_adapter.py`、`src/export_env.py`（`ios-native` 洁净室 `xcrun` 垫片隔离）与 `src/ashell_wasi_driver.py`（清除 `CCC_OVERRIDE_OPTIONS`、`POST /run` + `/file` 协议对齐、WebKit `30s` 超时回退 `wasmkit`）。
-- **14 门语言真实开源 macOS `.dmg` 矩阵（25 项条目 / 28 件独立 SHA-256 `.dmg`）与 iOS / watchOS / 专业音频全闭环**：
-  - 新增过 8/8 门禁真实开源 `.dmg`：`Daggerfall Unity`（`50.49 MiB` 双宿主）、`UltraStar Play`（`218.27 MiB` 双宿主）、`Mari0 (LÖVE 2D)`（`13.44 MiB`）、`Bun 1.5.0 Marked`（`arm64` `67.90 MiB` / `x64` `70.81 MiB` + Flat `.pkg`，`__BUN` 零截断）、`nsh-miuix`（`20.18 MiB`）、`PacmanZig`（`0.62 MiB` Universal2）与 `Game 2048`（`0.65 MiB`）。
+  - 在 `📱 iOS/iPadOS a-Shell 2.4.2` 轨道 A（`wasmkit` + `ShintoKosei/llvm-apple-wasi`）实编真实 `SDL3`（`SDL3Snake-ashell-ios-arm64.ipa` `952,550 B` 实机冷启 0 崩溃；`SDL3Snake-ashell-macos-universal.dmg` `2,477,501 B` 通过 8/8 深度校验）与轨道 B 原生 `aarch64-apple-ios`（`udzo-compress` `28.88x` 加速且 DMG 字节级一致；RootHide Procursus / iOS `27.2` 原生 POSIX Shell 实测 `host_kind="ios-native"` 及原生 `codesign` -> `macho-verify` `3.70ms` -> `zip-pack` 产出 `942,615 B` `.ipa` 独立复核全部通过，同步以 `is_core_cli_stem()` 修复 `TRACKB-ARGV0-01` 放行平台后缀二进制）；加固 `bin/apple-cross`、`src/host_adapter.py`、`src/export_env.py`（`ios-native` 洁净室 `xcrun` 垫片隔离）与 `src/ashell_wasi_driver.py`（清除 `CCC_OVERRIDE_OPTIONS`、`POST /run` + `/file` 协议对齐、WebKit `30s` 超时回退 `wasmkit`）。
+- **14 门语言真实开源 macOS `.dmg` 矩阵（25 项条目 / 28 件独立 SHA-256 `.dmg`）与 iOS / watchOS / 专业音频完整支持**：
+  - 新增通过 8/8 深度校验真实开源 `.dmg`：`Daggerfall Unity`（`50.49 MiB` 双宿主）、`UltraStar Play`（`218.27 MiB` 双宿主）、`Mari0 (LÖVE 2D)`（`13.44 MiB`）、`Bun 1.5.0 Marked`（`arm64` `67.90 MiB` / `x64` `70.81 MiB` + Flat `.pkg`，`__BUN` 零截断）、`nsh-miuix`（`20.18 MiB`）、`PacmanZig`（`0.62 MiB` Universal2）与 `Game 2048`（`0.65 MiB`）。
   - ARM64 iOS `27.2.1` 实机目视 0 崩溃验证：`LocalSend` Release AOT（`35.66 MiB`）、`Opuix`（`12.12 MiB`）、`PeopleInSpace`（`10.28 MiB`）、`ExpoNavigation` 3-Tab（`7.32 MiB`）与 `ExpoApp`（`7.81 MiB`）、`Tauri v2`（`1.59 MiB`）、`DioxusTodoMVC`（`1.60 MiB`）、`Godot 4 Demo`（`23.58 MiB`）、`SDL3`（含 HarmonyOS 7 与 `a-Shell` 全五宿主）、`Fyne`、`PacmanZig`（`319 KB`）、真 `MobileVLCKit 3.7.5`（`16.46 MiB`，内嵌 `36.83 MiB` 动态库）及 `Game 2048`（`712 KB`）；出包并严签 `Unity 6000 Trampoline`（`15.19 MiB`，`9b545f8f...`，42 个 Trampoline 单元 + `228.5 MiB` 真 `UnityRuntime` + `NSPrincipalClass`）、`BevyMobile`（`23.79 MiB`，`25aecdf5...`）、`Element X`（`120.51 MiB`，`cbfcaf4e...`）、`WatchNotes` watchOS 10 SwiftUI（`3.10 MiB`）与 `DISTRHO/DPF` Universal2 `.vst3`/`.component` Flat `.pkg`。
-- **双文档架构收敛与自动化合规门禁**：
-  - 将 `docs/` 收敛为 `docs/REFERENCE.md` 与 `docs/ENGINEERING-NOTES.md` 双手册，同步更新 `SECURITY.md` 与 `NOTICE`，14/14 个 `action.yml` 补齐 `author: "ShintoKosei"`，移除失效的默认 `gen-snapshot-repo` 仓库引用，并新增 `tests/test_v200_docs_and_compliance_gate.py` 自动化门禁。
+- **双文档架构收敛与自动化合规校验**：
+  - 将 `docs/` 收敛为 `docs/REFERENCE.md` 与 `docs/ENGINEERING-NOTES.md` 双手册，同步更新 `SECURITY.md` 与 `NOTICE`，14/14 个 `action.yml` 补齐 `author: "ShintoKosei"`，移除失效的默认 `gen-snapshot-repo` 仓库引用，并新增 `tests/test_v200_docs_and_compliance_gate.py` 自动化校验。
 
 #### 修复与加固（`F34`–`F49`）
 - **`F34`–`F42`（iOS 真机运行与界面渲染）**：修复 Storyboard 入口键与 `$top`/`sceneViewController` `.nib` 出口（`LocalSend`）、`-dead_strip_dylibs` 下 `-needed_framework WebKit` 保护（`Dioxus`/`Tauri`）、Cargokit `flutter_rust_bridge` v2 动态框架封装、`+load` `UIWindow` 交换 + `winit` `isViewLoaded`/`view.window` 守卫 + 全屏 `WKWebView`/`GodotView`/`WinitUIView`/`CAMetalLayer` 同步（`src/ios_scene_bridge.py`）、Flutter 联邦 Dart 插件注册器 + `MaterialIcons`/`AssetManifest.bin` 以及 `@expo/vector-icons` OpenType `UIFont` 别名桥接。
 - **`F43`–`F46`（桌面图标与 8 门 DMG 收口）**：新增不透明 RGB `@2x`/`@3x` 桌面图标生成与 `CFBundleIcons` 注入、Zig `0.14` 空格分隔 `ZIG_CC_*_SDK_ARGS`、空 `LC_FUNCTION_STARTS` 16B 头部回收支持纯 Rust `codesign`，以及自动补齐 `CFBundleIconFile`。
-- **`F47`–`F49`（Expo 字体/自动链接与 Unity 6000 闭环）**：新增零软链 `stage_rn_expo_fonts()`、在 `src/rn_expo_ios_builder.py` 过滤嵌套 RN/Swift 自动链接 pod、新增零软链 `normalize_unity_plugin_rpath_aliases()` 修复 ONNX `@rpath`，并补齐 Unity 6000 `Classes/main.mm` 与 `NSPrincipalClass = UnityFramework`。
+- **`F47`–`F49`（Expo 字体/自动链接与 Unity 6000 适配）**：新增零软链 `stage_rn_expo_fonts()`、在 `src/rn_expo_ios_builder.py` 过滤嵌套 RN/Swift 自动链接 pod、新增零软链 `normalize_unity_plugin_rpath_aliases()` 修复 ONNX `@rpath`，并补齐 Unity 6000 `Classes/main.mm` 与 `NSPrincipalClass = UnityFramework`。
 
 ## [v1.8.9] - 2026-12-29
 
@@ -306,7 +478,7 @@ Ships the **`v2.0` pre-release facade & full-ecosystem architecture readiness mi
 
 ### 简体中文
 
-正式发布 **`v2.0` 前瞻架构与全生态能力就绪里程碑 `v1.8.9`**（快进浮动标签 `@v1`；正式 `v2.0.0` 留待 Android Termux 与 `iDroid` 实机全量复核完成后发布），全面覆盖 Linux（`x86_64`/`arm64`）、WSL2、纯原生 Windows（`--native`，NTFS `ReparsePoint == 0`）与 Android Termux（`aarch64`）。新增 **6 个生产子 Action**（`actions/build-flutter-ios`、`actions/build-rn-ios`、`actions/build-unity-apple`、`actions/provision`、`actions/upload-testflight`、`actions/cleanup-guard`）、**7 个专属生态构建器**（Flutter、React Native/Expo、`.NET` NativeAOT `ilc` + `.podspec` `:http`、Unity、Godot 4、Tauri v2 与 ASC 自动签发/直传）、**`apple-cross-core` `1.8.9`（MSRV `rustc >= 1.85.0`、`schema=40`、12 项功能子命令含 `.dmg`/`.zip` 虚拟 `0o120777` 框架软链）**、**反桩真 UI 真实性门禁**、**两级零 SDK 快路径（`skip-sdk` / `minimal-stubs`）**、**完整生产签名与公证能力**，以及 **7 项新收口工程发现（`F27`–`F33`）**。
+正式发布 **`v2.0` 前瞻架构与全生态能力就绪里程碑 `v1.8.9`**（快进浮动标签 `@v1`；正式 `v2.0.0` 留待 Android Termux 与 `iDroid` 实机全量复核完成后发布），全面覆盖 Linux（`x86_64`/`arm64`）、WSL2、纯原生 Windows（`--native`，NTFS `ReparsePoint == 0`）与 Android Termux（`aarch64`）。新增 **6 个生产子 Action**（`actions/build-flutter-ios`、`actions/build-rn-ios`、`actions/build-unity-apple`、`actions/provision`、`actions/upload-testflight`、`actions/cleanup-guard`）、**7 个专属生态构建器**（Flutter、React Native/Expo、`.NET` NativeAOT `ilc` + `.podspec` `:http`、Unity、Godot 4、Tauri v2 与 ASC 自动签发/直传）、**`apple-cross-core` `1.8.9`（MSRV `rustc >= 1.85.0`、`schema=40`、12 项功能子命令含 `.dmg`/`.zip` 虚拟 `0o120777` 框架软链）**、**反桩真 UI 真实性校验**、**两级零 SDK 快路径（`skip-sdk` / `minimal-stubs`）**、**完整生产签名与公证能力**，以及 **7 项新收口工程发现（`F27`–`F33`）**。
 
 #### 新增
 - **纯 Rust 内核 `apple-cross-core` `1.8.9`（`crates/apple-cross-core/`，MSRV `rustc >= 1.85.0`，`edition = "2024"`，`schema=40`）**：
@@ -314,7 +486,7 @@ Ships the **`v2.0` pre-release facade & full-ecosystem architecture readiness mi
   - 新增 7 项子命令（12 项功能子命令 + `version`）：`entitlements-sanitize`（`F27`）、`macho-verify` 反桩真 UI 校验、`certs-inspect`（多身份 `.p12` AES-256 + 传统 RC2 SHA-1 解析）、`fetch-clt-range`（XAR/HTTP `206` 分片拉取）、`doctor`（支持 `--github-annotations`）、`framework-symlinks` 与 `zip-pack`（纯 Rust 并行 PKZIP/ZIP64，内存注入 `0o120777` POSIX 虚拟框架软链且保持 Windows NTFS `ReparsePoint == 0`），并在 `driver.rs` 实现超过 `24,000` 字符自动溢出纯 LF `@args.rsp`。
 - **专属零 Mac 生态构建器与子 Action（`actions/build-flutter-ios`、`actions/build-rn-ios`、`actions/build-unity-apple`、`src/*_builder.py`、`src/cli.py`、`src/local_cli.py`）**：
   - **Flutter iOS（`actions/build-flutter-ios`、`src/flutter_ios_builder.py`）**：读取 `bin/internal/engine.version`，缓存 GCS `Flutter.xcframework`，串联 `frontend_server.dart.snapshot`/`font-subset`/`impellerc`，支持 Release/Profile AOT（通过 `ios-gen-snapshot` / `--gen-snapshot-bin` 传入本机或上游 Flutter Engine 对应版本的 `gen_snapshot_arm64` / ARM64 `ikernel`）与免配置 Debug JIT（`build-mode: "debug"` -> `kernel_blob.bin`），自动探测 SwiftPM/podspec/Cargokit Rust FFI 插件并实编上游 `AppDelegate.swift` 直出签名 `.ipa`。
-  - **React Native / Expo iOS（`actions/build-rn-ios`、`src/rn_expo_ios_builder.py`）**：完成 Metro/Expo 打包与 Hermes `.hbc` 魔数核验，在 ARM64 Linux/Termux 遇到架构不匹配 npm `hermesc` 时自动从 MIT `facebook/hermes` 源码编译缓存，拉取 SHA-256 校验的 `React-Core-prebuilt` + `Hermes` XCFrameworks 并自动规整 `React/*.h` 与 `yoga/` 大小写头文件，内置 `>= 6 MiB` 真实性门禁。
+  - **React Native / Expo iOS（`actions/build-rn-ios`、`src/rn_expo_ios_builder.py`）**：完成 Metro/Expo 打包与 Hermes `.hbc` 魔数核验，在 ARM64 Linux/Termux 遇到架构不匹配 npm `hermesc` 时自动从 MIT `facebook/hermes` 源码编译缓存，拉取 SHA-256 校验的 `React-Core-prebuilt` + `Hermes` XCFrameworks 并自动规整 `React/*.h` 与 `yoga/` 大小写头文件，内置 `>= 6 MiB` 真实性校验。
   - **`.NET 9/10/11` NativeAOT（`ilc`）与 CocoaPods `.podspec` `:http`（`src/dotnet_ios_aot_builder.py`）**：提供 MSBuild 旁路 + 纯 LF `@ilc.rsp` + `ld64.lld` 链接，以及支持平衡 `#{s.version}` 插值与零软链 NTFS 解压的 `.podspec` `:http`/`:sha256` 拉取器（如 `MobileVLCKit.xcframework`）。
   - **Unity（`actions/build-unity-apple`、`src/unity_apple_builder.py`）**：支持 `StandaloneOSX` `.app` 恢复 `0o755` 权限 + Hardened Runtime 权限直出 `UDZO` `.dmg`，以及 `Unity-iPhone` IL2CPP PCH 预编译 + 多核并发编译直出签名 `.ipa`。
   - **Godot 4（`build-godot-apple`、`src/godot_apple_builder.py`）与 Tauri v2（`build-tauri-ios`、`src/tauri_ios_builder.py`）**：官方 Godot 4 CLI + `export_templates.tpz` 无头导出 macOS Universal `.dmg` 与 iOS `libgodot.a` + `MoltenVK` `.ipa`；Tauri v2 通过 `cargo rustc --crate-type staticlib` 绕开 `xcode-script` 回调直出 iOS `.ipa` 与 macOS `.dmg`。
@@ -324,7 +496,7 @@ Ships the **`v2.0` pre-release facade & full-ecosystem architecture readiness mi
   - `actions/upload-testflight`：纯 HTTPS 并发分片直传 `v1/buildUploads` + `v1/buildUploadFiles`，同时支持 iOS `.ipa`（`IOS`）与 macOS `.pkg`（`MAC_OS`），内置 `upload-id` 断点续传、`auto-build-number` + `GITHUB_RUN_ATTEMPT` 防碰撞、处理状态轮询、`testflight-groups` 与多语言 `whats-new`。
   - 生产签名与公证增强：多身份 `.p12` SHA-1 指纹筛选（`cert-sha1`）、外层 `.dmg` Developer ID + RFC-3161 时间戳签名（`sign_dmg_artifact`）、`notary-submission-id` 断点续公证、`.zip` 免 staple 公证与 `channels: "app-store,developer-id"` 单次构建双渠道导出。
   - `actions/cleanup-guard`：零 npm 依赖 `node24`（`post-if: "always()"`），对 `.p12`/`.p8`/`.mobileprovision`/`.pass`/`.key`/`.pem` 执行加密随机覆写 + 全零覆写 + `fsyncSync` + `ftruncateSync` + `unlinkSync`，并安全清理临时目录（严禁误删根/家/工作区/祖先/`RUNNER_TEMP`）。
-- **反桩真 UI 门禁、两级零 SDK 快路径与开发体验增强（`actions/verify`、`actions/setup`、`src/verify_artifacts.py`、`src/fetch_apple_clt.py`、`src/xcframework_builder.py`、`src/common.py`）**：
+- **反桩真 UI 校验、两级零 SDK 快路径与开发体验增强（`actions/verify`、`actions/setup`、`src/verify_artifacts.py`、`src/fetch_apple_clt.py`、`src/xcframework_builder.py`、`src/common.py`）**：
   - `actions/verify` 新增 `require-authentic-ui`、`ui-stack`、`min-bytes` 与 `ui-tree-path`，拦截合成空壳并校验 Flutter、RN/Expo、KMP、SwiftUI、UIKit 与 Dioxus 真实框架载荷。
   - 两级零 SDK 快路径：`skip-sdk: "true"`（`<1s` 仅签名/打包/校验路径，零 Apple CDN 下载）与 `sdk-mode: "minimal-stubs"`（洁净室零 CDN 最小桩），以及 `bundle-type: "binary"`（`<1s` 独立 CLI Mach-O 签名）。
   - 新增 `info-plist-extra`、`allow-local-networking`、`preserve-raw-entitlements`、`xcframework-slices` 切片级 `;headers=` / `;modulemap=`、HTTP `206` Range XAR 拉取（`fetch_clt_range`）与 `apple-cross doctor --github-annotations`。
@@ -341,7 +513,7 @@ Ships the **`v2.0` pre-release facade & full-ecosystem architecture readiness mi
 - **`F33`（多生态构建器 4 处边界打磨）**：`compile_unity_pch` 补齐 `-c`、适配 Godot 4.4 内置 `main()` + 弱符号 `godot_ios_plugins_{initialize,deinitialize}()` + `-weak_framework MetalFX`、RN tar 跳过根 `.` 条目并规整 `React`/`yoga` 大小写头文件、Hermes `v0.12.0` 源码回退传入 `-DCMAKE_POLICY_VERSION_MINIMUM=3.5` 适配 CMake 4.x（`src/unity_apple_builder.py`、`src/godot_apple_builder.py`、`src/rn_expo_ios_builder.py`）。
 
 #### 验收与实测汇总（`v1.8.9`）
-- **双宿主全量回归门禁**：Windows 与 WSL2 均通过 `cargo +1.85.0 test --release --locked` 与 `rustc 1.101.0`（**26 passed，0 warnings**）及 `cargo clippy --all-targets --locked -- -D warnings`（`0 warnings`）；全量 `pytest` 在 WSL2 与 Windows 上 Rust 开/关均 **`264 passed, 0 skipped`**；14 个 `action.yml` Schema、17 个 `dist/*.mjs` Node 语法、全量纯 LF（`0` CR）与 Windows NTFS `ReparsePoint == 0` 全部通过。
+- **双宿主全量回归校验**：Windows 与 WSL2 均通过 `cargo +1.85.0 test --release --locked` 与 `rustc 1.101.0`（**26 passed，0 warnings**）及 `cargo clippy --all-targets --locked -- -D warnings`（`0 warnings`）；全量 `pytest` 在 WSL2 与 Windows 上 Rust 开/关均 **`264 passed, 0 skipped`**；14 个 `action.yml` Schema、17 个 `dist/*.mjs` Node 语法、全量纯 LF（`0` CR）与 Windows NTFS `ReparsePoint == 0` 全部通过。
 - **23 件 `v1.8.9` 真实开源项目新产物（`L4` 结构/对齐/反桩真 UI 校验全通过）**：
   - `ElementX-v200-arm64.ipa`（`120.71 MiB`）、`PeopleInSpace-v200-arm64.ipa`（`10.25 MiB`，Kotlin `2.5.0` SwiftExport + 上游 6 个 SwiftUI 文件，`authentic_ui=true`）、`LocalSend-Flutter-DebugJIT-arm64.ipa`（`56.24 MiB`，Flutter `3.41.9` Debug JIT + 23 插件 + Cargokit Rust FFI + Swift `AppDelegate.swift`）、`ExpoApp-arm64.ipa`（`9.00 MiB`，Expo `54` + RN `0.81.5` Prebuilt + Hermes `.hbc`）、`DioxusTodoMVC-v200-arm64.ipa`（`1.57 MiB`）、`M12` Unity（Win + WSL2 共 4 件 `.dmg`/`.ipa`）、`M13` Godot 4（`58.19 MiB` Universal `.dmg` + `23.52 MiB` iOS `.ipa`）、`M14` Bevy `v0.15.3`（`34.09 MiB` Universal2 `.dmg` + `23.75 MiB` `.ipa`）、`M15` Electron `v45.8.2`（Win NTFS `ReparsePoint == 0` 与 WSL2 双端 `118.25 MiB` `.dmg` / `118.05 MiB` `.zip`，14 条 Rock Ridge 虚拟软链与 5 条 `0o120777` `Electron Framework` 软链完好）、`M16` Tauri v2（`1.57 MiB` `.ipa` + `0.51 MiB` `.dmg`）、`M17a` `clap-saw-demo`（`90,446 B` Universal2 `.clap.zip` + `89,175 B` Flat `.pkg`）与 `M17b` `Opuix`（`11.06 MiB` macOS `.dmg` + `12.18 MiB` iOS `.ipa`）。
 - **`v1.8.9` Android Termux 与 OnePlus 15 `iDroid Beta 27.2.1` 实机复核**：**`待实机补充`**（本轮为 `v2.0` 前瞻就绪里程碑，完整实机复测将作为正式 `v2.0.0` 发布门槛；历史 `v1.8.0` 实机点亮结果独立保留于下方 `[v1.8.0]` 与 `docs/COMPATIBILITY-MATRIX.md`）。
@@ -393,7 +565,7 @@ Introduces **`apple-cross-core`** — an optional, zero-C-dependency pure-Rust (
 
 ### 简体中文
 
-正式引入可选、零 C 依赖的纯 Rust 物理极限内核 **`apple-cross-core`**（`edition = "2024"`、`rustc 1.101.0`、`zlib-rs` SIMD，100% 透明回退纯 Python：`APPLE_CROSS_DISABLE_RUST_CORE=1`），同步交付 **`schema=39` 五端 SDK 合成**、**非 macOS 三层独占框架拦截（`F25`）**、**纯 UIKit `UISceneDelegate` 自动桥接（`F23`）**、**64 位 Mach-O 8 字节 `LC_SYMTAB.stroff` 自动对齐（`F24`）**、**跨工作区 `shared-spm/` 共享编译池与 `cache-gc`**、**五端 `ZIG_*_SDK_ARGS`**、**`APPSTORE_*` 凭据脱敏兼容**，以及覆盖 **Android Termux `aarch64` 手机端原生编译真实开源项目与同机 `iDroid Beta 27.2.1` 回环点亮** 的四宿主全链路实测闭环。
+正式引入可选、零 C 依赖的纯 Rust 物理极限内核 **`apple-cross-core`**（`edition = "2024"`、`rustc 1.101.0`、`zlib-rs` SIMD，100% 透明回退纯 Python：`APPLE_CROSS_DISABLE_RUST_CORE=1`），同步交付 **`schema=39` 五端 SDK 合成**、**非 macOS 三层独占框架拦截（`F25`）**、**纯 UIKit `UISceneDelegate` 自动桥接（`F23`）**、**64 位 Mach-O 8 字节 `LC_SYMTAB.stroff` 自动对齐（`F24`）**、**跨工作区 `shared-spm/` 共享编译池与 `cache-gc`**、**五端 `ZIG_*_SDK_ARGS`**、**`APPSTORE_*` 凭据脱敏兼容**，以及覆盖 **Android Termux `aarch64` 手机端原生编译真实开源项目与同机 `iDroid Beta 27.2.1` 回环点亮** 的四宿主全链路实测验证。
 
 #### 新增
 - **纯 Rust 加速内核 `apple-cross-core`（`crates/apple-cross-core/`、`src/rust_core.py`、`src/cli.py`、`src/setup_tools.py`）**：
@@ -418,7 +590,7 @@ Introduces **`apple-cross-core`** — an optional, zero-C-dependency pure-Rust (
 - **跨生态与工程加固（`F01`–`F15`，`src/common.py`、`src/xcodebuild_shim.py`、`src/swiftpm_dep_builder.py`、`src/package_ios.py`、`src/package_macos.py`）**：
   - 还原实体转义并统合纯 LF，调用 `rcodesign 0.29.0` 子进程前自动剥离 `RCODESIGN_PATH`/`RCODESIGN_BIN` 消除 Figment 环境变量冲突，支持 Universal2 胖 `.a`（`0xcafebabe` 包裹 `!<arch>\n`）切片并在签名时跳过 `.a`，内置可移植 `_stdatomic_fmodules_shim.h`，iOS 17+ 自动注入 `libswiftCompatibility56.a`，对齐 5 大音频框架（`AVFAudio`/`AVFoundation`/`AudioToolbox`/`CoreMedia`/`CoreAudioTypes`）`@_exported import CoreAudio`，并消除 Python 3.14 的 `SyntaxWarning`。
 
-#### 四宿主 A/B 实测基准与真机闭环验收
+#### 四宿主 A/B 实测基准与真机端到端验收
 - **双宿主全量回归**：Windows 与 WSL2 均达成 `cargo clippy --all-targets -- -D warnings` 0 警告、`cargo test --release --locked` **16/16 passed**、`pytest` Rust 开启与 `APPLE_CROSS_DISABLE_RUST_CORE=1` 关闭双通 **219 passed**（Windows `ReparsePoint == 0`）。
 - **纯 Rust `apple-cross-core`（`rustc 1.101.0` / `edition = "2024"` / `zlib-rs 0.6.10` SIMD）4 组实测 A/B 加速比**：
   - **A/B 1 — 8-SDK 冷合成（`schema=39`）**：WSL2 `151.037s -> 5.976s`（**`25.27x`**）；Windows 32 核 NTFS 串行 Python `1382.653s` / 32 核并行 Python `233.941s` -> Rust **`68.196s`**（相对串行 **`20.27x`**、相对 32 核并行 **`3.43x`**，零 `ReparsePoint`、零 CRLF `.tbd`、零 `ApplicationServices`）。
@@ -431,7 +603,7 @@ Introduces **`apple-cross-core`** — an optional, zero-C-dependency pure-Rust (
 - **Android Termux `aarch64` 原生构建、真实开源矩阵与同机 `iDroid Beta 27.2.1` 回环点亮（OnePlus 15 `PLK110`、Android 16、Termux `0.118.3`）**：
   - 手机端离线原生编出 `aarch64-linux-android` 版 `apple-cross-core`（`1.82 MiB`、`26.9s`–`27.6s`、`cargo test` **16/16 passed**），`schema=39` Rust 8-SDK 冷合成 **`17.59s`–`19.835s`**（较既往 Termux Python 并行 `73.0s` 提速 **`3.68x`**，热命中 `0.0122s`，`29,738` `.tbd` 零 CRLF / 零 `ApplicationServices`），同步 `F26` 修复后 `tests/test_v180_rust_core_and_eco.py` **10 passed in 0.68s** 且 10 个原生 ELF 驱动全激活。
   - 零复用旧产物直接在手机原生重编重链产出 **11 件真实开源项目新产物（`7` `.ipa` + `4` `.dmg`）**：`M4_LocalSend`（手机离线重编上游 `edition = "2024"` Rust `67.43 MB` 静态库耗时 `130.9s`）、`M1_SDL3`、`M2_Fyne`（Go `1.27.5` CGO）、`M3_Dioxus`（Rust `-Z build-std`）、`M9_Expo`（JSC 回退）、`M5_Toga`（Python 3.13）、`M8_VLCiOS` 兼容切片，另产出 5 件多栈冒烟产物与 Swift `6.4.4` Darwin 签名 Mach-O 冒烟（`2.18s` iOS / `23.85s` macOS）。
-  - **同机闭环实机点亮**：3/3 多栈冒烟应用（`TermuxUIKitV180`、`TermuxRustFFIV180` `0x18000C54`、`TermuxGoCGOV180`）与 5/7 真实开源应用（`LocalSend` 实机 Rust FFI `1374796560`、`ExpoApp` JSC 交互计数、`SDL3Snake` Apple Metal、`FyneDemo` GLKView、`VLCiOSCompat` AVFoundation）0 崩溃存活渲染（`7/7 dyld_errs = 0`、`7/7 stroff % 8 == 0`、`7/7 brk 0x1859b72d8 = False`）；`DioxusTodoMVC`（`WKWebView` 客体崩溃）、`TogaDemo`（内嵌 Python 标准库路径）及 4 项上游宿主边界（`M6`/`M7`/`M10`/`M11`）均实查留档。
+  - **同机端到端实机启动验证**：3/3 多栈冒烟应用（`TermuxUIKitV180`、`TermuxRustFFIV180` `0x18000C54`、`TermuxGoCGOV180`）与 5/7 真实开源应用（`LocalSend` 实机 Rust FFI `1374796560`、`ExpoApp` JSC 交互计数、`SDL3Snake` Apple Metal、`FyneDemo` GLKView、`VLCiOSCompat` AVFoundation）0 崩溃存活渲染（`7/7 dyld_errs = 0`、`7/7 stroff % 8 == 0`、`7/7 brk 0x1859b72d8 = False`）；`DioxusTodoMVC`（`WKWebView` 客体崩溃）、`TogaDemo`（内嵌 Python 标准库路径）及 4 项上游宿主边界（`M6`/`M7`/`M10`/`M11`）均实查留档。
 
 ## [v1.7.1] - 2026-12-28
 
@@ -569,7 +741,7 @@ Adds the **Zero-Secret Pure SwiftUI & `.xcodeproj` Direct Build Engine** (`actio
 #### 新增
 - **iOS 与模拟器 `.swiftinterface` 合成（`schema=4`）**：扩展 CLT 提取范围，补齐 `SwiftShims`/`bridging`/`swiftToCxx`，将 `macabi`/跨平台 `.swiftinterface` 重写为原生 `arm64-apple-ios` 与模拟器模块（排除 `AppKit`/`Cocoa` 等纯 macOS 框架）。
 - **Swift 6.x Darwin 驱动桥接与包装器**：新增 Swift `6.3.3` / `6.4.4` 映射，桥接 `libclang_rt.{osx,ios,iossim}.a` 与最小 `libswiftCompatibility*.a` 空归档，提供 `ios-arm64-swiftc` / `macos-arm64-swiftc` 包装器、`swift-darwin-tools/ld -> ld64_wrapper.py` 及 `ios-cross.artifactbundle`。
-- **纯 Python `Assets.xcassets` 与 `.xcstrings` 编译器**：支持 `.appiconset`（含无 Pillow 纯标准库 `.icns` 兜底）、`.imageset`、`.dataset` 与 `.xcstrings` 多语言词条编译。
+- **纯 Python `Assets.xcassets` 与 `.xcstrings` 编译器**：支持 `.appiconset`（含无 Pillow 纯标准库 `.icns` 回退生成）、`.imageset`、`.dataset` 与 `.xcstrings` 多语言词条编译。
 - **纯 Python `.xcodeproj` / `.xcworkspace` / `Package.swift` 直编器**：完整 OpenStep `pbxproj` 与 `.xcconfig` 解析、`GENERATE_INFOPLIST_FILE` 与 iOS 27 `UIApplicationSceneManifest` 合成，并对 `.storyboard`/`.xib`/`.xcdatamodeld`/`.mlmodel`/`.metal` 给出清晰指路至 `ShintoKosei/xcode-linux-arm-action@v1`。
 - **CI Smoke Lane 10**：同一份 `SwiftUISmoke.xcodeproj` 夹具双端直出已签名 iOS `.ipa`/`.tipa` 与 macOS `.dmg`，深度校验 `SwiftUI` 链接、零 `/System/iOSSupport/`、图标与中文多语言资源。
 
@@ -627,7 +799,7 @@ Adds **zero-Xcode, zero-secret, zero-Mac-runner iOS cross-compilation and `.ipa`
 
 #### 新增特性
 - **提取官方 `libclang_rt.ios.a` / `libclang_rt.iossim.a` 与缓存自愈（`src/fetch_apple_clt.py`）**：从 `CLTools_Executables*.pkg` 一并提取官方 `libclang_rt.ios.a`、`libclang_rt.iossim.a`（及可选 `cc_kext_ios`/`profile_ios`），当 `enable-ios: "true"` 命中缺少 iOS 运行时的旧版 `sdk-v2/` 缓存时自动补拉自愈。
-- **Clean-Room iOS SDK 现场合成器（`src/synthesize_ios_sdk.py`）**：约 6 秒从本地 `MacOSX.sdk` + `System/iOSSupport` 合成 `iPhoneOS.sdk` 与 `iPhoneSimulator.sdk`，自动重写 `.tbd`（剥离 `/System/iOSSupport`、拍平 `.framework/Versions/<V>/`、扩充 iOS/Simulator `targets:`）、补齐 `SubFrameworks/*.framework` 软链（如 `UIUtilities.framework`）、注入极简 Clean-Room `OpenGLES.framework` 兼容桩并生成标准 `SDKSettings.json`；`setup_kotlin_native` 请求 `ios_arm64` 时亦自动兜底合成。
+- **Clean-Room iOS SDK 现场合成器（`src/synthesize_ios_sdk.py`）**：约 6 秒从本地 `MacOSX.sdk` + `System/iOSSupport` 合成 `iPhoneOS.sdk` 与 `iPhoneSimulator.sdk`，自动重写 `.tbd`（剥离 `/System/iOSSupport`、拍平 `.framework/Versions/<V>/`、扩充 iOS/Simulator `targets:`）、补齐 `SubFrameworks/*.framework` 软链（如 `UIUtilities.framework`）、注入极简 Clean-Room `OpenGLES.framework` 兼容桩并生成标准 `SDKSettings.json`；`setup_kotlin_native` 请求 `ios_arm64` 时亦自动回退合成。
 - **全语言 iOS 交叉工具链与 C++20 / `ld64.lld` 零警告加固（`src/export_env.py`、`src/ld64_wrapper.py`、`actions/setup`）**：
   - 新增 `enable-ios`（默认 `"false"`）、`ios-deployment-target`（默认 `"16.0"`）输入及对应 outputs；导出 `ios-arm64-clang{,++}`、`ios-sim-arm64-clang{,++}`、`ios-go-arm64`（自动 `-ldflags=-w`）、`ios-arm64.cmake`、`ios-arm64.meson.ini`、`CARGO_TARGET_AARCH64_APPLE_IOS_*` 与 `ZIG_IOS_SDK_ARGS`。
   - 在本地 `clang-resource/include/float.h` 写入 C++20 `__need_infinity_nan` 兼容垫片（解决 `Metal/MTLAccelerationStructureTypes.h` 编译问题），并在 `ld64_wrapper.py` 中自动剥离旧 `-ios*_version_min` 参数同时补齐 `libclang_rt.ios.a`/`iossim.a`。
@@ -687,7 +859,7 @@ Adds **zero-Xcode, zero-secret, zero-Mac-runner iOS cross-compilation and `.ipa`
 ### 简体中文
 
 #### 修复
-- **Gradle 8/9 单独传 `--init-script "$KMP_MACOS_INIT_GRADLE"` 属性可见性**：在生成的 `kmp-macos-init.gradle` 顶层新增 `gradle.beforeSettings` 钩子，通过 `putIfAbsent` 将默认交叉编译属性（`kotlin.native.home`、`kotlin.disableSwiftPMImport`、`kotlin.native.cacheKind`、`kotlin.native.binary.enableDebugTransparentStepping`）注入 `settings.gradle.startParameter.projectProperties`，确保仅传 `--init-script "$KMP_MACOS_INIT_GRADLE"`（无额外 `-P` 参数）时也能被 Gradle 8/9 的 `providers.gradleProperty(...)` 正常读取，同时保留 `gradle.beforeProject` 的 `extraProperties` 兼容兜底。
+- **Gradle 8/9 单独传 `--init-script "$KMP_MACOS_INIT_GRADLE"` 属性可见性**：在生成的 `kmp-macos-init.gradle` 顶层新增 `gradle.beforeSettings` 钩子，通过 `putIfAbsent` 将默认交叉编译属性（`kotlin.native.home`、`kotlin.disableSwiftPMImport`、`kotlin.native.cacheKind`、`kotlin.native.binary.enableDebugTransparentStepping`）注入 `settings.gradle.startParameter.projectProperties`，确保仅传 `--init-script "$KMP_MACOS_INIT_GRADLE"`（无额外 `-P` 参数）时也能被 Gradle 8/9 的 `providers.gradleProperty(...)` 正常读取，同时保留 `gradle.beforeProject` 的 `extraProperties` 兼容回退。
 
 #### 改进
 - **CI 端到端防遮蔽加固**：移除了 `tests/fixtures/kmp-compose-app/gradle.properties` 中预硬编码的注入键，使 Smoke Lane 4 在 Gradle `9.9.4` + Kotlin `2.5.0` + Compose Multiplatform `1.13.0` 上真实检验零 `-P` 纯 `--init-script` 透传链路。
@@ -726,7 +898,7 @@ Initial `v1.0.0` Apache-2.0 clean-room release of `macos-cross-action` — build
 #### 新增特性
 - **纯 Node 24 ESM 运行外壳（`runs.using: "node24"`）**：零 npm 依赖，配备无条件执行的 `dist/post.mjs` 清理钩子，Job 结束时自动擦除临时 SDK、工作目录、`.p12` 证书、`.p8` 私钥与密码临时文件，并完整适配 GitHub Marketplace 规范。
 - **现代化净室工具链与 Apple SDK 按需装配（`actions/setup`）**：
-  - 严格闭环 `accept-apple-sdk-license` 许可校验闸门。
+  - 严格执行 `accept-apple-sdk-license` 许可校验闸门。
   - 按降序自动探测最新 LLVM（`21 -> 20 -> 19 -> 18`）、全量适配 Python 3.12–3.14 `tarfile.extractall(..., filter=...)`，纯 Python 提取 Apple Software Update 并内置 `.tbd` v4/v5 `arm64e.x1-*` 兼容净化器。
   - 支持 `sdk-cache-dir`（跨 Job `actions/cache@v6` 缓存共享）与 `brew-deps` 预编译公开 Homebrew macOS Bottle Sysroot（匿名拉取 GHCR、校验 SHA-256 并自动重写 `.pc`/`.cmake`/install-name）。
   - 自动生成 CMake `3.28+` 与 Meson 交叉编译配置、LLVM/Clang/LLD/Go `1.26` 包装脚本、Rust `edition 2024` / Cargo / Bindgen、Zig（`ZIG_MACOS_SDK_ARGS`）、Python `PyO3`/`maturin`（`PYO3_CROSS_MACOS_SDKROOT`、`_PYTHON_HOST_PLATFORM`、`ARCHFLAGS_MACOS_*`）、可选 SwiftPM、固定 SHA-256 校验的 `rcodesign` 0.29.0 与固定 Commit 构建的 `libdmg-hfsplus`。
