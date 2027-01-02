@@ -154,7 +154,7 @@ jobs:
           bash -n bin/apple-cross bin/macos-cross scripts/install.sh
 
       - name: Upload built release binary artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: asset-${{ matrix.asset_name }}
           path: release-assets/*
