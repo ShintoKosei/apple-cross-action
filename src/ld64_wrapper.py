@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
-from src.rust_core import get_rust_template as _ac_get_tpl
 import os
 import re
 import shlex
@@ -12,10 +11,10 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, Sequence
-_XCODE_SDK_RE = re.compile(_ac_get_tpl('tpl_87'))
+_XCODE_SDK_RE = re.compile('/Applications/Xcode[^/\\s\\"\']*\\.app/Contents/Developer/Platforms/(MacOSX|iPhoneOS|iPhoneSimulator|WatchOS|WatchSimulator|AppleTVOS|AppleTVSimulator|XROS|XRSimulator)\\.platform/Developer/SDKs/[^/\\s\\"\']+\\.sdk(/[^\\s\\"\']*)?')
 _CLT_SDK_RE = re.compile('/Library/Developer/CommandLineTools/SDKs/[^/\\s\\"\']+\\.sdk(/[^\\s\\"\']*)?')
-_XCODE_SWIFT_RE = re.compile(_ac_get_tpl('tpl_88'))
-_XCODE_CLANG_RT_RE = re.compile(_ac_get_tpl('tpl_89'))
+_XCODE_SWIFT_RE = re.compile('(?:/Applications/Xcode[^/\\s\\"\']*\\.app/Contents/Developer/Toolchains/XcodeDefault\\.xctoolchain|/Library/Developer/CommandLineTools)/usr/lib/swift/(macosx|iphoneos|iphonesimulator|watchos|watchsimulator|appletvos|appletvsimulator|xros|xrsimulator)(/[^\\s\\"\']*)?')
+_XCODE_CLANG_RT_RE = re.compile('(?:/Applications/Xcode[^/\\s\\"\']*\\.app/Contents/Developer/Toolchains/XcodeDefault\\.xctoolchain|/Library/Developer/CommandLineTools)/usr/lib/clang/[^/\\s\\"\']+/lib/darwin/(libclang_rt\\.[^\\s\\"\']+)')
 _NON_RESPONSE_PREV_FLAGS = frozenset({'-rpath', '-install_name', '-id', '-alias', '-reexported_symbols_list'})
 _DROPPED_FLAGS = frozenset({'-ld_classic', '-ld_new'})
 _FRAMEWORK_LINK_FLAGS = frozenset({'-framework', '-weak_framework', '-reexport_framework', '-upward_framework', '-needed_framework'})
@@ -1104,14 +1103,19 @@ def find_ld64_lld(env=None, *, preferred_versions=_LLVM_PREFERRED_VERSIONS, incl
         if hit:
           return hit
     if os.name == 'nt':
+      win_ld = ''
       try:
         from src.host_adapter import discover_windows_tools
+        win_ld = discover_windows_tools(environ).get('ld64.lld', '')
       except ImportError:
-        sibling_dir = str(Path(__file__).resolve().parent)
-        if sibling_dir not in sys.path:
-          sys.path.insert(0, sibling_dir)
-        from host_adapter import discover_windows_tools
-      win_ld = discover_windows_tools(environ).get('ld64.lld', '')
+        try:
+          sibling_dir = str(Path(__file__).resolve().parent)
+          if sibling_dir not in sys.path:
+            sys.path.insert(0, sibling_dir)
+          from host_adapter import discover_windows_tools
+          win_ld = discover_windows_tools(environ).get('ld64.lld', '')
+        except ImportError:
+          win_ld = ''
       if win_ld and (not _is_wrapper_shim(win_ld)) and (not _is_in_swift_dir(win_ld)):
         return win_ld
   hit_unversioned = _probe('ld64.lld')
@@ -1119,7 +1123,7 @@ def find_ld64_lld(env=None, *, preferred_versions=_LLVM_PREFERRED_VERSIONS, incl
     return hit_unversioned
   if fallback_swift_lld is not None:
     return fallback_swift_lld
-  raise FileNotFoundError(_ac_get_tpl('tpl_90'))
+  raise FileNotFoundError('Unable to locate ld64.lld (probed LLVM 21 -> 20 -> 19 -> 18 -> unversioned) in PATH. Ensure lld (e.g. lld-21 / lld-18) is installed.')
 
 def find_ld64_lld_command(env=None, *, preferred_versions=_LLVM_PREFERRED_VERSIONS, include_system_dirs=True):
   environ = os.environ if env is None else env
@@ -1132,20 +1136,25 @@ def find_ld64_lld_command(env=None, *, preferred_versions=_LLVM_PREFERRED_VERSIO
     if hit_lld:
       return [hit_lld, '-flavor', 'darwin']
   if include_system_dirs and os.name == 'nt':
+    win_lld = ''
     try:
       from src.host_adapter import discover_windows_tools
+      win_lld = discover_windows_tools(environ).get('lld', '')
     except ImportError:
-      sibling_dir = str(Path(__file__).resolve().parent)
-      if sibling_dir not in sys.path:
-        sys.path.insert(0, sibling_dir)
-      from host_adapter import discover_windows_tools
-    win_lld = discover_windows_tools(environ).get('lld', '')
+      try:
+        sibling_dir = str(Path(__file__).resolve().parent)
+        if sibling_dir not in sys.path:
+          sys.path.insert(0, sibling_dir)
+        from host_adapter import discover_windows_tools
+        win_lld = discover_windows_tools(environ).get('lld', '')
+      except ImportError:
+        win_lld = ''
     if win_lld:
       return [win_lld, '-flavor', 'darwin']
   hit_plain_lld = which_linux_tool('lld', environ=environ)
   if hit_plain_lld:
     return [hit_plain_lld, '-flavor', 'darwin']
-  raise FileNotFoundError(_ac_get_tpl('tpl_91'))
+  raise FileNotFoundError('Unable to locate ld64.lld or multi-call lld (-flavor darwin) in PATH. Ensure LLVM lld (e.g. lld-21 / lld-18 or winget install LLVM.LLVM) is installed.')
 
 def main(argv=None):
   raw_args = list(sys.argv[1:] if argv is None else argv)

@@ -9,6 +9,9 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import Sequence
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPO_ROOT not in sys.path:
+  sys.path.insert(0, _REPO_ROOT)
 from src.common import ensure_executable, find_llvm_tool, log_info, log_warn, which_linux_tool
 from src.verify_artifacts import AR_MAGIC, PLATFORM_IOS, PLATFORM_IOSSIMULATOR, PLATFORM_MACOS, PLATFORM_TVOS, PLATFORM_TVOSSIMULATOR, PLATFORM_VISIONOS, PLATFORM_VISIONOSSIMULATOR, PLATFORM_WATCHOS, PLATFORM_WATCHOSSIMULATOR, verify_macho
 XCODE_SHIM_VERSION = '16.4'

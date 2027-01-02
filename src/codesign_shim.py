@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
-from src.rust_core import get_rust_template as _ac_get_tpl
 import contextlib
 import dataclasses
 import os
@@ -10,6 +9,10 @@ import sys
 import tempfile
 from pathlib import Path
 from typing import Iterator, Mapping, Sequence
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPO_ROOT not in sys.path:
+  sys.path.insert(0, _REPO_ROOT)
+from src.rust_core import get_rust_template as _ac_get_tpl
 import src.common as _common
 from src.common import register_scrub_path, run_cmd, which_linux_tool
 from src.verify_artifacts import VerificationError, is_macho_file, verify_macho

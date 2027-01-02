@@ -457,3 +457,54 @@ def test_mode2_gorca_mygo_json_injects_assets_car_before_signing_without_mutatin
         check_nested=True,
         strict_code_signature=True,
     )
+
+
+def test_ld64_wrapper_and_shims_run_standalone_without_pythonpath(tmp_path: Path) -> None:
+    import shutil
+    import subprocess
+    import sys
+
+    repo_root = Path(__file__).resolve().parents[1]
+    konan_bin = tmp_path / "konan-apple-linux-toolchain" / "bin"
+    konan_bin.mkdir(parents=True)
+    shutil.copy2(repo_root / "src" / "ld64_wrapper.py", konan_bin / "ld64_wrapper.py")
+    shutil.copy2(repo_root / "src" / "xcframework_resolver.py", konan_bin / "xcframework_resolver.py")
+
+    fake_llvm = tmp_path / "fake-llvm-bin"
+    fake_llvm.mkdir(parents=True)
+    if os.name == "nt":
+        fake_lld = fake_llvm / "ld64.lld.cmd"
+        fake_lld.write_text("@echo LLD 21.1.8 (fake darwin)\r\n@exit /b 0\r\n", encoding="utf-8")
+    else:
+        fake_lld = fake_llvm / "ld64.lld"
+        fake_lld.write_text("#!/bin/sh\necho 'LLD 21.1.8 (fake darwin)'\nexit 0\n", encoding="utf-8")
+        fake_lld.chmod(0o755)
+
+    clean_env = dict(os.environ)
+    clean_env.pop("PYTHONPATH", None)
+    clean_env["APPLE_CROSS_LD64_LLD"] = str(fake_lld)
+    clean_env["PATH"] = f"{fake_llvm}{os.pathsep}{clean_env.get('PATH', '')}"
+
+    proc = subprocess.run(
+        [sys.executable, "-I", str(konan_bin / "ld64_wrapper.py"), "--version"],
+        cwd=str(tmp_path),
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Out-of-tree ld64_wrapper.py failed: {proc.stderr}\n{proc.stdout}"
+    assert "LLD 21.1.8" in proc.stdout
+
+    # Direct script execution of xcodebuild_shim.py and actool_shim.py without PYTHONPATH
+    proc_xc = subprocess.run(
+        [sys.executable, str(repo_root / "src" / "xcodebuild_shim.py"), "--xcrun-mode", "--sdk", "macosx", "--find", "actool"],
+        cwd=str(tmp_path),
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_xc.returncode == 0, f"Direct xcodebuild_shim.py failed: {proc_xc.stderr}"
+    assert "actool" in proc_xc.stdout.strip().lower()
+

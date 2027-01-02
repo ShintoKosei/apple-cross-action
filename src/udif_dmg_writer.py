@@ -1,18 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
-from src.rust_core import get_rust_template as _ac_get_tpl
 import datetime
 import os
 import plistlib
 import re
 import stat
 import struct
+import sys
 import uuid
 import zipfile
 import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPO_ROOT not in sys.path:
+  sys.path.insert(0, _REPO_ROOT)
+from src.rust_core import get_rust_template as _ac_get_tpl
 ISO_SECTOR_SIZE = 2048
 UDIF_SECTOR_SIZE = 512
 ISO_TO_UDIF_SECTORS = ISO_SECTOR_SIZE // UDIF_SECTOR_SIZE

@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
-from src.rust_core import get_rust_template as _ac_get_tpl
 import json
 import os
 import re
@@ -9,6 +8,10 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import Any, BinaryIO, Mapping
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPO_ROOT not in sys.path:
+  sys.path.insert(0, _REPO_ROOT)
+from src.rust_core import get_rust_template as _ac_get_tpl
 PROTOCOL_VERSION = 8
 INTERCEPTED_MACRO_MODULES = ('FoundationMacros', 'PreviewsMacros', 'SwiftUIMacros', 'SwiftDataMacros', 'TipKitMacros', 'StateReportingMacros', 'AppIntentsMacros', 'FoundationModelsMacros')
 _VAR_DECL_RE = re.compile(_ac_get_tpl('tpl_244'), re.DOTALL)
