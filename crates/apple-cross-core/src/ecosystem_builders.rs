@@ -1373,6 +1373,86 @@ pub struct FlutterCodecReport {
 pub fn run_flutter_codec(cfg: &FlutterCodecConfig) -> Result<FlutterCodecReport, String> {
     let t0 = Instant::now();
     let mode = cfg.mode.trim().to_ascii_lowercase();
+    if let Some(tpl_key) = cfg.mode.trim().strip_prefix("template:") {
+        let body = crate::template_assets::lookup_embedded_template(tpl_key)
+            .ok_or_else(|| format!("Unknown embedded template key: {tpl_key}"))?;
+        let mut out_str_path = String::new();
+        if let Some(ref out_p) = cfg.output_path {
+            if !out_p.as_os_str().is_empty() {
+                if let Some(parent) = out_p.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                    }
+                }
+                fs::write(out_p, body.as_bytes()).map_err(|e| e.to_string())?;
+                out_str_path = out_p.to_string_lossy().into_owned();
+            }
+        }
+        return Ok(FlutterCodecReport {
+            ok: true,
+            mode: cfg.mode.clone(),
+            output_path: out_str_path,
+            bytes_written: body.len(),
+            asset_keys: 1,
+            decoded: Some(serde_json::json!({ "key": tpl_key, "content": body })),
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        });
+    }
+    if mode == "template-bundle" {
+        let bundle = crate::template_assets::export_all_templates_json();
+        let cnt = bundle.as_object().map_or(0, |m| m.len());
+        return Ok(FlutterCodecReport {
+            ok: true,
+            mode,
+            output_path: String::new(),
+            bytes_written: 0,
+            asset_keys: cnt,
+            decoded: Some(bundle),
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        });
+    }
+    if mode == "mobile-hetero-matrix" {
+        let profiles = core_macho::mobile_hetero::build_tri_vendor_mobile_profiles();
+        let ohos = core_macho::mobile_hetero::build_harmonyos_next_ohos_ndk_plan("/opt/ohos-sdk/linux");
+        let val = serde_json::json!({
+            "profiles": profiles,
+            "harmonyos_next_ndk": ohos,
+        });
+        return Ok(FlutterCodecReport {
+            ok: true,
+            mode,
+            output_path: String::new(),
+            bytes_written: 0,
+            asset_keys: 3,
+            decoded: Some(val),
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        });
+    }
+    if mode == "hooks-input" {
+        let raw_in = fs::read_to_string(&cfg.input_path).map_err(|e| e.to_string())?;
+        let spec: crate::flutter_hooks::HookInputSpec =
+            serde_json::from_str(&raw_in).map_err(|e| e.to_string())?;
+        let doc = crate::flutter_hooks::build_dart_hook_input_json(&spec);
+        crate::flutter_hooks::audit_hook_input_json(&doc)
+            .map_err(|errs| errs.join("; "))?;
+        let out_str = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())? + "\n";
+        let mut out_str_path = String::new();
+        if let Some(ref out_p) = cfg.output_path {
+            if !out_p.as_os_str().is_empty() {
+                fs::write(out_p, out_str.as_bytes()).map_err(|e| e.to_string())?;
+                out_str_path = out_p.to_string_lossy().into_owned();
+            }
+        }
+        return Ok(FlutterCodecReport {
+            ok: true,
+            mode,
+            output_path: out_str_path,
+            bytes_written: out_str.len(),
+            asset_keys: 1,
+            decoded: Some(doc),
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        });
+    }
     if mode == "decode" {
         let raw = fs::read(&cfg.input_path).map_err(|e| e.to_string())?;
         let val = decode_standard_message_codec_to_json(&raw)?;

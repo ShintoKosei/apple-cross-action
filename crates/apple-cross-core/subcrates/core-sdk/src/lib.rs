@@ -3,7 +3,10 @@
 //! Automatic Multi-PCH (`plan-pch`), Multi-Backend GPU Acceleration (`gpu_cc`),
 //! and native `argv[0]` multicall compiler/linker driver.
 
+pub mod apple_sdk_symbol_catalog;
 pub mod auto_pch;
+pub mod swift_macro_expander;
+pub mod hooks_macho_framework;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod driver;
 #[cfg(target_arch = "wasm32")]

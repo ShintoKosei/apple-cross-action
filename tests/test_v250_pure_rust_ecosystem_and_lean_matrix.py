@@ -119,7 +119,7 @@ int main(void) {
 
 def test_v250_44_subcommands_and_icns_rust_bridge(tmp_path: Path) -> None:
     info = json.loads(subprocess.check_output([str(_core_bin()), "version"], text=True))
-    assert info["version"] == "3.1.0"
+    assert info["version"] == "3.2.0"
     assert info["schema_version"] == 40
     subs = set(info["subcommands"])
     assert len(subs) >= 44

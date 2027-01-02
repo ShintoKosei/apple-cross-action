@@ -1,6 +1,7 @@
-name = "apple-cross-formal"
-version = "3.0.0"
-defaultTargets = ["VerifiedBackend"]
+name = "formal"
+version = "1.2.0"
+defaultTargets = ["Formal"]
 
 [[lean_lib]]
-name = "VerifiedBackend"
+name = "Formal"
+globs = ["Formal", "Formal.+", "VerifiedBackend"]

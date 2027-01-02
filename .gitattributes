@@ -12,3 +12,7 @@
 *.ipa binary
 *.pkg binary
 *.exe binary
+
+# Exclude test fixtures/suites and bundled JS shims from GitHub Linguist language breakdown
+tests/** linguist-vendored
+dist/** linguist-generated

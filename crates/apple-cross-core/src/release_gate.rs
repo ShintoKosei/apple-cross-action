@@ -515,6 +515,12 @@ fn check_gate4_version_and_release_http200(cfg: &ReleaseGateConfig) -> GateCheck
             headers.get(1)
         ));
     }
+    if expected_ver == "3.2.0" && headers.get(1).copied().is_none_or(|h| !h.starts_with("## [v3.1.0]")) {
+        violations.push(format!(
+            "CHANGELOG.md must step directly from v3.1.0 -> v3.2.0 with zero skipped releases, found second header {:?}",
+            headers.get(1)
+        ));
+    }
 
     // Enforce bilingual (`### English` + `### 简体中文`) release notes and ban internal codenames in CHANGELOG.md & docs
     for required_tag in [cfg.target_tag.as_str(), "v3.0.0"] {
@@ -1138,7 +1144,7 @@ fn check_gate5_canaries(cfg: &ReleaseGateConfig) -> GateCheckResult {
   <key>CFBundleName</key><string>FermataCanary</string>\n\
   <key>CFBundleIconFile</key><string>AppIcon</string>\n\
   <key>CFBundlePackageType</key><string>APPL</string>\n\
-  <key>CFBundleShortVersionString</key><string>3.1.0</string>\n\
+  <key>CFBundleShortVersionString</key><string>3.2.0</string>\n\
   <key>CFBundleVersion</key><string>220</string>\n\
   <key>LSMinimumSystemVersion</key><string>13.0</string>\n\
 </dict></plist>\n",

@@ -4,12 +4,16 @@
 //! zero-`ld64.lld` direct `MH_EXECUTE` linker, and framework symlink / ZIP packing.
 
 pub mod constants;
+pub mod hetero_kernel_archive;
+pub mod kirin_harmony_cann;
+pub mod dimensity_neuropilot;
 pub mod framework_symlinks;
 pub mod gpu_direct_linker;
 pub mod gpu_kernels;
 pub mod gpu_linker;
 pub mod gpu_runtime;
 pub mod macho;
+pub mod mobile_hetero;
 pub mod multiarch_elf;
 pub mod verified_isa;
 pub mod xcfw;

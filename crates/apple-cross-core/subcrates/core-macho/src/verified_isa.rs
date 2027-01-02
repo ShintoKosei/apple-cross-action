@@ -348,8 +348,34 @@ pub fn run_formal_verification_suite(lean_spec_path: Option<&Path>) -> FormalVer
     let mut lean_present = false;
     let mut lean_clean = true;
     let mut lean_thm_count = 6usize;
-    if let Some(p) = lean_spec_path {
-        if let Ok(src) = std::fs::read_to_string(p) {
+    let combined_lean_opt: Option<String> = lean_spec_path.and_then(|p| {
+        let mut lean_files = vec![p.to_path_buf()];
+        if let Some(parent) = p.parent() {
+            for cand_dir in [parent.to_path_buf(), parent.join("Formal")] {
+                if let Ok(entries) = std::fs::read_dir(&cand_dir) {
+                    for ent in entries.flatten() {
+                        let ep = ent.path();
+                        if ep.extension().and_then(|e| e.to_str()) == Some("lean") {
+                            lean_files.push(ep);
+                        }
+                    }
+                }
+            }
+        }
+        lean_files.sort();
+        lean_files.dedup();
+        let mut buf = String::new();
+        let mut any_ok = false;
+        for lf in &lean_files {
+            if let Ok(chunk) = std::fs::read_to_string(lf) {
+                any_ok = true;
+                buf.push_str(&chunk);
+                buf.push('\n');
+            }
+        }
+        if any_ok { Some(buf) } else { None }
+    });
+    if let Some(src) = combined_lean_opt {
             lean_present = true;
             // Strip block `/- ... -/` and line `-- ...` comments before scanning for `sorry` / `admit` / `axiom`
             let mut code_only = String::with_capacity(src.len());
@@ -393,8 +419,6 @@ pub fn run_formal_verification_suite(lean_spec_path: Option<&Path>) -> FormalVer
                 lean_clean = false;
             }
         }
-    }
-
     let all_ok = theorems.iter().all(|t| t.passed) && lean_clean;
     FormalVerifyReport {
         ok: all_ok,
