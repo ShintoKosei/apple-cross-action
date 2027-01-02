@@ -294,7 +294,7 @@ jobs:
 
       - name: Setup Go for Canary B (openvandra / awsl-webadb mirror)
         if: matrix.mode == 'go_cgo_arm64'
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@v7
         with:
           go-version: "1.23"
 
