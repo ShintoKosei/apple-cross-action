@@ -82,9 +82,10 @@ def _repo_identity(url_or_ident):
   norm = _norm_repo_key(url_or_ident)
   return Path(norm).name if '/' in norm else norm
 
-def _load_package_resolved_pins(xproj, project_root):
+def _load_package_resolved_pins(xproj, project_root, extra_resolved_files=()):
   pins_map = {}
-  for cand in (xproj / 'project.xcworkspace' / 'xcshareddata' / 'swiftpm' / 'Package.resolved', project_root / 'Package.resolved'):
+  candidates = [*(Path(p) for p in extra_resolved_files), project_root / 'ios' / 'Runner.xcworkspace' / 'xcshareddata' / 'swiftpm' / 'Package.resolved', project_root / 'ios' / 'Runner.xcodeproj' / 'project.xcworkspace' / 'xcshareddata' / 'swiftpm' / 'Package.resolved', xproj / 'project.xcworkspace' / 'xcshareddata' / 'swiftpm' / 'Package.resolved', project_root / 'Package.resolved']
+  for cand in candidates:
     if not cand.is_file():
       continue
     try:
@@ -652,13 +653,13 @@ def _build_host_macro_executable(*, pkg_dir, target_name, tobj, work_dir):
 
 class _SpmWorkspaceBuilder:
 
-  def __init__(self, *, xproj, project_root, work_dir, configuration):
+  def __init__(self, *, xproj, project_root, work_dir, configuration, extra_resolved_files=()):
     self.xproj = xproj
     self.project_root = project_root
     self.work_dir = work_dir
     self.configuration = configuration
     self.swift_cli = _find_host_swift_cli()
-    self.pins = _load_package_resolved_pins(xproj, project_root)
+    self.pins = _load_package_resolved_pins(xproj, project_root, extra_resolved_files=extra_resolved_files)
     env_spm_cache = os.environ.get('APPLE_CROSS_SPM_CACHE_DIR', '').strip()
     self.checkouts_dir = Path(env_spm_cache).resolve() if env_spm_cache else work_dir / 'spm-checkouts'
     self.checkouts_dir.mkdir(parents=True, exist_ok=True)
@@ -1754,4 +1755,63 @@ def build_xcodeproj_swiftpm_dependencies(*, objects, target_obj, xproj, project_
       run_shared_spm_cache_gc(_sp_root, max_size_gib=20.0, max_unused_days=7.0)
     except Exception:
       pass
+  return total
+
+def extract_remote_swiftpm_products_from_package_swift(pkg_swift_path):
+  if pkg_swift_path is None or not Path(pkg_swift_path).is_file():
+    return []
+  raw = Path(pkg_swift_path).read_text(encoding='utf-8', errors='replace')
+  stripped = re.sub('/\\*.*?\\*/', '', raw, flags=re.DOTALL)
+  stripped = re.sub('"(?:\\\\.|[^"\\\\])*"|(//[^\\n]*)', lambda m: '' if m.group(1) else m.group(0), stripped)
+  remote_pkgs = {}
+  for m_pkg in re.finditer('\\.package\\s*\\(([^)]*)\\)', stripped, flags=re.DOTALL):
+    body = m_pkg.group(1)
+    m_url = re.search('url\\s*:\\s*"(https?://[^"]+)"', body)
+    if not m_url:
+      continue
+    url = m_url.group(1).strip()
+    ident = _repo_identity(url)
+    if ident:
+      remote_pkgs[ident] = url
+    m_name = re.search('name\\s*:\\s*"([^"]+)"', body)
+    if m_name and m_name.group(1).strip():
+      remote_pkgs[m_name.group(1).strip().lower()] = url
+  if not remote_pkgs:
+    return []
+  pairs = []
+  seen = set()
+  for m_prod in re.finditer('\\.product\\s*\\(\\s*name\\s*:\\s*"([^"]+)"\\s*,\\s*package\\s*:\\s*"([^"]+)"', stripped):
+    prod_name = m_prod.group(1).strip()
+    pkg_ref = m_prod.group(2).strip().lower()
+    remote_url = remote_pkgs.get(pkg_ref) or remote_pkgs.get(_repo_identity(pkg_ref))
+    if prod_name and remote_url and ((remote_url, prod_name) not in seen):
+      seen.add((remote_url, prod_name))
+      pairs.append((remote_url, prod_name))
+  return pairs
+
+def build_flutter_plugin_remote_swiftpm_dependencies(*, plugins, project_root, deployment_target, build_mode, work_dir, module_dir):
+  pending_products = []
+  extra_resolved = []
+  seen_pairs = set()
+  for plugin in plugins:
+    pkg_swift = getattr(plugin, 'swift_package_path', None)
+    if pkg_swift is None or not Path(pkg_swift).is_file():
+      continue
+    pkg_swift_p = Path(pkg_swift)
+    sib_resolved = pkg_swift_p.parent / 'Package.resolved'
+    if sib_resolved.is_file() and sib_resolved not in extra_resolved:
+      extra_resolved.append(sib_resolved)
+    for pair in extract_remote_swiftpm_products_from_package_swift(pkg_swift_p):
+      if pair not in seen_pairs:
+        seen_pairs.add(pair)
+        pending_products.append(pair)
+  if not pending_products:
+    return SpmBuildArtifacts()
+  cfg = 'Debug' if str(build_mode).strip().lower() == 'debug' else 'Release'
+  builder = _SpmWorkspaceBuilder(xproj=project_root / 'ios' / 'Runner.xcodeproj', project_root=project_root, work_dir=work_dir / 'plugin-spm', configuration=cfg, extra_resolved_files=extra_resolved)
+  total = SpmBuildArtifacts()
+  for remote_url, prod_name in pending_products:
+    pkg_dir = builder.resolve_package_dir(remote_url)
+    art = builder.build_product(pkg_dir, prod_name, platform='ios', deployment_target=deployment_target, arch='arm64', module_dir=module_dir)
+    _merge_artifacts(total, art)
   return total

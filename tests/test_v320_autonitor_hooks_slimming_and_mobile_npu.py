@@ -286,3 +286,337 @@ def test_v320_gitattributes_engineering_notes_compression_and_linguist_rust_80pc
     rust_pct = 100.0 * rust_b / total
     assert rust_pct >= 80.5, f"Expected GitHub Linguist Rust >= 80.5%, got {rust_pct:.2f}% (Rust={rust_b}, Py={py_b})"
     assert lean_b > ps_b > sh_b > c_b, "Expected Lean to rank as #3 language ahead of PowerShell, Shell, and C"
+
+
+def test_v321_mixed_swift_objc_plugin_header_order_remote_spm_and_storyboards(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from src import flutter_ios_builder as fib
+    from src import swiftpm_dep_builder as spm
+
+    proj = tmp_path / "autonitor_app"
+    (proj / "lib").mkdir(parents=True)
+    (proj / "lib" / "main.dart").write_text("void main() {}\n", encoding="utf-8")
+    (proj / "pubspec.yaml").write_text(
+        "name: autonitor_app\nversion: 1.0.0+1\nflutter:\n  uses-material-design: true\n",
+        encoding="utf-8",
+    )
+    runner_dir = proj / "ios" / "Runner"
+    runner_dir.mkdir(parents=True)
+    (runner_dir / "AppDelegate.swift").write_text(
+        "import Flutter\nimport UIKit\nimport flutter_foreground_task\n@main class AppDelegate {}\n",
+        encoding="utf-8",
+    )
+    (runner_dir / "Runner-Bridging-Header.h").write_text(
+        '#import "GeneratedPluginRegistrant.h"\n', encoding="utf-8"
+    )
+    ws_spm = proj / "ios" / "Runner.xcworkspace" / "xcshareddata" / "swiftpm"
+    ws_spm.mkdir(parents=True)
+    (ws_spm / "Package.resolved").write_text(
+        json.dumps(
+            {
+                "pins": [
+                    {
+                        "identity": "swift-collections",
+                        "kind": "remoteSourceControl",
+                        "location": "https://github.com/apple/swift-collections.git",
+                        "state": {"revision": "c423e344e9d88520855da70b8e51c38624895e8b", "version": "1.7.8"},
+                    }
+                ],
+                "version": 2,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Plugin 1: mixed Swift + ObjC (`flutter_foreground_task`)
+    p_fg = tmp_path / "plugins" / "flutter_foreground_task"
+    (p_fg / "ios" / "flutter_foreground_task" / "Classes").mkdir(parents=True)
+    (p_fg / "ios" / "flutter_foreground_task" / "Sources" / "flutter_foreground_task").mkdir(parents=True)
+    (p_fg / "pubspec.yaml").write_text(
+        "name: flutter_foreground_task\nflutter:\n  plugin:\n    platforms:\n      ios:\n        pluginClass: FlutterForegroundTaskPlugin\n",
+        encoding="utf-8",
+    )
+    (p_fg / "ios" / "flutter_foreground_task.podspec").write_text(
+        "Pod::Spec.new do |s|\n"
+        "  s.name = 'flutter_foreground_task'\n"
+        "  s.source_files = 'flutter_foreground_task/Sources/flutter_foreground_task/**/*.swift', 'flutter_foreground_task/Classes/**/*.{h,m}'\n"
+        "end\n",
+        encoding="utf-8",
+    )
+    (p_fg / "ios" / "flutter_foreground_task" / "Classes" / "FlutterForegroundTaskPlugin.h").write_text(
+        "#import <Flutter/Flutter.h>\n@interface FlutterForegroundTaskPlugin : NSObject\n@end\n",
+        encoding="utf-8",
+    )
+    (p_fg / "ios" / "flutter_foreground_task" / "Classes" / "FlutterForegroundTaskPlugin.m").write_text(
+        '#import "FlutterForegroundTaskPlugin.h"\n#import "flutter_foreground_task-Swift.h"\n',
+        encoding="utf-8",
+    )
+    (
+        p_fg
+        / "ios"
+        / "flutter_foreground_task"
+        / "Sources"
+        / "flutter_foreground_task"
+        / "SwiftFlutterForegroundTaskPlugin.swift"
+    ).write_text("public class SwiftFlutterForegroundTaskPlugin {}\n", encoding="utf-8")
+    (p_fg / "ios" / "flutter_foreground_task" / "Package.swift").write_text(
+        '// swift-tools-version: 5.9\nimport PackageDescription\nlet package = Package(name: "flutter_foreground_task")\n',
+        encoding="utf-8",
+    )
+
+    # Plugin 2: Swift + remote SwiftPM `swift-collections` + `s.resources` storyboard (`flutter_inappwebview_ios`)
+    p_wv = tmp_path / "plugins" / "flutter_inappwebview_ios"
+    wv_res = p_wv / "ios" / "flutter_inappwebview_ios" / "Sources" / "flutter_inappwebview_ios" / "Resources"
+    wv_res.mkdir(parents=True)
+    (p_wv / "pubspec.yaml").write_text(
+        "name: flutter_inappwebview_ios\nflutter:\n  plugin:\n    platforms:\n      ios:\n        pluginClass: InAppWebViewFlutterPlugin\n",
+        encoding="utf-8",
+    )
+    (p_wv / "ios" / "flutter_inappwebview_ios.podspec").write_text(
+        "Pod::Spec.new do |s|\n"
+        "  s.name = 'flutter_inappwebview_ios'\n"
+        "  s.source_files = 'flutter_inappwebview_ios/Sources/flutter_inappwebview_ios/**/*.swift'\n"
+        "  s.resources = 'flutter_inappwebview_ios/Sources/flutter_inappwebview_ios/Resources/**/*.storyboard'\n"
+        "end\n",
+        encoding="utf-8",
+    )
+    (
+        p_wv
+        / "ios"
+        / "flutter_inappwebview_ios"
+        / "Sources"
+        / "flutter_inappwebview_ios"
+        / "InAppWebViewFlutterPlugin.swift"
+    ).write_text("import Collections\npublic class InAppWebViewFlutterPlugin {}\n", encoding="utf-8")
+    (wv_res / "WebView.storyboard").write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<document type="com.apple.InterfaceBuilder3.CocoaTouch.Storyboard.XIB" version="3.0" initialViewController="vc1">'
+        '<scenes><scene sceneID="s1"><objects><viewController id="vc1" storyboardIdentifier="viewController" sceneMemberID="viewController"/></objects></scene></scenes>'
+        "</document>\n",
+        encoding="utf-8",
+    )
+    wv_pkg = p_wv / "ios" / "flutter_inappwebview_ios" / "Package.swift"
+    wv_pkg.write_text(
+        "// swift-tools-version: 5.9\n"
+        "import PackageDescription\n"
+        'let package = Package(name: "flutter_inappwebview_ios", dependencies: [\n'
+        '  .package(url: "https://github.com/apple/swift-collections.git", from: "1.2.1")\n'
+        "], targets: [\n"
+        '  .target(name: "flutter_inappwebview_ios", dependencies: [.product(name: "Collections", package: "swift-collections")])\n'
+        "])\n",
+        encoding="utf-8",
+    )
+    (wv_pkg.parent / "Package.resolved").write_text(
+        json.dumps(
+            {
+                "pins": [
+                    {
+                        "identity": "swift-collections",
+                        "location": "https://github.com/apple/swift-collections.git",
+                        "state": {"revision": "7b847a3b7008b2dc2f47ca3110d8c782fb2e5c7e", "version": "1.3.0"},
+                    }
+                ],
+                "version": 2,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    (proj / ".flutter-plugins-dependencies").write_text(
+        json.dumps(
+            {
+                "plugins": {
+                    "ios": [
+                        {"name": "flutter_foreground_task", "path": str(p_fg)},
+                        {"name": "flutter_inappwebview_ios", "path": str(p_wv)},
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 1. Verify plugin discovery populates swift_package_path & resource_paths, and workspace pin wins
+    plugins = fib.discover_flutter_plugins(proj)
+    by_name = {p.name: p for p in plugins}
+    assert by_name["flutter_foreground_task"].swift_package_path == (
+        p_fg / "ios" / "flutter_foreground_task" / "Package.swift"
+    ).resolve()
+    assert spm.extract_remote_swiftpm_products_from_package_swift(
+        by_name["flutter_foreground_task"].swift_package_path
+    ) == []
+    assert spm.extract_remote_swiftpm_products_from_package_swift(
+        by_name["flutter_inappwebview_ios"].swift_package_path
+    ) == [("https://github.com/apple/swift-collections.git", "Collections")]
+    assert [rp.name for rp in by_name["flutter_inappwebview_ios"].resource_paths] == ["WebView.storyboard"]
+
+    pins = spm._load_package_resolved_pins(
+        proj / "ios" / "Runner.xcodeproj",
+        proj,
+        extra_resolved_files=[wv_pkg.parent / "Package.resolved"],
+    )
+    assert pins["swift-collections"]["rev"] == "c423e344e9d88520855da70b8e51c38624895e8b"
+
+    # 2. Verify build_flutter_ios compile order & clang_mod_dir vs swift_mod_dir isolation
+    sdk_dir = tmp_path / "flutter-sdk"
+    (sdk_dir / "bin" / "cache" / "dart-sdk" / "bin").mkdir(parents=True)
+    for exe in ("flutter", "flutter.bat"):
+        (sdk_dir / "bin" / exe).write_text("echo ok\n", encoding="utf-8")
+    for exe in ("dart", "dart.exe"):
+        (sdk_dir / "bin" / "cache" / "dart-sdk" / "bin" / exe).write_text("echo ok\n", encoding="utf-8")
+    (sdk_dir / "bin" / "internal").mkdir(parents=True)
+    (sdk_dir / "bin" / "internal" / "engine.version").write_text("243fd893673d44defeb76ee3f6d310a5f386b419\n", encoding="utf-8")
+    dill_stub = tmp_path / "platform_strong.dill"
+    dill_stub.write_bytes(b"DILL")
+
+    xcfw = tmp_path / "Flutter.xcframework"
+    fw_slice = xcfw / "ios-arm64" / "Flutter.framework"
+    fw_slice.mkdir(parents=True)
+    (fw_slice / "Flutter").write_bytes(b"\xcf\xfa\xed\xfe")
+    (xcfw / "Info.plist").write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<plist version="1.0"><dict><key>AvailableLibraries</key><array><dict>'
+        "<key>LibraryIdentifier</key><string>ios-arm64</string>"
+        "<key>LibraryPath</key><string>Flutter.framework</string>"
+        "<key>SupportedArchitectures</key><array><string>arm64</string></array>"
+        "<key>SupportedPlatform</key><string>ios</string>"
+        "</dict></array></dict></plist>\n",
+        encoding="utf-8",
+    )
+    fake_spm_a = tmp_path / "libCollections.a"
+    fake_spm_a.write_bytes(b"!<arch>\n")
+
+    events: list[str] = []
+
+    def fake_spm_build(*, plugins, project_root, deployment_target, build_mode, work_dir, module_dir):
+        events.append("spm:Collections")
+        (module_dir / "Collections.swiftmodule").write_bytes(b"SWIFTMOD")
+        return spm.SpmBuildArtifacts(static_archives=[fake_spm_a])
+
+    def fake_run_cmd(cmd, **_kw):
+        args = [str(x) for x in cmd]
+        joined = " ".join(args)
+        if args[0].endswith("swiftc") and "-emit-objc-header-path" in args:
+            mod = args[args.index("-module-name") + 1]
+            hdr_p = Path(args[args.index("-emit-objc-header-path") + 1])
+            mod_p = Path(args[args.index("-emit-module-path") + 1])
+            out_p = Path(args[args.index("-o") + 1])
+            assert not any("clang-modules" in a for a in args), "swiftc must never see clang-modules"
+            hdr_p.parent.mkdir(parents=True, exist_ok=True)
+            hdr_p.write_text(f"// {mod}-Swift.h\n", encoding="utf-8")
+            mod_p.write_bytes(b"SWIFTMOD")
+            out_p.write_bytes(b"OBJ")
+            events.append(f"swift_plugin:{mod}")
+        elif any(a.endswith("FlutterForegroundTaskPlugin.m") for a in args):
+            out_p = Path(args[args.index("-o") + 1])
+            wd_cur = out_p.parent.parent
+            assert (wd_cur / "swift-modules" / "flutter_foreground_task-Swift.h").is_file()
+            assert (
+                wd_cur / "clang-modules" / "flutter_foreground_task" / "flutter_foreground_task-Swift.h"
+            ).is_file()
+            assert not (
+                wd_cur / "clang-modules" / "flutter_foreground_task" / "module.modulemap"
+            ).exists(), "modulemap must be staged AFTER plugin's own .m compiles to avoid self-cycle"
+            assert not (
+                wd_cur / "swift-modules" / "flutter_foreground_task" / "module.modulemap"
+            ).exists(), "swift-modules must never contain a Clang module.modulemap"
+            out_p.write_bytes(b"OBJ")
+            events.append("objc_plugin:FlutterForegroundTaskPlugin.m")
+        elif any(a.endswith("GeneratedPluginRegistrant.m") for a in args):
+            out_p = Path(args[args.index("-o") + 1])
+            wd_cur = out_p.parent.parent
+            assert (wd_cur / "clang-modules" / "flutter_foreground_task" / "module.modulemap").is_file()
+            assert (wd_cur / "clang-modules" / "flutter_inappwebview_ios" / "module.modulemap").is_file()
+            out_p.write_bytes(b"OBJ")
+            events.append("objc_registrant")
+        elif args[0].endswith("swiftc") and any(a.endswith("AppDelegate.swift") for a in args):
+            assert not any("clang-modules" in a for a in args), "Runner swiftc must never see clang-modules"
+            Path(args[args.index("-o") + 1]).write_bytes(b"OBJ")
+            events.append("swift_runner")
+        elif "-framework" in args and "Flutter" in args:
+            assert str(fake_spm_a) in args
+            Path(args[args.index("-o") + 1]).write_bytes(b"\xcf\xfa\xed\xfe")
+            events.append("link_runner")
+        elif "-o" in args:
+            Path(args[args.index("-o") + 1]).write_bytes(b"OBJ")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr(spm, "build_flutter_plugin_remote_swiftpm_dependencies", fake_spm_build)
+    monkeypatch.setattr(fib, "locate_flutter_sdk", lambda *_a, **_k: sdk_dir)
+    monkeypatch.setattr(
+        fib,
+        "locate_flutter_host_tools",
+        lambda *_a, **_k: fib.FlutterHostTools(
+            flutter_sdk=sdk_dir,
+            engine_version="243fd893673d44defeb76ee3f6d310a5f386b419",
+            dart_bin=sdk_dir / "bin" / "cache" / "dart-sdk" / "bin" / "dart",
+            dartaotruntime_bin=None,
+            frontend_server_snapshot=tmp_path / "fs.snapshot",
+            frontend_server_is_aot=False,
+            patched_sdk_dir=tmp_path,
+            font_subset_bin=None,
+            impellerc_bin=None,
+            host_artifact_dir=tmp_path,
+        ),
+    )
+    monkeypatch.setattr(fib, "fetch_flutter_xcframework", lambda *_a, **_k: xcfw)
+    monkeypatch.setattr(
+        fib,
+        "prepare_dart_plugin_registrant",
+        lambda *_a, **_k: fib.DartPluginRegistrantResult(
+            plugins=(),
+            registrant_path=None,
+            effective_entry_dart=proj / "lib" / "main.dart",
+            generated=False,
+            preserved_existing=False,
+            wrapped_entrypoint=False,
+        ),
+    )
+    monkeypatch.setattr(
+        fib, "compile_kernel_dill", lambda *_a, output_dill, **_k: output_dill.write_bytes(b"DILL")
+    )
+    monkeypatch.setattr(fib, "build_flutter_assets", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        fib,
+        "resolve_ios_gen_snapshot",
+        lambda *_a, **_k: fib.GenSnapshotRunner(
+            strategy="stub", command_prefix=("gen_snapshot",), binary_path=dill_stub, engine_version="243fd"
+        ),
+    )
+    monkeypatch.setattr(fib, "compile_aot_app_framework", lambda *_a, **_k: fw_slice)
+    monkeypatch.setattr(fib, "_find_ios_clang", lambda cxx=False: "/usr/bin/clang++" if cxx else "/usr/bin/clang")
+    monkeypatch.setattr(fib, "which_linux_tool", lambda name: "/usr/bin/ios-arm64-swiftc" if "swiftc" in name else None)
+    monkeypatch.setattr(fib, "run_cmd", fake_run_cmd)
+    monkeypatch.setattr(fib, "align_macho64_linkedit_stroff_file", lambda *_a, **_k: None)
+    monkeypatch.setattr(fib, "align_bundle_machos", lambda *_a, **_k: None)
+
+    captured_res_dir: list[Path] = []
+
+    def fake_package_ios(**kwargs):
+        captured_res_dir.append(Path(kwargs["resources_dir"]))
+        app_d = tmp_path / "Out.app"
+        app_d.mkdir(exist_ok=True)
+        ipa_p = tmp_path / "Out.ipa"
+        ipa_p.write_bytes(b"PK\x03\x04")
+        return {"app-path": str(app_d), "ipa-path": str(ipa_p)}
+
+    monkeypatch.setattr(fib, "package_ios", fake_package_ios)
+
+    res = fib.build_flutter_ios(
+        project_dir=str(proj),
+        build_mode="release",
+        enable_native_assets=False,
+        work_dir=tmp_path / "wd",
+    )
+    assert Path(res["ipa-path"]).is_file()
+    assert events == [
+        "spm:Collections",
+        "swift_plugin:flutter_foreground_task",
+        "objc_plugin:FlutterForegroundTaskPlugin.m",
+        "swift_plugin:flutter_inappwebview_ios",
+        "objc_registrant",
+        "swift_runner",
+        "link_runner",
+    ]
+    assert captured_res_dir and (captured_res_dir[0] / "WebView.storyboardc" / "Info.plist").is_file()

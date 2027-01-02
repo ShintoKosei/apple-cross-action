@@ -52,7 +52,7 @@ def _make_test_png(width: int, height: int) -> bytes:
 def test_v240_version_and_38_subcommands() -> None:
     out = subprocess.check_output([str(_core_bin()), "version"], text=True)
     data = json.loads(out)
-    assert data["version"] == "3.2.0"
+    assert data["version"] == "3.2.1"
     assert data["schema_version"] == 40
     subs = set(data["subcommands"])
     for expected in (

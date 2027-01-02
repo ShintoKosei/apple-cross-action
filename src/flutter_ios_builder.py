@@ -1675,12 +1675,15 @@ def discover_flutter_plugins(project_dir):
       pod_base = podspec_path.parent
       src_pats = _parse_ruby_string_list(podspec_text, 'source_files') or ['Classes/**/*.{h,m,mm,c,cpp,swift}', 'Sources/**/*.{h,m,mm,c,cpp,swift}']
       hdr_pats = _parse_ruby_string_list(podspec_text, 'public_header_files')
+      res_pats = _parse_ruby_string_list(podspec_text, 'resources')
       all_files = _expand_podspec_globs(pod_base, src_pats)
       src_files = [f for f in all_files if f.suffix.lower() in ('.m', '.mm', '.c', '.cc', '.cpp', '.swift')]
       hdr_files = _expand_podspec_globs(pod_base, hdr_pats) if hdr_pats else [f for f in all_files if f.suffix.lower() in ('.h', '.hpp')]
+      res_files = _expand_podspec_globs(pod_base, res_pats) if res_pats else []
       inc_dirs = sorted({f.parent for f in hdr_files} | {f.parent for f in all_files})
       vendored = [(pod_base / vf).resolve() for vf in _parse_ruby_string_list(podspec_text, 'vendored_frameworks') if (pod_base / vf).exists()]
-      discovered[name] = FlutterPluginInfo(name=name, root_dir=root_dir, kind='podspec', plugin_class=plugin_class, module_name=name.replace('-', '_'), podspec_path=podspec_path, source_files=src_files, public_headers=hdr_files, include_dirs=inc_dirs, frameworks=_parse_ruby_string_list(podspec_text, 'frameworks'), weak_frameworks=_parse_ruby_string_list(podspec_text, 'weak_frameworks'), libraries=_parse_ruby_string_list(podspec_text, 'libraries'), vendored_frameworks=vendored)
+      pkg_swift = next((p.resolve() for p in sorted(pod_base.rglob('Package.swift')) if not ({'example', 'examples', 'Tests', 'test'} & set(p.parts))), None)
+      discovered[name] = FlutterPluginInfo(name=name, root_dir=root_dir, kind='podspec', plugin_class=plugin_class, module_name=name.replace('-', '_'), podspec_path=podspec_path, swift_package_path=pkg_swift, source_files=src_files, public_headers=hdr_files, include_dirs=inc_dirs, frameworks=_parse_ruby_string_list(podspec_text, 'frameworks'), weak_frameworks=_parse_ruby_string_list(podspec_text, 'weak_frameworks'), libraries=_parse_ruby_string_list(podspec_text, 'libraries'), vendored_frameworks=vendored, resource_paths=res_files)
   return list(discovered.values())
 
 def generate_plugin_registrant_m(plugins, output_dir):
@@ -2329,6 +2332,26 @@ def _scan_swift_imported_frameworks(swift_files, *, ios_sdk, excluded_modules):
         found.append(mod)
   return found
 
+def _scan_objc_imported_frameworks(c_and_hdr_files, *, ios_sdk, excluded_modules):
+  sdk_fw_root = ios_sdk / 'System' / 'Library' / 'Frameworks' if ios_sdk is not None and ios_sdk.is_dir() else None
+  found = []
+  skip = {'Flutter', 'App'} | excluded_modules
+  for cf in c_and_hdr_files:
+    try:
+      txt = cf.read_text(encoding='utf-8', errors='ignore')
+    except OSError:
+      continue
+    for m in re.finditer('(?m)^\\s*#(?:import|include)\\s*<([A-Za-z0-9_]+)/', txt):
+      mod = m.group(1).strip()
+      if mod in skip or mod in found:
+        continue
+      if sdk_fw_root is not None and sdk_fw_root.is_dir():
+        if (sdk_fw_root / f'{mod}.framework').is_dir():
+          found.append(mod)
+      elif mod in _STANDARD_IOS_FRAMEWORKS:
+        found.append(mod)
+  return found
+
 def _discover_runner_entitlements(project_dir, runner_dir, build_mode):
   pbxproj = project_dir / 'ios' / 'Runner.xcodeproj' / 'project.pbxproj'
   ios_dir = project_dir / 'ios'
@@ -2427,9 +2450,12 @@ def build_flutter_ios(*, project_dir='.', flutter_sdk='', build_mode='release', 
   obj_dir.mkdir(parents=True, exist_ok=True)
   swift_mod_dir = wd / 'swift-modules'
   swift_mod_dir.mkdir(parents=True, exist_ok=True)
+  clang_mod_dir = wd / 'clang-modules'
+  clang_mod_dir.mkdir(parents=True, exist_ok=True)
   base_flags = _ios_clang_base_flags(clang, ios_sdk=ios_sdk, min_ios_version=eff_min_ios)
   cxx_base_flags = _ios_clang_base_flags(clangxx, ios_sdk=ios_sdk, min_ios_version=eff_min_ios)
   compiled_objs = []
+  spm_static_archives = []
   force_load_libs = list(native_assets_res.force_load_archives)
   plugin_frameworks = ['UIKit', 'Foundation', 'CoreGraphics', 'QuartzCore', 'Metal']
   for na_fw in native_assets_res.embedded_frameworks:
@@ -2438,7 +2464,10 @@ def build_flutter_ios(*, project_dir='.', flutter_sdk='', build_mode='release', 
   plugin_weak_frameworks = []
   plugin_libraries = []
   extra_fw_dirs = [flutter_slice.slice_dir, fw_stage]
-  extra_inc_dirs = [gen_dir, swift_mod_dir]
+  swift_inc_dirs = [gen_dir, swift_mod_dir]
+  clang_inc_dirs = [gen_dir, clang_mod_dir, swift_mod_dir]
+  spm_inc_dirs = []
+  spm_modulemaps = []
   embed_fw_paths = [flutter_slice.library_path, app_fw, *native_assets_res.embedded_frameworks]
   plugin_module_names = set()
   has_swift_units = False
@@ -2461,6 +2490,66 @@ def build_flutter_ios(*, project_dir='.', flutter_sdk='', build_mode='release', 
     if Path(sw_exe).stem == 'swiftc' and ios_sdk is not None and ios_sdk.is_dir():
       flags.extend(['-sdk', str(ios_sdk)])
     return flags
+
+  def _run_maybe_spilled(cmd_args, prefix):
+    from src.host_adapter import maybe_spill_response_file
+    spilled, rsp = maybe_spill_response_file(cmd_args, rsp_dir=wd, prefix=prefix)
+    try:
+      run_cmd(spilled)
+    finally:
+      if rsp is not None:
+        rsp.unlink(missing_ok=True)
+
+  def _stage_plugin_clang_module(pmod_name, public_hdrs, swift_objc_hdr=None):
+    pmod_map_dir = clang_mod_dir / pmod_name
+    pmod_map_dir.mkdir(parents=True, exist_ok=True)
+    umbrella_imports = []
+    seen_hdrs = set()
+    for ph in public_hdrs:
+      if ph.is_file() and ph.name not in seen_hdrs:
+        shutil.copy2(ph, pmod_map_dir / ph.name)
+        seen_hdrs.add(ph.name)
+        umbrella_imports.append(f'#import "{ph.name}"\n')
+    if swift_objc_hdr is not None and swift_objc_hdr.is_file():
+      swift_hdr_name = f'{pmod_name}-Swift.h'
+      shutil.copy2(swift_objc_hdr, pmod_map_dir / swift_hdr_name)
+      if swift_hdr_name not in seen_hdrs:
+        umbrella_imports.append(f'#import "{swift_hdr_name}"\n')
+    if not umbrella_imports:
+      return
+    umbrella_name = f'{pmod_name}_umbrella.h'
+    (pmod_map_dir / umbrella_name).write_text(''.join(umbrella_imports), encoding='utf-8', newline='\n')
+    (pmod_map_dir / 'module.modulemap').write_text(f'module {pmod_name} {{\n  header "{umbrella_name}"\n  export *\n}}\n', encoding='utf-8', newline='\n')
+  if any((p.swift_package_path is not None for p in plugins)):
+    from src.swiftpm_dep_builder import build_flutter_plugin_remote_swiftpm_dependencies, extract_remote_swiftpm_products_from_package_swift
+    if any((extract_remote_swiftpm_products_from_package_swift(p.swift_package_path) for p in plugins)):
+      _require_ios_swiftc()
+      has_swift_units = True
+      spm_art = build_flutter_plugin_remote_swiftpm_dependencies(plugins=plugins, project_root=proj, deployment_target=eff_min_ios, build_mode=mode, work_dir=wd, module_dir=swift_mod_dir)
+      for ar_p in spm_art.static_archives:
+        if ar_p not in spm_static_archives:
+          spm_static_archives.append(ar_p)
+      for dfw in spm_art.dynamic_frameworks:
+        if dfw not in embed_fw_paths:
+          embed_fw_paths.append(dfw)
+      for inc_p in spm_art.include_dirs:
+        if inc_p not in spm_inc_dirs:
+          spm_inc_dirs.append(inc_p)
+      for mm_p in spm_art.modulemap_files:
+        if mm_p not in spm_modulemaps:
+          spm_modulemaps.append(mm_p)
+      for fd_p in spm_art.framework_search_dirs:
+        if fd_p not in extra_fw_dirs:
+          extra_fw_dirs.append(fd_p)
+      for fw_n in spm_art.linked_frameworks:
+        if fw_n not in plugin_frameworks:
+          plugin_frameworks.append(fw_n)
+      for lb_n in spm_art.linked_libraries:
+        if lb_n not in plugin_libraries:
+          plugin_libraries.append(lb_n)
+      for rbun in spm_art.resource_bundles:
+        if rbun.is_dir():
+          shutil.copytree(rbun, res_stage / rbun.name, symlinks=False, dirs_exist_ok=True)
   for plugin in plugins:
     if plugin.kind == 'cargokit':
       static_a = compile_cargokit_rust_crate(plugin, target_dir=wd / 'cargo-target' / plugin.name, release=mode != 'debug')
@@ -2469,6 +2558,14 @@ def build_flutter_ios(*, project_dir='.', flutter_sdk='', build_mode='release', 
       cargokit_fw = build_cargokit_dylib_framework(static_a, framework_name=cargokit_fw_name, output_dir=fw_stage, bundle_id=f"{meta['bundle_id']}.{cargokit_fw_name}", version=meta['short_version'], min_ios_version=eff_min_ios, ios_sdk=ios_sdk, clang_bin=clang)
       embed_fw_paths.append(cargokit_fw)
       continue
+    pmod = re.sub('[^A-Za-z0-9_]', '_', plugin.module_name or plugin.name)
+    plugin_module_names.add(pmod)
+    for rp in plugin.resource_paths:
+      if rp.is_file() and rp.suffix.lower() in ('.storyboard', '.xib'):
+        from src.apple_asset_compilers import compile_ib_asset
+        rp_out = res_stage / rp.parent.name if rp.parent.name.endswith('.lproj') else res_stage
+        rp_out.mkdir(parents=True, exist_ok=True)
+        compile_ib_asset(rp, rp_out, module_name=pmod, platform='ios')
     for fw in plugin.frameworks:
       if fw not in plugin_frameworks:
         plugin_frameworks.append(fw)
@@ -2479,8 +2576,8 @@ def build_flutter_ios(*, project_dir='.', flutter_sdk='', build_mode='release', 
       if lib not in plugin_libraries:
         plugin_libraries.append(lib)
     for inc in plugin.include_dirs:
-      if inc not in extra_inc_dirs:
-        extra_inc_dirs.append(inc)
+      if inc not in clang_inc_dirs:
+        clang_inc_dirs.append(inc)
     for vfw in plugin.vendored_frameworks:
       if vfw.suffix.lower() == '.xcframework':
         sl = resolve_xcframework_slice(vfw, platform='ios', arch='arm64', simulator=False)
@@ -2491,39 +2588,43 @@ def build_flutter_ios(*, project_dir='.', flutter_sdk='', build_mode='release', 
         embed_fw_paths.append(vfw)
     plugin_c_files = [s for s in plugin.source_files if s.suffix.lower() != '.swift']
     plugin_swift_files = [s for s in plugin.source_files if s.suffix.lower() == '.swift']
-    for idx, src in enumerate(plugin_c_files):
-      is_cxx = src.suffix.lower() in ('.mm', '.cpp', '.cc', '.cxx')
-      compiler = clangxx if is_cxx else clang
-      cflags = cxx_base_flags if is_cxx else base_flags
-      out_o = obj_dir / f'plugin_{plugin.name}_{idx}_{src.stem}.o'
-      c_cmd = [compiler, *cflags, '-fobjc-arc', '-fmodules', f'-F{flutter_slice.slice_dir}', *[f'-I{d}' for d in plugin.include_dirs], '-c', str(src), '-o', str(out_o)]
-      run_cmd(c_cmd)
-      compiled_objs.append(out_o)
+    for auto_c_fw in _scan_objc_imported_frameworks([*plugin_c_files, *plugin.public_headers], ios_sdk=ios_sdk, excluded_modules=plugin_module_names):
+      if auto_c_fw not in plugin_frameworks:
+        plugin_frameworks.append(auto_c_fw)
+    pmod_objc_hdr = None
     if plugin_swift_files:
       sw_exe = _require_ios_swiftc()
       has_swift_units = True
-      pmod = re.sub('[^A-Za-z0-9_]', '_', plugin.module_name or plugin.name)
-      plugin_module_names.add(pmod)
       for auto_fw in _scan_swift_imported_frameworks(plugin_swift_files, ios_sdk=ios_sdk, excluded_modules=plugin_module_names):
         if auto_fw not in plugin_frameworks:
           plugin_frameworks.append(auto_fw)
       pmod_o = obj_dir / f'plugin_swift_{pmod}.o'
       pmod_swiftmod = swift_mod_dir / f'{pmod}.swiftmodule'
       pmod_objc_hdr = swift_mod_dir / f'{pmod}-Swift.h'
-      pmod_cmd = [sw_exe, *_swiftc_target_flags(sw_exe), '-parse-as-library', '-whole-module-optimization', '-module-name', pmod, '-emit-module', '-emit-module-path', str(pmod_swiftmod), '-emit-objc-header', '-emit-objc-header-path', str(pmod_objc_hdr), '-emit-object', *[f'-F{d}' for d in dict.fromkeys(extra_fw_dirs)], f'-I{swift_mod_dir}', *[f'-I{d}' for d in plugin.include_dirs], *[arg for inc_d in plugin.include_dirs for arg in ('-Xcc', f'-I{inc_d}')], *[str(s) for s in plugin_swift_files], '-o', str(pmod_o)]
-      run_cmd(pmod_cmd)
+      pmod_cmd = [sw_exe, *_swiftc_target_flags(sw_exe), '-parse-as-library', '-whole-module-optimization', '-module-name', pmod, '-emit-module', '-emit-module-path', str(pmod_swiftmod), '-emit-objc-header', '-emit-objc-header-path', str(pmod_objc_hdr), '-emit-object', *[f'-F{d}' for d in dict.fromkeys(extra_fw_dirs)], f'-I{swift_mod_dir}', *[f'-I{d}' for d in spm_inc_dirs], *[arg for inc_d in spm_inc_dirs for arg in ('-Xcc', f'-I{inc_d}')], *[arg for mm_f in spm_modulemaps for arg in ('-Xcc', f'-fmodule-map-file={mm_f}')], *[f'-I{d}' for d in plugin.include_dirs], *[arg for inc_d in plugin.include_dirs for arg in ('-Xcc', f'-I{inc_d}')], *[str(s) for s in plugin_swift_files], '-o', str(pmod_o)]
+      _run_maybe_spilled(pmod_cmd, f'fl-pmod-{pmod}-')
       compiled_objs.append(pmod_o)
-      pmod_map_dir = swift_mod_dir / pmod
-      pmod_map_dir.mkdir(parents=True, exist_ok=True)
-      shutil.copy2(pmod_objc_hdr, pmod_map_dir / f'{pmod}.h')
-      (pmod_map_dir / 'module.modulemap').write_text(f'module {pmod} {{\n  header "{pmod}.h"\n  export *\n}}\n', encoding='utf-8', newline='\n')
+      if pmod_objc_hdr.is_file():
+        (clang_mod_dir / pmod).mkdir(parents=True, exist_ok=True)
+        shutil.copy2(pmod_objc_hdr, clang_mod_dir / pmod / f'{pmod}-Swift.h')
+    for idx, src in enumerate(plugin_c_files):
+      is_cxx = src.suffix.lower() in ('.mm', '.cpp', '.cc', '.cxx')
+      compiler = clangxx if is_cxx else clang
+      cflags = cxx_base_flags if is_cxx else base_flags
+      out_o = obj_dir / f'plugin_{plugin.name}_{idx}_{src.stem}.o'
+      c_cmd = [compiler, *cflags, '-fobjc-arc', '-fmodules', *[f'-F{d}' for d in dict.fromkeys(extra_fw_dirs)], *[f'-I{d}' for d in plugin.include_dirs], f'-I{clang_mod_dir}', f'-I{swift_mod_dir}', '-c', str(src), '-o', str(out_o)]
+      run_cmd(c_cmd)
+      compiled_objs.append(out_o)
+    _stage_plugin_clang_module(pmod, plugin.public_headers, pmod_objc_hdr)
   reg_o = obj_dir / 'GeneratedPluginRegistrant.o'
-  run_cmd([clang, *base_flags, '-fobjc-arc', '-fmodules', f'-F{flutter_slice.slice_dir}', *[f'-I{d}' for d in dict.fromkeys(extra_inc_dirs)], '-c', str(reg_m), '-o', str(reg_o)])
+  run_cmd([clang, *base_flags, '-fobjc-arc', '-fmodules', *[f'-F{d}' for d in dict.fromkeys(extra_fw_dirs)], *[f'-I{d}' for d in dict.fromkeys(clang_inc_dirs)], '-c', str(reg_m), '-o', str(reg_o)])
   compiled_objs.append(reg_o)
   runner_c_sources, runner_swift_sources, runner_inc_dirs = _discover_runner_sources_recursive(proj, runner_dir)
   for r_inc in runner_inc_dirs:
-    if r_inc not in extra_inc_dirs:
-      extra_inc_dirs.append(r_inc)
+    if r_inc not in clang_inc_dirs:
+      clang_inc_dirs.append(r_inc)
+    if r_inc not in swift_inc_dirs:
+      swift_inc_dirs.append(r_inc)
   if runner_swift_sources:
     for gen_sw in generated_asset_swift_files:
       if gen_sw not in runner_swift_sources:
@@ -2533,7 +2634,7 @@ def build_flutter_ios(*, project_dir='.', flutter_sdk='', build_mode='release', 
     compiler = clangxx if is_cxx else clang
     cflags = cxx_base_flags if is_cxx else base_flags
     out_o = obj_dir / f'runner_{idx}_{src.stem}.o'
-    run_cmd([compiler, *cflags, '-fobjc-arc', '-fmodules', f'-F{flutter_slice.slice_dir}', *[f'-I{d}' for d in dict.fromkeys(extra_inc_dirs)], '-c', str(src), '-o', str(out_o)])
+    run_cmd([compiler, *cflags, '-fobjc-arc', '-fmodules', *[f'-F{d}' for d in dict.fromkeys(extra_fw_dirs)], *[f'-I{d}' for d in dict.fromkeys(clang_inc_dirs)], '-c', str(src), '-o', str(out_o)])
     compiled_objs.append(out_o)
   if runner_swift_sources:
     sw_exe = _require_ios_swiftc()
@@ -2547,11 +2648,11 @@ def build_flutter_ios(*, project_dir='.', flutter_sdk='', build_mode='release', 
       alt_bridging = next(iter(sorted(runner_dir.rglob('*-Bridging-Header.h'))), None)
       if alt_bridging is not None:
         bridging = alt_bridging
-    sw_cmd = [sw_exe, *_swiftc_target_flags(sw_exe), '-parse-as-library', '-whole-module-optimization', '-module-name', re.sub('[^A-Za-z0-9_]', '_', meta['app_name']) or 'Runner', *[f'-F{d}' for d in dict.fromkeys(extra_fw_dirs)], *[f'-I{d}' for d in dict.fromkeys(extra_inc_dirs)], *[arg for inc_d in dict.fromkeys(runner_inc_dirs) for arg in ('-Xcc', f'-I{inc_d}')], '-Xcc', f'-I{gen_dir}', '-c', *[str(s) for s in runner_swift_sources], '-o', str(swift_o)]
+    sw_cmd = [sw_exe, *_swiftc_target_flags(sw_exe), '-parse-as-library', '-whole-module-optimization', '-module-name', re.sub('[^A-Za-z0-9_]', '_', meta['app_name']) or 'Runner', *[f'-F{d}' for d in dict.fromkeys(extra_fw_dirs)], *[f'-I{d}' for d in dict.fromkeys([*swift_inc_dirs, *spm_inc_dirs])], *[arg for inc_d in dict.fromkeys([*runner_inc_dirs, *spm_inc_dirs]) for arg in ('-Xcc', f'-I{inc_d}')], *[arg for mm_f in spm_modulemaps for arg in ('-Xcc', f'-fmodule-map-file={mm_f}')], '-Xcc', f'-I{gen_dir}', '-c', *[str(s) for s in runner_swift_sources], '-o', str(swift_o)]
     if bridging.is_file():
       sw_cmd.extend(['-import-objc-header', str(bridging)])
     log_info(f'Compiling {len(runner_swift_sources)} iOS Swift/SwiftUI source file(s) (target=ios{eff_min_ios})...')
-    run_cmd(sw_cmd)
+    _run_maybe_spilled(sw_cmd, 'fl-runner-swift-')
     compiled_objs.append(swift_o)
   runner_bin = wd / meta['app_name']
   dedup_fw_dirs = list(dict.fromkeys(extra_fw_dirs))
@@ -2559,10 +2660,10 @@ def build_flutter_ios(*, project_dir='.', flutter_sdk='', build_mode='release', 
   dedup_weak_fws = [wfw for wfw in dict.fromkeys(plugin_weak_frameworks) if wfw not in dedup_fws]
   if has_swift_units:
     sw_exe = _require_ios_swiftc()
-    link_cmd = [sw_exe, *_swiftc_target_flags(sw_exe), '-Xlinker', '-rpath', '-Xlinker', '/usr/lib/swift', '-Xlinker', '-rpath', '-Xlinker', '@executable_path/Frameworks', *[f'-F{d}' for d in dedup_fw_dirs], *[str(o) for o in compiled_objs], *[arg for lib in force_load_libs for arg in ('-Xlinker', '-force_load', '-Xlinker', str(lib))], '-framework', 'Flutter', '-framework', 'App', *[arg for fw in dedup_fws for arg in ('-framework', fw)], *[arg for wfw in dedup_weak_fws for arg in ('-Xlinker', '-weak_framework', '-Xlinker', wfw)], *[f'-l{lib}' for lib in dict.fromkeys(plugin_libraries)], '-o', str(runner_bin)]
+    link_cmd = [sw_exe, *_swiftc_target_flags(sw_exe), '-Xlinker', '-rpath', '-Xlinker', '/usr/lib/swift', '-Xlinker', '-rpath', '-Xlinker', '@executable_path/Frameworks', *[f'-F{d}' for d in dedup_fw_dirs], *[str(o) for o in compiled_objs], *[str(a) for a in spm_static_archives], *[arg for lib in force_load_libs for arg in ('-Xlinker', '-force_load', '-Xlinker', str(lib))], '-framework', 'Flutter', '-framework', 'App', *[arg for fw in dedup_fws for arg in ('-framework', fw)], *[arg for wfw in dedup_weak_fws for arg in ('-Xlinker', '-weak_framework', '-Xlinker', wfw)], *[f'-l{lib}' for lib in dict.fromkeys(plugin_libraries)], '-o', str(runner_bin)]
   else:
-    link_cmd = [clang, *base_flags, '-fobjc-arc', '-Wl,-rpath,@executable_path/Frameworks', *[f'-F{d}' for d in dedup_fw_dirs], *[str(o) for o in compiled_objs], *[arg for lib in force_load_libs for arg in ('-Wl,-force_load', str(lib))], '-framework', 'Flutter', '-framework', 'App', *[arg for fw in dedup_fws for arg in ('-framework', fw)], *[arg for wfw in dedup_weak_fws for arg in ('-weak_framework', wfw)], *[f'-l{lib}' for lib in dict.fromkeys(plugin_libraries)], '-o', str(runner_bin)]
-  run_cmd(link_cmd)
+    link_cmd = [clang, *base_flags, '-fobjc-arc', '-Wl,-rpath,@executable_path/Frameworks', *[f'-F{d}' for d in dedup_fw_dirs], *[str(o) for o in compiled_objs], *[str(a) for a in spm_static_archives], *[arg for lib in force_load_libs for arg in ('-Wl,-force_load', str(lib))], '-framework', 'Flutter', '-framework', 'App', *[arg for fw in dedup_fws for arg in ('-framework', fw)], *[arg for wfw in dedup_weak_fws for arg in ('-weak_framework', wfw)], *[f'-l{lib}' for lib in dict.fromkeys(plugin_libraries)], '-o', str(runner_bin)]
+  _run_maybe_spilled(link_cmd, 'fl-link-')
   ensure_executable([runner_bin])
   align_macho64_linkedit_stroff_file(runner_bin)
   runner_plist_src = runner_dir / 'Info.plist'

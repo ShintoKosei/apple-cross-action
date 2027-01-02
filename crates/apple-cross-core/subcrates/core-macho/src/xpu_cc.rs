@@ -608,7 +608,7 @@ pub fn emit_npu_dfa_onnx_model(tile_len: usize) -> Result<Vec<u8>, String> {
     let mut model_pb = Vec::new();
     pb_varint_field(&mut model_pb, 1, 8); // ir_version = 8
     pb_str_field(&mut model_pb, 2, "apple-cross-xpu-cc");
-    pb_str_field(&mut model_pb, 3, "3.2.0");
+    pb_str_field(&mut model_pb, 3, "3.2.1");
     pb_bytes_field(&mut model_pb, 7, &graph_pb);
     pb_bytes_field(&mut model_pb, 8, &opset_pb);
     Ok(model_pb)

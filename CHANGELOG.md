@@ -2,6 +2,26 @@
 
 All notable changes to `apple-cross-action` (formerly `macos-cross-action`) are documented in this file.
 
+## [v3.2.1] - 2027-01-02
+
+### English
+
+Patch release on the `@v3` line (`crates/apple-cross-core` `3.2.1`, `schema_version=40`, `55` subcommands, `16` GitHub Actions) resolving three Flutter iOS plugin compilation gaps encountered during full-stack zero-Mac `.ipa` packaging (`F73`): mixed Swift + Objective-C plugin header emission ordering and Clang/Swift module directory isolation, remote SwiftPM dependency resolution for CocoaPods-style Flutter plugins, and plugin `.storyboard`/`.xib` resource compilation.
+
+#### Fixed
+- **Mixed Swift + Objective-C Flutter Plugin Compile Ordering & Module Directory Isolation (`src/flutter_ios_builder.py`, `F73`)**: Compiles plugin Swift sources (`swiftc -emit-module -emit-objc-header-path`) before plugin C/Objective-C sources so mixed plugins (such as `flutter_foreground_task`) find `<module>-Swift.h` immediately, and isolates synthesized Clang `module.modulemap` + umbrella headers inside `clang-modules/` (passed solely to `clang`, staged after each plugin's own `.m` units finish) so `swift-modules/<module>.swiftmodule` is never shadowed when `AppDelegate.swift` imports the plugin Swift module directly.
+- **Remote SwiftPM Dependency Resolution for Podspec Flutter Plugins (`src/swiftpm_dep_builder.py`, `src/flutter_ios_builder.py`, `F73`)**: Discovers sibling `Package.swift` manifests on `podspec` plugins, resolves workspace lockfile pins from `ios/Runner.xcworkspace/xcshareddata/swiftpm/Package.resolved` (with plugin-level `Package.resolved` fallbacks), and builds remote SwiftPM products (such as `apple/swift-collections` `Collections` imported by `flutter_inappwebview_ios`) into `swift-modules/` and static `.a` archives prior to plugin compilation.
+- **Flutter Plugin `.storyboard` & `.xib` Resource Compilation (`src/flutter_ios_builder.py`, `F73`)**: Expands `s.resources` globs in plugin `.podspec` specifications and compiles Interface Builder `.storyboard` and `.xib` assets (such as `WebView.storyboard`) into `.storyboardc`/`.nib` bundles inside the application resource stage, plus auto-detects `#import <Framework/...>` system framework dependencies across pure Objective-C plugin headers and sources.
+
+### 简体中文
+
+面向 `@v3` 主线的补丁修复版本（`crates/apple-cross-core` `3.2.1`，`schema_version=40`，保持 `55` 项子命令与 `16` 个 GitHub Action 契约不变），一次性闭环修复全栈 Flutter iOS 免 Mac `.ipa` 构建中发现的三项插件编译缺口（`F73`）：混合 Swift + Objective-C 插件头文件生成顺序与模块目录隔离、CocoaPods 形态 Flutter 插件的远程 SwiftPM 依赖构建，以及插件 `.storyboard`/`.xib` 界面资源编译。
+
+#### 修复
+- **混合 Swift + Objective-C 插件编译顺序与 Clang/Swift 模块目录隔离（`src/flutter_ios_builder.py`，`F73`）**：改为先编译插件 Swift 源码生成 `.swiftmodule` 与 `<module>-Swift.h`，再编译插件 C/Objective-C 源码（解决 `flutter_foreground_task` 等混合插件找不到 `<module>-Swift.h` 的问题），并将供 `clang` `@import` 使用的 `module.modulemap` 与伞头文件独立隔离至 `clang-modules/`（且在本插件 `.m` 编译完成后落盘），确保 `AppDelegate.swift` 直接 `import` 插件模块时绝不遮蔽 `swift-modules/` 中的原生 `.swiftmodule`。
+- **Podspec 形态 Flutter 插件的远程 SwiftPM 依赖解析与构建（`src/swiftpm_dep_builder.py`、`src/flutter_ios_builder.py`，`F73`）**：为 `podspec` 插件自动关联同级 `Package.swift`，支持读取工程级 `ios/Runner.xcworkspace/xcshareddata/swiftpm/Package.resolved` 锁定版本（兼容插件自带 `Package.resolved` 兜底），并在插件编译前复用 `_SpmWorkspaceBuilder` 先行构建远程 SwiftPM 产物（如 `flutter_inappwebview_ios` 依赖的 `apple/swift-collections` `Collections` 模块）。
+- **Flutter 插件 `.storyboard` / `.xib` 资源编译与纯 ObjC 系统框架自动扫描（`src/flutter_ios_builder.py`，`F73`）**：解析插件 `.podspec` 的 `s.resources` 字段并通过 `compile_ib_asset` 将 `.storyboard`/`.xib`（如 `WebView.storyboard`）编译进应用资源目录，同时自动扫描纯 Objective-C 插件源码与公开头文件中的 `#import <Framework/...>` 系统框架依赖。
+
 ## [v3.2.0] - 2027-01-02
 
 ### English
