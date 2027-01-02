@@ -473,16 +473,17 @@ def test_ld64_wrapper_and_shims_run_standalone_without_pythonpath(tmp_path: Path
     fake_llvm = tmp_path / "fake-llvm-bin"
     fake_llvm.mkdir(parents=True)
     if os.name == "nt":
-        fake_lld = fake_llvm / "ld64.lld.cmd"
-        fake_lld.write_text("@echo LLD 21.1.8 (fake darwin)\r\n@exit /b 0\r\n", encoding="utf-8")
+        for name in ("ld64.lld-21.cmd", "ld64.lld.cmd"):
+            p = fake_llvm / name
+            p.write_text("@echo FAKE_STANDALONE_LD64_21_OK\r\n@exit /b 0\r\n", encoding="utf-8")
     else:
-        fake_lld = fake_llvm / "ld64.lld"
-        fake_lld.write_text("#!/bin/sh\necho 'LLD 21.1.8 (fake darwin)'\nexit 0\n", encoding="utf-8")
-        fake_lld.chmod(0o755)
+        for name in ("ld64.lld-21", "ld64.lld"):
+            p = fake_llvm / name
+            p.write_text("#!/bin/sh\necho 'FAKE_STANDALONE_LD64_21_OK'\nexit 0\n", encoding="utf-8")
+            p.chmod(0o755)
 
     clean_env = dict(os.environ)
     clean_env.pop("PYTHONPATH", None)
-    clean_env["APPLE_CROSS_LD64_LLD"] = str(fake_lld)
     clean_env["PATH"] = f"{fake_llvm}{os.pathsep}{clean_env.get('PATH', '')}"
 
     proc = subprocess.run(
@@ -494,7 +495,7 @@ def test_ld64_wrapper_and_shims_run_standalone_without_pythonpath(tmp_path: Path
         check=False,
     )
     assert proc.returncode == 0, f"Out-of-tree ld64_wrapper.py failed: {proc.stderr}\n{proc.stdout}"
-    assert "LLD 21.1.8" in proc.stdout
+    assert "FAKE_STANDALONE_LD64_21_OK" in proc.stdout
 
     # Direct script execution of xcodebuild_shim.py and actool_shim.py without PYTHONPATH
     proc_xc = subprocess.run(
