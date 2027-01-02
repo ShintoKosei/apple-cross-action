@@ -620,3 +620,12 @@ def test_v321_mixed_swift_objc_plugin_header_order_remote_spm_and_storyboards(
         "link_runner",
     ]
     assert captured_res_dir and (captured_res_dir[0] / "WebView.storyboardc" / "Info.plist").is_file()
+
+
+def test_v321_sync_flutter_gen_snapshot_workflow_marks_engine_releases_prerelease_never_latest_or_draft() -> None:
+    wf_path = REPO_ROOT / ".github" / "workflows" / "sync-flutter-gen-snapshot.yml"
+    wf_txt = wf_path.read_text(encoding="utf-8")
+    assert "--prerelease" in wf_txt
+    assert "--latest=false" in wf_txt
+    assert "--draft=false" in wf_txt
+    assert re.search(r"--draft(?!\s*=\s*false\b)", wf_txt) is None
